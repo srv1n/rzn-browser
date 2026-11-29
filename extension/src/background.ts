@@ -8530,10 +8530,12 @@ function isWorkflowSessionTab(tabId: number): boolean {
   for (const state of workflowSessions.values()) if (state.workflowTabId === tabId) return true;
   return false;
 }
-async function capturePageLoad(details: { tabId: number; frameId: number; url: string }): Promise<void> {
+// Where each tab's current navigation started, so a redirect to another site is seen.
+const captureNavigationStart = new Map<number, string>();
+async function capturePageLoad(details: { tabId: number; frameId: number; url: string }, from?: string): Promise<void> {
   if (details.frameId !== 0 || !/^https?:/.test(details.url)) return;
   await refreshCaptureSites();
-  await onPageLoaded(details, {
+  await onPageLoaded({ tabId: details.tabId, frameId: 0, url: details.url, from }, {
     sites: () => captureSiteList,
     isWorkflowTab: isWorkflowSessionTab,
     browserInstanceId: ensureBrowserInstanceId,
@@ -8544,8 +8546,18 @@ async function capturePageLoad(details: { tabId: number; frameId: number; url: s
     },
   });
 }
+if (guardListener(chrome.webNavigation?.onBeforeNavigate, 'chrome.webNavigation.onBeforeNavigate')) {
+  chrome.webNavigation.onBeforeNavigate.addListener((details) => {
+    if (details.frameId === 0) captureNavigationStart.set(details.tabId, details.url);
+  });
+}
 if (guardListener(chrome.webNavigation?.onCompleted, 'chrome.webNavigation.onCompleted')) {
-  chrome.webNavigation.onCompleted.addListener((details) => { void capturePageLoad(details); });
+  chrome.webNavigation.onCompleted.addListener((details) => {
+    if (details.frameId !== 0) return;
+    const from = captureNavigationStart.get(details.tabId);
+    captureNavigationStart.delete(details.tabId);
+    void capturePageLoad(details, from !== details.url ? from : undefined);
+  });
 }
 if (guardListener(chrome.webNavigation?.onHistoryStateUpdated, 'chrome.webNavigation.onHistoryStateUpdated')) {
   chrome.webNavigation.onHistoryStateUpdated.addListener((details) => { void capturePageLoad(details); });

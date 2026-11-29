@@ -156,6 +156,53 @@ async fn no_target_holds_the_batch() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// 29 Nov: lambda.ai pages 301 to lambda.com, a site that was off, and nothing said so.
+#[test]
+fn every_page_not_read_leaves_one_line_saying_why() {
+    let dir = base();
+    let capture = Capture::with_door(&dir, Arc::new(CountingDoor::default()), signed_in());
+    let on = vec!["lambda.ai".to_string(), "x.com".to_string()];
+    let moved = "https://lambda.com/superintelligence";
+    let from = Some("https://lambda.ai/superintelligence");
+    assert_eq!(capture.admit(&on, false, moved, from, 0), Err("site_off"));
+    let post = "https://deeptalk.lambda.ai/t/slow/3743";
+    assert_eq!(
+        capture.admit(&on, true, post, None, 0),
+        Err("automation_paused")
+    );
+    assert_eq!(
+        capture.admit(&on, false, "https://x.com/home", None, 0),
+        Err("not_an_item_page")
+    );
+    assert_eq!(
+        capture.admit(&on, false, post, None, 0),
+        Ok(("deeptalk.lambda.ai".into(), (WEB_PAGE_WORKFLOW, "url")))
+    );
+    assert_eq!(
+        capture.admit(&on, false, post, None, 1),
+        Err("read_recently")
+    );
+    let lines = activity(&dir);
+    let reasons: Vec<&str> = lines
+        .iter()
+        .map(|l| l["reason"].as_str().unwrap_or(""))
+        .collect();
+    assert_eq!(
+        reasons,
+        [
+            "site_off",
+            "automation_paused",
+            "not_an_item_page",
+            "read_recently"
+        ]
+    );
+    assert!(lines.iter().all(|l| l["event"] == "page_skipped"));
+    assert_eq!(lines[0]["site"], "lambda.com");
+    assert_eq!(lines[0]["from"], "https://lambda.ai/superintelligence");
+    assert_eq!(lines[1].get("from"), None);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 #[test]
 fn a_reload_is_not_read_twice() {
     let capture = Capture::with_door(&base(), Arc::new(CountingDoor::default()), signed_in());

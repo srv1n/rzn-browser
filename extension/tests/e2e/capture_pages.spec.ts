@@ -255,6 +255,40 @@ test.describe('capture of opened pages', () => {
     }
   });
 
+  test('pages opened one after another in one tab are each read, an in-site SPA link included', async () => {
+    // 29 Nov: the owner read a page, then opened four more in the same tab; only the first was
+    // read. RZN_E2E_CAPTURE_LIVE_TRAIL names real pages (comma separated) to open in that order.
+    test.setTimeout(300_000);
+    const local = await fixtureServer();
+    const trail = process.env.RZN_E2E_CAPTURE_LIVE_TRAIL?.split(',').map((u) => u.trim()).filter(Boolean);
+    const urls = trail ?? ['a', 'b', 'c'].map((p) => `${local.origin}/blog/${p}`);
+    const h = await harness(fixtureTarget(local.origin));
+    const { appBase, context } = h;
+    // Every page leaves one line: read, or skipped with the reason (a live site may redirect).
+    const readOf = async (url: string) => {
+      const line = await waitFor(`the line of ${url}`, () => activity(appBase).find((e) => ['page_read', 'page_skipped'].includes(e.event) && e.url === url), 60_000);
+      if (!trail) expect(line).toMatchObject({ event: 'page_read', items: 1 });
+      return line;
+    };
+    try {
+      await h.switchOn([...new Set(urls.map((u) => new URL(u).hostname.replace(/^www\./, '')))]);
+      const tab = await context.newPage();
+      for (const url of urls) {
+        await tab.goto(url, { waitUntil: 'load' });
+        console.log('line', JSON.stringify(await readOf(tab.url())));
+      }
+      // An in-site link that only changes history (a single-page app) is read too.
+      const spa = `${new URL(tab.url()).origin}/spa-${Date.now()}`;
+      await tab.evaluate((to) => history.pushState({}, '', to), spa);
+      console.log('line', JSON.stringify(await readOf(spa)));
+      fs.writeFileSync(path.join(h.root, 'trail-activity.json'), JSON.stringify(activity(appBase), null, 2));
+    } finally {
+      console.log('activity', JSON.stringify(activity(appBase)));
+      await h.close();
+      local.server.close();
+    }
+  });
+
   test('an X post, a LinkedIn post and a Reddit thread are read in place by their site readers', async () => {
     test.setTimeout(360_000);
     const local = await fixtureServer();

@@ -34,6 +34,29 @@ describe('capture of opened pages', () => {
     });
   });
 
+  // 29 Nov: lambda.ai pages 301 to lambda.com; the supervisor heard nothing and logged nothing.
+  it('reports a page a switched-on site redirected to an off site, with where it started', async () => {
+    const { d, call } = deps(['lambda.ai']);
+    const moved = { tabId: 7, frameId: 0, url: 'https://lambda.com/superintelligence', from: 'https://lambda.ai/superintelligence' };
+    expect(await onPageLoaded(moved, d)).toBe(false);
+    expect(call).toHaveBeenCalledWith('capture.page', {
+      url: moved.url,
+      tab_ref: 'rzn://browser/11111111-2222-4333-8444-555555555555/tab/7',
+      from: moved.from,
+    });
+    // An off site the owner went to on their own is still never reported.
+    expect(await onPageLoaded({ ...moved, from: 'https://example.org/' }, d)).toBe(false);
+    expect(await onPageLoaded({ ...moved, from: undefined }, d)).toBe(false);
+    expect(call).toHaveBeenCalledTimes(1);
+  });
+
+  it('reports a page it could not name the tab of, with the error', async () => {
+    const { d, call } = deps(['voicebraindump.com']);
+    d.browserInstanceId = async () => { throw new Error('storage unavailable'); };
+    expect(await onPageLoaded(page, d)).toBe(false);
+    expect(call).toHaveBeenCalledWith('capture.page', { url: page.url, error: 'no browser instance id: Error: storage unavailable' });
+  });
+
   it('leaves frames, workflow tabs and non-web pages alone', async () => {
     const { d, call } = deps(['voicebraindump.com'], [7]);
     expect(await onPageLoaded(page, d)).toBe(false);

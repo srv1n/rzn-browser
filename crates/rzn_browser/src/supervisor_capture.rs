@@ -327,6 +327,48 @@ impl Capture {
         }
     }
 
+    /// Whether to read `url`: its site and reader, or why not (one `page_skipped` line each).
+    pub(super) fn admit(
+        &self,
+        sites: &[String],
+        paused: bool,
+        url: &str,
+        from: Option<&str>,
+        now: i64,
+    ) -> std::result::Result<(String, (&'static str, &'static str)), &'static str> {
+        let refuse = |reason: &'static str, extra: Value| {
+            self.skipped(url, reason, extra);
+            Err(reason)
+        };
+        let Some(site) = site_of(url) else {
+            return refuse("not_a_web_page", json!({}));
+        };
+        if !switched_on(sites, &site) {
+            return refuse("site_off", json!({"site": site, "from": from}));
+        }
+        if paused {
+            return refuse("automation_paused", json!({}));
+        }
+        let Some(reader) = reader_for(url) else {
+            return refuse("not_an_item_page", json!({}));
+        };
+        if !self.fresh(url, now) {
+            return refuse("read_recently", json!({}));
+        }
+        Ok((site, reader))
+    }
+
+    /// One `page_skipped` line: a page reported to capture and not read, and why.
+    fn skipped(&self, url: &str, reason: &str, extra: Value) {
+        let mut entry = json!({"event": "page_skipped", "url": url, "reason": reason});
+        if let Value::Object(extra) = extra {
+            for (key, value) in extra.into_iter().filter(|(_, v)| !v.is_null()) {
+                entry[key] = value;
+            }
+        }
+        self.log(entry);
+    }
+
     /// One activity line: what was read or sent, when. Never the token.
     fn log(&self, mut entry: Value) {
         entry["at_ms"] = json!(now_ms());
@@ -344,33 +386,37 @@ impl Capture {
     }
 }
 
-/// `capture.page {url, tab_ref}`: read a page the owner opened, when its site is switched on.
+/// `capture.page {url, tab_ref, from?, error?}`: read a page the owner opened, when its site is
+/// switched on. `from` is where the navigation started, sent when a switched-on site sent the
+/// tab to a site that is off; `error` is an extension that could not report the page. Every
+/// page not read leaves one `page_skipped` line saying why.
 pub(super) async fn page(state: &Arc<SupervisorState>, params: Value) -> Result<Value> {
     let url = params
         .get("url")
         .and_then(Value::as_str)
         .ok_or_else(|| anyhow!("capture.page needs url"))?
         .to_string();
-    let tab_ref = params
-        .get("tab_ref")
-        .and_then(Value::as_str)
-        .ok_or_else(|| anyhow!("capture.page needs tab_ref"))?
-        .to_string();
-    let Some(site) = site_of(&url) else {
-        return Ok(json!({"read": false, "reason": "not_a_web_page"}));
+    if let Some(error) = params.get("error").and_then(Value::as_str) {
+        let reason = "extension_error";
+        state.capture.skipped(&url, reason, json!({"error": error}));
+        return Ok(json!({"read": false, "reason": reason}));
+    }
+    let Some(tab_ref) = params.get("tab_ref").and_then(Value::as_str) else {
+        let reason = "no_tab_ref";
+        state.capture.skipped(&url, reason, json!({}));
+        return Ok(json!({"read": false, "reason": reason}));
     };
-    if !switched_on(&state.settings.get().capture_sites, &site) {
-        return Ok(json!({"read": false, "reason": "site_off"}));
-    }
-    if state.control.paused() {
-        return Ok(json!({"read": false, "reason": "automation_paused"}));
-    }
-    let Some((workflow_id, param)) = reader_for(&url) else {
-        return Ok(json!({"read": false, "reason": "not_an_item_page"}));
-    };
-    if !state.capture.fresh(&url, now_ms()) {
-        return Ok(json!({"read": false, "reason": "read_recently"}));
-    }
+    let tab_ref = tab_ref.to_string();
+    let from = params.get("from").and_then(Value::as_str);
+    let sites = state.settings.get().capture_sites;
+    let (site, (workflow_id, param)) =
+        match state
+            .capture
+            .admit(&sites, state.control.paused(), &url, from, now_ms())
+        {
+            Ok(admitted) => admitted,
+            Err(reason) => return Ok(json!({"read": false, "reason": reason})),
+        };
     ensure_ticker(state);
     let owned = state.clone();
     tokio::spawn(async move {

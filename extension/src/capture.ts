@@ -3,9 +3,11 @@
 // loading in an ordinary tab (never a tab a workflow run owns), the extension asks the supervisor
 // to read it in place (`capture.page`); the supervisor runs the site's read workflow on that tab
 // with no navigation or scrolling and pushes the items, in batches, to the owner's private index.
-// A site that is off is never reported: nothing about its pages leaves the extension.
+// A site that is off is never reported: nothing about its pages leaves the extension, except a
+// page a switched-on site sent the tab to (a redirect, `from`), so the owner sees why it was not read.
 
-export type PageLoad = { tabId: number; frameId: number; url: string };
+/** `from`: where the navigation started, when that differs from where it landed. */
+export type PageLoad = { tabId: number; frameId: number; url: string; from?: string };
 
 export type CaptureDeps = {
   /** The owner's switched-on sites, as last read from the supervisor. */
@@ -39,21 +41,33 @@ export function switchedOn(sites: readonly string[], site: string): boolean {
   });
 }
 
-/** Report a finished page load to the supervisor when its site is on; true when reported. */
+/** Report a finished page load to the supervisor when its site is on; true when reported. A page
+ *  a switched-on site redirected to a site that is off is reported with `from`, and a page that
+ *  could not be reported is reported with `error`, so the supervisor logs why it was not read. */
 export async function onPageLoaded(load: PageLoad, deps: CaptureDeps): Promise<boolean> {
   if (load.frameId !== 0) return false;
   const site = siteOf(load.url);
-  if (!site || !switchedOn(deps.sites(), site)) return false;
+  if (!site) return false;
+  const sites = deps.sites();
+  const start = load.from ? siteOf(load.from) : null;
+  const on = switchedOn(sites, site);
+  const sentAway = !on && !!start && start !== site && switchedOn(sites, start);
+  if (!on && !sentAway) return false;
   if (deps.isWorkflowTab(load.tabId)) return false;
-  const instance = await deps.browserInstanceId();
-  const tabRef = `rzn://browser/${instance}/tab/${load.tabId}`;
+  let params: Record<string, unknown>;
   try {
-    await deps.call('capture.page', { url: load.url, tab_ref: tabRef });
+    const tabRef = `rzn://browser/${await deps.browserInstanceId()}/tab/${load.tabId}`;
+    params = sentAway ? { url: load.url, tab_ref: tabRef, from: load.from } : { url: load.url, tab_ref: tabRef };
+  } catch (error) {
+    params = { url: load.url, error: `no browser instance id: ${String(error)}` };
+  }
+  try {
+    await deps.call('capture.page', params);
   } catch (error) {
     console.warn('[Capture] the supervisor did not take the page:', error);
     return false;
   }
-  return true;
+  return on && !('error' in params);
 }
 
 /** The capture site list from a `settings.get` answer; empty when absent or malformed. */
