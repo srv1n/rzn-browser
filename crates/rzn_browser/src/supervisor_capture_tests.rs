@@ -426,7 +426,130 @@ fn a_truncated_item_is_held_back() {
     assert_eq!(queued, vec![whole]);
     assert_eq!(
         held,
-        vec![json!({"key": "reddit:thread:b", "reason": "more_comments_not_fetched"})]
+        vec![json!({"key": "reddit:thread:b", "reason": "more_comments_not_fetched", "url": null})]
+    );
+}
+
+/// 29 Nov live test: X home held 5 posts behind "Show more", LinkedIn activity lists held posts
+/// as text_collapsed, and an opened X thread came back as far as the page had drawn it. Those
+/// posts are read again whole in a background tab; a whole timeline post and an X Article are not.
+#[test]
+fn a_post_shown_cut_is_read_whole_in_the_background() {
+    let x_list = reader_for("https://x.com/home").expect("x list");
+    let x_post = reader_for("https://x.com/ada/status/1").expect("x post");
+    let li_list = reader_for("https://www.linkedin.com/in/ada/recent-activity/all/").expect("li");
+    let item = |url: &str| json!({"type": "rzn.item/v2", "key": "k", "url": url});
+    let cut = |url: &str| json!({"key": "k", "reason": "text_collapsed", "url": url});
+    assert_eq!(
+        to_read_whole(
+            x_list,
+            &[item("https://x.com/ada/status/1")],
+            &[cut("https://x.com/ada/status/2")]
+        ),
+        vec!["https://x.com/ada/status/2"],
+        "a whole timeline post is not read again"
+    );
+    assert_eq!(
+        to_read_whole(x_post, &[item("https://x.com/ada/status/1")], &[]),
+        vec!["https://x.com/ada/status/1"],
+        "an opened post: its thread and long texts, from X's own responses"
+    );
+    let mut article = item("https://x.com/ada/status/3");
+    article["fields"] = json!({"is_article": true});
+    assert!(to_read_whole(x_post, &[article], &[]).is_empty());
+    assert_eq!(
+        to_read_whole(
+            li_list,
+            &[item(
+                "https://www.linkedin.com/feed/update/urn:li:activity:1/"
+            )],
+            &[cut(
+                "https://www.linkedin.com/feed/update/urn:li:activity:2/"
+            )]
+        ),
+        vec!["https://www.linkedin.com/feed/update/urn:li:activity:2/"]
+    );
+    let other = json!({"key": "k", "reason": "more_comments_not_fetched", "url": "https://x.com/ada/status/4"});
+    assert!(to_read_whole(x_list, &[], &[other]).is_empty());
+    let reddit = reader_for("https://www.reddit.com/r/rust/comments/1y2ifey/").expect("reddit");
+    assert!(to_read_whole(
+        reddit,
+        &[],
+        &[cut("https://www.reddit.com/r/rust/comments/1y2ifey/")]
+    )
+    .is_empty());
+}
+
+/// Each post is read whole at most once, one read at a time, with a bounded wait list.
+#[test]
+fn a_post_is_read_whole_at_most_once() {
+    let capture = Capture::with_door(&base(), Arc::new(CountingDoor::default()), signed_in());
+    let x = reader_for("https://x.com/home").expect("x");
+    let url = |n: usize| format!("https://x.com/ada/status/{n}");
+    assert!(
+        capture.want_whole(x, vec![url(1), url(2)]),
+        "idle: start the reader"
+    );
+    assert!(
+        !capture.want_whole(x, vec![url(1), url(3)]),
+        "running: no second reader"
+    );
+    assert_eq!(capture.next_whole().map(|(_, u)| u), Some(url(1)));
+    assert_eq!(capture.next_whole().map(|(_, u)| u), Some(url(2)));
+    assert_eq!(
+        capture.next_whole().map(|(_, u)| u),
+        Some(url(3)),
+        "1 was asked once only"
+    );
+    assert_eq!(capture.next_whole(), None);
+    assert!(
+        !capture.want_whole(x, vec![url(2)]),
+        "read already: not again"
+    );
+    assert!(
+        capture.want_whole(x, (10..40).map(url).collect()),
+        "stopped: start again"
+    );
+    let mut waiting = 0;
+    while capture.next_whole().is_some() {
+        waiting += 1;
+    }
+    assert_eq!(waiting, WHOLE_QUEUE_MAX);
+    assert!(
+        capture.want_whole(x, vec![url(39)]),
+        "one past the wait list is asked again later"
+    );
+}
+
+/// 29 Nov: a re-read failed with only "EVAL_ERROR: step s5 (execute_javascript) failed"; the
+/// log now carries what the script said.
+#[test]
+fn a_failed_read_says_what_the_step_said() {
+    let mut result = crate::workflow_runner::run_result_shell(
+        rzn_contracts::workflow::RunStatus::Failed,
+        None,
+        "r",
+        "x/open",
+        Some(rzn_contracts::workflow::RunError {
+            code: "EVAL_ERROR".into(),
+            message: "EVAL_ERROR: step s5 (execute_javascript) failed".into(),
+            step_id: None,
+            retry_hint: None,
+        }),
+    );
+    assert_eq!(
+        failure_of(&result),
+        "EVAL_ERROR: step s5 (execute_javascript) failed"
+    );
+    result.failure_summary = Some(crate::workflow_health::failure_summary(
+        "",
+        Some(5),
+        "step_failed",
+        "EVAL_ERROR: X did not load post 2 on this page (execute_javascript)",
+    ));
+    assert_eq!(
+        failure_of(&result),
+        "EVAL_ERROR: step s5 (execute_javascript) failed: EVAL_ERROR: X did not load post 2 on this page (execute_javascript)"
     );
 }
 

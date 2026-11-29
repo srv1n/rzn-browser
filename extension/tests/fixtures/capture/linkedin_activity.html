@@ -1,0 +1,26 @@
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><title>Activity | Ada Example | LinkedIn</title>
+<style>
+  /* LinkedIn clips a long post to three lines and draws "… more" over its end; the text is all there. */
+  .clamp { display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 3; overflow: hidden; width: 320px; }
+</style></head>
+<body>
+<!-- A person's activity list (/in/<slug>/recent-activity/all/) as LinkedIn's new layout renders it:
+     list-item update cards, the author named in the post menu, the text in expandable-text-box with
+     "… more" inside it. The first post is whole in the page and clipped by CSS; the second was cut
+     short by the page itself. Saved fixture. -->
+<main>
+  <div role="listitem" componentkey="update-card-1">
+    <button aria-label="Open control menu for post by Ada Example"></button>
+    <a href="https://www.linkedin.com/in/ada-example/" aria-label="View: Ada Example">Ada Example</a>
+    <a href="https://www.linkedin.com/feed/update/urn:li:activity:7400000000000000021/">1w</a>
+    <p data-testid="expandable-text-box" class="clamp">A notes app that needs the network loses the thought you had on the train.<br>We moved transcription onto the phone, so it works with no signal at all.<br>It took three tries to get the model small enough.<br>The last one runs in under a second on a four year old phone.<br>Here is what we learned on the way.<button onclick="document.body.dataset.clicked = 'yes'">… more</button></p>
+  </div>
+  <div role="listitem" componentkey="update-card-2">
+    <button aria-label="Open control menu for post by Ada Example"></button>
+    <a href="https://www.linkedin.com/in/ada-example/" aria-label="View: Ada Example">Ada Example</a>
+    <a href="https://www.linkedin.com/feed/update/urn:li:activity:7400000000000000022/">2w</a>
+    <p data-testid="expandable-text-box">The first lines of a post the page did not send whole<button onclick="document.body.dataset.clicked = 'yes'">… more</button></p>
+  </div>
+</main>
+</body></html>

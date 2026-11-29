@@ -25,6 +25,12 @@
 //! (comments the page did not load, text behind "more") and an item that fails the
 //! `rzn.item/v2` rules are logged and not queued: the push door refuses a batch that holds one.
 //!
+//! What a read in place cannot give whole ([`to_read_whole`]: an X or LinkedIn post held back
+//! for its collapsed text, an X post the owner opened, whose thread the page shows only as far as
+//! it has drawn it) is read again by the same reader run whole, in a background tab of its own
+//! (origin `capture`, opened inactive and closed after), one post at a time, [`WHOLE_GAP`] apart,
+//! each post at most once. The owner's tab is never touched.
+//!
 //! Stubbed this round: the push target and its bearer token are a hand-written file (no shared
 //! login, design 8.4); an unsent batch lives in memory, so a supervisor restart loses at most one
 //! minute of reads.
@@ -65,6 +71,10 @@ const SEEN_MAX: usize = 50_000;
 pub(super) const WEB_PAGE_WORKFLOW: &str = "web/page";
 const ACTIVITY_FILE: &str = "activity.jsonl";
 const READ_DEADLINE: Duration = Duration::from_secs(60);
+/// Background reads of whole posts run one at a time, this far apart...
+const WHOLE_GAP: Duration = Duration::from_secs(5);
+/// ...and at most this many wait; a post beyond it is asked for again when next seen.
+const WHOLE_QUEUE_MAX: usize = 20;
 /// Step kinds a read in place never runs, whatever they declare: the owner did not navigate,
 /// scroll or close a popup, and the page is already loaded (no response left to capture).
 const NOT_IN_PLACE: [&str; 7] = [
@@ -234,6 +244,16 @@ pub(super) struct Capture {
     seen: StdMutex<HashMap<String, u64>>,
     door: Arc<dyn Door>,
     ticker: OnceLock<()>,
+    whole: StdMutex<WholeQueue>,
+}
+
+/// Posts waiting to be read whole in a background tab, every post asked for already, and
+/// whether the background reader is running.
+#[derive(Debug, Default)]
+pub(super) struct WholeQueue {
+    waiting: std::collections::VecDeque<(Reader, String)>,
+    asked: std::collections::HashSet<String>,
+    running: bool,
 }
 
 impl Capture {
@@ -258,7 +278,35 @@ impl Capture {
             seen: StdMutex::new(HashMap::new()),
             door,
             ticker: OnceLock::new(),
+            whole: StdMutex::new(WholeQueue::default()),
         }
+    }
+
+    /// Ask for `urls` to be read whole by `reader`, each at most once; `true` when the
+    /// background reader must be started (it was idle and a post now waits).
+    pub(super) fn want_whole(&self, reader: Reader, urls: Vec<String>) -> bool {
+        let mut whole = lock(&self.whole);
+        if whole.asked.len() > SEEN_MAX {
+            whole.asked.clear();
+        }
+        for url in urls {
+            if whole.waiting.len() >= WHOLE_QUEUE_MAX || whole.asked.contains(&url) {
+                continue;
+            }
+            whole.asked.insert(url.clone());
+            whole.waiting.push_back((reader, url));
+        }
+        let start = !whole.running && !whole.waiting.is_empty();
+        whole.running |= start;
+        start
+    }
+
+    /// The next post to read whole; `None` (and the reader stops) when none waits.
+    pub(super) fn next_whole(&self) -> Option<(Reader, String)> {
+        let mut whole = lock(&self.whole);
+        let next = whole.waiting.pop_front();
+        whole.running = next.is_some();
+        next
     }
 
     /// Note a read of `url`; `false` when it was read within `window` ms.
@@ -476,33 +524,106 @@ pub(super) async fn page(state: &Arc<SupervisorState>, params: Value) -> Result<
     let workflow_id = reader.workflow;
     tokio::spawn(async move {
         let started = now_ms();
-        match read_in_place(&owned, workflow_id, reader.param, &url, &tab_ref).await {
+        let entry = json!({"event": "page_read", "url": url, "workflow_id": workflow_id});
+        match read(&owned, reader, &url, Some(&tab_ref)).await {
             Ok(items) => {
-                let (whole, mut held) = whole_items(items);
-                let (fresh, invalid) = valid_items(owned.capture.unseen(whole));
-                held.extend(invalid);
+                let (whole, held) = whole_items(items);
+                let again = to_read_whole(reader, &whole, &held);
                 // A scroll that found nothing new leaves no line; the page's load left one.
-                if rendered && fresh.is_empty() && held.is_empty() {
-                    return;
+                keep(&owned, entry, whole, held, started, rendered).await;
+                if owned.capture.want_whole(reader, again) {
+                    read_whole_in_background(owned);
                 }
-                let keys: Vec<Value> = fresh.iter().filter_map(|i| i.get("key").cloned()).collect();
-                let mut entry = json!({"event": "page_read", "url": url, "workflow_id": workflow_id,
-                    "items": keys.len(), "keys": keys, "ms": now_ms() - started});
-                if rendered {
-                    entry["rendered"] = Value::Bool(true);
-                }
-                if !held.is_empty() {
-                    entry["truncated"] = Value::Array(held);
-                }
-                owned.capture.log(entry);
-                owned.capture.offer(fresh, now_ms()).await;
             }
-            Err(error) => owned.capture.log(json!({"event": "page_read", "url": url,
-                "workflow_id": workflow_id, "items": 0, "error": format!("{error:#}"),
-                "ms": now_ms() - started})),
+            Err(error) => owned.capture.log(read_failed(entry, &error, started)),
         }
     });
     Ok(json!({"read": true, "workflow_id": workflow_id, "site": site, "rendered": reader.rendered}))
+}
+
+/// Queue the whole, valid items of one read not queued before unchanged, with one `page_read`
+/// line naming them and what was held back (none when `quiet` and nothing came of it).
+async fn keep(
+    state: &Arc<SupervisorState>,
+    mut entry: Value,
+    whole: Vec<Value>,
+    mut held: Vec<Value>,
+    started: i64,
+    quiet: bool,
+) {
+    let (fresh, invalid) = valid_items(state.capture.unseen(whole));
+    held.extend(invalid);
+    if quiet && fresh.is_empty() && held.is_empty() {
+        return;
+    }
+    let keys: Vec<Value> = fresh.iter().filter_map(|i| i.get("key").cloned()).collect();
+    entry["items"] = json!(keys.len());
+    entry["keys"] = Value::Array(keys);
+    entry["ms"] = json!(now_ms() - started);
+    if quiet {
+        entry["rendered"] = Value::Bool(true);
+    }
+    if !held.is_empty() {
+        entry["truncated"] = Value::Array(held);
+    }
+    state.capture.log(entry);
+    state.capture.offer(fresh, now_ms()).await;
+}
+
+fn read_failed(mut entry: Value, error: &anyhow::Error, started: i64) -> Value {
+    entry["items"] = json!(0);
+    entry["error"] = json!(format!("{error:#}"));
+    entry["ms"] = json!(now_ms() - started);
+    entry
+}
+
+/// Read the posts waiting in [`Capture::want_whole`], one at a time, each with its site's
+/// reader run whole in a background tab; [`WHOLE_GAP`] between reads. Nothing is read while
+/// automation is paused (the posts waiting are dropped).
+fn read_whole_in_background(state: Arc<SupervisorState>) {
+    tokio::spawn(async move {
+        while let Some((reader, url)) = state.capture.next_whole() {
+            if state.control.paused() {
+                continue;
+            }
+            let started = now_ms();
+            let entry = json!({"event": "page_read", "url": url, "workflow_id": reader.workflow,
+                "in_background": true});
+            match read(&state, reader, &url, None).await {
+                Ok(items) => {
+                    let (whole, held) = whole_items(items);
+                    keep(&state, entry, whole, held, started, false).await;
+                }
+                Err(error) => state.capture.log(read_failed(entry, &error, started)),
+            }
+            tokio::time::sleep(WHOLE_GAP).await;
+        }
+    });
+}
+
+/// The posts of one read in place to read again whole ([`read_whole_in_background`]), for the
+/// X and LinkedIn readers: a post held back because its text is collapsed ("Show more",
+/// "… more"); on an X post page, the post (the page shows its thread only as far as it has
+/// drawn it, and long posts of the thread collapsed; read whole, X's own responses give the
+/// thread and every text whole). An X Article is read whole in place.
+pub(super) fn to_read_whole(reader: Reader, whole: &[Value], held: &[Value]) -> Vec<String> {
+    if !matches!(reader.workflow, "x/open" | "linkedin/open") {
+        return Vec::new();
+    }
+    let url = |item: &Value| item.get("url").and_then(Value::as_str).map(str::to_string);
+    let collapsed = held
+        .iter()
+        .filter(|h| h.get("reason").and_then(Value::as_str) == Some("text_collapsed"))
+        .filter_map(url);
+    let opened = whole
+        .iter()
+        .filter(|item| {
+            reader.workflow == "x/open"
+                && !reader.rendered
+                && item.pointer("/fields/is_article").and_then(Value::as_bool) != Some(true)
+        })
+        .filter_map(url);
+    collapsed.chain(opened).collect()
 }
 
 /// `capture.flush`: send whatever is waiting now.
@@ -673,7 +794,10 @@ pub(super) fn whole_items(items: Vec<Value>) -> (Vec<Value>, Vec<Value>) {
         .filter(
             |item| match item.get("truncated").filter(|t| !t.is_null()) {
                 Some(truncated) => {
-                    held.push(json!({"key": item.get("key"), "reason": truncated.get("reason")}));
+                    held.push(
+                        json!({"key": item.get("key"), "reason": truncated.get("reason"),
+                        "url": item.get("url")}),
+                    );
                     false
                 }
                 None => true,
@@ -683,20 +807,22 @@ pub(super) fn whole_items(items: Vec<Value>) -> (Vec<Value>, Vec<Value>) {
     (whole, held)
 }
 
-/// Run `workflow_id` on the owner's tab with no navigation or scrolling, the page's URL as
-/// `param`; its items.
-async fn read_in_place(
+/// Run the reader with `url` as its parameter; its items. With `tab_ref` it runs on the owner's
+/// tab, in place (no navigation or scrolling); without, whole, in a background tab of its own
+/// that the extension opens inactive (origin `capture`) and closes after.
+async fn read(
     state: &Arc<SupervisorState>,
-    workflow_id: &str,
-    param: &str,
+    reader: Reader,
     url: &str,
-    tab_ref: &str,
+    tab_ref: Option<&str>,
 ) -> Result<Vec<Value>> {
-    let path = state.resolve_local_workflow(workflow_id)?;
+    let path = state.resolve_local_workflow(reader.workflow)?;
     let mut manifest: Value = serde_json::from_slice(&std::fs::read(&path)?)
         .with_context(|| format!("read workflow {}", path.display()))?;
-    in_place(&mut manifest)?;
-    let params = HashMap::from([(param.to_string(), url.to_string())]);
+    if tab_ref.is_some() {
+        in_place(&mut manifest)?;
+    }
+    let params = HashMap::from([(reader.param.to_string(), url.to_string())]);
     let workflow = load_workflow_value_for_run(manifest, &params)?;
     let transport = crate::supervisor_fleet::InProcessTransport {
         state: state.clone(),
@@ -708,8 +834,8 @@ async fn read_in_place(
         params,
         deadline: Some(READ_DEADLINE),
         session: SessionSpec {
-            tab_ref: Some(tab_ref.to_string()),
-            retain_tab_on_close: true,
+            tab_ref: tab_ref.map(str::to_string),
+            retain_tab_on_close: tab_ref.is_some(),
             origin: Some("capture".to_string()),
             ..SessionSpec::default()
         },
@@ -719,13 +845,23 @@ async fn read_in_place(
     };
     let result = execute_workflow(&transport, &QuietSink, workflow, opts).await;
     if result.status != rzn_contracts::workflow::RunStatus::Succeeded {
-        let error = result
-            .error
-            .map(|e| format!("{}: {}", e.code, e.message))
-            .unwrap_or_else(|| format!("{:?}", result.status));
-        return Err(anyhow!("read failed: {error}"));
+        return Err(anyhow!("read failed: {}", failure_of(&result)));
     }
     items_of(result.output)
+}
+
+/// Why a read failed: the run's error and, when a step failed, what that step said (a script's
+/// own error message, which the run's error alone does not carry).
+pub(super) fn failure_of(result: &rzn_contracts::workflow::RunResult) -> String {
+    let error = result
+        .error
+        .as_ref()
+        .map(|e| e.message.clone())
+        .unwrap_or_else(|| format!("{:?}", result.status));
+    match &result.failure_summary {
+        Some(step) if !step.message.is_empty() => format!("{error}: {}", step.message),
+        _ => error,
+    }
 }
 
 struct QuietSink;

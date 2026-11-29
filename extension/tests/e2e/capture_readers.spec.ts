@@ -18,7 +18,8 @@ const script = (file: string) => {
 };
 
 async function read(url: string, fixture: string, workflow: string, before?: (page: any) => Promise<void>) {
-  const browser = await chromium.launch({ channel: 'chromium' });
+  // RZN_PW_EXECUTABLE: a local Chromium, where Playwright's own is not installed.
+  const browser = await chromium.launch(process.env.RZN_PW_EXECUTABLE ? { executablePath: process.env.RZN_PW_EXECUTABLE } : { channel: 'chromium' });
   const page = await browser.newPage();
   await page.route('**/*', (route) => route.request().url() === url
     ? route.fulfill({ status: 200, contentType: 'text/html; charset=utf-8', body: fs.readFileSync(path.join(fixtures, fixture)) })
@@ -70,6 +71,16 @@ test('X post page: the thread in place, as before', async () => {
   expect(out.blocks[2].attachments).toEqual([{ kind: 'image', url: 'https://pbs.twimg.com/media/GdAbCdEf.jpg', alt: 'A phone transcribing offline' }]);
 });
 
+// 29 Nov: a re-read of an X post failed (EVAL_ERROR in s5): the read began as the tab moved within
+// X, before the post was drawn. The post is looked for again for up to 8 s.
+test('X post page drawn after the read began: read', async () => {
+  const out = await read('https://x.com/ada/status/1890000000000000002', 'x_post.html', 'x/x_open.json', async (page) => {
+    await page.evaluate(() => { const main = document.querySelector('main')!; const html = main.innerHTML; main.innerHTML = ''; setTimeout(() => { main.innerHTML = html; }, 1500); });
+  });
+  expect(out).toMatchObject({ type: 'rzn.item/v2', key: 'x:post:1890000000000000001' });
+  expect(out.blocks.filter((b: any) => b.kind === 'post').map((b: any) => b.id)).toEqual(['1890000000000000001', '1890000000000000002']);
+});
+
 test('X post page answering the author\'s own collapsed older post: read, the older post kept as shown', async () => {
   const out = await read('https://x.com/ada/status/1890000000000000021', 'x_post_parent_collapsed.html', 'x/x_open.json');
   expect(out).toMatchObject({ type: 'rzn.item/v2', key: 'x:post:1870000000000000001', title: 'Ada Example (@ada): Six months ago: the first lines of a long post',
@@ -105,6 +116,32 @@ test('LinkedIn feed: every rendered post with its media, ads left out', async ()
   expect(link.blocks[0].attachments).toEqual([{ kind: 'link', url: 'https://voicebraindump.com/offline', title: 'Offline notes that survive the train', site: 'voicebraindump.com', image: 'https://media.licdn.com/dms/image/v2/article-cover/1' }]);
   expect(video.blocks[0].attachments).toEqual([{ kind: 'video', poster: 'https://media.licdn.com/dms/image/v2/video-poster/1', duration_ms: 65_000, alt: 'Demo video',
     captions: [{ lang: 'en', label: 'English', url: 'https://dms.licdn.com/captions/demo.vtt' }] }]);
+});
+
+// 29 Nov live test: an activity list held every post back as text_collapsed. A text the page holds
+// whole and only clips with CSS is read whole; one the page cut short stays held back.
+test('LinkedIn activity list: a text clipped by CSS is read whole, a text cut short is held back', async () => {
+  const out = await read('https://www.linkedin.com/in/ada-example/recent-activity/all/', 'linkedin_activity.html', 'linkedin/linkedin_open.json');
+  expect(out.items.map((i: any) => i.key)).toEqual(['linkedin:post:7400000000000000021', 'linkedin:post:7400000000000000022']);
+  const [clipped, cut] = out.items;
+  expect(clipped.truncated).toBeUndefined();
+  expect(clipped.author).toMatchObject({ name: 'Ada Example', id: 'ada-example' });
+  expect(clipped.blocks[0].text.split('\n')).toEqual([
+    'A notes app that needs the network loses the thought you had on the train.',
+    'We moved transcription onto the phone, so it works with no signal at all.',
+    'It took three tries to get the model small enough.',
+    'The last one runs in under a second on a four year old phone.',
+    'Here is what we learned on the way.',
+  ]);
+  expect(cut.truncated).toEqual({ reason: 'text_collapsed', returned_blocks: 1 });
+});
+
+// 29 Nov: /in/craigsdennis/ was read before its posts were drawn (0 items). The read waits for them.
+test('LinkedIn profile page: posts drawn after the read began are read', async () => {
+  const out = await read('https://www.linkedin.com/in/ada-example/', 'linkedin_feed.html', 'linkedin/linkedin_open.json', async (page) => {
+    await page.evaluate(() => { const main = document.querySelector('main')!; const html = main.innerHTML; main.innerHTML = ''; setTimeout(() => { main.innerHTML = html; }, 1500); });
+  });
+  expect(out.items.map((i: any) => i.key)).toEqual(['linkedin:post:7400000000000000011', 'linkedin:post:7400000000000000012', 'linkedin:post:7400000000000000013']);
 });
 
 test('LinkedIn post page: one item, as before', async () => {

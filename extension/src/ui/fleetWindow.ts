@@ -38,8 +38,11 @@ export async function createTabOrWindow(
 export class FleetWindowRegistry {
   private readonly sessions = new Map<string, FleetSession>();
   private readonly windows = new Map<string, number>();
+  /** Capture sessions: a post read whole opens its tab inactive, so the owner's tab stays in front. */
+  private readonly background = new Set<string>();
 
   rememberSession({ sessionId, origin, runId }: FleetSessionMetadata): void {
+    if (origin === 'capture') this.background.add(sessionId);
     if (origin !== 'fleet') return;
     this.sessions.set(sessionId, { key: runId || sessionId });
   }
@@ -53,7 +56,7 @@ export class FleetWindowRegistry {
     properties: chrome.tabs.CreateProperties,
   ): Promise<chrome.tabs.Tab> {
     const session = this.sessions.get(sessionId);
-    if (!session) return await createTabOrWindow(properties);
+    if (!session) return await createTabOrWindow(this.background.has(sessionId) ? { ...properties, active: false } : properties);
 
     const windowId = this.windows.get(session.key);
     if (windowId !== undefined) {
@@ -79,6 +82,7 @@ export class FleetWindowRegistry {
   }
 
   async closeSession(sessionId: string, keepWindow: boolean): Promise<FleetWindowCloseResult> {
+    this.background.delete(sessionId);
     const session = this.sessions.get(sessionId);
     if (!session) return { handled: false, closed: false };
     this.sessions.delete(sessionId);

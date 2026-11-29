@@ -49,6 +49,19 @@ describe('fleet window isolation', () => {
     expect(tabsCreate).toHaveBeenCalledWith({ url: 'https://local.example', active: true });
   });
 
+  // A capture session reads a post whole in a tab of its own; the owner's tab stays in front.
+  it('opens a capture session tab inactive', async () => {
+    tabsCreate.mockResolvedValue({ id: 43 });
+    const windows = new FleetWindowRegistry();
+    windows.rememberSession({ sessionId: 'capture-1', origin: 'capture', runId: 'capture-run' });
+
+    await windows.createTab('capture-1', { url: 'https://x.com/ada/status/1', active: true });
+
+    expect(windowsCreate).not.toHaveBeenCalled();
+    expect(tabsCreate).toHaveBeenCalledWith({ url: 'https://x.com/ada/status/1', active: false });
+    await expect(windows.closeSession('capture-1', false)).resolves.toEqual({ handled: false, closed: false });
+  });
+
   it('closes fleet windows after a successful run', async () => {
     windowsCreate.mockResolvedValue({ id: 73, tabs: [{ id: 703 }] });
     windowsRemove.mockResolvedValue(undefined);
