@@ -4,7 +4,7 @@ import { DashboardRoute, esc, relativeTime, RpcClient } from '../shared';
 
 const field = (label: string, control: string, help = '') => `<label class="field"><span class="field-label">${label}</span>${control}${help ? `<small class="field-help">${help}</small>` : ''}</label>`;
 const check = (name: string, on: boolean, label: string) => `<label class="check"><input name="${name}" type="checkbox" ${on ? 'checked' : ''}> ${label}</label>`;
-const card = (title: string, help: string, body: string, extra = '') => `<div class="card ${extra}"><div class="card-head"><h2>${title}</h2>${help ? `<p>${help}</p>` : ''}</div>${body}</div>`;
+const card = (title: string, help: string, body: string, extra = '') => `<div class="card ${extra}"><div class="card-head"><div class="card-title"><h2>${title}</h2><span class="save-note" data-save-note role="status"></span></div>${help ? `<p>${help}</p>` : ''}</div>${body}</div>`;
 
 /** A typed site as the bare host the capture list holds: no scheme, path or port. */
 export function siteEntry(typed: string): string {
@@ -22,25 +22,27 @@ type Site = { site: string; on: boolean };
 const siteRow = ({ site, on }: Site, i: number) => `<li class="site-row">${avatar(site, 'site')}<label class="site-label" for="site-${i}">${esc(site)}</label><input id="site-${i}" class="switch" type="checkbox" role="switch" data-site="${esc(site)}" ${on ? 'checked' : ''} aria-label="Save pages from ${esc(site)}"></li>`;
 const siteRows = (sites: Site[]) => sites.length ? sites.map(siteRow).join('') : '<li class="site-empty">No sites yet. Add one below, or switch a site on from the RZN button in the toolbar.</li>';
 
+/** How a field's control maps to its settings value; null when the typed value cannot be saved. */
+function valueOf(input: HTMLInputElement): unknown {
+  if (input.type === 'checkbox') return input.checked;
+  if (input.type === 'number') { const n = input.value.trim() === '' ? NaN : Number(input.value); return Number.isFinite(n) ? n : null; }
+  return input.value.trim();
+}
+
 export async function mountSettings(root: HTMLElement, call: RpcClient, _route: DashboardRoute): Promise<void> {
-  const stored: any = await call('settings.get', {});
+  let current: any = await call('settings.get', {});
   const { account, snapshot } = await facts(call);
-  const render = (current: any, message = '', open = false, failed = false): void => {
-    // Switched-off rows stay listed until the page reloads, so a slip can be undone.
-    const sites: Site[] = (current.capture_sites || []).map((site: string) => ({ site, on: true }));
-    const onSites = () => sites.filter(s => s.on).map(s => s.site).join('\n');
-    // The save message shows beside the Save button the reader can see.
-    const footer = (attr: string, here: boolean) => `<div class="save-bar"><p ${attr} class="save-note ${failed ? 'error' : here && message ? 'saved' : ''}" role="status">${here ? esc(message) : ''}</p><button type="submit" class="primary">Save changes</button></div>`;
-    root.innerHTML = `<section class="narrow"><header class="page-head"><h1>Settings</h1><p class="lede">Choose which sites RZN saves and where the pages go.</p></header>
+  // Switched-off rows stay listed until the page reloads, so a slip can be undone.
+  const sites: Site[] = (current.capture_sites || []).map((site: string) => ({ site, on: true }));
+  const onSites = () => sites.filter(s => s.on).map(s => s.site);
+  root.innerHTML = `<section class="narrow"><header class="page-head"><h1>Settings</h1><p class="lede">Choose which sites RZN saves and where the pages go. Changes save as you make them.</p></header>
 <form data-settings>
 ${card('Sites', 'RZN reads the pages you open on these sites, exactly as you see them. Nothing from any other site leaves your browser.', `
-<input type="hidden" name="capture_sites" value="${esc(onSites())}">
 <ul class="site-list" data-site-list>${siteRows(sites)}</ul>
 <div class="add-site"><input data-add-site type="text" placeholder="example.com" aria-label="Add a site" autocomplete="off" spellcheck="false"><button type="button" data-add>Add site</button></div>
 <small class="field-help">Subdomains are included: adding example.com also covers news.example.com.</small>`)}
 ${card('Save to index', 'Pages from the sites above go to this RZN index.', field('Index name', `<input name="capture_index" placeholder="my-index" value="${esc(current.capture_index || '')}" spellcheck="false">`, 'Use the name of an index you can write to, such as <b>reading</b>.'))}
-${footer('data-save-message', !open)}
-<details class="advanced" data-advanced ${open ? 'open' : ''}><summary><span class="summary-text"><b>Advanced</b><span>Server, this browser's details, history and tools</span></span></summary>
+<details class="advanced" data-advanced><summary><span class="summary-text"><b>Advanced</b><span>Server, this browser's details, history and tools</span></span></summary>
 <div class="advanced-body">
 ${card('This browser', '', `<dl class="facts"><dt>Device ID</dt><dd><code>${esc(account.device_id || '—')}</code></dd><dt>Server</dt><dd><code>${esc(account.server_url || '—')}</code></dd><dt>Last check-in</dt><dd>${relativeTime(account.fleet?.last_poll_ms)}</dd><dt>Helper version</dt><dd><code>${esc(snapshot.supervisor_version || '—')}</code></dd></dl>`)}
 ${card('Server and source', '', `<div class="stack">
@@ -58,44 +60,73 @@ ${field('Runs to retain', `<input name="run_retention_count" type="number" min="
 ${field('Retention days', `<input name="run_retention_days" type="number" min="1" max="365" value="${esc(current.run_retention_days)}">`)}
 </div><p class="field-help facts-note">Poll interval: <code>${esc(current.poll_interval_seconds || 'environment-controlled')}</code> · Config path: <code>${esc(current.config_path || 'environment-controlled')}</code></p>`)}
 ${card('Tools', '', `<p class="tools"><a href="#runs">Runs</a><a href="#workflows">Workflows</a><a href="#logs">Logs</a></p>`)}
-${footer('data-save-message-advanced', open)}
 </div>
 </details>
 </form></section>`;
-    const form = root.querySelector<HTMLFormElement>('[data-settings]')!;
-    const list = root.querySelector<HTMLElement>('[data-site-list]');
-    const hidden = root.querySelector<HTMLInputElement>('input[name="capture_sites"]');
-    const sync = () => { if (hidden) hidden.value = onSites(); };
-    const bindSwitches = () => list?.querySelectorAll<HTMLInputElement>('[data-site]').forEach(input => input.addEventListener('change', () => {
-      const entry = sites.find(s => s.site === input.dataset.site); if (entry) entry.on = input.checked; sync();
-    }));
-    bindSwitches();
-    const addInput = root.querySelector<HTMLInputElement>('[data-add-site]');
-    const add = () => {
-      if (!addInput || !list) return;
-      const site = siteEntry(addInput.value); addInput.value = '';
-      if (!site) return;
-      const existing = sites.find(s => s.site === site);
-      if (existing) existing.on = true; else sites.push({ site, on: true });
-      list.innerHTML = siteRows(sites); bindSwitches(); sync(); addInput.focus();
-    };
-    root.querySelector('[data-add]')?.addEventListener('click', add);
-    // Enter in the add box adds the site instead of submitting the whole form.
-    addInput?.addEventListener('keydown', event => { if ((event as KeyboardEvent).key === 'Enter') { event.preventDefault(); add(); } });
-    root.querySelector<HTMLInputElement>('[data-pause]')?.addEventListener('change', async event => {
-      const input = event.target as HTMLInputElement;
-      try { await call(input.checked ? 'automation.pause' : 'automation.resume', { cancel_current: false }); }
-      catch { input.checked = !input.checked; }
-    });
-    form.addEventListener('submit', async event => {
-      event.preventDefault();
-      const advancedOpen = Boolean(root.querySelector<HTMLDetailsElement>('[data-advanced]')?.open);
-      form.querySelectorAll<HTMLButtonElement>('button[type="submit"]').forEach(button => { button.disabled = true; });
-      const data = new FormData(form);
-      const patch = { run_retention_count: Number(data.get('run_retention_count')), run_retention_days: Number(data.get('run_retention_days')), notifications_enabled: data.get('notifications_enabled') === 'on', notify_on: data.get('notify_on'), fleet_keep_window_on_failure: data.get('fleet_keep_window_on_failure') === 'on', capture_sites: String(data.get('capture_sites') || '').split('\n').map(site => site.trim()).filter(Boolean), server_url: String(data.get('server_url') || ''), capture_index: String(data.get('capture_index') || ''), capture_source: String(data.get('capture_source') || '') };
-      try { const saved: any = await call('settings.set', { patch }); render(saved, 'Saved', advancedOpen); }
-      catch (cause) { render(current, `Couldn't save. ${friendly(cause, 'RZN settings').line}`, advancedOpen, true); }
-    });
+  const form = root.querySelector<HTMLFormElement>('[data-settings]')!;
+  const list = root.querySelector<HTMLElement>('[data-site-list]');
+  // Each save shows its outcome in the changed control's card: a "Saved" tick that fades, or the error.
+  const show = (near: HTMLElement | null, text: string, failed: boolean) => {
+    const note = near?.closest<HTMLElement>('.card')?.querySelector<HTMLElement>('[data-save-note]');
+    if (!note) return;
+    note.textContent = text; note.className = `save-note ${failed ? 'error' : 'saved'}`;
+    if (!failed) setTimeout(() => { if (note.textContent === text && note.className === 'save-note saved') note.className = 'save-note saved fade'; }, 1500);
   };
-  render(stored);
+  // Saves run one after another, so a later change is never overwritten by an earlier answer.
+  let queue: Promise<unknown> = Promise.resolve();
+  const save = (near: HTMLElement | null, patch: () => Record<string, unknown>, undo: () => void = () => {}) => queue = queue.then(async () => {
+    try { current = await call('settings.set', { patch: patch() }); show(near, 'Saved', false); }
+    catch (cause) { undo(); show(near, `Couldn't save. ${friendly(cause, 'RZN settings').line}`, true); }
+  });
+  const saveSites = () => save(list, () => ({ capture_sites: onSites() }), () => {
+    // Back to what the helper holds; a site that never saved stays listed, switched off.
+    const held: string[] = current.capture_sites || [];
+    sites.forEach(s => { s.on = held.includes(s.site); }); drawSites();
+  });
+  const drawSites = () => {
+    if (!list) return;
+    list.innerHTML = siteRows(sites);
+    list.querySelectorAll<HTMLInputElement>('[data-site]').forEach(input => input.addEventListener('change', () => {
+      const entry = sites.find(s => s.site === input.dataset.site); if (entry) entry.on = input.checked; void saveSites();
+    }));
+  };
+  drawSites();
+  const addInput = root.querySelector<HTMLInputElement>('[data-add-site]');
+  const add = (refocus: boolean) => {
+    if (!addInput) return;
+    const site = siteEntry(addInput.value); addInput.value = '';
+    if (!site) return;
+    const existing = sites.find(s => s.site === site);
+    if (existing) existing.on = true; else sites.push({ site, on: true });
+    drawSites(); void saveSites();
+    if (refocus) addInput.focus();
+  };
+  root.querySelector('[data-add]')?.addEventListener('click', () => add(true));
+  addInput?.addEventListener('keydown', event => { if ((event as KeyboardEvent).key === 'Enter') { event.preventDefault(); add(true); } });
+  // A typed site is added when the box loses focus, so leaving the page never drops it.
+  addInput?.addEventListener('blur', () => add(false));
+  // Every named field saves itself: switches and choices on change, text on blur or Enter.
+  form.querySelectorAll<HTMLInputElement>('input[name]').forEach(input => {
+    const name = input.name;
+    const commit = () => {
+      if (input.type === 'radio' && !input.checked) return;
+      const value = valueOf(input);
+      if (value === null) { show(input, 'Enter a number.', true); return; }
+      if (value === (current[name] ?? '')) return;
+      void save(input, () => ({ [name]: value }), () => { if (input.type === 'checkbox') input.checked = Boolean(current[name]); });
+    };
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const flush = () => { clearTimeout(timer); timer = undefined; commit(); };
+    input.addEventListener('change', flush);
+    if (input.type === 'checkbox' || input.type === 'radio') return;
+    input.addEventListener('keydown', event => { if ((event as KeyboardEvent).key === 'Enter') { event.preventDefault(); flush(); } });
+    // The index name also saves while typing, half a second after the last key.
+    if (name === 'capture_index') input.addEventListener('input', () => { clearTimeout(timer); timer = setTimeout(flush, 500); });
+  });
+  form.addEventListener('submit', event => event.preventDefault());
+  root.querySelector<HTMLInputElement>('[data-pause]')?.addEventListener('change', async event => {
+    const input = event.target as HTMLInputElement;
+    try { await call(input.checked ? 'automation.pause' : 'automation.resume', { cancel_current: false }); }
+    catch { input.checked = !input.checked; }
+  });
 }

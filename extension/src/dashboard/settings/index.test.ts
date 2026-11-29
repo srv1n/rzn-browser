@@ -11,30 +11,85 @@ describe('Settings tab DOM', () => {
   it('leads with saving pages and keeps every other control under one collapsed Advanced', async () => {
     const root = new TestRoot(); root.children.set('[data-settings]', new TestElement());
     await mountSettings(root as any, helper(() => stored), route('settings'));
-    const html = root.innerHTML; const advancedAt = html.indexOf('<details class="advanced" data-advanced >');
+    const html = root.innerHTML; const advancedAt = html.indexOf('<details class="advanced" data-advanced>');
     expect(advancedAt).toBeGreaterThan(0);
     const [main, advanced] = [html.slice(0, advancedAt), html.slice(advancedAt)];
-    for (const name of ['capture_sites', 'capture_index']) expect(main).toContain(`name="${name}"`);
+    expect(main).toContain('data-site-list'); expect(main).toContain('name="capture_index"');
     expect(main).not.toMatch(/fleet|automation|workflow|server|job|token|log/i);
     expect(advanced).toContain('name="capture_source" placeholder="main" value="main"');
     for (const text of ['name="server_url"', 'name="capture_source"', 'Retention days', 'Failures only', 'Poll interval', 'dev-1', '1.2.3', 'href="#runs"', 'href="#workflows"', 'href="#logs"', 'data-pause']) expect(advanced).toContain(text);
   });
 
-  it('rolls an optimistic save back to persisted values after an RPC failure', async () => {
-    vi.stubGlobal('FormData', class extends Map<any, any> { constructor(_form?: unknown) { super(); this.set('run_retention_count', '20'); this.set('run_retention_days', '4'); this.set('notifications_enabled', 'on'); this.set('notify_on', 'all'); this.set('capture_sites', ' example.com\n\nlambda.ai '); } });
-    const root = new TestRoot(); const form = new TestElement(); root.children.set('[data-settings]', form);
-    let saves = 0; const call = helper(() => { if (saves++ === 0) return stored; throw new Error('disk full'); });
-    await mountSettings(root as any, call, route('settings')); await form.fire('submit');
-    expect(call).toHaveBeenCalledWith('settings.set', expect.objectContaining({ patch: expect.objectContaining({ run_retention_count: 20, capture_sites: ['example.com', 'lambda.ai'] }) }));
-    expect(root.innerHTML).toContain('Couldn&#39;t save. disk full'); expect(root.innerHTML).toContain('value="500"');
+  // A mounted page with the add box, its button, the site list and a card note wired up.
+  const mounted = async (settings: () => any, fields: TestElement[] = []) => {
+    const root = new TestRoot(); const form = new TestRoot(); root.children.set('[data-settings]', form); form.all.set('input[name]', fields);
+    const note = new TestElement(); const cardEl = new TestElement(new Map([['[data-save-note]', note]]));
+    const list = new TestRoot(new Map([['__closest', cardEl]])); root.children.set('[data-site-list]', list);
+    const addInput = new TestElement(); const addButton = new TestElement();
+    root.children.set('[data-add-site]', addInput); root.children.set('[data-add]', addButton);
+    fields.forEach(f => f.children.set('__closest', cardEl));
+    const call = helper(settings);
+    await mountSettings(root as any, call, route('settings'));
+    const sets = () => call.mock.calls.filter(([method]) => method === 'settings.set').map(([, params]: any) => params.patch);
+    const settled = () => new Promise(resolve => setTimeout(resolve, 0));
+    return { root, form, list, note, cardEl, addInput, addButton, call, sets, settled };
+  };
+
+  it('saves a site the moment Add site is clicked, with no Save button', async () => {
+    const page = await mounted(() => stored);
+    expect(page.root.innerHTML).not.toContain('Save changes');
+    page.addInput.value = 'https://Lambda.com/pricing'; await page.addButton.fire('click'); await page.settled();
+    expect(page.sets()).toEqual([{ capture_sites: ['example.com', 'lambda.com'] }]);
+    expect(page.addInput.value).toBe('');
+    expect(page.list.innerHTML).toContain('data-site="lambda.com" checked');
+    expect(page.note.textContent).toBe('Saved');
   });
 
-  it('lists each site as a row with a switch, and keeps the list in the saved field', async () => {
-    const root = new TestRoot(); root.children.set('[data-settings]', new TestElement());
-    await mountSettings(root as any, helper(() => ({ ...stored, capture_sites: ['example.com', 'lambda.ai'] })), route('settings'));
-    expect(root.innerHTML.match(/class="site-row"/g)).toHaveLength(2);
-    expect(root.innerHTML).toContain('data-site="lambda.ai" checked');
-    expect(root.innerHTML).toContain('name="capture_sites" value="example.com\nlambda.ai"');
+  it('adds a typed but unadded site when the box loses focus', async () => {
+    const page = await mounted(() => stored);
+    page.addInput.value = 'lambda.com'; await page.addInput.fire('blur'); await page.settled();
+    expect(page.sets()).toEqual([{ capture_sites: ['example.com', 'lambda.com'] }]);
+    await page.addInput.fire('blur'); await page.settled();
+    expect(page.sets()).toHaveLength(1);
+  });
+
+  it('saves a site switch as soon as it is toggled, keeping the row listed', async () => {
+    const page = await mounted(() => stored);
+    const toggle = new TestElement(); toggle.dataset.site = 'example.com'; page.list.all.set('[data-site]', [toggle]);
+    page.addInput.value = 'lambda.ai'; await page.addButton.fire('click'); await page.settled();
+    toggle.checked = false; await toggle.fire('change'); await page.settled();
+    expect(page.sets().slice(-1)[0]).toEqual({ capture_sites: ['lambda.ai'] });
+    expect(page.list.innerHTML).toContain('data-site="example.com" ');
+  });
+
+  const input = (props: Partial<TestElement> & { name: string; type: string }) => Object.assign(new TestElement(), props);
+
+  it('saves a field on change and shows the error inline when the save fails', async () => {
+    const days = input({ name: 'run_retention_days', type: 'number', value: '30' });
+    const notify = input({ name: 'notifications_enabled', type: 'checkbox', checked: true });
+    let reads = 0; const page = await mounted(() => { if (reads++ === 0) return stored; throw new Error('disk full'); }, [days, notify]);
+    await days.fire('change'); await page.settled();
+    expect(page.sets()).toEqual([]); // unchanged value: nothing to save
+    days.value = '4'; await days.fire('change'); await page.settled();
+    expect(page.sets()).toEqual([{ run_retention_days: 4 }]);
+    expect(page.note.textContent).toBe("Couldn't save. disk full");
+    expect(page.note.className).toBe('save-note error');
+    notify.checked = false; await notify.fire('change'); await page.settled();
+    expect(page.sets().slice(-1)[0]).toEqual({ notifications_enabled: false });
+    expect(notify.checked).toBe(true); // rolled back to what the helper holds
+  });
+
+  it('saves the index name half a second after typing stops, or at once on Enter', async () => {
+    vi.useFakeTimers();
+    try {
+      const index = input({ name: 'capture_index', type: 'text', value: 'my-index' });
+      const page = await mounted(() => stored, [index]);
+      index.value = 'read'; await index.fire('input'); index.value = 'reading'; await index.fire('input');
+      await vi.advanceTimersByTimeAsync(400); expect(page.sets()).toEqual([]);
+      await vi.advanceTimersByTimeAsync(200); expect(page.sets()).toEqual([{ capture_index: 'reading' }]);
+      expect(page.note.className).toBe('save-note saved');
+      await vi.advanceTimersByTimeAsync(1600); expect(page.note.className).toBe('save-note saved fade');
+    } finally { vi.useRealTimers(); }
   });
 
   it('turns a typed address into the bare site', () => {

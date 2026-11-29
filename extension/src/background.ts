@@ -26,7 +26,7 @@ import { normalizeCloudServerUrl } from './cloudTransport';
 import {handleFleetRunNotice,installFleetNotificationClickHandler} from './ui/notifications';
 import { FleetWindowRegistry } from './ui/fleetWindow';
 import { badgeForState } from './ui/badge';
-import { captureSitesOf, onPageLoaded } from './capture';
+import { captureSiteCache, captureSitesOf, onPageLoaded } from './capture';
 import {
   activeLeaseExpirationsAfterStartup,
   cdpTargetTabIdsToDetachOnStartup,
@@ -8510,22 +8510,10 @@ async function updateAutomationBadge(snapshot:any|null){const b=badgeForState(sn
 
 // Capture of opened pages (BFL-T-0025, capture.ts): the owner's switched-on sites, read from the
 // supervisor at most once a minute and again after every settings change.
-let captureSiteList: string[] = [];
-let captureSitesReadAt = 0;
-let captureSitesRead: Promise<void> | null = null;
-async function refreshCaptureSites(force = false): Promise<void> {
-  if (!force && Date.now() - captureSitesReadAt < 60_000) return;
-  captureSitesRead ??= (async () => {
-    try {
-      const response: any = await callNativeHostControl('supervisor_rpc', { method: 'settings.get', params: {} }, { timeoutMs: 5_000 });
-      captureSiteList = response?.success === false ? [] : captureSitesOf(response?.result);
-    } catch {
-      captureSiteList = [];
-    }
-    captureSitesReadAt = Date.now();
-  })().finally(() => { captureSitesRead = null; });
-  await captureSitesRead;
-}
+const captureSites = captureSiteCache(async () => {
+  const response: any = await callNativeHostControl('supervisor_rpc', { method: 'settings.get', params: {} }, { timeoutMs: 5_000 });
+  return response?.success === false ? [] : captureSitesOf(response?.result);
+});
 function isWorkflowSessionTab(tabId: number): boolean {
   for (const state of workflowSessions.values()) if (state.workflowTabId === tabId) return true;
   return false;
@@ -8534,9 +8522,9 @@ function isWorkflowSessionTab(tabId: number): boolean {
 const captureNavigationStart = new Map<number, string>();
 async function capturePageLoad(details: { tabId: number; frameId: number; url: string }, from?: string): Promise<void> {
   if (details.frameId !== 0 || !/^https?:/.test(details.url)) return;
-  await refreshCaptureSites();
+  await captureSites.refresh();
   await onPageLoaded({ tabId: details.tabId, frameId: 0, url: details.url, from }, {
-    sites: () => captureSiteList,
+    sites: captureSites.sites,
     isWorkflowTab: isWorkflowSessionTab,
     browserInstanceId: ensureBrowserInstanceId,
     call: async (method, params) => {
@@ -8570,7 +8558,7 @@ if (guardListener(chrome.runtime?.onMessage, 'chrome.runtime.onMessage')) {
     if (!requirePopupSender(message.cmd, sender, sendResponse)) return false;
     const method = message.payload?.method || '<missing>';
     const timeoutMs = method === 'diagnostics.export' ? 65_000 : method === 'logs.tail' ? 35_000 : 12_000;
-    (async()=>{try{const response:any=await callNativeHostControl('supervisor_rpc',message.payload||{}, {timeoutMs});if(method==='status.snapshot')void updateAutomationBadge(response.result);if(method==='settings.set')void refreshCaptureSites(true);sendResponse(response);}catch(error:any){void updateAutomationBadge(null);sendResponse({success:false,error_code:'SUPERVISOR_UNREACHABLE',transport_error:true,error:`${method}: ${error?.message||String(error)}`});}})();
+    (async()=>{try{const response:any=await callNativeHostControl('supervisor_rpc',message.payload||{}, {timeoutMs});if(method==='status.snapshot')void updateAutomationBadge(response.result);if(method==='settings.set'&&response?.success!==false){captureSites.changed();void captureSites.refresh();}sendResponse(response);}catch(error:any){void updateAutomationBadge(null);sendResponse({success:false,error_code:'SUPERVISOR_UNREACHABLE',transport_error:true,error:`${method}: ${error?.message||String(error)}`});}})();
     return true;
   }
   // Forward content logs into native logger and console

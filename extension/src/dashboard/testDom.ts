@@ -6,6 +6,7 @@ export class TestElement {
   querySelector<T = TestElement>(selector: string): T | null { return (this.children.get(selector) || null) as T | null; }
   querySelectorAll<T = TestElement>(_selector: string): T[] { return []; }
   closest<T = TestElement>(_selector: string): T | null { return (this.children.get('__closest') || null) as T | null; }
+  focus(): void {}
   addEventListener(name: string, listener: (event: any) => void | Promise<void>): void { this.listeners.set(name, listener); }
   async fire(name: string): Promise<void> { await this.listeners.get(name)?.({ target: this, currentTarget: this, preventDefault() {} }); }
 }

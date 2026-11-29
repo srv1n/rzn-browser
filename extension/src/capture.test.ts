@@ -1,5 +1,5 @@
 import { describe, expect, it, vi } from 'vitest';
-import { captureSitesOf, onPageLoaded, siteOf, switchedOn, type CaptureDeps } from './capture';
+import { captureSiteCache, captureSitesOf, onPageLoaded, siteOf, switchedOn, type CaptureDeps } from './capture';
 
 function deps(sites: string[], workflowTabs: number[] = []) {
   const call = vi.fn(async () => ({ read: true }));
@@ -75,5 +75,30 @@ describe('capture of opened pages', () => {
   it('reads the site list from settings', () => {
     expect(captureSitesOf({ capture_sites: ['a.com', 3] })).toEqual(['a.com']);
     expect(captureSitesOf(null)).toEqual([]);
+  });
+
+  it('reads the site list again on the next page load after a settings save', async () => {
+    let held = ['example.com']; let clock = 1_000;
+    const read = vi.fn(async () => [...held]);
+    const cache = captureSiteCache(read, () => clock);
+    await cache.refresh(); clock += 5; await cache.refresh();
+    expect(read).toHaveBeenCalledTimes(1); // within the minute: cached
+    held = ['example.com', 'lambda.com']; clock += 5; cache.changed();
+    await cache.refresh();
+    expect(read).toHaveBeenCalledTimes(2);
+    expect(cache.sites()).toEqual(['example.com', 'lambda.com']);
+    clock += 61_000; await cache.refresh();
+    expect(read).toHaveBeenCalledTimes(3); // a minute later: read again
+  });
+
+  it('does not trust a read that started before the save', async () => {
+    let release!: () => void; let clock = 1_000; let held = ['example.com'];
+    const read = vi.fn(async () => { const seen = [...held]; if (read.mock.calls.length === 1) await new Promise<void>(r => { release = r; }); return seen; });
+    const cache = captureSiteCache(read, () => clock);
+    const first = cache.refresh();
+    held = ['lambda.com']; clock += 1; cache.changed();
+    const next = cache.refresh(); release(); await first; await next;
+    expect(read).toHaveBeenCalledTimes(2);
+    expect(cache.sites()).toEqual(['lambda.com']);
   });
 });

@@ -174,17 +174,28 @@ test.describe('end-user screens', () => {
     await shot(page, 'settings-advanced-open'); await page.close();
   });
 
-  test('Settings: Add a site, switch one off, Save writes the list and says so', async () => {
+  test('Settings: Add a site, switch one off, each change saves itself and says so', async () => {
     const page = await dashboard('settings', answers({ 'settings.get': { ...settings, capture_sites: ['lambda.ai', 'x.com'] } }));
+    const sets = () => page.evaluate(() => (window as any).__rznCalls.filter((c: any) => c.method === 'settings.set').map((c: any) => c.params.patch));
+    await expect(page.getByRole('button', { name: 'Save changes' })).toHaveCount(0);
     await page.getByLabel('Add a site').fill('https://Example.com/news');
     await page.keyboard.press('Enter');
     await expect(page.locator('.site-label')).toHaveText(['lambda.ai', 'x.com', 'example.com']);
+    await expect(page.getByLabel('Add a site')).toHaveValue('');
+    await expect.poll(sets).toEqual([{ capture_sites: ['lambda.ai', 'x.com', 'example.com'] }]);
     await page.locator('[data-site="x.com"]').uncheck();
-    await page.getByRole('button', { name: 'Save changes' }).first().click();
-    await expect(page.locator('[data-save-message]')).toHaveText('Saved');
+    await expect.poll(async () => (await sets()).at(-1)).toEqual({ capture_sites: ['lambda.ai', 'example.com'] });
+    await expect(page.locator('.site-label')).toHaveText(['lambda.ai', 'x.com', 'example.com']);
+    await expect(page.locator('.card').first().locator('[data-save-note]')).toHaveText('Saved');
     await shot(page, 'settings-saved');
-    const calls = await page.evaluate(() => (window as any).__rznCalls.filter((c: any) => c.method === 'settings.set'));
-    expect(calls.at(-1).params.patch.capture_sites).toEqual(['lambda.ai', 'example.com']);
+    // A typed site that was never added is added when the box loses focus.
+    await page.getByLabel('Add a site').fill('lambda.com');
+    await page.getByLabel('Index name').focus();
+    await expect.poll(async () => (await sets()).at(-1)).toEqual({ capture_sites: ['lambda.ai', 'example.com', 'lambda.com'] });
+    // The index name saves on Enter.
+    await page.getByLabel('Index name').fill('my-reading');
+    await page.keyboard.press('Enter');
+    await expect.poll(async () => (await sets()).at(-1)).toEqual({ capture_index: 'my-reading' });
     await page.close();
   });
 });

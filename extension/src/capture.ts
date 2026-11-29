@@ -75,3 +75,29 @@ export function captureSitesOf(settings: unknown): string[] {
   const sites = (settings as { capture_sites?: unknown } | null)?.capture_sites;
   return Array.isArray(sites) ? sites.filter((s): s is string => typeof s === 'string') : [];
 }
+
+/**
+ * The switched-on sites, read through `read` at most once a minute. `changed()` marks the list
+ * stale after a settings save, so the very next page load reads it again, even when a read that
+ * started before the save is still in flight.
+ */
+export function captureSiteCache(read: () => Promise<string[]>, now: () => number = Date.now) {
+  let sites: string[] = [];
+  let readAt = -Infinity; // when the last finished read started
+  let changedAt = 0;
+  let reading: Promise<void> | null = null;
+  return {
+    sites: () => sites,
+    changed: () => { changedAt = now(); },
+    async refresh(): Promise<void> {
+      while (reading) await reading;
+      if (readAt >= changedAt && now() - readAt < 60_000) return;
+      const startedAt = now();
+      reading = (async () => {
+        try { sites = await read(); } catch { sites = []; }
+        readAt = startedAt;
+      })().finally(() => { reading = null; });
+      await reading;
+    },
+  };
+}
