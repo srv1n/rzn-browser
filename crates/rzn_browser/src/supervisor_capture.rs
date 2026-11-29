@@ -16,10 +16,14 @@
 //! Every page read and every batch sent is one line of `<app base>/capture/activity.jsonl`.
 //!
 //! The read workflow is the site's reader for an X post, a LinkedIn post or a Reddit thread
-//! ([`reader_for`]), so the item has the key and shape that reader gives it in a job; another
-//! page of those three sites is not read, and every other site is read with `web/page`. A
-//! `truncated` item (comments the page did not load, text behind "more") is logged and not
-//! queued: the push door refuses a batch that holds one.
+//! ([`reader_for`]), so the item has the key and shape that reader gives it in a job. An X or
+//! LinkedIn page that lists posts (a timeline, a profile, a list, a search, the feed, a company
+//! page) is read by the same reader from what it has rendered, one item per post; the extension
+//! reports such a page again when the owner stops scrolling (`rendered`), and a post already
+//! queued unchanged is not queued again. Another page of those sites is not read, and every
+//! other site (a LinkedIn article included) is read with `web/page`. A `truncated` item
+//! (comments the page did not load, text behind "more") and an item that fails the
+//! `rzn.item/v2` rules are logged and not queued: the push door refuses a batch that holds one.
 //!
 //! Stubbed this round: the push target and its bearer token are a hand-written file (no shared
 //! login, design 8.4); an unsent batch lives in memory, so a supervisor restart loses at most one
@@ -53,6 +57,10 @@ pub(super) const BATCH_MAX_AGE_MS: i64 = 60_000;
 const FLUSH_TICK: Duration = Duration::from_secs(5);
 /// A page read again within this window (a reload) is not read twice.
 const REREAD_AFTER_MS: i64 = 30_000;
+/// A page of rendered posts is read again after this, when the owner scrolled.
+const RENDERED_REREAD_AFTER_MS: i64 = 3_000;
+/// Posts remembered as queued, to skip one read again unchanged; forgotten all at once beyond this.
+const SEEN_MAX: usize = 50_000;
 /// The read workflow of a site without a reader of its own.
 pub(super) const WEB_PAGE_WORKFLOW: &str = "web/page";
 const ACTIVITY_FILE: &str = "activity.jsonl";
@@ -222,6 +230,8 @@ pub(super) struct Capture {
     batch: StdMutex<Batcher>,
     /// When each page was last read, to skip a reload.
     recent: StdMutex<HashMap<String, i64>>,
+    /// The fingerprint of each item queued (its content without counts), to skip it unchanged.
+    seen: StdMutex<HashMap<String, u64>>,
     door: Arc<dyn Door>,
     ticker: OnceLock<()>,
 }
@@ -245,20 +255,39 @@ impl Capture {
             targets,
             batch: StdMutex::new(Batcher::default()),
             recent: StdMutex::new(HashMap::new()),
+            seen: StdMutex::new(HashMap::new()),
             door,
             ticker: OnceLock::new(),
         }
     }
 
-    /// Note a read of `url`; `false` when it was read within [`REREAD_AFTER_MS`].
-    fn fresh(&self, url: &str, now: i64) -> bool {
+    /// Note a read of `url`; `false` when it was read within `window` ms.
+    fn fresh(&self, url: &str, now: i64, window: i64) -> bool {
         let mut recent = lock(&self.recent);
         recent.retain(|_, at| now - *at < REREAD_AFTER_MS);
-        if recent.contains_key(url) {
+        if recent.get(url).is_some_and(|at| now - *at < window) {
             return false;
         }
         recent.insert(url.to_string(), now);
         true
+    }
+
+    /// The items not queued before with the same content (counts aside); each is remembered.
+    pub(super) fn unseen(&self, items: Vec<Value>) -> Vec<Value> {
+        let mut seen = lock(&self.seen);
+        if seen.len() > SEEN_MAX {
+            seen.clear();
+        }
+        items
+            .into_iter()
+            .filter(|item| {
+                let Some(key) = item.get("key").and_then(Value::as_str) else {
+                    return true;
+                };
+                let print = fingerprint(item);
+                seen.insert(key.to_string(), print) != Some(print)
+            })
+            .collect()
     }
 
     /// Queue the items of one read; send the batch when it is full.
@@ -328,14 +357,18 @@ impl Capture {
     }
 
     /// Whether to read `url`: its site and reader, or why not (one `page_skipped` line each).
+    /// A `rendered` report (the owner scrolled a page already read) of a page that is not a list
+    /// of rendered posts, or within [`RENDERED_REREAD_AFTER_MS`] of its last read, is dropped
+    /// with no line: it is no new page, and its load left its line.
     pub(super) fn admit(
         &self,
         sites: &[String],
         paused: bool,
         url: &str,
         from: Option<&str>,
+        rendered: bool,
         now: i64,
-    ) -> std::result::Result<(String, (&'static str, &'static str)), &'static str> {
+    ) -> std::result::Result<(String, Reader), &'static str> {
         let refuse = |reason: &'static str, extra: Value| {
             self.skipped(url, reason, extra);
             Err(reason)
@@ -349,10 +382,25 @@ impl Capture {
         if paused {
             return refuse("automation_paused", json!({}));
         }
+        if rendered {
+            return match reader_for(url) {
+                Some(reader)
+                    if reader.rendered && self.fresh(url, now, RENDERED_REREAD_AFTER_MS) =>
+                {
+                    Ok((site, reader))
+                }
+                _ => Err("not_new"),
+            };
+        }
         let Some(reader) = reader_for(url) else {
             return refuse("not_an_item_page", json!({}));
         };
-        if !self.fresh(url, now) {
+        let window = if reader.rendered {
+            RENDERED_REREAD_AFTER_MS
+        } else {
+            REREAD_AFTER_MS
+        };
+        if !self.fresh(url, now, window) {
             return refuse("read_recently", json!({}));
         }
         Ok((site, reader))
@@ -386,10 +434,12 @@ impl Capture {
     }
 }
 
-/// `capture.page {url, tab_ref, from?, error?}`: read a page the owner opened, when its site is
-/// switched on. `from` is where the navigation started, sent when a switched-on site sent the
-/// tab to a site that is off; `error` is an extension that could not report the page. Every
-/// page not read leaves one `page_skipped` line saying why.
+/// `capture.page {url, tab_ref, from?, error?, rendered?}`: read a page the owner opened, when its
+/// site is switched on. `from` is where the navigation started, sent when a switched-on site sent
+/// the tab to a site that is off; `error` is an extension that could not report the page;
+/// `rendered` is a page reported again because the owner scrolled it. Every page not read
+/// leaves one `page_skipped` line saying why. The answer's `rendered` tells the extension to
+/// report the page again on scroll.
 pub(super) async fn page(state: &Arc<SupervisorState>, params: Value) -> Result<Value> {
     let url = params
         .get("url")
@@ -408,38 +458,51 @@ pub(super) async fn page(state: &Arc<SupervisorState>, params: Value) -> Result<
     };
     let tab_ref = tab_ref.to_string();
     let from = params.get("from").and_then(Value::as_str);
+    let rendered = params.get("rendered").and_then(Value::as_bool) == Some(true);
     let sites = state.settings.get().capture_sites;
-    let (site, (workflow_id, param)) =
-        match state
-            .capture
-            .admit(&sites, state.control.paused(), &url, from, now_ms())
-        {
-            Ok(admitted) => admitted,
-            Err(reason) => return Ok(json!({"read": false, "reason": reason})),
-        };
+    let (site, reader) = match state.capture.admit(
+        &sites,
+        state.control.paused(),
+        &url,
+        from,
+        rendered,
+        now_ms(),
+    ) {
+        Ok(admitted) => admitted,
+        Err(reason) => return Ok(json!({"read": false, "reason": reason})),
+    };
     ensure_ticker(state);
     let owned = state.clone();
+    let workflow_id = reader.workflow;
     tokio::spawn(async move {
         let started = now_ms();
-        let entry = match read_in_place(&owned, workflow_id, param, &url, &tab_ref).await {
+        match read_in_place(&owned, workflow_id, reader.param, &url, &tab_ref).await {
             Ok(items) => {
-                let (whole, held) = whole_items(items);
-                let keys: Vec<Value> = whole.iter().filter_map(|i| i.get("key").cloned()).collect();
+                let (whole, mut held) = whole_items(items);
+                let (fresh, invalid) = valid_items(owned.capture.unseen(whole));
+                held.extend(invalid);
+                // A scroll that found nothing new leaves no line; the page's load left one.
+                if rendered && fresh.is_empty() && held.is_empty() {
+                    return;
+                }
+                let keys: Vec<Value> = fresh.iter().filter_map(|i| i.get("key").cloned()).collect();
                 let mut entry = json!({"event": "page_read", "url": url, "workflow_id": workflow_id,
                     "items": keys.len(), "keys": keys, "ms": now_ms() - started});
+                if rendered {
+                    entry["rendered"] = Value::Bool(true);
+                }
                 if !held.is_empty() {
                     entry["truncated"] = Value::Array(held);
                 }
                 owned.capture.log(entry);
-                owned.capture.offer(whole, now_ms()).await;
-                return;
+                owned.capture.offer(fresh, now_ms()).await;
             }
-            Err(error) => json!({"event": "page_read", "url": url, "workflow_id": workflow_id,
-                "items": 0, "error": format!("{error:#}"), "ms": now_ms() - started}),
-        };
-        owned.capture.log(entry);
+            Err(error) => owned.capture.log(json!({"event": "page_read", "url": url,
+                "workflow_id": workflow_id, "items": 0, "error": format!("{error:#}"),
+                "ms": now_ms() - started})),
+        }
     });
-    Ok(json!({"read": true, "workflow_id": workflow_id, "site": site}))
+    Ok(json!({"read": true, "workflow_id": workflow_id, "site": site, "rendered": reader.rendered}))
 }
 
 /// `capture.flush`: send whatever is waiting now.
@@ -463,10 +526,48 @@ fn ensure_ticker(state: &Arc<SupervisorState>) {
     });
 }
 
-/// The read workflow of a page and the parameter its URL goes in: the site's reader for an X
-/// post, a LinkedIn post or a Reddit thread; `None` for another page of those sites (a feed,
-/// a profile, a search: no reader returns it as one item); `web/page` for every other site.
-pub(super) fn reader_for(url: &str) -> Option<(&'static str, &'static str)> {
+/// How a page is read: the workflow, the parameter its URL goes in, and whether the page lists
+/// posts read from what it has rendered (read again when the owner scrolls).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) struct Reader {
+    pub workflow: &'static str,
+    pub param: &'static str,
+    pub rendered: bool,
+}
+
+const fn reader(workflow: &'static str, param: &'static str, rendered: bool) -> Option<Reader> {
+    Some(Reader {
+        workflow,
+        param,
+        rendered,
+    })
+}
+
+/// X pages under these first path segments are not lists of posts to capture (messages,
+/// settings, notifications and the like); `i` is allowed only for lists.
+const X_NOT_LISTS: [&str; 14] = [
+    "messages",
+    "settings",
+    "notifications",
+    "compose",
+    "login",
+    "logout",
+    "signup",
+    "account",
+    "i",
+    "explore",
+    "jobs",
+    "tos",
+    "privacy",
+    "intent",
+];
+
+/// The reader of a page: the site's reader for an X post or article, a LinkedIn post or a Reddit
+/// thread; the same X or LinkedIn reader, from what is rendered, for a page listing posts (the
+/// X home timeline, a profile, a list, a search; the LinkedIn feed, an activity list, a company
+/// page); `None` for another page of those sites; `web/page` for every other site, LinkedIn
+/// articles (`/pulse/`) included.
+pub(super) fn reader_for(url: &str) -> Option<Reader> {
     let parsed = url::Url::parse(url).ok()?;
     let site = site_of(url)?;
     let segments: Vec<&str> = parsed
@@ -480,7 +581,22 @@ pub(super) fn reader_for(url: &str) -> Option<(&'static str, &'static str)> {
         let post = segments
             .windows(2)
             .any(|w| matches!(w[0], "status" | "article") && digits(w[1]));
-        return post.then_some(("x/open", "url"));
+        if post {
+            return reader("x/open", "url", false);
+        }
+        let list = match segments.as_slice() {
+            ["home"] | ["search"] => true,
+            ["i", "lists", id] => digits(id),
+            [handle] | [handle, "with_replies" | "highlights" | "articles"] => {
+                !X_NOT_LISTS.contains(handle)
+            }
+            _ => false,
+        };
+        return if list {
+            reader("x/open", "url", true)
+        } else {
+            None
+        };
     }
     if on("linkedin.com") {
         let path = parsed.path();
@@ -488,15 +604,65 @@ pub(super) fn reader_for(url: &str) -> Option<(&'static str, &'static str)> {
             .iter()
             .any(|urn| path.contains(urn))
             || (segments.first() == Some(&"posts") && path.contains("-activity-"));
-        return post.then_some(("linkedin/open", "url"));
+        if post {
+            return reader("linkedin/open", "url", false);
+        }
+        if segments.first() == Some(&"pulse") && segments.len() == 2 {
+            return reader(WEB_PAGE_WORKFLOW, "url", false);
+        }
+        let list = match segments.as_slice() {
+            ["feed"] | ["in", _] => true,
+            ["in", _, "recent-activity", ..] => true,
+            ["company" | "showcase", _] | ["company" | "showcase", _, "posts"] => true,
+            _ => false,
+        };
+        return if list {
+            reader("linkedin/open", "url", true)
+        } else {
+            None
+        };
     }
     if on("reddit.com") {
         let thread = segments
             .windows(2)
             .any(|w| w[0] == "comments" && w[1].bytes().all(|b| b.is_ascii_alphanumeric()));
-        return thread.then_some(("reddit/thread", "post"));
+        return if thread {
+            reader("reddit/thread", "post", false)
+        } else {
+            None
+        };
     }
-    Some((WEB_PAGE_WORKFLOW, "url"))
+    reader(WEB_PAGE_WORKFLOW, "url", false)
+}
+
+/// The items that pass the `rzn.item/v2` rules, and the keys and first errors of those that do
+/// not (one bad item would make the push door refuse the whole batch).
+pub(super) fn valid_items(items: Vec<Value>) -> (Vec<Value>, Vec<Value>) {
+    let mut held = Vec::new();
+    let valid = items
+        .into_iter()
+        .filter(|item| match rzn_core::item_contract::check_item(item) {
+            Ok(()) => true,
+            Err(errors) => {
+                let error = errors.into_iter().next().unwrap_or_default();
+                held.push(json!({"key": item.get("key"), "reason": "invalid", "error": error}));
+                false
+            }
+        })
+        .collect();
+    (valid, held)
+}
+
+/// An item's content without its counts (they change on every read), for [`Capture::unseen`].
+fn fingerprint(item: &Value) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut item = item.clone();
+    if let Some(item) = item.as_object_mut() {
+        item.remove("counts");
+    }
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    item.to_string().hash(&mut hasher);
+    hasher.finish()
 }
 
 /// The items to queue, and the keys and reasons of those held back as `truncated`.

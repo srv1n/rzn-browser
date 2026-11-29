@@ -164,22 +164,25 @@ fn every_page_not_read_leaves_one_line_saying_why() {
     let on = vec!["lambda.ai".to_string(), "x.com".to_string()];
     let moved = "https://lambda.com/superintelligence";
     let from = Some("https://lambda.ai/superintelligence");
-    assert_eq!(capture.admit(&on, false, moved, from, 0), Err("site_off"));
+    assert_eq!(
+        capture.admit(&on, false, moved, from, false, 0),
+        Err("site_off")
+    );
     let post = "https://deeptalk.lambda.ai/t/slow/3743";
     assert_eq!(
-        capture.admit(&on, true, post, None, 0),
+        capture.admit(&on, true, post, None, false, 0),
         Err("automation_paused")
     );
     assert_eq!(
-        capture.admit(&on, false, "https://x.com/home", None, 0),
+        capture.admit(&on, false, "https://x.com/messages", None, false, 0),
         Err("not_an_item_page")
     );
     assert_eq!(
-        capture.admit(&on, false, post, None, 0),
-        Ok(("deeptalk.lambda.ai".into(), (WEB_PAGE_WORKFLOW, "url")))
+        capture.admit(&on, false, post, None, false, 0),
+        Ok(("deeptalk.lambda.ai".into(), web_page()))
     );
     assert_eq!(
-        capture.admit(&on, false, post, None, 1),
+        capture.admit(&on, false, post, None, false, 1),
         Err("read_recently")
     );
     let lines = activity(&dir);
@@ -206,9 +209,10 @@ fn every_page_not_read_leaves_one_line_saying_why() {
 #[test]
 fn a_reload_is_not_read_twice() {
     let capture = Capture::with_door(&base(), Arc::new(CountingDoor::default()), signed_in());
-    assert!(capture.fresh("https://example.com/a", 0));
-    assert!(!capture.fresh("https://example.com/a", REREAD_AFTER_MS - 1));
-    assert!(capture.fresh("https://example.com/a", REREAD_AFTER_MS));
+    let w = REREAD_AFTER_MS;
+    assert!(capture.fresh("https://example.com/a", 0, w));
+    assert!(!capture.fresh("https://example.com/a", w - 1, w));
+    assert!(capture.fresh("https://example.com/a", w, w));
 }
 
 #[test]
@@ -246,50 +250,171 @@ fn in_place_runs_only_read_only_steps_and_never_a_write() {
 
 #[test]
 fn a_post_or_thread_is_read_by_its_site_reader() {
+    let post = |w| {
+        Some(Reader {
+            workflow: w,
+            param: "url",
+            rendered: false,
+        })
+    };
+    let list = |w| {
+        Some(Reader {
+            workflow: w,
+            param: "url",
+            rendered: true,
+        })
+    };
+    let reddit = Some(Reader {
+        workflow: "reddit/thread",
+        param: "post",
+        rendered: false,
+    });
     for (url, reader) in [
-        ("https://x.com/jack/status/20", Some(("x/open", "url"))),
-        (
-            "https://twitter.com/jack/status/20?s=20",
-            Some(("x/open", "url")),
-        ),
-        ("https://x.com/i/web/status/20", Some(("x/open", "url"))),
-        ("https://x.com/a/article/1890", Some(("x/open", "url"))),
-        ("https://x.com/home", None),
-        ("https://x.com/jack", None),
+        ("https://x.com/jack/status/20", post("x/open")),
+        ("https://twitter.com/jack/status/20?s=20", post("x/open")),
+        ("https://x.com/i/web/status/20", post("x/open")),
+        ("https://x.com/a/article/1890", post("x/open")),
+        ("https://x.com/home", list("x/open")),
+        ("https://x.com/jack", list("x/open")),
+        ("https://x.com/jack/with_replies", list("x/open")),
+        ("https://x.com/search?q=offline%20notes", list("x/open")),
+        ("https://x.com/i/lists/1234567890", list("x/open")),
+        ("https://x.com/messages", None),
+        ("https://x.com/messages/123-456", None),
+        ("https://x.com/i/bookmarks", None),
+        ("https://x.com/settings/account", None),
+        ("https://x.com/notifications", None),
+        ("https://x.com/jack/followers", None),
         (
             "https://www.linkedin.com/feed/update/urn:li:activity:7400000000000000000/",
-            Some(("linkedin/open", "url")),
+            post("linkedin/open"),
         ),
         (
             "https://www.linkedin.com/posts/ada_notes-activity-7400000000000000000-AbCd",
-            Some(("linkedin/open", "url")),
+            post("linkedin/open"),
         ),
-        ("https://www.linkedin.com/feed/", None),
-        ("https://www.linkedin.com/in/ada/", None),
+        ("https://www.linkedin.com/feed/", list("linkedin/open")),
+        (
+            "https://www.linkedin.com/in/ada/recent-activity/all/",
+            list("linkedin/open"),
+        ),
+        (
+            "https://www.linkedin.com/company/stripe/posts/",
+            list("linkedin/open"),
+        ),
+        (
+            "https://www.linkedin.com/company/stripe/",
+            list("linkedin/open"),
+        ),
+        (
+            "https://www.linkedin.com/pulse/offline-notes-ada-example-abcde/",
+            post(WEB_PAGE_WORKFLOW),
+        ),
+        ("https://www.linkedin.com/in/ada/", list("linkedin/open")),
+        ("https://www.linkedin.com/messaging/thread/2-abc/", None),
+        (
+            "https://www.linkedin.com/newsletters/offline-notes-7000000000000000000/",
+            None,
+        ),
+        ("https://www.linkedin.com/jobs/view/123/", None),
         (
             "https://www.reddit.com/r/rust/comments/1y2ifey/a_title/",
-            Some(("reddit/thread", "post")),
+            reddit,
         ),
-        (
-            "https://old.reddit.com/r/rust/comments/1y2ifey/",
-            Some(("reddit/thread", "post")),
-        ),
-        (
-            "https://www.reddit.com/comments/1y2ifey",
-            Some(("reddit/thread", "post")),
-        ),
+        ("https://old.reddit.com/r/rust/comments/1y2ifey/", reddit),
+        ("https://www.reddit.com/comments/1y2ifey", reddit),
         ("https://www.reddit.com/r/rust/", None),
         (
             "https://voicebraindump.com/offline",
-            Some((WEB_PAGE_WORKFLOW, "url")),
+            post(WEB_PAGE_WORKFLOW),
         ),
-        (
-            "https://notx.com/a/status/1",
-            Some((WEB_PAGE_WORKFLOW, "url")),
-        ),
+        ("https://notx.com/a/status/1", post(WEB_PAGE_WORKFLOW)),
     ] {
         assert_eq!(reader_for(url), reader, "{url}");
     }
+}
+
+fn web_page() -> Reader {
+    Reader {
+        workflow: WEB_PAGE_WORKFLOW,
+        param: "url",
+        rendered: false,
+    }
+}
+
+/// A scroll report reads a page of rendered posts again after a short wait and leaves no line
+/// when it is dropped; a scroll on any other page is dropped.
+#[test]
+fn a_scrolled_list_is_read_again_and_other_scrolls_are_dropped() {
+    let dir = base();
+    let capture = Capture::with_door(&dir, Arc::new(CountingDoor::default()), signed_in());
+    let on = vec!["x.com".to_string(), "example.com".to_string()];
+    let home = "https://x.com/home";
+    let read = |url, rendered, at| {
+        capture
+            .admit(&on, false, url, None, rendered, at)
+            .map(|(_, r)| r.rendered)
+    };
+    assert_eq!(read(home, false, 0), Ok(true));
+    assert_eq!(
+        read(home, true, RENDERED_REREAD_AFTER_MS - 1),
+        Err("not_new")
+    );
+    assert_eq!(read(home, true, RENDERED_REREAD_AFTER_MS), Ok(true));
+    assert_eq!(
+        read(home, false, RENDERED_REREAD_AFTER_MS + 1),
+        Err("read_recently")
+    );
+    assert_eq!(read("https://example.com/a", false, 0), Ok(false));
+    assert_eq!(
+        read("https://example.com/a", true, REREAD_AFTER_MS * 2),
+        Err("not_new")
+    );
+    let reasons: Vec<Value> = activity(&dir).iter().map(|l| l["reason"].clone()).collect();
+    assert_eq!(
+        reasons,
+        vec![json!("read_recently")],
+        "only the load inside the window left a line"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A post read again unchanged (its counts aside) is not queued again; a changed one is.
+#[test]
+fn a_post_read_again_unchanged_is_not_queued_again() {
+    let capture = Capture::with_door(&base(), Arc::new(CountingDoor::default()), signed_in());
+    let post = |text: &str, likes: u64| {
+        json!({"type": "rzn.item/v2", "key": "x:post:1",
+        "blocks": [{"id": "1", "kind": "post", "text": text}], "counts": {"likes": likes}})
+    };
+    assert_eq!(capture.unseen(vec![post("a", 1)]).len(), 1);
+    assert_eq!(
+        capture.unseen(vec![post("a", 2)]).len(),
+        0,
+        "counts alone are no change"
+    );
+    assert_eq!(
+        capture.unseen(vec![post("a b", 2)]).len(),
+        1,
+        "the thread grew"
+    );
+}
+
+/// An item that breaks the item rules is held back with its error, not queued.
+#[test]
+fn an_invalid_item_is_held_back() {
+    let good = json!({"type": "rzn.item/v2", "key": "x:post:1", "kind": "post",
+        "url": "https://x.com/ada/status/1", "author": {"name": "Ada", "id": "ada"},
+        "published_at": "2026-11-20T09:00:00Z", "published_in": {"name": "X", "id": "x.com"},
+        "blocks": [{"id": "1", "kind": "post", "text": "hi"}]});
+    let mut bad = good.clone();
+    bad["key"] = json!("x:post:2");
+    bad["blocks"] = json!([{"id": "2", "kind": "post"}]);
+    let (valid, held) = valid_items(vec![good.clone(), bad]);
+    assert_eq!(valid, vec![good]);
+    assert_eq!(held.len(), 1);
+    assert_eq!(held[0]["key"], "x:post:2");
+    assert_eq!(held[0]["reason"], "invalid");
 }
 
 #[test]

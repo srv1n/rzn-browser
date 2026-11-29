@@ -26,7 +26,7 @@ import { normalizeCloudServerUrl } from './cloudTransport';
 import {handleFleetRunNotice,installFleetNotificationClickHandler} from './ui/notifications';
 import { FleetWindowRegistry } from './ui/fleetWindow';
 import { badgeForState } from './ui/badge';
-import { captureSiteCache, captureSitesOf, onPageLoaded } from './capture';
+import { captureSiteCache, captureSitesOf, onPageLoaded, RENDERED_MESSAGE, watchScroll } from './capture';
 import {
   activeLeaseExpirationsAfterStartup,
   cdpTargetTabIdsToDetachOnStartup,
@@ -8520,10 +8520,10 @@ function isWorkflowSessionTab(tabId: number): boolean {
 }
 // Where each tab's current navigation started, so a redirect to another site is seen.
 const captureNavigationStart = new Map<number, string>();
-async function capturePageLoad(details: { tabId: number; frameId: number; url: string }, from?: string): Promise<void> {
+async function capturePageLoad(details: { tabId: number; frameId: number; url: string }, from?: string, rendered?: boolean): Promise<void> {
   if (details.frameId !== 0 || !/^https?:/.test(details.url)) return;
   await captureSites.refresh();
-  await onPageLoaded({ tabId: details.tabId, frameId: 0, url: details.url, from }, {
+  await onPageLoaded({ tabId: details.tabId, frameId: 0, url: details.url, from, rendered }, {
     sites: captureSites.sites,
     isWorkflowTab: isWorkflowSessionTab,
     browserInstanceId: ensureBrowserInstanceId,
@@ -8532,6 +8532,16 @@ async function capturePageLoad(details: { tabId: number; frameId: number; url: s
       if (response?.success === false) throw new Error(String(response?.error || `${method} failed`));
       return response?.result;
     },
+    watch: async (tabId) => { await chrome.scripting.executeScript({ target: { tabId }, func: watchScroll, args: [1_500, 4_000] }); },
+  });
+}
+// The owner stopped scrolling a page of posts (watchScroll): read it again from what is rendered.
+if (guardListener(chrome.runtime?.onMessage, 'chrome.runtime.onMessage')) {
+  chrome.runtime.onMessage.addListener((message, sender) => {
+    if (message?.cmd !== RENDERED_MESSAGE) return false;
+    const tabId = sender.tab?.id;
+    if (sender.id === chrome.runtime.id && tabId != null && sender.frameId === 0 && sender.url) void capturePageLoad({ tabId, frameId: 0, url: sender.url }, undefined, true);
+    return false;
   });
 }
 if (guardListener(chrome.webNavigation?.onBeforeNavigate, 'chrome.webNavigation.onBeforeNavigate')) {

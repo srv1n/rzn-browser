@@ -297,7 +297,10 @@ test.describe('capture of opened pages', () => {
     // The saved pages at the sites' own URLs; nothing of these sites is fetched from the network.
     const pages: Record<string, string> = {
       'https://x.com/ada/status/1890000000000000002': 'x_post.html',
-      'https://x.com/home': 'x_post.html',
+      'https://x.com/home': 'x_home.html',
+      'https://x.com/ada/article/1890000000000000005': 'x_article.html',
+      'https://www.linkedin.com/feed/': 'linkedin_feed.html',
+      'https://www.linkedin.com/pulse/offline-notes-ada-example-abcde/': 'linkedin_pulse.html',
       'https://www.linkedin.com/feed/update/urn:li:activity:7400000000000000001/': 'linkedin_post.html',
       'https://www.linkedin.com/feed/update/urn:li:activity:7400000000000000002/': 'linkedin_post_collapsed.html',
       'https://www.reddit.com/r/rust/comments/1y9abcd/offline_notes_that_survive_the_train/': 'reddit_thread.html',
@@ -331,13 +334,6 @@ test.describe('capture of opened pages', () => {
     };
     try {
       await h.switchOn(['x.com', 'linkedin.com', 'reddit.com']);
-
-      // A feed is not an item page: not read at all.
-      const feed = await context.newPage();
-      await feed.goto('https://x.com/home', { waitUntil: 'load' });
-      await sleep(5_000);
-      expect(activity(appBase).filter((e) => e.event === 'page_read')).toEqual([]);
-      await feed.close();
 
       const x = await open('https://x.com/ada/status/1890000000000000002');
       expect(x).toMatchObject({ workflow_id: 'x/open', items: 1, keys: ['x:post:1890000000000000001'] });
@@ -418,6 +414,38 @@ test.describe('capture of opened pages', () => {
         expect(fresh.blocks[2].url).toBe('https://www.reddit.com/r/rust/comments/1y9abcd/offline_notes_that_survive_the_train/19aaaa2/');
         expect(fresh.blocks[0].text).toBe('We moved transcription onto the phone.\n\nHere is how.');
       }
+
+      // A timeline is read from what it has rendered, ads and collapsed posts left out, and read
+      // again when the owner stops scrolling: only the post that scrolling loaded is new.
+      const sentBefore = local.posts.length;
+      const feed = await context.newPage();
+      await feed.goto('https://x.com/home', { waitUntil: 'load' });
+      const home = await waitFor('the timeline read', () => activity(appBase).find((e) => e.event === 'page_read' && e.url === 'https://x.com/home'), 90_000);
+      console.log('page_read', JSON.stringify(home));
+      expect(home).toMatchObject({ workflow_id: 'x/open', items: 3, keys: ['x:post:1890000000000000011', 'x:post:1890000000000000012', 'x:post:1890000000000000013'],
+        truncated: [{ key: 'x:post:1890000000000000014', reason: 'text_collapsed' }] });
+      await feed.mouse.move(200, 200);
+      await feed.mouse.wheel(0, 800);
+      const scrolled = await waitFor('the scrolled read', () => activity(appBase).find((e) => e.event === 'page_read' && e.rendered), 60_000);
+      console.log('page_read', JSON.stringify(scrolled));
+      expect(scrolled).toMatchObject({ workflow_id: 'x/open', items: 1, keys: ['x:post:1890000000000000015'] });
+      expect(await feed.evaluate(() => document.body.dataset.clicked ?? null)).toBeNull();
+      await feed.close();
+      const article = await open('https://x.com/ada/article/1890000000000000005');
+      expect(article).toMatchObject({ workflow_id: 'x/open', items: 1, keys: ['x:post:1890000000000000005'] });
+      const liFeed = await open('https://www.linkedin.com/feed/');
+      expect(liFeed).toMatchObject({ workflow_id: 'linkedin/open', items: 3 });
+      const pulse = await open('https://www.linkedin.com/pulse/offline-notes-ada-example-abcde/');
+      expect(pulse).toMatchObject({ workflow_id: 'web/page', items: 1 });
+      await h.call('capture.flush'); // a batch that waited a minute may have gone already
+      const feedItems = await waitFor('the feed batch', () => {
+        const sent = local.posts.slice(sentBefore).flatMap((p) => p.body.items);
+        return sent.length >= 9 ? sent : undefined;
+      }, 60_000);
+      expect(feedItems).toHaveLength(9);
+      fs.writeFileSync(path.join(h.root, 'feed-items.json'), JSON.stringify(feedItems, null, 2));
+      expect(feedItems.find((i) => i.key === 'x:post:1890000000000000005')).toMatchObject({ title: 'Offline notes, the long version', fields: { is_article: true } });
+      expect(feedItems.find((i) => i.key === 'x:post:1890000000000000012').blocks[1].author).toMatchObject({ id: 'grace' });
     } finally {
       await h.close();
       local.server.close();

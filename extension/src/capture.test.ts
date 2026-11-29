@@ -1,5 +1,5 @@
 import { describe, expect, it, vi } from 'vitest';
-import { captureSiteCache, captureSitesOf, onPageLoaded, siteOf, switchedOn, type CaptureDeps } from './capture';
+import { captureSiteCache, captureSitesOf, onPageLoaded, siteOf, switchedOn, watchScroll, type CaptureDeps } from './capture';
 
 function deps(sites: string[], workflowTabs: number[] = []) {
   const call = vi.fn(async () => ({ read: true }));
@@ -100,5 +100,50 @@ describe('capture of opened pages', () => {
     const next = cache.refresh(); release(); await first; await next;
     expect(read).toHaveBeenCalledTimes(2);
     expect(cache.sites()).toEqual(['lambda.com']);
+  });
+
+  it('watches a page of posts for scrolling when the supervisor reads it from what is rendered', async () => {
+    const { d, call } = deps(['x.com']);
+    const watch = vi.fn(async () => {});
+    d.watch = watch;
+    call.mockResolvedValueOnce({ read: true, rendered: true } as any);
+    const home = { tabId: 9, frameId: 0, url: 'https://x.com/home' };
+    expect(await onPageLoaded(home, d)).toBe(true);
+    expect(watch).toHaveBeenCalledWith(9);
+    // The scroll report says so, and installs nothing again.
+    call.mockResolvedValueOnce({ read: true, rendered: true } as any);
+    expect(await onPageLoaded({ ...home, rendered: true }, d)).toBe(true);
+    expect(call).toHaveBeenLastCalledWith('capture.page', { url: home.url, tab_ref: 'rzn://browser/11111111-2222-4333-8444-555555555555/tab/9', rendered: true });
+    expect(watch).toHaveBeenCalledTimes(1);
+    // A post page is read once; nothing watches it.
+    expect(await onPageLoaded({ ...home, url: 'https://x.com/ada/status/1' }, d)).toBe(true);
+    expect(watch).toHaveBeenCalledTimes(1);
+    // A scroll on a site switched off since is not reported.
+    expect(await onPageLoaded({ ...home, rendered: true }, deps([]).d)).toBe(false);
+  });
+
+  it('reports a scrolled page once the owner stops, at most once per interval, and only listens', () => {
+    vi.useFakeTimers();
+    const listeners: Record<string, (e?: unknown) => void> = {};
+    const sent: unknown[] = [];
+    vi.stubGlobal('window', {});
+    vi.stubGlobal('document', { addEventListener: (k: string, f: () => void) => { listeners[k] = f; }, removeEventListener: () => {} });
+    vi.stubGlobal('chrome', { runtime: { sendMessage: (m: unknown) => { sent.push(m); return Promise.resolve(); } } });
+    try {
+      watchScroll(1_500, 4_000);
+      watchScroll(1_500, 4_000); // once per document
+      expect(Object.keys(listeners)).toEqual(['scroll']);
+      for (let i = 0; i < 5; i++) { listeners.scroll(); vi.advanceTimersByTime(500); }
+      expect(sent).toEqual([]); // still scrolling
+      vi.advanceTimersByTime(1_000);
+      expect(sent).toEqual([{ cmd: 'capture_rendered' }]);
+      listeners.scroll(); vi.advanceTimersByTime(1_500);
+      expect(sent).toHaveLength(1); // too soon after the last report: waits
+      vi.advanceTimersByTime(2_500);
+      expect(sent).toHaveLength(2);
+    } finally {
+      vi.unstubAllGlobals();
+      vi.useRealTimers();
+    }
   });
 });

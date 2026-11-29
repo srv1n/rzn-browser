@@ -5,9 +5,13 @@
 // with no navigation or scrolling and pushes the items, in batches, to the owner's private index.
 // A site that is off is never reported: nothing about its pages leaves the extension, except a
 // page a switched-on site sent the tab to (a redirect, `from`), so the owner sees why it was not read.
+// A page that lists posts (an X timeline, the LinkedIn feed) is read from what it has rendered; the
+// supervisor says so (`rendered`), and the extension then reports it again each time the owner
+// stops scrolling it (`watchScroll`), so posts scrolled past are read without any scroll of ours.
 
-/** `from`: where the navigation started, when that differs from where it landed. */
-export type PageLoad = { tabId: number; frameId: number; url: string; from?: string };
+/** `from`: where the navigation started, when that differs from where it landed; `rendered`: a
+ *  page reported again because the owner scrolled it. */
+export type PageLoad = { tabId: number; frameId: number; url: string; from?: string; rendered?: boolean };
 
 export type CaptureDeps = {
   /** The owner's switched-on sites, as last read from the supervisor. */
@@ -17,7 +21,42 @@ export type CaptureDeps = {
   browserInstanceId: () => Promise<string>;
   /** Supervisor RPC through the native host. */
   call: (method: string, params: Record<string, unknown>) => Promise<unknown>;
+  /** Report the tab again when the owner stops scrolling it (installs `watchScroll`). */
+  watch?: (tabId: number) => Promise<void>;
 };
+
+/** The message `watchScroll` sends from the page when the owner stopped scrolling. */
+export const RENDERED_MESSAGE = 'capture_rendered';
+
+/**
+ * Injected into a tab whose page lists posts (isolated world, once per document): when the owner
+ * stops scrolling for `quietMs`, at most once per `everyMs`, the extension is told to read the
+ * page again from what it has rendered. It only listens; it never scrolls or clicks.
+ */
+export function watchScroll(quietMs: number, everyMs: number): void {
+  const w = window as unknown as { __rznCaptureScroll?: boolean };
+  if (w.__rznCaptureScroll) return;
+  w.__rznCaptureScroll = true;
+  let timer: ReturnType<typeof setTimeout> | null = null;
+  let last = 0;
+  const report = () => {
+    timer = null;
+    const wait = everyMs - (Date.now() - last);
+    if (wait > 0) { timer = setTimeout(report, wait); return; }
+    last = Date.now();
+    try {
+      void chrome.runtime.sendMessage({ cmd: 'capture_rendered' }).catch(() => {});
+    } catch {
+      // The extension was reloaded: this page's watch is over.
+      document.removeEventListener('scroll', onScroll, true);
+    }
+  };
+  const onScroll = () => {
+    if (timer) clearTimeout(timer);
+    timer = setTimeout(report, quietMs);
+  };
+  document.addEventListener('scroll', onScroll, { capture: true, passive: true });
+}
 
 /** The site of a web page: its host, lowercase, without `www.`; null for anything else. */
 export function siteOf(url: string): string | null {
@@ -58,14 +97,19 @@ export async function onPageLoaded(load: PageLoad, deps: CaptureDeps): Promise<b
   try {
     const tabRef = `rzn://browser/${await deps.browserInstanceId()}/tab/${load.tabId}`;
     params = sentAway ? { url: load.url, tab_ref: tabRef, from: load.from } : { url: load.url, tab_ref: tabRef };
+    if (load.rendered && on) params.rendered = true;
   } catch (error) {
     params = { url: load.url, error: `no browser instance id: ${String(error)}` };
   }
+  let answer: unknown;
   try {
-    await deps.call('capture.page', params);
+    answer = await deps.call('capture.page', params);
   } catch (error) {
     console.warn('[Capture] the supervisor did not take the page:', error);
     return false;
+  }
+  if (on && !load.rendered && (answer as { rendered?: unknown } | null)?.rendered === true && deps.watch) {
+    try { await deps.watch(load.tabId); } catch (error) { console.warn('[Capture] could not watch the page for scrolling:', error); }
   }
   return on && !('error' in params);
 }

@@ -1,0 +1,61 @@
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><title>Home / X</title></head>
+<body>
+<!-- The X home timeline as x.com renders it: a post with a link preview, a quote post, a video post,
+     an ad, and a long post behind "Show more". Selectors are the ones x/open reads in place.
+     Scrolling appends one more post, as the timeline loads more. Saved fixture, no live account. -->
+<main role="main"><div data-testid="primaryColumn"><section><div aria-label="Timeline: Your Home Timeline" id="timeline">
+  <div data-testid="cellInnerDiv"><article data-testid="tweet" role="article">
+    <div data-testid="User-Name"><a href="/ada"><span>Ada Example</span></a><a href="/ada"><span>@ada</span></a>
+      <a href="/ada/status/1890000000000000011"><time datetime="2026-11-28T09:00:00.000Z">Nov 28</time></a></div>
+    <div data-testid="tweetText" lang="en"><span>We wrote up how offline notes work.</span></div>
+    <div data-testid="card.wrapper"><a href="https://t.co/xyz" aria-label="voicebraindump.com Offline notes that survive the train"><img src="https://pbs.twimg.com/card_img/1/abc?format=jpg&amp;name=small" alt=""></a>
+      <div data-testid="card.layoutLarge.detail"><span>voicebraindump.com</span><span>Offline notes that survive the train</span><span>How we moved transcription onto the phone.</span></div></div>
+    <div role="group" aria-label="2 replies, 5 reposts, 40 likes, 1 bookmark, 900 views"></div>
+  </article></div>
+  <div data-testid="cellInnerDiv"><article data-testid="tweet" role="article">
+    <div data-testid="User-Name"><a href="/bob"><span>Bob Builder</span></a><a href="/bob"><span>@bob</span></a>
+      <a href="/bob/status/1890000000000000012"><time datetime="2026-11-28T08:00:00.000Z">Nov 28</time></a></div>
+    <div data-testid="tweetText" lang="en"><span>This is the right default.</span></div>
+    <div role="link" tabindex="0">
+      <div data-testid="User-Name"><span>Grace Hopper</span><span>@grace</span></div>
+      <div data-testid="tweetText" lang="en"><span>Keep the data on the device.</span></div>
+      <div data-testid="tweetPhoto"><img alt="A laptop with no cable" src="https://pbs.twimg.com/media/GqQuote?format=png&amp;name=small" width="680" height="383"></div>
+      <a href="/grace/status/1880000000000000019"><span>Show</span></a>
+    </div>
+    <div role="group" aria-label="1 reply, 2 reposts, 9 likes, 300 views"></div>
+  </article></div>
+  <div data-testid="cellInnerDiv"><article data-testid="tweet" role="article">
+    <div data-testid="User-Name"><a href="/ada"><span>Ada Example</span></a><a href="/ada"><span>@ada</span></a>
+      <a href="/ada/status/1890000000000000013"><time datetime="2026-11-27T18:00:00.000Z">Nov 27</time></a></div>
+    <div data-testid="tweetText" lang="en"><span>A demo, no network.</span></div>
+    <div data-testid="tweetPhoto"><div data-testid="videoPlayer"><video poster="https://pbs.twimg.com/amplify_video_thumb/1890000000000000013/img/demo.jpg" aria-label="Embedded video">
+      <track kind="captions" srclang="en" label="English" src="https://video.twimg.com/captions/demo.vtt"></video><div><span>0:45</span></div></div></div>
+    <div role="group" aria-label="3 replies, 10 reposts, 120 likes, 4000 views"></div>
+  </article></div>
+  <div data-testid="cellInnerDiv"><div data-testid="placementTracking"><article data-testid="tweet" role="article">
+    <div data-testid="User-Name"><a href="/brand"><span>Brand</span></a><a href="/brand"><span>@brand</span></a>
+      <a href="/brand/status/1890000000000000099"><time datetime="2026-11-28T07:00:00.000Z">Nov 28</time></a></div>
+    <div data-testid="tweetText" lang="en"><span>Buy now.</span></div><span>Ad</span>
+  </article></div></div>
+  <div data-testid="cellInnerDiv"><article data-testid="tweet" role="article">
+    <div data-testid="User-Name"><a href="/carol"><span>Carol</span></a><a href="/carol"><span>@carol</span></a>
+      <a href="/carol/status/1890000000000000014"><time datetime="2026-11-27T10:00:00.000Z">Nov 27</time></a></div>
+    <div data-testid="tweetText" lang="en"><span>The first lines of a long post</span></div>
+    <button data-testid="tweet-text-show-more-link" onclick="document.body.dataset.clicked = 'yes'">Show more</button>
+  </article></div>
+</div></section></div></main>
+<script>
+  // The timeline loads one more post when scrolled, as x.com does.
+  addEventListener('scroll', () => {
+    if (document.getElementById('more')) return;
+    const cell = document.createElement('div');
+    cell.id = 'more'; cell.dataset.testid = 'cellInnerDiv';
+    cell.innerHTML = '<article data-testid="tweet" role="article"><div data-testid="User-Name"><a href="/dan"><span>Dan</span></a><a href="/dan"><span>@dan</span></a>'
+      + '<a href="/dan/status/1890000000000000015"><time datetime="2026-11-26T10:00:00.000Z">Nov 26</time></a></div>'
+      + '<div data-testid="tweetText" lang="en"><span>Loaded on scroll.</span></div><div role="group" aria-label="4 likes"></div></article>';
+    document.getElementById('timeline').appendChild(cell);
+  }, { passive: true });
+</script>
+<div style="height: 4000px"></div>
+</body></html>
