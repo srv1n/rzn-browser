@@ -176,10 +176,11 @@ function buildPage({ models, efforts, model, effort, commitModel = true, sliderD
 
 async function run(stepId, page, args = []) {
   const body = scriptOf(stepId);
-  const fn = new Function('document', 'window', 'location', 'URLSearchParams', 'getComputedStyle', 'Element', 'PointerEvent', 'MouseEvent', 'KeyboardEvent', 'arg0', 'arg1', 'arg2',
+  const fn = new Function('document', 'window', 'location', 'URLSearchParams', 'getComputedStyle', 'Element', 'PointerEvent', 'MouseEvent', 'KeyboardEvent', 'arg0', 'arg1', 'arg2', 'arg3',
     `return (async()=>{${body}})()`);
   class Ev { constructor(type, init = {}) { this.type = type; Object.assign(this, init); } }
-  return fn(page.doc, page.win, page.win.location, URLSearchParams, () => ({ visibility: 'visible', display: 'block' }), El, Ev, Ev, Ev, ...args);
+  const [a0, a1, a2, a3] = args;
+  return fn(page.doc, page.win, page.win.location, URLSearchParams, () => ({ visibility: 'visible', display: 'block' }), El, Ev, Ev, Ev, a0, a1, a2, a3);
 }
 
 // ---- checks -----------------------------------------------------------------
@@ -354,5 +355,42 @@ for (const effort of EFFORTS) {
 { // Latest never guesses when a row only starts with Latest.
   const page = newPage({ models: ['Latest Preview', 'GPT-5.6 Sol'] });
   await assert.rejects(() => run('s6', page, ['Latest', 'Pro', 'true']), /model_not_found/);
+}
+{ // an account with no model picker (only a Think toggle) sends on its default when nothing is requested
+  const page = newPage();
+  page.doc.children[0].children = page.doc.children[0].children.filter((n) => n.attrs['aria-haspopup'] !== 'menu');
+  const s6 = await run('s6', page, ['', '', '']);
+  assert.equal(s6.skipped, true);
+  const s9 = await run('s9', page);
+  assert.equal(s9.skipped, true);
+  const s12 = await run('s12', page, ['none']);
+  assert.equal(s12.model_selection.skipped, true);
+  assert.equal(s12.model_observed, 'account default (no model picker)');
+  assert.equal(s12.upload_input_selector, '#rzn-chatgpt-upload-input', 'uploads still get prepared');
+}
+{ // ...but an explicit model on such an account still fails loudly
+  const page = newPage();
+  page.doc.children[0].children = page.doc.children[0].children.filter((n) => n.attrs['aria-haspopup'] !== 'menu');
+  await assert.rejects(() => run('s6', page, ['GPT-5.6 Sol', 'High', 'true']), /model_picker_not_found/);
+}
+{ // a Temporary Chat pill opens Personalized / Unpersonalized, not models: skip, and set it when asked
+  const page = newPage();
+  const pill = page.doc.children[0].children.find((n) => n.attrs['aria-haspopup'] === 'menu');
+  const state = { mode: 'personalized' };
+  const menu = new El('div', { role: 'menu', 'data-state': 'open' });
+  const rows = () => ['Personalized', 'Unpersonalized'].map((name) => {
+    const el = new El('div', { role: 'menuitemradio', 'aria-checked': String(state.mode === name.toLowerCase()) }, name + 'Ignores plugins');
+    el.onclick = () => { state.mode = name.toLowerCase(); menu.clear(); menu.append(...rows()); };
+    return el;
+  });
+  pill.onclick = () => { menu.clear(); menu.append(...rows()); if (!page.doc.children.includes(menu)) page.doc.append(menu); };
+  page.doc.onkeydown = () => { page.doc.children = page.doc.children.filter((c) => c !== menu); };
+  const s6 = await run('s6', page, ['', '', '', 'unpersonalized']);
+  assert.equal(s6.skipped, true);
+  assert.equal(s6.personalization, 'unpersonalized');
+  assert.equal(state.mode, 'unpersonalized', 's6 commits Unpersonalized');
+  const s12 = await run('s12', page, ['none']);
+  assert.equal(s12.model_selection.personalization, 'unpersonalized');
+  await assert.rejects(() => run('s6', page, ['GPT-5.5', '', '']), /picker_menu_not_found/);
 }
 console.log('chatgpt_send picker steps: all checks passed');
