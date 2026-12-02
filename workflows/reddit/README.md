@@ -25,6 +25,13 @@ comments than the page shows, behind "load more comments" or "continue this thre
 open and read what it rendered; they make no request of their own (no `.json` fetch). `describe.json` is the family's `rzn.describe/v2`; `samples/` holds the outputs the lint
 checks (hand-built until recorded, see `scripts/workflow_samples/`).
 
+## Which account the browser holds
+
+`reddit/whoami` opens old.reddit.com and returns `{"account": "<username>"}` (lowercase, no
+`u/`) from the header the page shows; logged out it fails `login required: reddit is logged out
+in this browser`. A run with `expect_account` runs it first (see the X README, "Account-bound
+runs").
+
 ## Profile history without OAuth
 
 `reddit/profile-history` drives the rendered `www.reddit.com` profile feed

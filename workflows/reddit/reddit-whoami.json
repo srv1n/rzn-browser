@@ -1,0 +1,131 @@
+{
+  "schema_version": "rzn.workflow_manifest",
+  "id": "reddit/whoami",
+  "name": "Reddit: Who Am I",
+  "version": "1.0.0",
+  "system": "reddit",
+  "capability": "reddit.account.whoami",
+  "summary": "Return the Reddit account this browser is logged in to.",
+  "description": "Open the Reddit home page and read the logged-in account's handle from what the page already shows (the username without u/, from the old Reddit header). Use to learn which Reddit account a browser profile holds, or before an account-bound job. Ends with a login required error when the browser is logged out of Reddit.",
+  "params": {
+    "properties": {},
+    "additional_params": false
+  },
+  "side_effects": [
+    {
+      "class": "auth",
+      "idempotency": "safe_retry",
+      "confirmation_required": false,
+      "scopes": [
+        "reddit.com"
+      ]
+    },
+    {
+      "class": "browser_state",
+      "idempotency": "safe_retry",
+      "confirmation_required": false,
+      "scopes": [
+        "reddit.com"
+      ]
+    },
+    {
+      "class": "read_only",
+      "idempotency": "safe_retry",
+      "confirmation_required": false,
+      "scopes": [
+        "reddit.com"
+      ]
+    }
+  ],
+  "runtime": {
+    "actor": "supervisor",
+    "requires_cdp": false,
+    "requires_existing_session": false,
+    "timeout_ms": 60000
+  },
+  "steps": [
+    {
+      "id": "s1",
+      "action": {
+        "kind": "navigate_to_url",
+        "inputs": {
+          "url": "https://old.reddit.com/"
+        },
+        "side_effects": [
+          "browser_state"
+        ]
+      },
+      "name": "Open the Reddit home page in a fresh tab",
+      "timeout_ms": 45000
+    },
+    {
+      "id": "s2",
+      "action": {
+        "kind": "wait_for_timeout",
+        "inputs": {},
+        "side_effects": [
+          "read_only"
+        ]
+      },
+      "name": "Allow the page to hydrate",
+      "timeout_ms": 1500
+    },
+    {
+      "id": "s3",
+      "action": {
+        "kind": "execute_javascript",
+        "inputs": {
+          "world": "main",
+          "script": "const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));\n// Old Reddit's header names the user: <span class=\"user\"><a href=\".../user/<name>/\">; its page\n// config carries the same name as r.config.logged.\nconst handle = () => {\n  for (const a of document.querySelectorAll('#header-bottom-right .user a')) {\n    const m = (a.getAttribute('href') || '').match(/\\/user\\/([A-Za-z0-9_-]{1,32})\\/?$/);\n    if (m) return m[1];\n  }\n  const logged = window.r && window.r.config && window.r.config.logged;\n  return typeof logged === 'string' ? logged : '';\n};\nconst loggedOut = () => /\\/login\\b/.test(location.pathname)\n  || !!document.querySelector('#header-bottom-right .login-required, #login_login-main');\nfor (let i = 0; i < 30; i++) {\n  const h = handle();\n  if (h) return { account: h.toLowerCase().replace(/^u\\//, '') };\n  if (loggedOut()) throw new Error('login required: reddit is logged out in this browser');\n  await sleep(500);\n}\nthrow new Error('selector for the reddit account was not found on the home page');"
+        },
+        "side_effects": [
+          "read_only"
+        ]
+      },
+      "name": "Read the logged-in account's handle",
+      "timeout_ms": 30000
+    }
+  ],
+  "result": {
+    "contract": "none",
+    "artifact_policy": {
+      "prefer_downloads": false
+    },
+    "include_debug": false,
+    "output_schema": {
+      "type": "object",
+      "required": [
+        "account"
+      ],
+      "properties": {
+        "account": {
+          "type": "string",
+          "description": "Bare lowercase handle: the username without u/, from the old Reddit header."
+        }
+      }
+    },
+    "output_selector": {
+      "step_id": "s3",
+      "path": "$"
+    }
+  },
+  "help": {
+    "summary": "Return the Reddit account this browser is logged in to.",
+    "parameters": {},
+    "examples": [
+      {
+        "command": "rzn-browser run reddit whoami",
+        "description": "Print the Reddit account of the connected browser."
+      }
+    ],
+    "returns": [
+      "{\"account\": \"<handle>\"}: the username without u/, from the old Reddit header, lowercase."
+    ],
+    "notes": [
+      "Read-only.",
+      "Makes no request of its own: it reads what the home page shows.",
+      "Logged out: fails with \"login required: reddit is logged out in this browser\" (class auth_wall).",
+      "Opens old.reddit.com: its header names the logged-in user in plain markup, and it shares the reddit.com login."
+    ]
+  }
+}

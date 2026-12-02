@@ -797,6 +797,7 @@ async fn retained_tab_is_targeted_for_every_step_and_not_closed() {
         ],
         prefer_current_tab: false,
         runtime_context: None,
+        account_check: None,
     };
     let result = execute_workflow(&transport, &sink, workflow, opts).await;
 
@@ -841,6 +842,7 @@ async fn tab_ref_close_step_is_forwarded_without_an_active_tab_fallback() {
         )],
         prefer_current_tab: false,
         runtime_context: None,
+        account_check: None,
     };
 
     let result = execute_workflow(&transport, &sink, workflow, opts).await;
@@ -891,6 +893,7 @@ fn single_manifest_step(id: &str, external_write: bool) -> LoadedWorkflow {
         )],
         prefer_current_tab: false,
         runtime_context: None,
+        account_check: None,
     }
 }
 
@@ -960,6 +963,7 @@ async fn execute_workflow_applies_output_selector_path() {
         )],
         prefer_current_tab: false,
         runtime_context: Some(context),
+        account_check: None,
     };
 
     let transport = MockTransport::new(
@@ -1006,6 +1010,7 @@ async fn execute_workflow_saves_screenshot_artifact_beside_selected_output() {
         ],
         prefer_current_tab: false,
         runtime_context: Some(context),
+        account_check: None,
     };
     // "iVBORw0KGgo=" is the 8-byte PNG signature.
     let transport = MockTransport::new(
@@ -1052,6 +1057,7 @@ async fn execute_workflow_fails_when_screenshot_has_no_image() {
         )],
         prefer_current_tab: false,
         runtime_context: None,
+        account_check: None,
     };
     let transport = MockTransport::new(Some("s"), vec![Ok(json!({ "success": true }))]);
     let mut opts = test_opts(SnapshotMode::None);
@@ -1087,6 +1093,7 @@ async fn execute_workflow_stops_early_on_stop_workflow() {
         ],
         prefer_current_tab: false,
         runtime_context: None,
+        account_check: None,
     };
 
     let transport = MockTransport::new(
@@ -1270,6 +1277,7 @@ async fn execute_workflow_propagates_known_failing_step_into_fingerprint() {
             .collect(),
         prefer_current_tab: false,
         runtime_context: None,
+        account_check: None,
     };
     let mut responses = (0..6)
         .map(|_| Ok(json!({"success": true})))
@@ -1365,4 +1373,151 @@ fn x_read_workflows_capture_before_they_navigate_and_map_the_capture() {
         assert_eq!(last["captured_responses"], true, "{file}");
         assert!(!last["script"].as_str().unwrap_or("").contains("fetch("));
     }
+}
+
+// ---------------------------------------------------------------------------
+// expect_account: the site's whoami steps run first, then the handles are compared.
+// ---------------------------------------------------------------------------
+
+fn list_timeline(expect_account: Option<&str>) -> LoadedWorkflow {
+    let path =
+        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../workflows/x/x_list_timeline.json");
+    let mut params = HashMap::from([("list_id".to_string(), "1234567890".to_string())]);
+    if let Some(account) = expect_account {
+        params.insert("expect_account".to_string(), account.to_string());
+    }
+    load_workflow_for_run(&path.to_string_lossy(), &params).expect("x/list_timeline loads")
+}
+
+/// The extension's answer to an `execute_javascript` step that returned `value`.
+fn script_returned(value: Value) -> Result<Value, TransportError> {
+    Ok(json!({ "success": true, "result": { "success": true, "result": value } }))
+}
+
+#[test]
+fn handles_compare_lowercase_without_at_or_u_prefix() {
+    use super::expect_account::canonical_handle;
+    assert_eq!(canonical_handle(" @Alice "), "alice");
+    assert_eq!(canonical_handle("u/Some_User"), "some_user");
+    assert_eq!(canonical_handle("/u/Some_User/"), "some_user");
+    assert_eq!(canonical_handle("jane-doe-12ab"), "jane-doe-12ab");
+}
+
+#[test]
+fn expect_account_puts_the_whoami_steps_first() {
+    assert_eq!(list_timeline(None).steps[0].id(), "capture");
+    let workflow = list_timeline(Some("@Alice"));
+    assert!(workflow.account_check.is_some());
+    let ids: Vec<&str> = workflow.steps.iter().map(RuntimeStep::id).collect();
+    assert_eq!(
+        &ids[..4],
+        &[
+            "expect_account.s1",
+            "expect_account.s2",
+            "expect_account.s3",
+            "capture"
+        ]
+    );
+    validate_steps(&workflow.steps).expect("steps pass schema/actions.json");
+    assert_eq!(
+        workflow.steps[0].executor_step()["url"],
+        json!("https://x.com/home")
+    );
+}
+
+#[tokio::test]
+async fn expect_account_mismatch_ends_the_run_as_an_auth_wall() {
+    // whoami: navigate, (local wait), read → another account.
+    let transport = MockTransport::new(
+        Some("sess-acct"),
+        vec![
+            Ok(json!({ "success": true })),
+            script_returned(json!({ "account": "bob" })),
+        ],
+    );
+    let sink = RecordingSink::default();
+    let result = execute_workflow(
+        &transport,
+        &sink,
+        list_timeline(Some("@Alice")),
+        test_opts(SnapshotMode::None),
+    )
+    .await;
+
+    assert_eq!(result.status, RunStatus::Failed);
+    let error = result.error.expect("run error");
+    assert_eq!(error.message, "auth wall: x account is bob, expected alice");
+    let summary = result.failure_summary.expect("failure summary");
+    assert_eq!(summary.error_class, "auth_wall");
+    assert_eq!(
+        summary.message,
+        "auth wall: x account is bob, expected alice"
+    );
+    assert_eq!(summary.failing_step_index, Some(2));
+    // The list's own steps never ran.
+    assert_eq!(transport.execute_count(), 2);
+}
+
+#[tokio::test]
+async fn expect_account_names_the_account_when_the_site_is_logged_out() {
+    let transport = MockTransport::new(
+        Some("sess-out"),
+        vec![
+            Ok(json!({ "success": true })),
+            Ok(json!({
+                "success": false,
+                "error_code": "EVAL_ERROR",
+                "error_msg": "login required: x is logged out in this browser"
+            })),
+        ],
+    );
+    let sink = RecordingSink::default();
+    let result = execute_workflow(
+        &transport,
+        &sink,
+        list_timeline(Some("alice")),
+        test_opts(SnapshotMode::None),
+    )
+    .await;
+
+    assert_eq!(result.status, RunStatus::Failed);
+    assert_eq!(
+        result.error.expect("run error").message,
+        "auth wall: x is logged out, expected alice"
+    );
+    assert_eq!(
+        result.failure_summary.expect("summary").error_class,
+        "auth_wall"
+    );
+    assert_eq!(transport.execute_count(), 2);
+}
+
+#[tokio::test]
+async fn expect_account_match_runs_the_workflow() {
+    let items =
+        json!({ "type": "rzn.items/v2", "items": [], "next_cursor": null, "listing": "feed" });
+    let mut responses = vec![
+        Ok(json!({ "success": true })),
+        script_returned(json!({ "account": "Alice" })),
+    ];
+    // capture, s1 navigate, s3 dismiss, s4 wait, s5 scroll (s2 waits locally), then s6 maps.
+    responses.extend((0..5).map(|_| Ok(json!({ "success": true }))));
+    responses.push(script_returned(items.clone()));
+    let transport = MockTransport::new(Some("sess-match"), responses);
+    let sink = RecordingSink::default();
+    let result = execute_workflow(
+        &transport,
+        &sink,
+        list_timeline(Some("@alice")),
+        test_opts(SnapshotMode::None),
+    )
+    .await;
+
+    assert_eq!(result.status, RunStatus::Succeeded, "{:?}", result.error);
+    assert_eq!(result.workflow_id, "x/list_timeline");
+    assert_eq!(result.output, Some(items));
+    assert_eq!(transport.execute_count(), 8);
+    let steps = transport.all_call_params("browser.execute_step");
+    assert_eq!(steps[2]["step"]["type"], "capture_responses");
+    assert_eq!(steps[3]["step"]["url"], "https://x.com/i/lists/1234567890");
 }

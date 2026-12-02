@@ -1,0 +1,130 @@
+{
+  "schema_version": "rzn.workflow_manifest",
+  "id": "x/whoami",
+  "name": "X: Who Am I",
+  "version": "1.0.0",
+  "system": "x",
+  "capability": "x.account.whoami",
+  "summary": "Return the X account this browser is logged in to.",
+  "description": "Open the X home page and read the logged-in account's handle from what the page already shows (the screen name without @, from the nav Profile link or the account switcher). Use to learn which X account a browser profile holds, or before an account-bound job. Ends with a login required error when the browser is logged out of X.",
+  "params": {
+    "properties": {},
+    "additional_params": false
+  },
+  "side_effects": [
+    {
+      "class": "auth",
+      "idempotency": "safe_retry",
+      "confirmation_required": false,
+      "scopes": [
+        "x.com"
+      ]
+    },
+    {
+      "class": "browser_state",
+      "idempotency": "safe_retry",
+      "confirmation_required": false,
+      "scopes": [
+        "x.com"
+      ]
+    },
+    {
+      "class": "read_only",
+      "idempotency": "safe_retry",
+      "confirmation_required": false,
+      "scopes": [
+        "x.com"
+      ]
+    }
+  ],
+  "runtime": {
+    "actor": "supervisor",
+    "requires_cdp": false,
+    "requires_existing_session": false,
+    "timeout_ms": 60000
+  },
+  "steps": [
+    {
+      "id": "s1",
+      "action": {
+        "kind": "navigate_to_url",
+        "inputs": {
+          "url": "https://x.com/home"
+        },
+        "side_effects": [
+          "browser_state"
+        ]
+      },
+      "name": "Open the X home page in a fresh tab",
+      "timeout_ms": 45000
+    },
+    {
+      "id": "s2",
+      "action": {
+        "kind": "wait_for_timeout",
+        "inputs": {},
+        "side_effects": [
+          "read_only"
+        ]
+      },
+      "name": "Allow the page to hydrate",
+      "timeout_ms": 1500
+    },
+    {
+      "id": "s3",
+      "action": {
+        "kind": "execute_javascript",
+        "inputs": {
+          "world": "main",
+          "script": "const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));\n// The left nav's Profile link is /<screen name>; the account switcher shows @<screen name>.\nconst handle = () => {\n  const link = document.querySelector(\"a[data-testid='AppTabBar_Profile_Link']\");\n  const m = (link?.getAttribute('href') || '').match(/^\\/([A-Za-z0-9_]{1,15})\\/?$/);\n  if (m) return m[1];\n  const t = (document.querySelector(\"[data-testid='SideNav_AccountSwitcher_Button']\")?.textContent || '').match(/@([A-Za-z0-9_]{1,15})/);\n  return t ? t[1] : '';\n};\nconst loggedOut = () => /^\\/(login|i\\/flow\\/(login|signup))\\b/.test(location.pathname)\n  || !!document.querySelector(\"[data-testid='loginButton'], [data-testid='signupButton'], a[href='/login'], a[href^='/i/flow/login']\");\nfor (let i = 0; i < 30; i++) {\n  const h = handle();\n  if (h) return { account: h.toLowerCase() };\n  if (loggedOut()) throw new Error('login required: x is logged out in this browser');\n  await sleep(500);\n}\nthrow new Error('selector for the x account was not found on the home page');"
+        },
+        "side_effects": [
+          "read_only"
+        ]
+      },
+      "name": "Read the logged-in account's handle",
+      "timeout_ms": 30000
+    }
+  ],
+  "result": {
+    "contract": "none",
+    "artifact_policy": {
+      "prefer_downloads": false
+    },
+    "include_debug": false,
+    "output_schema": {
+      "type": "object",
+      "required": [
+        "account"
+      ],
+      "properties": {
+        "account": {
+          "type": "string",
+          "description": "Bare lowercase handle: the screen name without @, from the nav Profile link or the account switcher."
+        }
+      }
+    },
+    "output_selector": {
+      "step_id": "s3",
+      "path": "$"
+    }
+  },
+  "help": {
+    "summary": "Return the X account this browser is logged in to.",
+    "parameters": {},
+    "examples": [
+      {
+        "command": "rzn-browser run x whoami",
+        "description": "Print the X account of the connected browser."
+      }
+    ],
+    "returns": [
+      "{\"account\": \"<handle>\"}: the screen name without @, from the nav Profile link or the account switcher, lowercase."
+    ],
+    "notes": [
+      "Read-only.",
+      "Makes no request of its own: it reads what the home page shows.",
+      "Logged out: fails with \"login required: x is logged out in this browser\" (class auth_wall)."
+    ]
+  }
+}
