@@ -264,6 +264,10 @@ pub(crate) fn enrich_failure_result(
     error: &anyhow::Error,
     workflow_hash: &str,
 ) {
+    if let Some(summary) = expect_account::failure_summary(error, workflow_hash) {
+        result.failure_summary = Some(summary);
+        return;
+    }
     let Some(failure) = error.downcast_ref::<WorkflowRunFailure>() else {
         return;
     };
@@ -515,6 +519,10 @@ pub(crate) async fn run_workflow(
                 .await;
             }
 
+            if let Some(check) = workflow.account_check.as_ref() {
+                check.verify_after(idx, &step_outputs)?;
+            }
+
             if let Some(reason) = stop_reason {
                 sink.on_stop(step_id, &step_type, &reason);
                 break;
@@ -553,6 +561,10 @@ pub(crate) async fn run_workflow(
             _ = wait_for_cancellation(transport) => Err(anyhow!("run cancelled")),
             result = run => result,
         }
+    };
+    let result = match workflow.account_check.as_ref() {
+        Some(check) => result.map_err(|err| check.map_failure(err)),
+        None => result,
     };
 
     if session_id.is_some() {
@@ -714,6 +726,8 @@ pub struct LoadedWorkflow {
     pub(crate) steps: Vec<RuntimeStep>,
     pub(crate) prefer_current_tab: bool,
     pub(crate) runtime_context: Option<WorkflowRuntimeContext>,
+    /// Set when the run carries `expect_account`: its whoami steps lead `steps`.
+    pub(crate) account_check: Option<expect_account::AccountCheck>,
 }
 
 #[derive(Debug, Clone)]
@@ -879,7 +893,7 @@ fn load_manifest_workflow_for_run(
             issues
         )
     })?;
-    let steps = executable_manifest
+    let mut steps = executable_manifest
         .steps
         .iter()
         .cloned()
@@ -888,12 +902,15 @@ fn load_manifest_workflow_for_run(
             params: normalized_params.clone(),
         })
         .collect::<Vec<_>>();
+    let account_check =
+        expect_account::plan(&executable_manifest.system, &normalized_params, &mut steps)?;
 
     Ok(LoadedWorkflow {
         report_workflow: executable_value,
         steps,
         prefer_current_tab: executable_manifest.runtime.requires_existing_session,
         runtime_context,
+        account_check,
     })
 }
 
@@ -1609,6 +1626,8 @@ fn select_json_path(value: &Value, path: &str) -> Option<Value> {
 fn is_run_result(value: &Value) -> bool {
     value.get("version").and_then(|value| value.as_str()) == Some(RUN_RESULT_CONTRACT)
 }
+
+mod expect_account;
 
 #[cfg(test)]
 mod tests;

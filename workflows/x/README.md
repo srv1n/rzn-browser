@@ -18,6 +18,8 @@ Canonical pack for automating `x.com` via the authenticated Chrome session. Work
 | `x_reply_dm_thread` | Reply inside an existing DM thread after a review gate. | `thread_url`, `message_text` |
 | `x_search_posts` | Search posts from a handle, optionally within a date window (top/latest/live); returns `rzn.items/v2`. | `handle` (+ optional `since_date`, `until_date`, `timeline_mode`) |
 | `x_profile_posts` | Return up to 20 recent posts from one profile; returns `rzn.items/v2`. | `handle` |
+| `x_list_timeline` | Scroll one list and return its posts from every member; returns `rzn.items/v2`. | `list_id` (+ optional `max_posts`, `expect_account`) |
+| `x_whoami` | Return the logged-in account as `{"account": "<screen name>"}`; fails `login required` when logged out. | — |
 | `x_export_account` | Export one account over a date range in one tab, including full text, media URLs, articles when exposed by X, and detected threads. | `handle`, `since_date`, `until_date` |
 
 All mutating flows (`x_like_post`, `x_reply_post`, `x_create_post`, `x_send_dm`, `x_reply_dm_thread`) pause at an in-page review gate (`approval_mode: "ask_user"`, `continue_on_timeout: false`) and only send on explicit continue.
@@ -35,6 +37,14 @@ and ads are dropped; a thread whose first post was not listed comes back `trunca
 indexed.
 `describe.json` is the family's `rzn.describe/v2` (connector `x-browser`); `samples/` holds the
 outputs the lint checks (hand-built until recorded, see `scripts/workflow_samples/`).
+
+## Account-bound runs
+
+A workflow that declares the optional `expect_account` param (`x_list_timeline`) first runs
+`x/whoami` in the same tab. The runner compares handles lowercase without `@`; another account
+ends the run `auth wall: x account is <found>, expected <expected>`, and a logged-out browser
+`auth wall: x is logged out, expected <expected>` (class `auth_wall`). The same holds for
+`reddit/whoami` and `linkedin/whoami` (`crates/rzn_browser/src/workflow_runner/expect_account.rs`).
 
 ## Auth
 

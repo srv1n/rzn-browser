@@ -60,6 +60,7 @@ const batches = (op, wrap) => {
 };
 const userTweets = batches('UserTweets', (timeline) => ({ data: { user: { result: { __typename: 'User', timeline: { timeline } } } } }));
 const searchTimeline = batches('SearchTimeline', (timeline) => ({ data: { search_by_raw_query: { search_timeline: { timeline } } } }));
+const listTimeline = batches('ListLatestTweetsTimeline', (timeline) => ({ data: { list: { tweets_timeline: { timeline } } } }));
 
 // The DOM after scrolling: X has dropped the thread's cards; it holds the last two captured posts
 // and one card (1785...) no captured batch carried, which comes back from the card, truncated.
@@ -88,6 +89,7 @@ const note = 'Built by scripts/workflow_samples/x_items_sample.mjs from the work
   + 'fixture of captured timeline responses and invented DOM cards; replace with a recorded run.';
 await sample('workflows/x/x_profile_posts.json', ['jack', '20'], 'x_items_sample.mjs', { params: { captured_responses: userTweets }, note });
 await sample('workflows/x/x_search_posts.json', ['jack', '40'], 'x_items_sample.mjs', { params: { captured_responses: searchTimeline }, note });
+await sample('workflows/x/x_list_timeline.json', ['1234567890', '40'], 'x_items_sample.mjs', { params: { captured_responses: listTimeline }, note });
 
 // x/open on the thread's second post: the page's own TweetResultByRestId (that post) and TweetDetail
 // (its conversation: the thread, a reply from another account) responses.

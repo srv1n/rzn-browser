@@ -7,7 +7,8 @@
 //! - a family with an item contract ships `<system>/describe.json` (`rzn.describe/v2`) whose
 //!   tools are workflows of that family;
 //! - read workflows (no `external_write`) still on `none` never exceed one baseline, which only
-//!   goes down;
+//!   goes down; a `<system>.account.whoami` workflow returns the browser's account, not content,
+//!   and is not counted;
 //! - read workflows make no request of their own (section 11 ruling 7): no `fetch(`,
 //!   `XMLHttpRequest`, `navigator.sendBeacon`, `new WebSocket` or `EventSource` in a step, and
 //!   no `same_origin_request` step. They keep what the page loads (`capture_responses`). The
@@ -220,6 +221,9 @@ pub(crate) fn read_workflows_on_none<'a>(manifests: impl IntoIterator<Item = &'a
         .filter(|manifest| {
             !writes_externally(manifest)
                 && declared_contract(manifest) == Some(OutputContract::None)
+                && !manifest["capability"]
+                    .as_str()
+                    .is_some_and(|capability| capability.ends_with(".account.whoami"))
         })
         .count()
 }
@@ -463,6 +467,8 @@ mod tests {
         let read =
             json!({"result": {"contract": "none"}, "side_effects": [{"class": "read_only"}]});
         let write = json!({"result": {"contract": "none"}, "side_effects": ["external_write"]});
-        assert_eq!(read_workflows_on_none([&read, &write]), 1);
+        let whoami = json!({"capability": "x.account.whoami", "result": {"contract": "none"},
+            "side_effects": [{"class": "read_only"}]});
+        assert_eq!(read_workflows_on_none([&read, &write, &whoami]), 1);
     }
 }
