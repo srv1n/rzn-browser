@@ -1445,6 +1445,7 @@ impl FleetLoop {
             extension_version: snapshot.extension_version,
             uptime_seconds,
             running_job_ids: active_ids.to_vec(),
+            accounts: Vec::new(),
         }
     }
 

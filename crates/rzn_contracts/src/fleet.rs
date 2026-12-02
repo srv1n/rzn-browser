@@ -92,7 +92,28 @@ pub struct DeviceHealth {
     pub uptime_seconds: u64,
     #[serde(default)]
     pub running_job_ids: Vec<String>,
+    /// Site accounts this browser holds, as it last found them (spec 14.4).
+    #[serde(default)]
+    pub accounts: Vec<DeviceAccount>,
 }
+
+/// One site account a browser reports holding, carried in [`DeviceHealth::accounts`].
+/// `account` is the bare lowercase handle: X screen name without `@`, Reddit username
+/// without `u/`, LinkedIn public profile slug.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct DeviceAccount {
+    /// Site family: `x`, `reddit` or `linkedin`.
+    pub system: String,
+    pub account: String,
+    /// `whoami` (read from the logged-in page) or `typed` (entered by the person).
+    pub source: String,
+    #[serde(default)]
+    pub checked_at_ms: i64,
+}
+
+/// Failure class a device reports when the job's browser was not connected: the job goes back
+/// to the queue without spending an attempt or marking the device.
+pub const BROWSER_UNAVAILABLE: &str = "browser_unavailable";
 
 // ---------------------------------------------------------------------------
 // Poll
@@ -498,6 +519,12 @@ mod tests {
             extension_version: Some("1.2.0".to_string()),
             uptime_seconds: 3600,
             running_job_ids: vec!["job_1".to_string()],
+            accounts: vec![DeviceAccount {
+                system: "x".to_string(),
+                account: "alice".to_string(),
+                source: "whoami".to_string(),
+                checked_at_ms: 5,
+            }],
         };
         round_trip(&value);
         assert_snapshot(
@@ -509,7 +536,8 @@ mod tests {
                 "cli_version": "0.4.1",
                 "extension_version": "1.2.0",
                 "uptime_seconds": 3600,
-                "running_job_ids": ["job_1"]
+                "running_job_ids": ["job_1"],
+                "accounts": [{"system": "x", "account": "alice", "source": "whoami", "checked_at_ms": 5}]
             }),
         );
     }
@@ -525,6 +553,7 @@ mod tests {
                 extension_version: None,
                 uptime_seconds: 10,
                 running_job_ids: Vec::new(),
+                accounts: Vec::new(),
             },
             active_job_ids: vec!["job_1".to_string(), "job_2".to_string()],
             max_jobs: 2,
@@ -542,7 +571,8 @@ mod tests {
                     "cli_version": "0.4.1",
                     "extension_version": null,
                     "uptime_seconds": 10,
-                    "running_job_ids": []
+                    "running_job_ids": [],
+                    "accounts": []
                 },
                 "active_job_ids": ["job_1", "job_2"],
                 "max_jobs": 2,
@@ -829,6 +859,7 @@ mod tests {
                 extension_version: None,
                 uptime_seconds: 0,
                 running_job_ids: Vec::new(),
+                accounts: Vec::new(),
             }
         );
     }
