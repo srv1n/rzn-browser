@@ -1595,7 +1595,7 @@ impl SupervisorState {
         self.control.refresh_snapshot_cache(&self.run_store)
     }
 
-    fn resolve_local_workflow(&self, workflow_id: &str) -> Result<PathBuf> {
+    pub(crate) fn resolve_local_workflow(&self, workflow_id: &str) -> Result<PathBuf> {
         let direct = PathBuf::from(workflow_id);
         if direct.is_file() {
             return Ok(direct);
@@ -2342,13 +2342,9 @@ impl SupervisorState {
             "cloud.status" => Ok(self.cloud_status().await),
             "cloud.set_config" => self.cloud_set_config(params).await,
             "cloud.clear_config" => self.cloud_clear_config().await,
-            // FLA-T-0003: fleet poll-loop local RPCs (read-only status + disable).
-            "fleet.status" => Ok(crate::supervisor_fleet::fleet_status_rpc()),
-            "fleet.disable" => Ok(crate::supervisor_fleet::fleet_disable_rpc()),
-            "fleet.site_cleared" => Ok(crate::supervisor_fleet::fleet_site_cleared_rpc(&params)),
-            "fleet.start" => Ok(
-                json!({"ok": true, "loop_started": crate::supervisor_fleet::restart_fleet_loop().await}),
-            ),
+            // FLA-T-0003, BFL-T-0027: fleet loops (one per browser) and the Account page.
+            m if m.starts_with("fleet.") => Box::pin(crate::supervisor_fleet::fleet_rpc(m, &params)).await,
+            m if m.starts_with("account.") => Box::pin(crate::fleet_cli::signin::account_rpc(m, &params)).await,
             "runs.list" => {
                 let filter: RunListFilter =
                     serde_json::from_value(params).context("invalid runs.list filters")?;
@@ -2458,7 +2454,7 @@ impl SupervisorState {
                 &self.control,
                 self.has_native_bridge().await,
                 self.has_extension_connection().await,
-                crate::supervisor_fleet::fleet_status_rpc(),
+                crate::supervisor_fleet::fleet_status_rpc(&json!({})),
             ),
             "status.snapshot.refresh" => {
                 self.control.refresh_snapshot_cache(&self.run_store)?;
@@ -2467,22 +2463,6 @@ impl SupervisorState {
             "logs.tail" => Ok(
                 json!({"entries":self.control.logs.tail(params.get("limit").and_then(Value::as_u64).unwrap_or(100) as usize,params.get("level").and_then(Value::as_str),params.get("component").and_then(Value::as_str),params.get("run_id").and_then(Value::as_str))}),
             ),
-            "fleet.enroll" => {
-                let server = params
-                    .get("server_url")
-                    .and_then(Value::as_str)
-                    .ok_or_else(|| anyhow!("missing server_url"))?;
-                let code = params
-                    .get("code")
-                    .and_then(Value::as_str)
-                    .ok_or_else(|| anyhow!("missing code"))?;
-                crate::fleet_cli::enroll_from_rpc(server, code).await
-            }
-            "fleet.unenroll" => crate::fleet_cli::unenroll_from_rpc(),
-            // BFL-T-0012: sign in with an RZN account; the Account page.
-            "account.sign_in" => crate::fleet_cli::signin::sign_in_from_rpc(&params).await,
-            "account.sign_out" => crate::fleet_cli::signin::sign_out_from_rpc().await,
-            "account.status" => crate::fleet_cli::signin::status_rpc(),
             "diagnostics.export" => crate::supervisor_control::export_diagnostics(
                 &self.paths.app_base,
                 &self.run_store,
@@ -4850,8 +4830,10 @@ fn native_host_rpc_allowed(method: &str) -> bool {
             | "fleet.enroll"
             | "fleet.unenroll"
             | "account.sign_in"
+            | "account.add_browser"
             | "account.sign_out"
             | "account.status"
+            | "account.set_site_account"
             | "runs.list"
             | "runs.get"
             | "runs.start"
@@ -6011,7 +5993,7 @@ fn read_supervisor_lock_pid(path: &Path) -> Option<u32> {
 }
 
 #[cfg(unix)]
-fn process_is_live(pid: u32) -> bool {
+pub(crate) fn process_is_live(pid: u32) -> bool {
     if pid == 0 {
         return false;
     }
@@ -6025,7 +6007,7 @@ fn process_is_live(pid: u32) -> bool {
 }
 
 #[cfg(windows)]
-fn process_is_live(pid: u32) -> bool {
+pub(crate) fn process_is_live(pid: u32) -> bool {
     use windows_sys::Win32::Foundation::CloseHandle;
     use windows_sys::Win32::System::Threading::{OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION};
 
@@ -6043,7 +6025,7 @@ fn process_is_live(pid: u32) -> bool {
 }
 
 #[cfg(not(any(unix, windows)))]
-fn process_is_live(pid: u32) -> bool {
+pub(crate) fn process_is_live(pid: u32) -> bool {
     pid != 0
 }
 

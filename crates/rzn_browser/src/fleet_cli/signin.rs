@@ -14,7 +14,11 @@
 //!    of opened pages pushes to the user's own index with the user's access token. A refresh
 //!    rotates the token and the new one replaces the old before it is used.
 //!
-//! Signing out revokes the device and the session on the server, then forgets both locally.
+//! Each browser profile is its own device (spec 14.3): every call names the calling browser by
+//! its `browser_instance_id`. A second browser on a signed-in machine enrolls with one click
+//! (`account.add_browser`), reusing the machine's session. Signing out in a browser revokes that
+//! browser's device only; `account.sign_out {machine: true}` (or a call naming no browser)
+//! revokes every device and the session, then forgets both locally.
 //! Neither token is ever printed or logged.
 
 use std::collections::HashMap;
@@ -28,9 +32,10 @@ use serde_json::{json, Value};
 use tokio::sync::Mutex;
 
 use super::{
-    cli_version, describe_http_error, detect_extension_version, device_capabilities,
-    device_platform, fleet_config_path, fleet_http_client, normalize_fleet_server_url,
-    perform_enroll, read_fleet_config, write_private, FleetDeviceConfig,
+    browser_device_name, cli_version, delete_fleet_config, describe_http_error,
+    detect_extension_version, device_capabilities, device_platform, fleet_config_path,
+    fleet_http_client, normalize_fleet_server_url, perform_enroll, read_fleet_config,
+    remove_browser_device, write_private, FleetDeviceConfig,
 };
 
 /// The OAuth client the extension signs in as (seeded by the backend's migration 0048).
@@ -121,7 +126,16 @@ async fn token_request(
     serde_json::from_str(&body).context("decode token response")
 }
 
-/// The core of sign-in, against `server_url`, writing beside `config_path`.
+/// The calling browser profile, named by the extension in every account and fleet call.
+pub(crate) fn browser_param(params: &Value) -> Option<&str> {
+    params
+        .get("browser_instance_id")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|v| !v.is_empty())
+}
+
+/// The core of sign-in, against `server_url`, writing beside `config_path`: enrolls `browser`.
 async fn sign_in(
     client: &reqwest::Client,
     server_url: &str,
@@ -129,6 +143,7 @@ async fn sign_in(
     code_verifier: &str,
     redirect_uri: &str,
     config_path: &Path,
+    browser: &str,
 ) -> Result<FleetDeviceConfig> {
     let granted = token_request(
         client,
@@ -145,11 +160,22 @@ async fn sign_in(
     let path = session_path(config_path);
     write_session(&path, server_url, &granted.refresh_token)?;
     cache(&path, server_url, &granted).await;
+    enroll_browser(client, server_url, &granted.access_token, config_path, browser).await
+}
 
+/// Enroll `browser` as its own device: mint a one-time code with the user's access token and
+/// redeem it. Enrolling a browser again replaces its device identity.
+async fn enroll_browser(
+    client: &reqwest::Client,
+    server_url: &str,
+    access_token: &str,
+    config_path: &Path,
+    browser: &str,
+) -> Result<FleetDeviceConfig> {
     let url = format!("{server_url}/v1/fleet/enrollment-codes");
     let response = client
         .post(&url)
-        .bearer_auth(&granted.access_token)
+        .bearer_auth(access_token)
         .json(&json!({}))
         .send()
         .await
@@ -167,20 +193,58 @@ async fn sign_in(
         .get("code")
         .and_then(Value::as_str)
         .ok_or_else(|| anyhow!("the server minted no enrollment code"))?;
+    let kind = crate::supervisor_fleet::browser_kind(browser)
+        .await
+        .unwrap_or_default();
     let request = FleetEnrollRequest {
         code: one_time.to_string(),
-        device_name: super::default_device_name(),
+        device_name: browser_device_name(read_fleet_config(config_path)?.as_ref(), browser, &kind),
         platform: device_platform(),
         capabilities: device_capabilities(),
         cli_version: cli_version(),
         extension_version: detect_extension_version().await,
     };
-    // Signing in again replaces this browser's device identity.
-    perform_enroll(client, server_url, &request, config_path, true).await
+    let browser = Some((browser, kind.as_str()));
+    perform_enroll(client, server_url, &request, config_path, true, browser).await
+}
+
+/// The local account RPCs (`account.*`), every one naming the calling browser.
+pub(crate) async fn account_rpc(method: &str, params: &Value) -> Result<Value> {
+    match method {
+        "account.sign_in" => sign_in_from_rpc(params).await,
+        "account.add_browser" => add_browser_from_rpc(params).await,
+        "account.sign_out" => sign_out_from_rpc(params).await,
+        "account.status" => status_rpc(params),
+        "account.set_site_account" => crate::supervisor_fleet::set_site_account_rpc(params),
+        other => Err(anyhow!("unknown method: {other}")),
+    }
+}
+
+async fn enrolled_answer(config: FleetDeviceConfig, browser: &str) -> Value {
+    let loop_started = crate::supervisor_fleet::restart_fleet_loop().await;
+    json!({
+        "ok": true, "device_id": config.device_of(Some(browser)), "user_id": config.user_id,
+        "user_email": config.user_email, "server_url": config.server_url,
+        "loop_started": loop_started,
+    })
+}
+
+fn required_browser(params: &Value) -> Result<&str> {
+    browser_param(params).ok_or_else(|| anyhow!("missing browser_instance_id"))
+}
+
+/// `account.add_browser` RPC: enroll the calling browser with the machine's session.
+async fn add_browser_from_rpc(params: &Value) -> Result<Value> {
+    let browser = required_browser(params)?;
+    let client = fleet_http_client()?;
+    let config_path = fleet_config_path();
+    let (server_url, token) = access_token_at(&client, &config_path).await?;
+    let config = enroll_browser(&client, &server_url, &token, &config_path, browser).await?;
+    Ok(enrolled_answer(config, browser).await)
 }
 
 /// `account.sign_in` RPC.
-pub(crate) async fn sign_in_from_rpc(params: &Value) -> Result<Value> {
+async fn sign_in_from_rpc(params: &Value) -> Result<Value> {
     let field = |key: &str| {
         params
             .get(key)
@@ -190,6 +254,7 @@ pub(crate) async fn sign_in_from_rpc(params: &Value) -> Result<Value> {
             .ok_or_else(|| anyhow!("missing {key}"))
     };
     let server_url = normalize_fleet_server_url(field("server_url")?)?;
+    let browser = required_browser(params)?;
     let config = sign_in(
         &fleet_http_client()?,
         &server_url,
@@ -197,14 +262,10 @@ pub(crate) async fn sign_in_from_rpc(params: &Value) -> Result<Value> {
         field("code_verifier")?,
         field("redirect_uri")?,
         &fleet_config_path(),
+        browser,
     )
     .await?;
-    let loop_started = crate::supervisor_fleet::restart_fleet_loop().await;
-    Ok(json!({
-        "ok": true, "device_id": config.device_id, "user_id": config.user_id,
-        "user_email": config.user_email, "server_url": config.server_url,
-        "loop_started": loop_started,
-    }))
+    Ok(enrolled_answer(config, browser).await)
 }
 
 async fn access_token_at(client: &reqwest::Client, config_path: &Path) -> Result<(String, String)> {
@@ -244,25 +305,40 @@ pub(crate) async fn access_token() -> Result<(String, String)> {
     access_token_at(&fleet_http_client()?, &fleet_config_path()).await
 }
 
-async fn sign_out_at(client: &reqwest::Client, config_path: &Path) -> Result<Value> {
+/// Sign out `browser` (its device only), or the whole machine when `None`: every device, the
+/// session and both files. Best effort on the server: an offline sign-out still forgets locally.
+async fn sign_out_at(
+    client: &reqwest::Client,
+    config_path: &Path,
+    browser: Option<&str>,
+) -> Result<Value> {
     let path = session_path(config_path);
-    let config = read_fleet_config(config_path)?;
-    let mut device_revoked = false;
-    let mut session_revoked = false;
-    if let Some(session) = read_session(&path)? {
-        // Best effort: an offline sign-out still forgets both tokens here.
-        if let (Some(config), Ok((server_url, token))) =
-            (config.as_ref(), access_token_at(client, config_path).await)
-        {
-            let url = format!("{server_url}/v1/fleet/devices/{}/revoke", config.device_id);
-            device_revoked = client
-                .post(&url)
-                .bearer_auth(token)
-                .json(&json!({}))
-                .send()
-                .await
-                .is_ok_and(|r| r.status().is_success());
+    let config = read_fleet_config(config_path)?.unwrap_or_default();
+    let devices: Vec<String> = match browser {
+        Some(id) => config.browsers.get(id).map(|d| d.device_id.clone()).into_iter().collect(),
+        None => config.browsers.values().map(|d| d.device_id.clone()).chain(
+            Some(config.device_id.clone()).filter(|id| !id.is_empty()),
+        )
+        .collect(),
+    };
+    let session = read_session(&path)?;
+    let mut revoked = 0;
+    if session.is_some() && !devices.is_empty() {
+        if let Ok((server_url, token)) = access_token_at(client, config_path).await {
+            for device_id in &devices {
+                let url = format!("{server_url}/v1/fleet/devices/{device_id}/revoke");
+                let sent = client.post(&url).bearer_auth(&token).json(&json!({})).send();
+                revoked += usize::from(sent.await.is_ok_and(|r| r.status().is_success()));
+            }
         }
+    }
+    let device_revoked = !devices.is_empty() && revoked == devices.len();
+    if let Some(browser) = browser {
+        remove_browser_device(config_path, browser)?;
+        return Ok(json!({"ok": true, "device_revoked": device_revoked, "session_revoked": false}));
+    }
+    let mut session_revoked = false;
+    if let Some(session) = session {
         let url = format!("{}/oauth/revoke", session.server_url);
         session_revoked = client
             .post(&url)
@@ -282,28 +358,44 @@ async fn sign_out_at(client: &reqwest::Client, config_path: &Path) -> Result<Val
     Ok(json!({"ok": true, "device_revoked": device_revoked, "session_revoked": session_revoked}))
 }
 
-/// `account.sign_out` RPC: revoke the device and the session, forget them, stop the loop.
-pub(crate) async fn sign_out_from_rpc() -> Result<Value> {
-    let mut answer = sign_out_at(&fleet_http_client()?, &fleet_config_path()).await?;
-    let unenrolled = super::unenroll_from_rpc()?;
-    answer["removed"] = unenrolled["removed"].clone();
+/// `account.sign_out` RPC: the calling browser's device; with `machine: true` (or no browser
+/// named) every device and the session. Stops the loops it ends.
+async fn sign_out_from_rpc(params: &Value) -> Result<Value> {
+    let machine = params.get("machine").and_then(Value::as_bool) == Some(true);
+    let browser = browser_param(params).filter(|_| !machine);
+    let config_path = fleet_config_path();
+    let mut answer = sign_out_at(&fleet_http_client()?, &config_path, browser).await?;
+    crate::supervisor_fleet::forget_browsers(browser).await;
+    if browser.is_none() {
+        answer["removed"] = json!(delete_fleet_config(&config_path)?);
+    }
     Ok(answer)
 }
 
-/// `account.status` RPC: who is signed in and this device, for the Account page. No token.
-pub(crate) fn status_rpc() -> Result<Value> {
+/// `account.status` RPC: who is signed in, and the calling browser's device, loop and site
+/// accounts, for the Account page and popup. No token.
+fn status_rpc(params: &Value) -> Result<Value> {
     let config_path = fleet_config_path();
-    let config = read_fleet_config(&config_path)?;
+    let config = read_fleet_config(&config_path)?.unwrap_or_default();
     let session = read_session(&session_path(&config_path))?;
+    let browser = browser_param(params);
+    let device = match browser {
+        Some(id) => config.browsers.get(id).map(|d| (d.device_id.clone(), d.name.clone())),
+        None => config.any_device().map(|d| (d.0.to_string(), String::new())),
+    };
+    let known = !config.server_url.is_empty();
     Ok(json!({
-        "signed_in": config.is_some() && session.is_some(),
-        "enrolled": config.is_some(),
-        "server_url": config.as_ref().map(|c| c.server_url.clone()),
-        "user_id": config.as_ref().map(|c| c.user_id.clone()),
-        "user_email": config.as_ref().and_then(|c| c.user_email.clone()),
-        "device_id": config.as_ref().map(|c| c.device_id.clone()),
-        "device_name": super::default_device_name(),
-        "fleet": crate::supervisor_fleet::fleet_status_rpc(),
+        "signed_in": device.is_some() && session.is_some(),
+        "machine_signed_in": session.is_some(),
+        "enrolled": device.is_some(),
+        "server_url": if known { Some(config.server_url.clone()) } else { session.map(|s| s.server_url) },
+        "user_id": known.then(|| config.user_id.clone()),
+        "user_email": config.user_email,
+        "device_id": device.as_ref().map(|d| d.0.clone()),
+        "device_name": device.map(|d| d.1).filter(|n| !n.is_empty()).unwrap_or_else(super::default_device_name),
+        "browsers": config.browsers.len(),
+        "fleet": crate::supervisor_fleet::fleet_status_rpc(params),
+        "accounts": crate::supervisor_fleet::site_accounts(browser),
     }))
 }
 
@@ -395,12 +487,13 @@ mod tests {
             "verifier",
             "https://x/",
             &config_path,
+            "browser-a",
         )
         .await
         .expect("sign in");
         assert_eq!(config.user_id, "usr_1");
         assert_eq!(config.user_email.as_deref(), Some("me@example.com"));
-        assert_eq!(config.device_token, "fld_x");
+        assert_eq!(config.browsers["browser-a"].device_token, "fld_x");
         let session = read_session(&session_path(&config_path)).unwrap().unwrap();
         assert_eq!(session.refresh_token, "ref1");
         assert_eq!(
@@ -437,7 +530,7 @@ mod tests {
             .await
             .unwrap_err();
         assert!(format!("{error:#}").contains("not signed in"));
-        let answer = sign_out_at(&reqwest::Client::new(), &config_path)
+        let answer = sign_out_at(&reqwest::Client::new(), &config_path, None)
             .await
             .unwrap();
         assert_eq!(answer["session_revoked"], false);

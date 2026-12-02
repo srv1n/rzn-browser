@@ -13,7 +13,9 @@
 //!     `aborted` result, finished-not-posted results are re-posted, and an
 //!     already-completed re-delivered job is deduped instead of re-executed.
 //!
-//! The device token is never logged. All timestamps are epoch milliseconds.
+//! A device is one browser profile (spec 14.3): `browsers` runs one loop per enrolled browser,
+//! `accounts` reads which site account each browser holds. The device token is never logged.
+//! All timestamps are epoch milliseconds.
 
 use anyhow::anyhow;
 use async_trait::async_trait;
@@ -48,8 +50,6 @@ use crate::workflow_runner::{
 // Constants + env overrides
 // ---------------------------------------------------------------------------
 
-const FLEET_CONFIG_FILENAME: &str = "fleet_config.json";
-const FLEET_CONFIG_PATH_ENV: &str = "RZN_FLEET_CONFIG_PATH";
 /// Test/smoke override (FLA-T-0006): forces the base poll interval, in ms.
 const FLEET_POLL_INTERVAL_MS_ENV: &str = "RZN_FLEET_POLL_INTERVAL_MS";
 /// Test override: disable jitter for deterministic timing.
@@ -71,216 +71,20 @@ const DEFAULT_JOB_DEADLINE_SECS: u64 = 600;
 const BROWSER_WAIT_POLL_MS: u64 = 500;
 /// How often the manifest cache is garbage-collected (once daily).
 const CACHE_GC_INTERVAL_SECS: u64 = 24 * 60 * 60;
+/// How often a loop whose browser is closed looks for it again.
+const BROWSER_CLOSED_RECHECK_MS: u64 = 5_000;
 
-// ---------------------------------------------------------------------------
-// fleet.status / fleet.disable local RPC bridge
-// ---------------------------------------------------------------------------
+mod accounts;
+mod browsers;
+pub(crate) use accounts::{set_site_account_rpc, site_accounts};
+pub(crate) use browsers::{
+    browser_kind, fleet_rpc, fleet_status_rpc, forget_browsers, maybe_spawn_fleet_loop,
+    restart_fleet_loop, stop_fleet_loop,
+};
+use browsers::{browser_session, mark_browser_unavailable, MachineSlot};
 
-/// The current (possibly finished) loop: its published status plus the
-/// supervising task handle, so enroll can restart it and disable/unenroll can
-/// stop it. Replaced on every start.
-struct FleetRuntime {
-    shared: Arc<FleetShared>,
-    handle: JoinHandle<()>,
-}
-
-static FLEET_RUNTIME: Mutex<Option<FleetRuntime>> = Mutex::new(None);
-/// The supervisor the loop runs against, recorded at `serve` start so a later
-/// `fleet.enroll` can start the loop without a supervisor.rs change.
-static FLEET_SUPERVISOR: Mutex<Option<Weak<SupervisorState>>> = Mutex::new(None);
-/// Serializes start/restart so two concurrent enrolls cannot leak a loop.
-static FLEET_START_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
-
-/// `fleet.status` RPC. Returns the live loop state (CLI reads `state`/`reason`).
-pub(crate) fn fleet_status_rpc() -> Value {
-    match FLEET_RUNTIME.lock().unwrap().as_ref() {
-        Some(runtime) => runtime.shared.status_json(),
-        None => json!({ "state": "disabled", "reason": "fleet not enrolled" }),
-    }
-}
-
-/// `fleet.disable` RPC. Stops the loop (and cancels any running job) if present.
-pub(crate) fn fleet_disable_rpc() -> Value {
-    stop_fleet_loop("disabled via fleet.disable");
-    json!({ "ok": true })
-}
-
-/// `fleet.site_cleared` RPC (`{"system": "x"}`): the user reports the site's login wall
-/// cleared. The next check-in, sent at once, names it in `sites_cleared`.
-pub(crate) fn fleet_site_cleared_rpc(params: &Value) -> Value {
-    let Some(system) = params
-        .get("system")
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-    else {
-        return json!({ "ok": false, "error": "system is required" });
-    };
-    match FLEET_RUNTIME
-        .lock()
-        .unwrap_or_else(PoisonError::into_inner)
-        .as_ref()
-    {
-        Some(runtime) => {
-            runtime.shared.report_cleared(system);
-            json!({ "ok": true, "system": system })
-        }
-        None => json!({ "ok": false, "error": "fleet not enrolled" }),
-    }
-}
-
-/// Signal the running loop (if any) to stop; status flips immediately. The
-/// loop itself winds down asynchronously (the next start awaits it).
-pub(crate) fn stop_fleet_loop(reason: &str) {
-    if let Some(runtime) = FLEET_RUNTIME.lock().unwrap().as_ref() {
-        runtime.shared.request_stop(reason);
-    }
-}
-
-/// Stop any existing loop, wait for it to exit, then start a fresh one from
-/// the on-disk config. Returns whether a loop is now running. Called after
-/// `fleet.enroll` writes a new config; also recovers a crashed loop.
-pub(crate) async fn restart_fleet_loop() -> bool {
-    let _serial = FLEET_START_LOCK.lock().await;
-    let state = FLEET_SUPERVISOR
-        .lock()
-        .unwrap()
-        .as_ref()
-        .and_then(Weak::upgrade);
-    let Some(state) = state else {
-        return false;
-    };
-    let old = FLEET_RUNTIME.lock().unwrap().take();
-    if let Some(old) = old {
-        old.shared.request_stop("restarting");
-        let _ = old.handle.await;
-    }
-    start_fleet_loop(state)
-}
-
-// ---------------------------------------------------------------------------
-// Device config (shared shape with fleet_cli / FLA-T-0005)
-// ---------------------------------------------------------------------------
-
-#[allow(dead_code)]
-#[derive(Debug, Clone, Deserialize)]
-struct FleetDeviceConfig {
-    version: String,
-    server_url: String,
-    device_id: String,
-    device_token: String,
-    #[serde(default)]
-    poll_interval_seconds: Option<u64>,
-}
-
-/// Resolve `fleet_config.json` exactly as the CLI does (env override wins, else
-/// the runtime dir) so the supervisor reads the identical file the CLI wrote.
-fn fleet_config_path() -> PathBuf {
-    if let Some(path) = env_trimmed(FLEET_CONFIG_PATH_ENV) {
-        return PathBuf::from(path);
-    }
-    default_app_base_dir().join(FLEET_CONFIG_FILENAME)
-}
-
-fn load_fleet_config() -> Option<FleetDeviceConfig> {
-    let path = fleet_config_path();
-    let bytes = fs::read(&path).ok()?;
-    match serde_json::from_slice::<FleetDeviceConfig>(&bytes) {
-        Ok(config) => Some(config),
-        Err(err) => {
-            tracing::warn!("fleet: ignoring unparseable {}: {}", path.display(), err);
-            None
-        }
-    }
-}
-
-// ---------------------------------------------------------------------------
-// Startup hook (called from supervisor::serve)
-// ---------------------------------------------------------------------------
-
-/// Start the fleet poll loop when this device is enrolled. No-op otherwise, so
-/// local-only supervisors are entirely unchanged. Never logs the device token.
-pub(crate) fn maybe_spawn_fleet_loop(state: Arc<SupervisorState>) {
-    *FLEET_SUPERVISOR.lock().unwrap() = Some(Arc::downgrade(&state));
-    start_fleet_loop(state);
-}
-
-/// Build and spawn the loop from `fleet_config.json`. Caller guarantees no
-/// other loop is live (serve start, or `restart_fleet_loop` after awaiting it).
-fn start_fleet_loop(state: Arc<SupervisorState>) -> bool {
-    let Some(config) = load_fleet_config() else {
-        return false;
-    };
-
-    let base = default_app_base_dir();
-    let journal = match Journal::open(base.join(JOURNAL_FILENAME)) {
-        Ok(journal) => Arc::new(journal),
-        Err(err) => {
-            tracing::warn!("fleet: could not open journal, fleet mode disabled: {err}");
-            return false;
-        }
-    };
-    let results_dir = base.join(RESULTS_DIRNAME);
-    let cache = Arc::new(WorkflowCache::new(base.join(WORKFLOW_CACHE_DIRNAME)));
-    let fetcher = Arc::new(HttpManifestFetcher::new(
-        config.server_url.clone(),
-        config.device_token.clone(),
-    ));
-    let catalog_sync = CatalogSync {
-        cache: cache.clone(),
-        fetcher: fetcher.clone(),
-        held_path: base.join(HELD_CATALOG_FILENAME),
-        workflows_dir: crate::workflow_catalog::fleet_workflows_dir(),
-        forks: crate::fleet_cli::repair::Dirs::installed(),
-    };
-    let api: Arc<dyn FleetApi> = Arc::new(HttpFleetApi::new(
-        config.server_url.clone(),
-        config.device_token.clone(),
-    ));
-    let executor: Arc<dyn FleetJobExecutor> = Arc::new(InProcessJobExecutor {
-        state: state.clone(),
-        cache: cache.clone(),
-        fetcher,
-        default_deadline_secs: DEFAULT_JOB_DEADLINE_SECS,
-    });
-    let health: Arc<dyn HealthProbe> = Arc::new(StateHealthProbe {
-        state: state.clone(),
-    });
-
-    let shared = Arc::new(FleetShared::new());
-
-    let fleet = FleetLoop {
-        api,
-        executor,
-        health,
-        shared: shared.clone(),
-        journal,
-        results_dir,
-        config_interval_secs: config.poll_interval_seconds,
-        interval_ms_override: None,
-        started_at_ms: now_ms(),
-        cli_version: env!("CARGO_PKG_VERSION").to_string(),
-        state,
-        app_base: base,
-        catalog_sync: Some(catalog_sync),
-    };
-
-    tracing::info!(
-        server = %config.server_url,
-        device_id = %config.device_id,
-        "fleet mode enabled; starting poll loop"
-    );
-    let handle = spawn_supervised(fleet, Some(cache));
-    let previous = FLEET_RUNTIME
-        .lock()
-        .unwrap()
-        .replace(FleetRuntime { shared, handle });
-    if let Some(previous) = previous {
-        // Should not happen (callers stop the old loop first); never leave two polling.
-        previous.shared.request_stop("replaced by a new fleet loop");
-    }
-    true
-}
+/// One catalog per machine: the browsers' loops sync it one at a time.
+static CATALOG_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
 /// Run the loop on its own task and watch it: a panic flips the published
 /// status to `crashed` instead of leaving it stale. The daily manifest-cache GC
@@ -333,6 +137,8 @@ enum LoopState {
     Disabled,
     /// The loop task panicked; `fleet.enroll` (restart) brings it back.
     Crashed,
+    /// The browser is closed: no check-in until its bridge is back.
+    BrowserClosed,
 }
 
 impl LoopState {
@@ -343,6 +149,7 @@ impl LoopState {
             LoopState::StoppedDormant => "stopped_dormant",
             LoopState::Disabled => "disabled",
             LoopState::Crashed => "crashed",
+            LoopState::BrowserClosed => "browser_closed",
         }
     }
 }
@@ -412,6 +219,11 @@ impl FleetShared {
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .retain(|s| !sent.contains(s));
+    }
+
+    fn login_walls(&self) -> Vec<String> {
+        let status = self.status.lock().unwrap_or_else(PoisonError::into_inner);
+        status.login_walls.clone()
     }
 
     fn set_login_walls(&self, walls: Vec<String>) {
@@ -907,41 +719,10 @@ struct HealthSnapshot {
     extension_version: Option<String>,
 }
 
+/// The health of one browser profile (`browsers::StateHealthProbe` in production).
 #[async_trait]
 trait HealthProbe: Send + Sync {
-    async fn probe(&self) -> HealthSnapshot;
-}
-
-/// Builds a device-health snapshot from the supervisor's `runtime.status`.
-struct StateHealthProbe {
-    state: Arc<SupervisorState>,
-}
-
-#[async_trait]
-impl HealthProbe for StateHealthProbe {
-    async fn probe(&self) -> HealthSnapshot {
-        let status = self
-            .state
-            .dispatch("runtime.status", json!({}))
-            .await
-            .unwrap_or_else(|_| json!({}));
-        let connected = status
-            .pointer("/native_host_bridge/connected")
-            .and_then(Value::as_bool)
-            .unwrap_or(false);
-        HealthSnapshot {
-            browser_running: connected,
-            extension_bridge_up: connected,
-            readiness_cause: if connected {
-                None
-            } else {
-                Some("bridge_down".to_string())
-            },
-            // The extension reports no version field; its build signature names the build.
-            extension_version: find_string_field(&status, "extension_version")
-                .or_else(|| find_string_field(&status, "extension_build_signature")),
-        }
-    }
+    async fn probe(&self, browser: &str) -> HealthSnapshot;
 }
 
 // ---------------------------------------------------------------------------
@@ -961,12 +742,13 @@ trait FleetJobExecutor: Send + Sync {
 }
 
 /// Production executor: resolve the manifest via the content-hash cache and run
-/// it through the shared runner with an in-process transport.
+/// it through the shared runner with an in-process transport, in the device's browser.
 struct InProcessJobExecutor {
     state: Arc<SupervisorState>,
     cache: Arc<WorkflowCache>,
     fetcher: Arc<HttpManifestFetcher>,
     default_deadline_secs: u64,
+    browser: String,
 }
 
 #[async_trait]
@@ -1068,17 +850,18 @@ impl FleetJobExecutor for InProcessJobExecutor {
             workflow_hash: Some(assignment.workflow_hash.clone()),
             params,
             deadline: Some(deadline),
-            session: SessionSpec {
-                origin: Some("fleet".to_string()),
-                job_id: Some(assignment.job_id.clone()),
-                ..SessionSpec::default()
-            },
+            session: browser_session(&self.browser, "fleet", Some(&assignment.job_id)),
             snapshot_mode: SnapshotMode::None,
             workflow_path: path.to_string_lossy().into_owned(),
             artifacts_dir: None,
         };
-
-        execute_workflow(&transport, &sink, workflow, opts).await
+        let mut result = execute_workflow(&transport, &sink, workflow, opts).await;
+        let connected = browsers::connected_browsers(&self.state)
+            .await
+            .iter()
+            .any(|b| b.id == self.browser);
+        mark_browser_unavailable(&mut result, &assignment.workflow_hash, connected);
+        result
     }
 }
 
@@ -1212,6 +995,12 @@ struct FleetLoop {
     app_base: PathBuf,
     /// `None` in tests that do not exercise the catalog: the device then sends no hash.
     catalog_sync: Option<CatalogSync>,
+    /// The browser profile (`browser_instance_id`) this loop's device is.
+    browser: String,
+    /// The machine's one job slot, shared with the other browsers' loops.
+    machine: Arc<MachineSlot>,
+    /// Reads and reports the browser's site accounts; `None` reports none.
+    accounts: Option<Arc<accounts::BrowserAccounts>>,
 }
 
 /// What the loop needs to sync the catalog (see `fleet_catalog`).
@@ -1235,10 +1024,6 @@ impl FleetLoop {
         let mut failures: u32 = 0;
         let mut server_interval: Option<u64> = None;
         let mut current: Option<RunningJob> = None;
-        let mut catalog_hash: Option<String> = self
-            .catalog_sync
-            .as_ref()
-            .and_then(|sync| HeldCatalog::load(&sync.held_path).catalog_hash);
 
         loop {
             if self.shared.disabled.load(Ordering::SeqCst) {
@@ -1275,18 +1060,27 @@ impl FleetLoop {
             self.shared.set_active_job(active_ids.first().cloned());
 
             let health = self.build_health(&active_ids).await;
+            let base = self.base_interval_ms(server_interval);
+            // A closed browser does not check in: the server sees it offline and sends it nothing.
+            if !health.extension_bridge_up && current.is_none() {
+                self.machine.release(&self.browser);
+                self.shared.set_state(LoopState::BrowserClosed, None);
+                self.shared
+                    .sleep_or_wake(base.min(BROWSER_CLOSED_RECHECK_MS))
+                    .await;
+                continue;
+            }
             let sites_cleared = self.shared.pending_cleared();
-            // Ask for a job only when one can start now: the server claims what it sends.
-            let claim = should_claim_job(
-                current.is_none(),
-                self.state.automation_paused(),
-                !self.state.control.active_runs().is_empty(),
-            );
+            let busy = self.state.automation_paused() || !self.state.control.active_runs().is_empty();
+            // Ask for a job only when one can start now (the server claims what it sends) and
+            // no other browser of this machine holds the machine's one job slot.
+            let claim = should_claim_job(current.is_none(), false, busy)
+                && self.machine.try_reserve(&self.browser);
             let request = FleetPollRequest {
                 health,
                 active_job_ids: active_ids.clone(),
                 max_jobs: u32::from(claim),
-                catalog_hash: catalog_hash.clone(),
+                catalog_hash: self.held_catalog_hash(),
                 sites_cleared: sites_cleared.clone(),
             };
             self.shared.set_last_poll(now_ms());
@@ -1326,15 +1120,14 @@ impl FleetLoop {
                     }
 
                     if response.catalog_changed {
-                        if let Some(hash) = self.sync_catalog().await {
-                            catalog_hash = Some(hash);
-                        }
+                        self.sync_catalog().await;
                     }
-                    self.shared
-                        .set_login_walls(fleet_catalog::apply_site_pauses(
-                            &self.app_base,
-                            &response.sites_paused,
-                        ));
+                    let walls =
+                        fleet_catalog::apply_site_pauses(&self.app_base, &response.sites_paused);
+                    if let Some(accounts) = &self.accounts {
+                        accounts.walls_changed(&self.shared.login_walls(), &walls);
+                    }
+                    self.shared.set_login_walls(walls);
 
                     // Cooperative cancellation of the running job.
                     if let Some(job) = current.as_ref() {
@@ -1352,9 +1145,15 @@ impl FleetLoop {
                             }
                         }
                     }
+                    if current.is_none() {
+                        self.machine.release(&self.browser);
+                        if let Some(accounts) = &self.accounts {
+                            sites_cleared.iter().for_each(|site| accounts.force(site));
+                            accounts.refresh_one(&self.browser, &self.machine, busy).await;
+                        }
+                    }
 
                     self.shared.set_state(LoopState::Polling, None);
-                    let base = self.base_interval_ms(server_interval);
                     self.shared.sleep_or_wake(jittered_ms(base)).await;
                 }
                 Err(FleetCallError::Stop { code, message }) => {
@@ -1372,8 +1171,11 @@ impl FleetLoop {
                 Err(FleetCallError::Network(message)) => {
                     failures = failures.saturating_add(1);
                     tracing::debug!("fleet poll network error: {message}");
-                    let base = self.base_interval_ms(server_interval);
-                    self.shared.sleep_or_wake(backoff_ms(base, failures)).await;
+                    if current.is_none() {
+                        self.machine.release(&self.browser);
+                    }
+                    let delay = retry_delay_ms(base, failures, current.is_some());
+                    self.shared.sleep_or_wake(delay).await;
                 }
             }
         }
@@ -1401,18 +1203,28 @@ impl FleetLoop {
             self.shared.clear_cancel();
             self.flush_pending().await;
         }
+        self.machine.release(&self.browser);
         self.shared.refresh_tail(&self.journal);
     }
 
-    /// Sync the catalog; the hash now held, or `None` when the sync did not complete (the next
-    /// check-in sends the old hash, is told the catalog changed, and retries).
-    async fn sync_catalog(&self) -> Option<String> {
+    /// The machine's held catalog hash, read fresh: another browser's loop may have synced it.
+    fn held_catalog_hash(&self) -> Option<String> {
         let sync = self.catalog_sync.as_ref()?;
+        HeldCatalog::load(&sync.held_path).catalog_hash
+    }
+
+    /// Sync the machine's catalog. When it does not complete, the next check-in sends the old
+    /// hash, is told the catalog changed, and retries.
+    async fn sync_catalog(&self) {
+        let Some(sync) = self.catalog_sync.as_ref() else {
+            return;
+        };
+        let _one = CATALOG_LOCK.lock().await;
         let catalog = match self.api.catalog().await {
             Ok(catalog) => catalog,
             Err(err) => {
                 tracing::warn!("fleet catalog: {err:?}");
-                return None;
+                return;
             }
         };
         let report = fleet_catalog::sync(
@@ -1431,11 +1243,10 @@ impl FleetLoop {
             "fleet catalog synced"
         );
         crate::fleet_cli::repair::tidy_after_pull(&sync.forks, &self.app_base);
-        HeldCatalog::load(&sync.held_path).catalog_hash
     }
 
     async fn build_health(&self, active_ids: &[String]) -> DeviceHealth {
-        let snapshot = self.health.probe().await;
+        let snapshot = self.health.probe(&self.browser).await;
         let uptime_seconds = ((now_ms() - self.started_at_ms).max(0) as u64) / 1_000;
         DeviceHealth {
             browser_running: snapshot.browser_running,
@@ -1445,7 +1256,11 @@ impl FleetLoop {
             extension_version: snapshot.extension_version,
             uptime_seconds,
             running_job_ids: active_ids.to_vec(),
-            accounts: Vec::new(),
+            accounts: self
+                .accounts
+                .as_ref()
+                .map(|a| a.store.accounts(&self.browser))
+                .unwrap_or_default(),
         }
     }
 
@@ -1923,6 +1738,16 @@ fn jittered_ms(base_ms: u64) -> u64 {
         .unwrap_or(0);
     let offset = (nanos % (2 * span + 1)) - span;
     (base_ms as i64 + offset).max(1) as u64
+}
+
+/// The wait after a failed check-in: one interval while the device holds a job (spec 14.6: a
+/// network blip must not look like a dead device), else the exponential backoff.
+fn retry_delay_ms(base_ms: u64, failures: u32, holding_job: bool) -> u64 {
+    if holding_job {
+        base_ms
+    } else {
+        backoff_ms(base_ms, failures)
+    }
 }
 
 /// Exponential backoff: `base * 2^(failures-1)`, capped at 5 minutes.

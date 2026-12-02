@@ -5,20 +5,23 @@
 //! `cloud pair` precedent (`cloud.rs`): version-tagged config written 0600 via the
 //! `rzn_core::secure_files` helpers, atomically replaced through a temp+rename.
 //!
-//! Config shape (shared contract with FLA-T-0003):
+//! Config shape (shared contract with FLA-T-0003; one device per browser profile, spec 14.3):
 //! ```json
 //! {
 //!   "version": "rzn.fleet.device_config",
 //!   "server_url": "https://fleet.example.com",
-//!   "device_id": "dev_42",
-//!   "device_token": "fld_...",
 //!   "user_id": "usr_1",
 //!   "user_email": "me@example.com",
-//!   "poll_interval_seconds": 30
+//!   "poll_interval_seconds": 30,
+//!   "browsers": {"<browser_instance_id>": {"device_id": "dev_42", "device_token": "fld_...",
+//!                                          "name": "Air · Edge 1", "browser": "edge"}},
+//!   "device_id": "dev_7", "device_token": "fld_..."
 //! }
 //! ```
-//! `poll_interval_seconds` is omitted when the server did not pin one (FLA-T-0003
-//! then falls back to its own default). The device token is never printed or logged.
+//! The top-level `device_id`/`device_token` is a device not yet tied to a browser: one enrolled
+//! with a typed code, or the single device of a machine from before 2 Dec. The supervisor ties it
+//! to the first connected browser that has no device. `poll_interval_seconds` is omitted when the
+//! server did not pin one. The device token is never printed or logged.
 
 use anyhow::{bail, Context, Result};
 use clap::{Args, Subcommand};
@@ -28,6 +31,7 @@ use rzn_contracts::fleet::{
 use rzn_core::runtime_paths::{default_app_base_dir, env_trimmed};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 use url::Url;
@@ -128,13 +132,16 @@ pub async fn handle_fleet_commands(cmd: FleetCommands) -> Result<()> {
 // Device config
 // ---------------------------------------------------------------------------
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-struct FleetDeviceConfig {
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub(crate) struct FleetDeviceConfig {
     version: String,
-    server_url: String,
+    pub(crate) server_url: String,
+    /// The device not yet tied to a browser (see the module doc); empty when none.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
     device_id: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
     device_token: String,
-    /// The user the device belongs to; it works for that user's tenants. Empty for a device
+    /// The user the devices belong to; they work for that user's tenants. Empty for a device
     /// enrolled with a typed code before sign-in existed: it still polls, and reads as enrolled
     /// but not signed in instead of failing every `account.status`.
     #[serde(default)]
@@ -142,7 +149,48 @@ struct FleetDeviceConfig {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     user_email: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    poll_interval_seconds: Option<u64>,
+    pub(crate) poll_interval_seconds: Option<u64>,
+    /// One device per browser profile, by the extension's `browser_instance_id`.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub(crate) browsers: BTreeMap<String, BrowserDevice>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub(crate) struct BrowserDevice {
+    pub(crate) device_id: String,
+    pub(crate) device_token: String,
+    #[serde(default)]
+    pub(crate) name: String,
+    /// The browser kind the bridge reported (`chrome`, `edge`, ...), for the default name.
+    #[serde(default)]
+    pub(crate) browser: String,
+}
+
+impl FleetDeviceConfig {
+    /// `(device_id, device_token)` of the untied device, else of the first browser's.
+    fn any_device(&self) -> Option<(&str, &str)> {
+        if !self.device_id.is_empty() {
+            return Some((&self.device_id, &self.device_token));
+        }
+        self.browsers
+            .values()
+            .next()
+            .map(|d| (d.device_id.as_str(), d.device_token.as_str()))
+    }
+
+    /// Whether a device waits to be tied to a browser.
+    pub(crate) fn has_untied_device(&self) -> bool {
+        !self.device_id.is_empty()
+    }
+
+    /// The device id of `browser` (or of the untied device); empty when none.
+    fn device_of(&self, browser: Option<&str>) -> String {
+        match browser {
+            Some(id) => self.browsers.get(id).map(|d| d.device_id.clone()),
+            None => Some(self.device_id.clone()),
+        }
+        .unwrap_or_default()
+    }
 }
 
 /// Resolve the on-disk path of `fleet_config.json`.
@@ -150,7 +198,7 @@ struct FleetDeviceConfig {
 /// `RZN_FLEET_CONFIG_PATH` wins when set (tests, advanced operators); otherwise
 /// the file lives directly in the runtime dir (`default_app_base_dir()`), the
 /// same base the supervisor resolves — so FLA-T-0003 reads the identical path.
-fn fleet_config_path() -> PathBuf {
+pub(crate) fn fleet_config_path() -> PathBuf {
     if let Some(path) = env_trimmed(FLEET_CONFIG_PATH_ENV) {
         return PathBuf::from(path);
     }
@@ -196,9 +244,82 @@ fn read_fleet_config(path: &Path) -> Result<Option<FleetDeviceConfig>> {
     }
 }
 
-/// `(server_url, device_token)` of this device's enrollment, `None` when not enrolled.
+/// `(server_url, device_token)` of one of this machine's devices, `None` when not enrolled.
 fn device_credentials() -> Result<Option<(String, String)>> {
-    Ok(read_fleet_config(&fleet_config_path())?.map(|c| (c.server_url, c.device_token)))
+    Ok(read_fleet_config(&fleet_config_path())?
+        .and_then(|c| Some((c.server_url.clone(), c.any_device()?.1.to_string()))))
+}
+
+/// The machine's config for the supervisor; `None` (with a warning) when absent or unreadable.
+pub(crate) fn machine_config() -> Option<FleetDeviceConfig> {
+    read_fleet_config(&fleet_config_path())
+        .inspect_err(|err| tracing::warn!("fleet: ignoring {err:#}"))
+        .ok()
+        .flatten()
+}
+
+/// `<machine> · <browser> <n>`, e.g. `Air · Edge 2`, numbered past the machine's other browsers.
+pub(crate) fn browser_device_name(
+    config: Option<&FleetDeviceConfig>,
+    browser_id: &str,
+    kind: &str,
+) -> String {
+    let host = default_device_name();
+    let machine = host.strip_suffix(".local").unwrap_or(&host);
+    let label = match kind {
+        "" => "Browser".to_string(),
+        "chrome" | "chromium" | "edge" | "brave" => {
+            kind[..1].to_ascii_uppercase() + &kind[1..]
+        }
+        other => other.to_string(),
+    };
+    let taken = |name: &str| {
+        config.is_some_and(|c| {
+            c.browsers
+                .iter()
+                .any(|(id, d)| id != browser_id && d.name == name)
+        })
+    };
+    (1..)
+        .map(|n| format!("{machine} · {label} {n}"))
+        .find(|name| !taken(name))
+        .unwrap_or_default()
+}
+
+/// Tie the untied device to `browser_id` when that browser has none (spec 14.3: the single
+/// device of an older machine goes to the browser connected first). Whether it was tied.
+pub(crate) fn attach_untied_device(browser_id: &str, kind: &str) -> Result<bool> {
+    attach_untied_at(&fleet_config_path(), browser_id, kind)
+}
+
+fn attach_untied_at(path: &Path, browser_id: &str, kind: &str) -> Result<bool> {
+    let Some(mut config) = read_fleet_config(path)? else {
+        return Ok(false);
+    };
+    if config.device_id.is_empty() || config.browsers.contains_key(browser_id) {
+        return Ok(false);
+    }
+    let device = BrowserDevice {
+        device_id: std::mem::take(&mut config.device_id),
+        device_token: std::mem::take(&mut config.device_token),
+        name: browser_device_name(Some(&config), browser_id, kind),
+        browser: kind.to_string(),
+    };
+    config.browsers.insert(browser_id.to_string(), device);
+    write_fleet_config(path, &config)?;
+    Ok(true)
+}
+
+/// Forget one browser's device. The machine's user and server stay for the other browsers.
+fn remove_browser_device(path: &Path, browser_id: &str) -> Result<Option<BrowserDevice>> {
+    let Some(mut config) = read_fleet_config(path)? else {
+        return Ok(None);
+    };
+    let removed = config.browsers.remove(browser_id);
+    if removed.is_some() {
+        write_fleet_config(path, &config)?;
+    }
+    Ok(removed)
 }
 
 /// Delete the config; returns whether a file was actually removed (idempotent).
@@ -210,28 +331,35 @@ fn delete_fleet_config(path: &Path) -> Result<bool> {
     }
 }
 
-pub(crate) async fn enroll_from_rpc(server: &str, code: &str) -> Result<Value> {
+/// `fleet.enroll`: with `browser` (`(browser_instance_id, kind)`) the code enrolls that browser,
+/// else the untied device.
+pub(crate) async fn enroll_from_rpc(
+    server: &str,
+    code: &str,
+    browser: Option<(&str, &str)>,
+) -> Result<Value> {
     let server_url = normalize_fleet_server_url(server)?;
+    let config_path = fleet_config_path();
+    let device_name = match browser {
+        Some((id, kind)) => browser_device_name(read_fleet_config(&config_path)?.as_ref(), id, kind),
+        None => default_device_name(),
+    };
     let request = FleetEnrollRequest {
         code: code.to_string(),
-        device_name: default_device_name(),
+        device_name,
         platform: device_platform(),
         capabilities: device_capabilities(),
         cli_version: cli_version(),
         extension_version: detect_extension_version().await,
     };
-    let config = perform_enroll(
-        &fleet_http_client()?,
-        &server_url,
-        &request,
-        &fleet_config_path(),
-        false,
-    )
-    .await?;
+    let config =
+        perform_enroll(&fleet_http_client()?, &server_url, &request, &config_path, false, browser)
+            .await?;
     // Start polling now with the new identity instead of on the next restart.
     let loop_started = crate::supervisor_fleet::restart_fleet_loop().await;
+    let device_id = config.device_of(browser.map(|b| b.0));
     Ok(
-        json!({"ok":true,"device_id":config.device_id,"user_id":config.user_id,"user_email":config.user_email,"server_url":config.server_url,"loop_started":loop_started}),
+        json!({"ok":true,"device_id":device_id,"user_id":config.user_id,"user_email":config.user_email,"server_url":config.server_url,"loop_started":loop_started}),
     )
 }
 
@@ -264,6 +392,7 @@ async fn run_enroll(args: FleetEnrollArgs) -> Result<()> {
         &request,
         &config_path,
         args.force,
+        None,
     )
     .await?;
 
@@ -280,7 +409,8 @@ async fn run_enroll(args: FleetEnrollArgs) -> Result<()> {
     Ok(())
 }
 
-/// Core enroll: guard existing identity, POST the code, persist the config.
+/// Core enroll: guard existing identity, POST the code, persist the config. With `browser`
+/// (`(browser_instance_id, kind)`) the device is that browser's, else the untied device.
 ///
 /// Split from `run_enroll` so tests can drive it against a mock server without
 /// constructing the whole CLI arg surface or touching the local supervisor.
@@ -290,8 +420,14 @@ async fn perform_enroll(
     request: &FleetEnrollRequest,
     config_path: &Path,
     force: bool,
+    browser: Option<(&str, &str)>,
 ) -> Result<FleetDeviceConfig> {
-    if !force && config_path.exists() {
+    let existing = read_fleet_config(config_path)?;
+    let taken = existing.as_ref().is_some_and(|c| match browser {
+        Some((id, _)) => c.browsers.contains_key(id),
+        None => !c.device_id.is_empty(),
+    });
+    if !force && taken {
         bail!(
             "already enrolled ({}); re-run with --force to replace the existing device identity",
             config_path.display()
@@ -313,16 +449,28 @@ async fn perform_enroll(
 
     let enroll: FleetEnrollResponse =
         serde_json::from_str(&body).context("decode enroll response")?;
-    let config = FleetDeviceConfig {
-        version: FLEET_DEVICE_CONFIG_CONTRACT.to_string(),
-        server_url: server_url.to_string(),
-        device_id: enroll.device_id.clone(),
-        device_token: enroll.device_token.clone(),
-        user_id: enroll.user_id.clone(),
-        user_email: enroll.user_email.clone(),
-        poll_interval_seconds: (enroll.poll_interval_seconds > 0)
-            .then_some(enroll.poll_interval_seconds),
-    };
+    let mut config = existing.unwrap_or_default();
+    config.version = FLEET_DEVICE_CONFIG_CONTRACT.to_string();
+    config.server_url = server_url.to_string();
+    config.user_id = enroll.user_id;
+    config.user_email = enroll.user_email;
+    config.poll_interval_seconds =
+        (enroll.poll_interval_seconds > 0).then_some(enroll.poll_interval_seconds);
+    match browser {
+        Some((id, kind)) => {
+            let device = BrowserDevice {
+                device_id: enroll.device_id,
+                device_token: enroll.device_token,
+                name: request.device_name.clone(),
+                browser: kind.to_string(),
+            };
+            config.browsers.insert(id.to_string(), device);
+        }
+        None => {
+            config.device_id = enroll.device_id;
+            config.device_token = enroll.device_token;
+        }
+    }
     write_fleet_config(config_path, &config)?;
     Ok(config)
 }
@@ -354,7 +502,8 @@ struct FleetStatusReport {
 
 async fn run_status(args: FleetStatusArgs) -> Result<()> {
     let config_path = fleet_config_path();
-    let Some(config) = read_fleet_config(&config_path)? else {
+    let config = read_fleet_config(&config_path)?.filter(|c| c.any_device().is_some());
+    let Some(config) = config else {
         if args.json {
             println!(
                 "{}",
@@ -367,7 +516,8 @@ async fn run_status(args: FleetStatusArgs) -> Result<()> {
     };
 
     let client = fleet_http_client()?;
-    let self_result = fetch_device_self(&client, &config.server_url, &config.device_token).await;
+    let token = config.any_device().map_or("", |d| d.1);
+    let self_result = fetch_device_self(&client, &config.server_url, token).await;
     let server_reachable = self_result.is_ok();
     if let Err(err) = &self_result {
         if !args.json {
@@ -419,7 +569,7 @@ fn build_status_report(
 ) -> FleetStatusReport {
     FleetStatusReport {
         enrolled: true,
-        device_id: config.device_id.clone(),
+        device_id: config.any_device().map_or("", |d| d.0).to_string(),
         name: device_self.map(|view| view.name.clone()),
         user_id: config.user_id.clone(),
         user_email: config.user_email.clone(),
@@ -756,6 +906,7 @@ mod tests {
             user_id: "usr_1".to_string(),
             user_email: Some("me@example.com".to_string()),
             poll_interval_seconds: Some(30),
+            browsers: BTreeMap::new(),
         }
     }
 
@@ -828,7 +979,7 @@ mod tests {
             extension_version: String::new(),
         };
 
-        let config = perform_enroll(&fleet_http_client().unwrap(), &base, &request, &path, false)
+        let config = perform_enroll(&fleet_http_client().unwrap(), &base, &request, &path, false, None)
             .await
             .expect("enroll succeeds");
 
@@ -871,7 +1022,7 @@ mod tests {
             extension_version: String::new(),
         };
 
-        let err = perform_enroll(&fleet_http_client().unwrap(), &base, &request, &path, false)
+        let err = perform_enroll(&fleet_http_client().unwrap(), &base, &request, &path, false, None)
             .await
             .expect_err("invalid code must error");
         let text = err.to_string();
@@ -913,7 +1064,7 @@ mod tests {
             extension_version: String::new(),
         };
 
-        let err = perform_enroll(&fleet_http_client().unwrap(), &base, &request, &path, false)
+        let err = perform_enroll(&fleet_http_client().unwrap(), &base, &request, &path, false, None)
             .await
             .expect_err("existing config blocks enroll without --force");
         assert!(err.to_string().contains("--force"), "got: {err}");
@@ -924,7 +1075,7 @@ mod tests {
         );
 
         // With --force the identity is replaced.
-        let config = perform_enroll(&fleet_http_client().unwrap(), &base, &request, &path, true)
+        let config = perform_enroll(&fleet_http_client().unwrap(), &base, &request, &path, true, None)
             .await
             .expect("force overwrites");
         assert_eq!(config.device_id, "dev_second");
@@ -934,6 +1085,67 @@ mod tests {
             "dev_second"
         );
 
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    // BFL-T-0027 A1: two browsers enroll as two devices; the machine's user stays one.
+    #[tokio::test]
+    async fn two_browsers_enroll_as_two_devices() {
+        async fn enroll_ok(Json(body): Json<FleetEnrollRequest>) -> Json<FleetEnrollResponse> {
+            Json(FleetEnrollResponse {
+                device_id: format!("dev_{}", body.code),
+                device_token: format!("fld_{}", body.code),
+                user_id: "usr_1".to_string(),
+                user_email: None,
+                poll_interval_seconds: 45,
+                server_time_ms: 0,
+            })
+        }
+        let base = spawn_mock(Router::new().route("/v1/fleet/enroll", post(enroll_ok))).await;
+        let dir = temp_dir("two-browsers");
+        let path = dir.join(FLEET_CONFIG_FILENAME);
+        let client = fleet_http_client().unwrap();
+        for (code, browser) in [("a", "browser-a"), ("b", "browser-b")] {
+            let request = FleetEnrollRequest {
+                code: code.to_string(),
+                device_name: browser_device_name(read_fleet_config(&path).unwrap().as_ref(), browser, "edge"),
+                platform: device_platform(),
+                capabilities: device_capabilities(),
+                cli_version: cli_version(),
+                extension_version: String::new(),
+            };
+            perform_enroll(&client, &base, &request, &path, false, Some((browser, "edge")))
+                .await
+                .expect("enroll a browser");
+        }
+        let config = read_fleet_config(&path).unwrap().unwrap();
+        assert_eq!(config.browsers["browser-a"].device_token, "fld_a");
+        assert_eq!(config.browsers["browser-b"].device_token, "fld_b");
+        assert!(config.browsers["browser-a"].name.ends_with("· Edge 1"));
+        assert!(config.browsers["browser-b"].name.ends_with("· Edge 2"));
+        assert!(!config.has_untied_device());
+
+        remove_browser_device(&path, "browser-a").unwrap();
+        let config = read_fleet_config(&path).unwrap().unwrap();
+        assert_eq!(config.browsers.keys().collect::<Vec<_>>(), vec!["browser-b"]);
+        assert_eq!(config.user_id, "usr_1", "the machine keeps its user");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    // BFL-T-0027: a machine's single device from before 2 Dec goes to the first browser seen.
+    #[test]
+    fn the_old_single_device_attaches_to_the_first_browser() {
+        let dir = temp_dir("attach");
+        let path = dir.join(FLEET_CONFIG_FILENAME);
+        let old = r#"{"version":"rzn.fleet.device_config","server_url":"https://f","device_id":"dev_old","device_token":"fld_old","user_id":"usr_1"}"#;
+        std::fs::write(&path, old).unwrap();
+        assert!(read_fleet_config(&path).unwrap().unwrap().has_untied_device());
+        assert!(attach_untied_at(&path, "browser-a", "chrome").unwrap());
+        assert!(!attach_untied_at(&path, "browser-b", "edge").unwrap(), "only one device to give");
+        let config = read_fleet_config(&path).unwrap().unwrap();
+        assert_eq!(config.browsers["browser-a"].device_id, "dev_old");
+        assert_eq!(config.browsers["browser-a"].browser, "chrome");
+        assert!(!config.has_untied_device());
         let _ = std::fs::remove_dir_all(dir);
     }
 

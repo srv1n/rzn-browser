@@ -282,7 +282,7 @@ struct StubHealth;
 
 #[async_trait]
 impl HealthProbe for StubHealth {
-    async fn probe(&self) -> HealthSnapshot {
+    async fn probe(&self, _browser: &str) -> HealthSnapshot {
         HealthSnapshot {
             browser_running: true,
             extension_bridge_up: true,
@@ -317,6 +317,9 @@ fn build_loop(
         )),
         app_base: dir.to_path_buf(),
         catalog_sync: None,
+        browser: "browser-a".to_string(),
+        machine: Arc::new(MachineSlot::default()),
+        accounts: None,
     }
 }
 
@@ -1262,3 +1265,6 @@ async fn check_in_carries_the_held_catalog_hash_pauses_and_cleared_walls() {
     assert_eq!(pause["blocked_until_ms"], json!(until));
     let _ = fs::remove_dir_all(dir);
 }
+
+#[path = "browser_tests.rs"]
+mod browser_tests;

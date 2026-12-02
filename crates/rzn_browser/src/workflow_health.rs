@@ -15,6 +15,9 @@ pub enum ErrorClass {
     PopupBlocked,
     EngineError,
     Cancelled,
+    /// The run's browser profile was not connected (closed mid-run, spec 14.3): the fleet
+    /// returns the job without spending an attempt and does not pace the site.
+    BrowserUnavailable,
     Unknown,
 }
 
@@ -29,6 +32,7 @@ impl ErrorClass {
             Self::PopupBlocked => "popup_blocked",
             Self::EngineError => "engine_error",
             Self::Cancelled => "cancelled",
+            Self::BrowserUnavailable => rzn_contracts::fleet::BROWSER_UNAVAILABLE,
             Self::Unknown => "unknown",
         }
     }
@@ -40,6 +44,8 @@ pub fn classify_error(code: &str, message: &str) -> ErrorClass {
     // the page text around it may mention navigation or timeouts, so it is read first.
     if text.contains(rzn_browser::site_queue::CHALLENGE_MARKER) {
         ErrorClass::SiteChallenge
+    } else if text.contains("browser_instance_not_connected") {
+        ErrorClass::BrowserUnavailable
     } else if (text.contains("selector") && (text.contains("not found") || text.contains("missing")))
         // A step that waits for an element and runs out of time found no element: the page
         // changed under the workflow, not a slow site (the fleet weighs a timeout half).
@@ -229,6 +235,10 @@ mod tests {
             ErrorClass::Timeout
         );
         assert_eq!(classify_error("odd", "wat"), ErrorClass::Unknown);
+        assert_eq!(
+            classify_error("BROWSER_INSTANCE_NOT_CONNECTED", "Browser instance `b` is not connected."),
+            ErrorClass::BrowserUnavailable
+        );
         assert_eq!(
             classify_error(
                 "",

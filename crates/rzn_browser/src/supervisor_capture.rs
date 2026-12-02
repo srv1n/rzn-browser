@@ -123,7 +123,7 @@ impl Targets for SignedIn {
         if settings.capture_index.is_empty() || settings.capture_source.is_empty() {
             bail!("choose the index and pushed source for captured pages in Settings");
         }
-        if crate::supervisor_fleet::fleet_status_rpc()["state"] == "stopped_revoked" {
+        if crate::supervisor_fleet::fleet_status_rpc(&serde_json::json!({}))["state"] == "stopped_revoked" {
             bail!("this browser was signed out from the app; sign in again on the Account page");
         }
         let (server_url, token) = crate::fleet_cli::signin::access_token().await?;
