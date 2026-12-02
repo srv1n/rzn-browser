@@ -9,7 +9,8 @@ export type Snapshot = {
   fleet:(Record<string, unknown> & { login_walls?:string[] })|null;
   recent_runs:unknown[]; flagged_workflows:number;
 };
-export type Account = { signed_in:boolean; user_email?:string|null; user_id?:string|null; server_url?:string|null; fleet?:{ state?:string }|null };
+/** `account.status` for this browser profile: its own device, loop and login walls. */
+export type Account = { signed_in:boolean; user_email?:string|null; user_id?:string|null; server_url?:string|null; fleet?:{ state?:string; login_walls?:string[] }|null };
 export type Settings = { capture_sites?:string[]; capture_index?:string; server_url?:string };
 /** Everything the popup shows: the helper's snapshot, the account, settings and the active tab's site. */
 export type PopupState = { snapshot:Snapshot; account:Account; settings:Settings; site:string|null; icon?:string|null };
@@ -45,8 +46,9 @@ function siteCard(state:PopupState):string{
   return `<section class="card site"><span class="label">This site</span><div class="row">${siteIcon(site,state.icon)}<label class="site-name" for="capture-switch"><span class="site-host">${esc(site)}</span>${via}</label><input id="capture-switch" class="switch" type="checkbox" role="switch" ${on?'checked':''} aria-describedby="capture-help"></div><p id="capture-help" class="quiet">${on?where:'Off. Nothing from this site leaves your browser.'}</p></section>`;
 }
 
-function notices(snapshot:Snapshot):string{
-  const walls=(snapshot.fleet?.login_walls??[]).map(site=>`<section class="notice"><p><b>Sign in to ${esc(site)}</b> so RZN can carry on there.</p><button class="quiet" data-cleared="${esc(site)}">I've signed in</button></section>`).join('');
+function notices(snapshot:Snapshot,account:Account):string{
+  // Login walls are this browser's own: another browser's wall is that browser's to clear.
+  const walls=(account.fleet?.login_walls??[]).map(site=>`<section class="notice"><p><b>Sign in to ${esc(site)}</b> so RZN can carry on there.</p><button class="quiet" data-cleared="${esc(site)}">I've signed in</button></section>`).join('');
   const running=snapshot.now_running?`<section class="notice"><p>RZN is working in a background window.</p><button id="stop" class="quiet">Stop</button></section>`:'';
   return walls+running;
 }
@@ -58,7 +60,7 @@ export function popupHtml(state:PopupState):string{
   const stopped=String(account.fleet?.state||'').startsWith('stopped');
   const status=stopped?'<span class="chip bad">Signed out from the app</span>':'<span class="chip ok">Connected</span>';
   const server=(account.server_url||state.settings.server_url||DEFAULT_SERVER).replace(/\/+$/,'');
-  return `${header}<main><section class="account">${avatar(who)}<div class="account-text"><span class="label">Signed in as</span><span class="who" title="${esc(who)}">${esc(who)}</span></div>${status}</section>${siteCard(state)}${notices(state.snapshot)}<a class="button primary wide" id="open-rzn" href="${esc(server)}" target="_blank" rel="noopener">Open RZN</a></main>`;
+  return `${header}<main><section class="account">${avatar(who)}<div class="account-text"><span class="label">Signed in as</span><span class="who" title="${esc(who)}">${esc(who)}</span></div>${status}</section>${siteCard(state)}${notices(state.snapshot,account)}<a class="button primary wide" id="open-rzn" href="${esc(server)}" target="_blank" rel="noopener">Open RZN</a></main>`;
 }
 
 export function bindPopupActions(root:ParentNode,state:PopupState,refresh:()=>void|Promise<void>,call=rpc):void{

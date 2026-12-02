@@ -1,4 +1,5 @@
 import { z } from 'zod';
+import { ensureBrowserInstanceId } from '../browserInstanceId';
 
 export class SupervisorUnreachable extends Error {
   constructor(message = 'Supervisor unreachable') {
@@ -81,7 +82,9 @@ const schemas: Record<string, z.ZodTypeAny> = {
   'fleet.site_cleared': z.object({ ok: z.boolean() }).passthrough(),
   'account.status': z.object({ signed_in: z.boolean() }).passthrough(),
   'account.sign_in': z.object({ ok: z.boolean() }).passthrough(),
+  'account.add_browser': z.object({ ok: z.boolean() }).passthrough(),
   'account.sign_out': z.object({ ok: z.boolean() }).passthrough(),
+  'account.set_site_account': z.object({ ok: z.boolean() }).passthrough(),
   'settings.get': settings,
   'settings.set': settings,
   'diagnostics.export': z.object({ path: z.string() }).passthrough(),
@@ -92,6 +95,16 @@ const schemas: Record<string, z.ZodTypeAny> = {
 // a final guard for a worker that stops responding entirely.
 export const DEFAULT_RPC_TIMEOUT_MS = 12_000;
 
+/** Account and fleet calls act on the calling browser profile: each browser is its own device. */
+async function withBrowser(method: string, params: Record<string, unknown>): Promise<Record<string, unknown>> {
+  if (!/^(account|fleet)\./.test(method) || params.browser_instance_id) return params;
+  try {
+    return { ...params, browser_instance_id: await ensureBrowserInstanceId() };
+  } catch {
+    return params;
+  }
+}
+
 export async function rpc<T = unknown>(
   method: string,
   params: Record<string, unknown> = {},
@@ -99,6 +112,7 @@ export async function rpc<T = unknown>(
 ): Promise<T> {
   let timer: ReturnType<typeof setTimeout> | undefined;
   let response: any;
+  params = await withBrowser(method, params);
   try {
     response = await Promise.race([
       chrome.runtime.sendMessage({ cmd: 'supervisor_rpc', payload: { method, params } }),

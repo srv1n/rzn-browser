@@ -30,11 +30,12 @@ describe('popup states', () => {
   });
 
   it('never shows automation words', () => {
-    const busy = popupHtml(state({ snapshot: { ...snapshot, now_running: { run_id: 'r', workflow_id: 'x/open' }, fleet: { login_walls: ['linkedin'] } } }));
+    const busy = popupHtml(state({ snapshot: { ...snapshot, now_running: { run_id: 'r', workflow_id: 'x/open' }, fleet: { login_walls: ['x'] } }, account: { ...signedIn, fleet: { state: 'polling', login_walls: ['linkedin'] } } }));
     for (const html of [busy, popupHtml(state({ site: null })), problemHtml(new SupervisorUnreachable('x')), problemHtml(new Error('x'))]) {
       expect(html).not.toMatch(/fleet|automation|supervisor|workflow|job|worker|tenant/i);
     }
     expect(busy).toContain('Sign in to linkedin'); expect(busy).toContain('id="stop"');
+    expect(busy).not.toContain('Sign in to x<'); // another browser's wall is not shown here
   });
 
   it('a page that is not a website says so', () => { expect(popupHtml(state({ site: null }))).toContain("can't be saved"); });

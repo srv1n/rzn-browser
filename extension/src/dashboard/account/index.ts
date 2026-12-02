@@ -1,6 +1,8 @@
-// The Account page (backend docs/plans/browser-fleet/design.md section 3): who is signed in,
-// this browser, sign out. Device details live in Settings, under Advanced. Signing in replaces the
-// old server URL + enrollment code form; codes remain for headless machines (`rzn-browser fleet enroll`).
+// The Account page (backend docs/plans/browser-fleet/design.md section 3, spec 14.3-14.4): who is
+// signed in, this browser, the site accounts it holds, sign out. Each browser profile is its own
+// device: a second browser on a signed-in computer is added with one click, and signing out here
+// signs out this browser only ("Sign out of this computer" signs out every browser). Device details
+// live in Settings, under Advanced. Codes remain for headless machines (`rzn-browser fleet enroll`).
 import { markSvg } from '../../ui/brand';
 import { friendly } from '../../ui/errors';
 import { DashboardRoute, esc, RpcClient } from '../shared';
@@ -9,6 +11,19 @@ const laptop = '<svg width="18" height="18" viewBox="0 0 24 24" fill="none" stro
 import { DEFAULT_SERVER_URL as DEFAULT_SERVER, serverUrl, signIn } from './signin';
 
 type SignIn = (server: string, call: RpcClient) => Promise<unknown>;
+type SiteAccount = { system: string; account: string; source: string };
+
+const SITES: [string, string][] = [['x', 'X'], ['reddit', 'Reddit'], ['linkedin', 'LinkedIn']];
+
+/** Each site's account in this browser: found by RZN, or typed here when it can't read it. */
+function sitesCard(accounts: SiteAccount[]): string {
+  const rows = SITES.map(([system, label]) => {
+    const held = accounts.find(a => a.system === system);
+    const how = held ? (held.source === 'typed' ? 'You typed this' : 'Found by RZN') : 'Not signed in, or not found yet';
+    return `<div class="device-row"><div class="device-text"><b>${label}</b><span class="muted small">${esc(held ? `${held.account} · ${how}` : how)}</span></div><input data-site-input="${system}" aria-label="${label} account" placeholder="${esc(held?.account || 'your account')}"><button data-site-save="${system}">Save</button></div>`;
+  }).join('');
+  return `<div class="card"><div class="card-head"><h2>Sites</h2><p>The account this browser is signed in to on each site.</p></div>${rows}</div>`;
+}
 
 export async function mountAccount(root: HTMLElement, call: RpcClient, _route: DashboardRoute, options: { signIn?: SignIn } = {}): Promise<() => void> {
   const startSignIn = options.signIn || ((server: string, rpc: RpcClient) => signIn(server, rpc));
@@ -31,7 +46,10 @@ export async function mountAccount(root: HTMLElement, call: RpcClient, _route: D
     const revoked = state.includes('revoked');
     const error = message ? `<p data-error class="alert bad" role="alert">${esc(message)}</p>` : '';
     let html: string;
-    if (!account.signed_in) {
+    if (!account.signed_in && account.machine_signed_in) {
+      const who = account.user_email || account.user_id || 'your account';
+      html = `<section class="narrow"><div class="card welcome"><span class="welcome-mark">${markSvg(44)}</span><h1>Add this browser</h1><p class="lede">This computer is signed in to RZN as ${esc(who)}. Add this browser to save pages and work here too.</p>${error}<div class="actions"><button class="primary large" data-add-browser>Add this browser</button></div></div></section>`;
+    } else if (!account.signed_in) {
       const custom = server !== DEFAULT_SERVER ? `<p class="muted small">Using the server ${esc(server.replace(/^https?:\/\//, ''))}. Change it in Settings, under Advanced.</p>` : '';
       html = `<section class="narrow"><div class="card welcome"><span class="welcome-mark">${markSvg(44)}</span><h1>Sign in to RZN</h1><p class="lede">Connect this browser to your RZN account to save the pages you choose and keep them searchable.</p>${error}<div class="actions"><button class="primary large" data-sign-in>Sign in to RZN</button></div><p class="muted small">A sign-in page opens in a new tab. You come back here when you're done.</p>${custom}</div></section>`;
     } else {
@@ -40,7 +58,8 @@ export async function mountAccount(root: HTMLElement, call: RpcClient, _route: D
       const banner = stopped ? `<div class="banner ${revoked ? 'bad' : 'warn'}" role="status"><p><b>This browser is ${revoked ? 'signed out from the app' : 'inactive'}.</b> Sign in again to keep saving pages.</p><button class="primary" data-sign-in>Sign in again</button></div>` : '';
       html = `<section class="narrow"><header class="page-head"><h1>Account</h1><p class="lede">Who this browser saves pages for.</p></header>${banner}${error}
 <div class="card user"><span class="avatar lg">${esc((who.match(/[a-z0-9]/i)?.[0] || '?').toUpperCase())}</span><div class="user-text"><span class="label">Signed in as</span><span class="user-email">${esc(who)}</span></div>${status}</div>
-<div class="card"><div class="card-head"><h2>This browser</h2><p>Pages you switch on here are saved to your account.</p></div><div class="device-row"><span class="avatar site">${laptop}</span><div class="device-text"><b>${esc(account.device_name || 'This browser')}</b><span class="muted small">RZN at ${esc(server.replace(/^https?:\/\//, ''))}</span></div><button data-sign-out>Sign out</button></div></div></section>`;
+<div class="card"><div class="card-head"><h2>This browser</h2><p>Pages you switch on here are saved to your account.</p></div><div class="device-row"><span class="avatar site">${laptop}</span><div class="device-text"><b>${esc(account.device_name || 'This browser')}</b><span class="muted small">RZN at ${esc(server.replace(/^https?:\/\//, ''))}</span></div><button data-sign-out>Sign out</button></div></div>
+${sitesCard(Array.isArray(account.accounts) ? account.accounts : [])}<p class="muted small"><button class="quiet" data-sign-out-machine>Sign out of this computer</button> signs out every browser here.</p></section>`;
     }
     if (!show(html)) return;
     root.querySelector('[data-sign-in]')?.addEventListener('click', async () => {
@@ -48,10 +67,25 @@ export async function mountAccount(root: HTMLElement, call: RpcClient, _route: D
       try { if (account.enrolled) await call('account.sign_out', {}); await startSignIn(server, call); busy = false; await render(); }
       catch (cause) { busy = false; await render(`Couldn't sign in. ${friendly(cause, 'RZN account').line}`); }
     });
+    root.querySelector('[data-add-browser]')?.addEventListener('click', async () => {
+      busy = true;
+      try { await call('account.add_browser', {}); busy = false; await render(); }
+      catch (cause) { busy = false; await render(`Couldn't add this browser. ${friendly(cause, 'RZN account').line}`); }
+    });
     root.querySelector('[data-sign-out]')?.addEventListener('click', async () => {
-      if (!confirm('Sign out of RZN on this browser? Pages stop saving until you sign in again.')) return;
+      if (!confirm('Sign out of RZN on this browser? Pages stop saving here until you sign in again.')) return;
       await call('account.sign_out', {}); await render();
     });
+    root.querySelector('[data-sign-out-machine]')?.addEventListener('click', async () => {
+      if (!confirm('Sign out of RZN in every browser on this computer?')) return;
+      await call('account.sign_out', { machine: true }); await render();
+    });
+    root.querySelectorAll<HTMLButtonElement>('[data-site-save]').forEach(button => button.addEventListener('click', async () => {
+      const system = button.dataset.siteSave || '';
+      const input = root.querySelector<HTMLInputElement>(`[data-site-input="${system}"]`);
+      try { await call('account.set_site_account', { system, account: input?.value || '' }); await render(); }
+      catch (cause) { await render(`Couldn't save that account. ${friendly(cause, 'RZN account').line}`); }
+    }));
   };
   await render();
   const poll = async () => { if (document.visibilityState !== 'hidden') await render(); if (!disposed) timer = setTimeout(poll, 5_000); };

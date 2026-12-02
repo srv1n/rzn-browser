@@ -47,6 +47,45 @@ describe('Account tab', () => {
   });
 });
 
+describe('Account tab, one device per browser', () => {
+  afterEach(() => vi.unstubAllGlobals());
+
+  it('a second browser on a signed-in computer is added with one click', async () => {
+    const root = new TestRoot(); const button = new TestElement(); root.children.set('[data-add-browser]', button);
+    const call: any = vi.fn(async (method: string): Promise<any> => method === 'account.status' ? { signed_in: false, machine_signed_in: true, user_email: 'me@example.com' } : {});
+    const signIn = vi.fn();
+    const dispose = await mountAccount(root as any, call, route('account'), { signIn });
+    expect(root.innerHTML).toContain('Add this browser'); expect(root.innerHTML).toContain('me@example.com');
+    await button.fire('click');
+    expect(call).toHaveBeenCalledWith('account.add_browser', {}); expect(signIn).not.toHaveBeenCalled();
+    dispose();
+  });
+
+  it('shows and saves the account this browser holds on each site', async () => {
+    const root = new TestRoot(); const save = Object.assign(new TestElement(), { dataset: { siteSave: 'reddit' } });
+    const input = Object.assign(new TestElement(), { value: 'u/Me' });
+    root.all.set('[data-site-save]', [save]); root.children.set('[data-site-input="reddit"]', input);
+    const accounts = [{ system: 'x', account: 'sarav', source: 'whoami', checked_at_ms: 1 }];
+    const call: any = vi.fn(async (method: string): Promise<any> => method === 'account.status' ? { ...signedIn, accounts } : { ok: true });
+    const dispose = await mountAccount(root as any, call, route('account'));
+    for (const text of ['Sites', 'X', 'sarav', 'Found by RZN', 'Reddit', 'LinkedIn']) expect(root.innerHTML).toContain(text);
+    await save.fire('click');
+    expect(call).toHaveBeenCalledWith('account.set_site_account', { system: 'reddit', account: 'u/Me' });
+    dispose();
+  });
+
+  it('signs out this browser, or every browser on the computer', async () => {
+    vi.stubGlobal('confirm', () => true);
+    const root = new TestRoot(); const one = new TestElement(); const all = new TestElement();
+    root.children.set('[data-sign-out]', one); root.children.set('[data-sign-out-machine]', all);
+    const call: any = vi.fn(async (method: string): Promise<any> => method === 'account.status' ? signedIn : { ok: true });
+    const dispose = await mountAccount(root as any, call, route('account'));
+    await one.fire('click'); expect(call).toHaveBeenCalledWith('account.sign_out', {});
+    await all.fire('click'); expect(call).toHaveBeenCalledWith('account.sign_out', { machine: true });
+    dispose();
+  });
+});
+
 describe('sign-in flow', () => {
   const redirect = redirectUri('bogjdnehdficgkhklinmnbgiiofbamji');
 

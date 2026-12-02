@@ -15,4 +15,13 @@ describe('rpc',()=>{
   it('classifies transport failures as unreachable',async()=>{(chrome.runtime.sendMessage as any).mockResolvedValue({success:false,transport_error:true,error_code:'SUPERVISOR_UNREACHABLE',error:'runs.get: timed out'});await expect(rpc('runs.get')).rejects.toEqual(expect.objectContaining({name:'SupervisorUnreachable',message:'runs.get: timed out'}));});
   it('validates nullable run endings and control responses',async()=>{const inFlight={...row,ended_at:null};(chrome.runtime.sendMessage as any).mockResolvedValueOnce({success:true,result:{ok:true,total:1,runs:[inFlight]}}).mockResolvedValueOnce({success:true,result:{ok:true,cancel_requested:true}}).mockResolvedValueOnce({success:true,result:{ok:true,paused:true,cancel_current:false}}).mockResolvedValueOnce({success:true,result:{ok:true,paused:false}});await expect(rpc('runs.list')).resolves.toMatchObject({runs:[{ended_at:null}]});await expect(rpc('runs.cancel')).resolves.toMatchObject({cancel_requested:true});await expect(rpc('automation.pause')).resolves.toMatchObject({paused:true});await expect(rpc('automation.resume')).resolves.toMatchObject({paused:false})});
   it('waits longer than the native host control deadline',()=>expect(DEFAULT_RPC_TIMEOUT_MS).toBeGreaterThan(10_000));
+  it('names this browser profile in account and fleet calls only',async()=>{
+    const id='0b7e6a52-4a3f-4c1e-9b1d-2f6c8e0a1b2c';
+    (globalThis as any).chrome.storage={local:{get:vi.fn().mockResolvedValue({rzn_browser_instance_id:id}),set:vi.fn()}};
+    const send=chrome.runtime.sendMessage as any;send.mockResolvedValue({success:true,result:{ok:true,signed_in:false,total:0,runs:[]}});
+    await rpc('account.status');await rpc('fleet.site_cleared',{system:'x'});await rpc('runs.list');
+    expect(send.mock.calls[0][0].payload.params).toEqual({browser_instance_id:id});
+    expect(send.mock.calls[1][0].payload.params).toEqual({system:'x',browser_instance_id:id});
+    expect(send.mock.calls[2][0].payload.params).toEqual({});
+  });
 });
