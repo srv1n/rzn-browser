@@ -63,8 +63,10 @@ $manifestPayload = @{
 }
 $manifestPayload | ConvertTo-Json -Depth 4 | Set-Content -NoNewline -Encoding utf8 $manifestPath
 
-Write-Host "[INFO] Writing Chrome native host registry entry"
-& reg.exe ADD "HKCU\Software\Google\Chrome\NativeMessagingHosts\$hostName" /ve /t REG_SZ /d $manifestPath /f | Out-Null
+Write-Host "[INFO] Writing Chrome, Edge and Brave native host registry entries"
+foreach ($browserKey in @("Google\Chrome", "Microsoft\Edge", "BraveSoftware\Brave-Browser")) {
+  & reg.exe ADD "HKCU\Software\$browserKey\NativeMessagingHosts\$hostName" /ve /t REG_SZ /d $manifestPath /f | Out-Null
+}
 
 $cliPath = Join-Path $binDir "rzn-browser.exe"
 Write-Host "[INFO] Refreshing bundled workflows/examples into: $installRoot\workflows\builtin"
@@ -82,8 +84,8 @@ Write-Host "  - extension: $extensionDir"
 Write-Host "  - native host manifest: $manifestPath"
 Write-Host ""
 Write-Host "Next:"
-Write-Host "1. Restart any open Chrome windows"
-Write-Host "2. Open chrome://extensions"
+Write-Host "1. Restart any open Chrome, Edge or Brave windows"
+Write-Host "2. Open the browser's extensions page (chrome://extensions, edge://extensions, brave://extensions)"
 Write-Host "3. Enable Developer mode"
 Write-Host "4. Load unpacked from: $extensionDir"
 Write-Host "5. Open a new terminal after PATH refresh, then run: rzn-browser workflow list google"

@@ -61,10 +61,11 @@ pub enum BrowserKind {
     EdgeBeta,
     EdgeDev,
     EdgeCanary,
+    Brave,
 }
 
 impl BrowserKind {
-    pub const ALL: [Self; 7] = [
+    pub const ALL: [Self; 8] = [
         Self::Chrome,
         Self::ChromeForTesting,
         Self::Chromium,
@@ -72,6 +73,7 @@ impl BrowserKind {
         Self::EdgeBeta,
         Self::EdgeDev,
         Self::EdgeCanary,
+        Self::Brave,
     ];
 
     pub fn slug(self) -> &'static str {
@@ -83,6 +85,7 @@ impl BrowserKind {
             Self::EdgeBeta => "edge-beta",
             Self::EdgeDev => "edge-dev",
             Self::EdgeCanary => "edge-canary",
+            Self::Brave => "brave",
         }
     }
 
@@ -95,6 +98,7 @@ impl BrowserKind {
             Self::EdgeBeta => "Microsoft Edge Beta",
             Self::EdgeDev => "Microsoft Edge Dev",
             Self::EdgeCanary => "Microsoft Edge Canary",
+            Self::Brave => "Brave",
         }
     }
 
@@ -128,6 +132,10 @@ impl BrowserKind {
                 linux_config_dir: "microsoft-edge-canary",
                 macos_application_support_dir: "Microsoft Edge Canary",
             },
+            Self::Brave => BrowserManifestDirectoryIdentity {
+                linux_config_dir: "BraveSoftware/Brave-Browser",
+                macos_application_support_dir: "BraveSoftware/Brave-Browser",
+            },
         }
     }
 
@@ -140,6 +148,7 @@ impl BrowserKind {
             Self::EdgeBeta => "Software\\Microsoft\\Edge Beta\\NativeMessagingHosts",
             Self::EdgeDev => "Software\\Microsoft\\Edge Dev\\NativeMessagingHosts",
             Self::EdgeCanary => "Software\\Microsoft\\Edge Canary\\NativeMessagingHosts",
+            Self::Brave => "Software\\BraveSoftware\\Brave-Browser\\NativeMessagingHosts",
         }
     }
 
@@ -879,6 +888,28 @@ mod tests {
             PathBuf::from(
                 "/Users/rzn/Library/Application Support/Microsoft Edge/NativeMessagingHosts"
             )
+        );
+    }
+
+    // BFL-T-0027 A5: Brave registers its native host on Mac and Windows.
+    #[test]
+    fn brave_native_host_paths() {
+        assert_eq!("brave".parse::<BrowserKind>(), Ok(BrowserKind::Brave));
+        assert!(BrowserKind::ALL.contains(&BrowserKind::Brave));
+        assert_eq!(
+            native_host_dir_for_browser_on_os(
+                BrowserKind::Brave,
+                &PathBuf::from("/Users/rzn"),
+                NativeHostInstallOs::Macos
+            )
+            .unwrap(),
+            PathBuf::from(
+                "/Users/rzn/Library/Application Support/BraveSoftware/Brave-Browser/NativeMessagingHosts"
+            )
+        );
+        assert_eq!(
+            native_host_registry_key_for_browser(BrowserKind::Brave),
+            "Software\\BraveSoftware\\Brave-Browser\\NativeMessagingHosts\\com.rzn.browser.broker"
         );
     }
 

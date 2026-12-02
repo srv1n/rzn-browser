@@ -462,7 +462,7 @@ enum NativeHostCommands {
 
 #[derive(Args, Debug, Clone)]
 struct NativeHostInstallArgs {
-    /// Browser target(s): chrome, chromium, edge. Defaults to chrome, chromium, edge. Repeat or comma-separate.
+    /// Browser target(s): chrome, chromium, edge, brave. Defaults to chrome, chromium, edge, brave. Repeat or comma-separate.
     #[arg(long = "browser", value_delimiter = ',')]
     browsers: Vec<String>,
 
@@ -485,7 +485,7 @@ struct NativeHostInstallArgs {
 
 #[derive(Args, Debug, Clone)]
 struct NativeHostListArgs {
-    /// Browser target(s) to inspect. Defaults to chrome, chromium, edge. Repeat or comma-separate.
+    /// Browser target(s) to inspect. Defaults to chrome, chromium, edge, brave. Repeat or comma-separate.
     #[arg(long = "browser", value_delimiter = ',')]
     browsers: Vec<String>,
 
@@ -519,7 +519,7 @@ struct NativeHostDoctorArgs {
 
 #[derive(Args, Debug, Clone)]
 struct NativeHostUninstallArgs {
-    /// Browser target(s): chrome, chromium, edge. Repeat or comma-separate.
+    /// Browser target(s): chrome, chromium, edge, brave. Repeat or comma-separate.
     #[arg(long = "browser", value_delimiter = ',', required = true)]
     browsers: Vec<String>,
 
@@ -1989,7 +1989,7 @@ fn extension_bundle_target_for_browser(browser: BrowserKind) -> &'static str {
         | BrowserKind::EdgeBeta
         | BrowserKind::EdgeDev
         | BrowserKind::EdgeCanary => "edge",
-        BrowserKind::Chrome | BrowserKind::ChromeForTesting => "chrome",
+        BrowserKind::Chrome | BrowserKind::ChromeForTesting | BrowserKind::Brave => "chrome",
     }
 }
 
@@ -2373,6 +2373,7 @@ fn primary_native_host_browsers() -> Vec<BrowserKind> {
         BrowserKind::Chrome,
         BrowserKind::Chromium,
         BrowserKind::Edge,
+        BrowserKind::Brave,
     ]
 }
 
@@ -8458,7 +8459,8 @@ mod tests {
                     vec![
                         BrowserKind::Chrome,
                         BrowserKind::Chromium,
-                        BrowserKind::Edge
+                        BrowserKind::Edge,
+                        BrowserKind::Brave
                     ]
                 );
             }
