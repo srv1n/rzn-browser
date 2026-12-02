@@ -31,18 +31,9 @@ pub struct RunningRun {
     cancel_requested: bool,
 }
 
+/// Whether a run's owning process is alive (kill(0) on unix, OpenProcess on Windows).
 fn owner_is_live(pid: u32) -> bool {
-    #[cfg(unix)]
-    {
-        // EPERM means the pid exists but belongs to someone else: treat as live.
-        let alive = unsafe { libc::kill(pid as libc::pid_t, 0) } == 0;
-        alive || std::io::Error::last_os_error().raw_os_error() == Some(libc::EPERM)
-    }
-    #[cfg(not(unix))]
-    {
-        let _ = pid;
-        true
-    }
+    crate::supervisor::process_is_live(pid)
 }
 #[derive(Serialize, Deserialize, Default)]
 struct Persisted {

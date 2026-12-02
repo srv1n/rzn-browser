@@ -555,6 +555,9 @@ async fn spawn_local_supervisor() -> Result<LocalSupervisorSpawn> {
         use std::os::unix::process::CommandExt;
         command.process_group(0);
     }
+    #[cfg(windows)]
+    let mut child = spawn_detached_windows(&mut command)?;
+    #[cfg(not(windows))]
     let mut child = command.spawn().context("spawn sibling supervisor")?;
     // ponytail: reap in a plain thread rather than a tokio task, since
     // std::process::Child::wait is blocking and this fn is sync.
@@ -573,6 +576,29 @@ async fn spawn_local_supervisor() -> Result<LocalSupervisorSpawn> {
     Err(anyhow!(
         "spawned supervisor did not claim its process lock within 30 seconds"
     ))
+}
+
+/// Windows has no service owner for the supervisor (spec 14.8): the native host starts it in
+/// its own process group with no console, and out of the browser's job object when the job
+/// allows that, so closing the browser does not end the supervisor and its fleet loop.
+#[cfg(windows)]
+fn spawn_detached_windows(command: &mut std::process::Command) -> Result<std::process::Child> {
+    use std::os::windows::process::CommandExt;
+    const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    const CREATE_BREAKAWAY_FROM_JOB: u32 = 0x0100_0000;
+    let flags = CREATE_NEW_PROCESS_GROUP | CREATE_NO_WINDOW;
+    match command
+        .creation_flags(flags | CREATE_BREAKAWAY_FROM_JOB)
+        .spawn()
+    {
+        Ok(child) => Ok(child),
+        // A job without breakaway rights refuses the flag; start inside it instead.
+        Err(_) => command
+            .creation_flags(flags)
+            .spawn()
+            .context("spawn sibling supervisor"),
+    }
 }
 
 /// Whether a failed connect attempt to a supervisor endpoint indicates a
