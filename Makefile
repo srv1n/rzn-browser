@@ -331,6 +331,7 @@ release:
 # DRY_RUN=1 builds and signs only. See extension/scripts/release.ts.
 .PHONY: release-extension
 release-extension:
+	cd extension && DRY_RUN=$(DRY_RUN) bun scripts/release.ts check-clean
 	cd extension && bun scripts/release.ts ensure-key
 	$(MAKE) build-ext
 	cd extension && DRY_RUN=$(DRY_RUN) bun scripts/release.ts publish

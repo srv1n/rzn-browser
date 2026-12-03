@@ -10,6 +10,8 @@ export default defineConfig({
       'tests/*.spec.ts',
       'dist/**',
       'node_modules/**',
+      // The Firefox spike has its own node_modules; its tests are not ours.
+      'firefox/**',
     ],
   },
 });

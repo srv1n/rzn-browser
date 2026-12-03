@@ -1,12 +1,16 @@
 // `make release-extension`: publish the Chrome build for the join page and the updater
 // (open-pool spec sections 4.4 and 5.2).
 //
+//   bun scripts/release.ts check-clean  first: refuses a tree with changes under extension/ or
+//                                       crates/rzn_runner (what goes into the zip), so a release is
+//                                       always a commit; its id goes into latest.json as `commit`
 //   bun scripts/release.ts ensure-key   once before the build: the release key exists and matches
 //                                       the public key compiled into the extension
 //   bun scripts/release.ts publish      after `make build-ext`: lay out, zip, sign, upload
 //
 // Output in <repo>/dist/release/: `rzn-extension/` (the laid-out folder), `rzn-extension.zip`
-// (manifest.json at the zip root) and `latest.json`. DRY_RUN=1 stops there and uploads nothing.
+// (manifest.json at the zip root) and `latest.json`. DRY_RUN=1 stops there and uploads nothing, and
+// allows a dirty tree (with a warning).
 //
 // Upload, to <bucket>/<prefix>/ through wrangler (Cloudflare R2), in this order:
 //   files/v/<version>/<path> for every file, then rzn-extension.zip, then latest.json last,
@@ -37,11 +41,9 @@ const PUBLIC_BASE = (process.env.RZN_RELEASE_PUBLIC_BASE || 'https://files.rzn.a
 /**
  * Copy `srcDir` into `outDir` with `manifest.json` alone at the root and every other file under
  * `v/<version>/`. Paths in the manifest, and root-absolute `src=`/`href=`/`url()` references in
- * HTML and CSS, are rewritten to point into `v/<version>/`.
- *
- * Not rewritten: paths passed to chrome.runtime.getURL / scripting.executeScript in the JS
- * (contentScript.js, pageBridge.js, runner/*.wasm, dashboard.html). Those resolve from the root
- * and need a runtime prefix before the self-updater ships.
+ * HTML and CSS, are rewritten to point into `v/<version>/`. File names the JS hands to Chrome
+ * (executeScript files, getURL) go through `src/assetPath.ts`, which reads the same prefix from
+ * the manifest's service worker path at run time.
  */
 export function layoutRelease(srcDir: string, outDir: string, version: string): void {
   const prefix = `v/${version}/`;
@@ -121,6 +123,35 @@ export function publicKeyB64(privateKeyPem: string): string {
   return Buffer.from(jwk.x as string, 'base64url').toString('base64');
 }
 
+// ---------- clean tree ----------
+
+/** The paths whose content ends up in the release. */
+export const RELEASE_SOURCE_PATHS = ['extension', 'crates/rzn_runner'];
+
+/** Changed or untracked (not ignored) files under the release source paths, from `git status --porcelain`. */
+export function dirtyPaths(cwd = REPO_DIR): string[] {
+  const r = Bun.spawnSync(['git', 'status', '--porcelain', '--untracked-files=all', '--', ...RELEASE_SOURCE_PATHS], { cwd, stdout: 'pipe', stderr: 'pipe' });
+  if (r.exitCode !== 0) throw new Error(`git status failed: ${r.stderr.toString().trim()}`);
+  return r.stdout.toString().split('\n').filter(Boolean).map((line) => line.slice(3));
+}
+
+export function headCommit(cwd = REPO_DIR): string {
+  const r = Bun.spawnSync(['git', 'rev-parse', 'HEAD'], { cwd, stdout: 'pipe', stderr: 'pipe' });
+  if (r.exitCode !== 0) throw new Error(`git rev-parse failed: ${r.stderr.toString().trim()}`);
+  return r.stdout.toString().trim();
+}
+
+function checkClean(): void {
+  const dirty = dirtyPaths();
+  if (dirty.length === 0) return;
+  const shown = dirty.slice(0, 20).join('\n  ') + (dirty.length > 20 ? `\n  ... ${dirty.length - 20} more` : '');
+  if (process.env.DRY_RUN === '1') {
+    console.warn(`release-extension: DRY_RUN with uncommitted changes:\n  ${shown}`);
+    return;
+  }
+  throw new Error(`uncommitted changes under ${RELEASE_SOURCE_PATHS.join(', ')}; commit them first:\n  ${shown}`);
+}
+
 // ---------- commands ----------
 
 function compiledPublicKey(): string | null {
@@ -169,6 +200,8 @@ async function publish(): Promise<void> {
   if (!/^\d+(\.\d+){0,3}$/.test(version)) throw new Error(`bad manifest version ${version}`);
   const pem = fs.readFileSync(PRIVATE_KEY_PATH, 'utf8');
   if (publicKeyB64(pem) !== compiledPublicKey()) throw new Error('release key does not match src/fleet/release_key.ts');
+  checkClean(); // again after the build: a build that rewrites a tracked file is not the commit
+  const commit = headCommit();
 
   if (!dryRun) {
     const probe = await fetch(`${PUBLIC_BASE}/files/v/${version}/manifest.json?probe=${Date.now()}`, { method: 'HEAD' });
@@ -182,10 +215,11 @@ async function publish(): Promise<void> {
   const zipPath = path.join(OUT_DIR, 'rzn-extension.zip');
   const z = Bun.spawnSync(['zip', '-q', '-X', '-r', zipPath, '.'], { cwd: folder, stderr: 'pipe' });
   if (z.exitCode !== 0) throw new Error(`zip failed: ${z.stderr.toString()}`);
-  const list = signReleaseList(version, fileList(folder), pem);
+  // `commit` sits outside the signed fields: it names the source, it does not vouch for the files.
+  const list = { ...signReleaseList(version, fileList(folder), pem), commit };
   const latestPath = path.join(OUT_DIR, 'latest.json');
   fs.writeFileSync(latestPath, JSON.stringify(list, null, 2) + '\n');
-  console.log(`release ${version}: ${list.files.length} files in ${path.relative(REPO_DIR, OUT_DIR)}`);
+  console.log(`release ${version} (commit ${commit.slice(0, 12)}): ${list.files.length} files in ${path.relative(REPO_DIR, OUT_DIR)}`);
   if (dryRun) {
     console.log('DRY_RUN=1: nothing uploaded');
     return;
@@ -200,9 +234,10 @@ async function publish(): Promise<void> {
 if (import.meta.main) {
   const cmd = process.argv[2];
   try {
-    if (cmd === 'ensure-key') ensureKey();
+    if (cmd === 'check-clean') checkClean();
+    else if (cmd === 'ensure-key') ensureKey();
     else if (cmd === 'publish') await publish();
-    else throw new Error('usage: bun scripts/release.ts ensure-key|publish');
+    else throw new Error('usage: bun scripts/release.ts check-clean|ensure-key|publish');
   } catch (error: any) {
     console.error(`release-extension: ${error?.message || error}`);
     process.exit(1);
