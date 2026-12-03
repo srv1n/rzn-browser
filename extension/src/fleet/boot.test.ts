@@ -346,6 +346,25 @@ describe('notifications from the boot (BFL-T-0044)', () => {
   });
 });
 
+describe('email alerts messages', () => {
+  const emailAlerts = (over: any = {}) => ({ getEmailAlerts: vi.fn(async () => true), setEmailAlerts: vi.fn(async (on: boolean) => on), signedIn: vi.fn(async () => true), ...over });
+
+  it('reads and writes through the worker, with no token in the reply', async () => {
+    const ea = emailAlerts();
+    const { boot } = await jobBoot({ emailAlerts: ea });
+    expect((await boot.handleMessage({ method: 'account.get_email_alerts' }, OWN_PAGE)).result).toEqual({ available: true, enabled: true });
+    expect((await boot.handleMessage({ method: 'account.set_email_alerts', params: { enabled: false } }, OWN_PAGE)).result).toEqual({ available: true, enabled: false });
+    expect(ea.setEmailAlerts).toHaveBeenCalledWith(false);
+  });
+
+  it('says unavailable when not signed in, and passes the server error on a failure', async () => {
+    const { boot } = await jobBoot({ emailAlerts: emailAlerts({ signedIn: async () => false }) });
+    expect((await boot.handleMessage({ method: 'account.get_email_alerts' }, OWN_PAGE)).result).toEqual({ available: false });
+    const failing = await jobBoot({ emailAlerts: emailAlerts({ setEmailAlerts: async () => { throw new Error('No verified email.'); } }) });
+    expect(await failing.boot.handleMessage({ method: 'account.set_email_alerts', params: { enabled: true } }, OWN_PAGE)).toEqual({ success: false, error: 'No verified email.' });
+  });
+});
+
 describe('claims_fleet_jobs for the bridge hello', () => {
   it('is known from the stored device before the first check-in', async () => {
     const { boot } = await jobBoot();

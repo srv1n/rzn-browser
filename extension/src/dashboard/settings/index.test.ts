@@ -122,3 +122,41 @@ describe('Settings: Notify me when RZN needs me', () => {
     expect((await mountWith(async () => { throw new Error('no extension'); })).root.innerHTML).not.toContain('Notify me when RZN needs me');
   });
 });
+
+describe('Settings: Email me if my browser stops working for RZN', () => {
+  const mountWith = async (own: any) => {
+    const root = new TestRoot(); root.children.set('[data-settings]', new TestElement());
+    const box = new TestElement(); root.children.set('[data-email-alerts]', box);
+    const note = new TestElement(); root.children.set('__closest', new TestElement(new Map([['[data-save-note]', note]])));
+    box.children.set('__closest', new TestElement(new Map([['[data-save-note]', note]])));
+    await mountSettings(root as any, helper(() => stored), route('settings'), { own });
+    return { root, box, note };
+  };
+  const notifyOnly = (email: (method: string, params: any) => any) => vi.fn(async (method: string, params: any) => method === 'account.get_notify' ? { on: true } : email(method, params));
+
+  it('is off by default, outside Advanced, and saves a change', async () => {
+    const own = notifyOnly(method => method === 'account.get_email_alerts' ? { available: true, enabled: false } : { available: true, enabled: true });
+    const { root, box } = await mountWith(own);
+    const html = root.innerHTML; const main = html.slice(0, html.indexOf('<details class="advanced" data-advanced>'));
+    expect(main).toContain('Email me if my browser stops working for RZN');
+    expect(main).not.toContain('data-email-alerts checked'); expect(main).not.toContain('data-email-alerts disabled');
+    box.checked = true; await box.fire('change');
+    expect(own).toHaveBeenCalledWith('account.set_email_alerts', { enabled: true });
+  });
+
+  it('shows it on when the server says on', async () => {
+    expect((await mountWith(notifyOnly(() => ({ available: true, enabled: true })))).root.innerHTML).toContain('data-email-alerts checked');
+  });
+
+  it('is disabled with a note when not signed in through the extension', async () => {
+    const html = (await mountWith(notifyOnly(() => ({ available: false })))).root.innerHTML;
+    expect(html).toContain('data-email-alerts disabled'); expect(html).toContain('Available once this browser is signed in');
+  });
+
+  it('shows the server error and puts the switch back when the save fails', async () => {
+    const own = notifyOnly(method => { if (method === 'account.set_email_alerts') throw new Error('No verified email on this account.'); return { available: true, enabled: false }; });
+    const { box, note } = await mountWith(own);
+    box.checked = true; await box.fire('change');
+    expect(box.checked).toBe(false); expect(note.textContent).toContain('No verified email on this account.');
+  });
+});

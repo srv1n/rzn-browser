@@ -277,6 +277,8 @@ Accounts are added by the person. After sign-in the extension reads no site on i
 - Both screens show: "RZN is in beta. Use a spare account, not your main one. Jobs run in your browser as
   that account and a site may limit or suspend it."
 
+The switch "Email me if my browser stops working for RZN" (setup screen and Settings) is off by default and is the person's choice for all their devices: the worker reads and writes it on the server (`GET`/`PUT /v1/fleet/device/email-alerts`, device token, `fleet/email_alerts.ts`), shows the server's error and keeps the old value when a call fails, and is disabled with a note when the browser is not signed in through the extension.
+
 Notifications (`fleet/notify.ts`, section 3.9 first layer): the switch "Notify me when RZN needs me" is on
 by default, on the setup screen and in Settings; off means none at all. Five reasons, each at most once a
 day per reason and site (state in `chrome.storage.local`), each opening the page that fixes it:

@@ -26,6 +26,7 @@ import {
   type JobGate,
 } from './gate';
 import { chromeNotifier, type Notifier } from './notify';
+import { createEmailAlerts, type EmailAlerts } from './email_alerts';
 import { createFileStore } from './files';
 import { createStandaloneSink, refuseUploadStandalone } from './files_sink';
 import { brokerStepFunction, runWithStep, type BrokerDispatch } from '../runner';
@@ -79,6 +80,8 @@ export interface FleetBootDeps {
   helperAccountStatus?: (browserInstanceId: string) => Promise<any | null>;
   /** Browser notifications when RZN needs the person (BFL-T-0044); none when absent. */
   notify?: Notifier;
+  /** The server-held "email me if my browser stops working" choice; built from the device token when absent. */
+  emailAlerts?: EmailAlerts;
   /** Extra client wiring (busy). */
   client?: Partial<FleetClientDeps>;
 }
@@ -120,6 +123,7 @@ export function createFleetBoot(deps: FleetBootDeps): FleetBoot {
   const gate = createJobGate(session, deps.now);
   let enrolled = false;
   const serverUrl = async () => (await deps.account.getDeviceToken())?.server_url ?? '';
+  const emailAlerts = deps.emailAlerts ?? createEmailAlerts({ getDeviceToken: () => deps.account.getDeviceToken(), fetch: deps.fetch });
   const getDeviceToken = async () => (await deps.account.getDeviceToken())?.device_token ?? null;
   const jobs = deps.runJob
     ? createJobRunner({
@@ -311,6 +315,16 @@ export function createFleetBoot(deps: FleetBootDeps): FleetBoot {
         if (!allowed.success) return allowed;
         if (message.method === 'account.set_notify') await deps.notify.setEnabled(message.params?.on !== false);
         return { success: true, result: { on: await deps.notify.enabled() } };
+      }
+      if (message?.method === 'account.get_email_alerts' || message?.method === 'account.set_email_alerts') {
+        const allowed = await deps.account.handleMessage({ method: 'account.status' }, sender);
+        if (!allowed.success) return allowed;
+        try {
+          if (message.method === 'account.set_email_alerts') return { success: true, result: { available: true, enabled: await emailAlerts.setEmailAlerts(message.params?.enabled === true) } };
+          // Not signed in through the extension: nothing to read, and the page says why.
+          if (!(await emailAlerts.signedIn())) return { success: true, result: { available: false } };
+          return { success: true, result: { available: true, enabled: await emailAlerts.getEmailAlerts() } };
+        } catch (cause) { return { success: false, error: cause instanceof Error ? cause.message : 'Something went wrong.' }; }
       }
       if (typeof message?.method === 'string' && message.method in SITE_CALLS && accounts) {
         // The same caller check as every other account call: a status call answers it.

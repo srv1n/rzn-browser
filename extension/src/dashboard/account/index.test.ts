@@ -246,6 +246,51 @@ describe('Account tab, accounts the person adds', () => {
     dispose();
   });
 
+  describe('setup screen email switch', () => {
+    const setup = async (own: any) => {
+      const root = new TestRoot();
+      // No helper answers, so the extension holds the account.
+      const call: any = vi.fn(async (): Promise<any> => { throw Object.assign(new Error('no helper'), { name: 'SupervisorUnreachable' }); });
+      const box = new TestElement(); root.children.set('[data-email-alerts]', box);
+      const dispose = await mountAccount(root as any, call, route('account'), { standalone: own });
+      return { root, box, dispose };
+    };
+    const ownWith = (email: (method: string) => any) => vi.fn(async (method: string): Promise<any> => method === 'account.status' ? { ...signedIn, fleet_accounts: fleetAccounts({ setup_done: false }) } : email(method));
+
+    const mountHelperHeld = async () => {
+      const root = new TestRoot();
+      const call: any = vi.fn(async (method: string): Promise<any> => method === 'account.status' ? { ...signedIn, fleet_accounts: fleetAccounts({ setup_done: false }) } : { ok: true });
+      const own: any = vi.fn(async () => ({ signed_in: false }));
+      const dispose = await mountAccount(root as any, call, route('account'), { standalone: own }); dispose();
+      return root.innerHTML;
+    };
+
+    it('is off by default and saves a change through the extension', async () => {
+      const own = ownWith(m => m === 'account.get_email_alerts' ? { available: true, enabled: false } : { available: true, enabled: true });
+      const { root, box, dispose } = await setup(own);
+      expect(root.innerHTML).toContain('Email me if my browser stops working for RZN'); expect(root.innerHTML).not.toContain('data-email-alerts checked'); expect(root.innerHTML).not.toContain('data-email-alerts disabled');
+      box.checked = true; await box.fire('change');
+      expect(own).toHaveBeenCalledWith('account.set_email_alerts', { enabled: true });
+      dispose();
+    });
+
+    it('is disabled with a note when the extension is not signed in, and when the read fails', async () => {
+      const a = await setup(ownWith(() => ({ available: false })));
+      expect(a.root.innerHTML).toContain('data-email-alerts disabled'); expect(a.root.innerHTML).toContain('Available once'); a.dispose();
+      const h = await mountHelperHeld(); expect(h).toContain('data-email-alerts disabled');
+      const b = await setup(ownWith(m => { if (m === 'account.get_email_alerts') throw new Error('RZN answered 503.'); return {}; }));
+      expect(b.root.innerHTML).toContain('data-email-alerts disabled'); expect(b.root.innerHTML).toContain('RZN answered 503.'); b.dispose();
+    });
+
+    it('puts the switch back and shows the server error when the save fails', async () => {
+      const own = ownWith(m => { if (m === 'account.set_email_alerts') throw new Error('No verified email on this account.'); return { available: true, enabled: false }; });
+      const { root, box, dispose } = await setup(own);
+      box.checked = true; await box.fire('change'); await new Promise(r => setTimeout(r, 0));
+      expect(box.checked).toBe(false); expect(root.innerHTML).toContain('No verified email on this account.');
+      dispose();
+    });
+  });
+
   it('the setup screen after the first sign-in has the accounts and the disclaimer, and Done finishes it', async () => {
     const { root, call } = page(fleetAccounts({ setup_done: false }));
     const done = new TestElement(); root.children.set('[data-finish-setup]', done);

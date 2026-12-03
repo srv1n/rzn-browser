@@ -2,6 +2,7 @@ import { avatar } from '../../ui/brand';
 import { friendly } from '../../ui/errors';
 import { DashboardRoute, esc, relativeTime, RpcClient } from '../shared';
 import { standaloneCall } from '../account/standalone';
+import { emailAlertsControl, readEmailAlerts, wireEmailAlerts } from '../account/email_alerts';
 
 const field = (label: string, control: string, help = '') => `<label class="field"><span class="field-label">${label}</span>${control}${help ? `<small class="field-help">${help}</small>` : ''}</label>`;
 const check = (name: string, on: boolean, label: string) => `<label class="check"><input name="${name}" type="checkbox" ${on ? 'checked' : ''}> ${label}</label>`;
@@ -35,6 +36,7 @@ export async function mountSettings(root: HTMLElement, call: RpcClient, _route: 
   // The extension's own "Notify me when RZN needs me" switch; absent when the extension does not answer.
   const own = options.own || standaloneCall;
   const notify: { on: boolean } | null = await own<any>('account.get_notify', {}).then(r => ({ on: r?.on !== false })).catch(() => null);
+  const email = await readEmailAlerts(own);
   const { account, snapshot } = await facts(call);
   // Switched-off rows stay listed until the page reloads, so a slip can be undone.
   const sites: Site[] = (current.capture_sites || []).map((site: string) => ({ site, on: true }));
@@ -46,6 +48,7 @@ ${card('Sites', 'RZN reads the pages you open on these sites, exactly as you see
 <div class="add-site"><input data-add-site type="text" placeholder="example.com" aria-label="Add a site" autocomplete="off" spellcheck="false"><button type="button" data-add>Add site</button></div>
 <small class="field-help">Subdomains are included: adding example.com also covers news.example.com.</small>`)}
 ${notify ? card('Notifications', 'A browser notification when a site needs you to sign in again or RZN needs your attention. At most one a day for each thing, and a single failed task never notifies.', `<label class="check"><input type="checkbox" data-notify ${notify.on ? 'checked' : ''}> Notify me when RZN needs me</label>`) : ''}
+${card('Email', 'RZN can email you when your browser stops working for it.', emailAlertsControl(email))}
 ${card('Save to index', 'Pages from the sites above go to this RZN index.', field('Index name', `<input name="capture_index" placeholder="my-index" value="${esc(current.capture_index || '')}" spellcheck="false">`, 'Use the name of an index you can write to, such as <b>reading</b>.'))}
 <details class="advanced" data-advanced><summary><span class="summary-text"><b>Advanced</b><span>Server, this browser's details, history and tools</span></span></summary>
 <div class="advanced-body">
@@ -134,6 +137,8 @@ ${card('Tools', '', `<p class="tools"><a href="#runs">Runs</a><a href="#workflow
     try { await own('account.set_notify', { on: notifyBox.checked }); show(notifyBox, 'Saved', false); }
     catch (cause) { notifyBox.checked = !notifyBox.checked; show(notifyBox, `Couldn't save. ${friendly(cause, 'RZN settings').line}`, true); }
   });
+  const emailBox = root.querySelector<HTMLInputElement>('[data-email-alerts]');
+  wireEmailAlerts(root, own, message => { if (emailBox) show(emailBox, message, true); });
   root.querySelector<HTMLInputElement>('[data-pause]')?.addEventListener('change', async event => {
     const input = event.target as HTMLInputElement;
     try { await call(input.checked ? 'automation.pause' : 'automation.resume', { cancel_current: false }); }
