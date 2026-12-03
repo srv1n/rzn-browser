@@ -36,6 +36,15 @@ describe('Account tab', () => {
     dispose();
   });
 
+  it('says an update is needed, with the download link, while still connected', async () => {
+    const root = new TestRoot();
+    const notice = { updateNeeded: true, minVersion: '0.2.0', downloadUrl: 'https://get.rzn.ai/ext.zip' };
+    const call: any = vi.fn(async (method: string): Promise<any> => method === 'account.status' ? { ...signedIn, update_notice: notice } : {});
+    const dispose = await mountAccount(root as any, call, route('account'));
+    for (const text of ['Update needed', '0.2.0 or later', 'href="https://get.rzn.ai/ext.zip"', 'Connected']) expect(root.innerHTML).toContain(text);
+    dispose();
+  });
+
   it('a browser revoked in the app is told and signs in again', async () => {
     const root = new TestRoot(); const button = new TestElement(); root.children.set('[data-sign-in]', button);
     const call: any = vi.fn(async (method: string): Promise<any> => method === 'account.status' ? { ...signedIn, fleet: { state: 'stopped_revoked' } } : method === 'settings.get' ? {} : { runs: [] });

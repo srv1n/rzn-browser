@@ -23,6 +23,7 @@ import { buildScriptEvalBody } from './scriptingEvalBody';
 import { tabNavigationChanged, type TabNavigationState } from './tabNavigation';
 import { RZN_BUILD_SIGNATURE, RZN_EXTENSION_TARGET, RZN_PAGE_TEST_BRIDGE_ENABLED } from './buildInfo';
 import { installRunnerSpike } from './runner'; // BFL-T-0033 extension-runner spike
+import { installFleet, UPDATE_BADGE } from './fleet/boot'; // BFL-T-0034/0035/0040 the extension's own fleet client
 import { normalizeCloudServerUrl } from './cloudTransport';
 import {handleFleetRunNotice,installFleetNotificationClickHandler} from './ui/notifications';
 import { FleetWindowRegistry } from './ui/fleetWindow';
@@ -7052,6 +7053,10 @@ if (RZN_PAGE_TEST_BRIDGE_ENABLED) {
   };
 }
 
+// The extension's own fleet account, check-in and update notice (src/fleet/boot.ts). No device
+// token (signed out, or the browser is the helper's) means it never checks in.
+const fleet = installFleet();
+
 // BFL-T-0033 extension-runner spike, dev builds only: the WASM runner's steps go through the
 // broker dispatcher above (no native host); see src/runner/index.ts.
 if (RZN_PAGE_TEST_BRIDGE_ENABLED) {
@@ -8513,7 +8518,7 @@ function requireContentSender(
   return false;
 }
 
-async function updateAutomationBadge(snapshot:any|null){const b=badgeForState(snapshot?{reachable:true,paused:snapshot.paused,runningCount:snapshot.now_running?1:0,lastRunFailed:snapshot.recent_runs?.[0]?.status==='failed',flaggedWorkflows:snapshot.flagged_workflows}:{reachable:false});await chrome.action.setBadgeText({text:b.text});await chrome.action.setBadgeBackgroundColor({color:b.color});}
+async function updateAutomationBadge(snapshot:any|null){const b=fleet.updateNotice().updateNeeded?UPDATE_BADGE:badgeForState(snapshot?{reachable:true,paused:snapshot.paused,runningCount:snapshot.now_running?1:0,lastRunFailed:snapshot.recent_runs?.[0]?.status==='failed',flaggedWorkflows:snapshot.flagged_workflows}:{reachable:false});await chrome.action.setBadgeText({text:b.text});await chrome.action.setBadgeBackgroundColor({color:b.color});}
 
 // Capture of opened pages (BFL-T-0025, capture.ts): the owner's switched-on sites, read from the
 // supervisor at most once a minute and again after every settings change.
@@ -8571,6 +8576,10 @@ if (guardListener(chrome.webNavigation?.onHistoryStateUpdated, 'chrome.webNaviga
 // Handle native input messages from content script
 if (guardListener(chrome.runtime?.onMessage, 'chrome.runtime.onMessage')) {
   chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
+  if (message?.cmd === 'fleet_account') {
+    void fleet.handleMessage(message, sender).then(sendResponse);
+    return true;
+  }
   if (message?.cmd === 'supervisor_rpc') {
     if (!requirePopupSender(message.cmd, sender, sendResponse)) return false;
     const method = message.payload?.method || '<missing>';
