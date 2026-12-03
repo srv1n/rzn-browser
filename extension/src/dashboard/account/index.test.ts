@@ -45,6 +45,14 @@ describe('Account tab', () => {
     dispose();
   });
 
+  it('says "Update RZN" with the join page when the browser cannot update itself', async () => {
+    const root = new TestRoot();
+    const call: any = vi.fn(async (method: string): Promise<any> => method === 'account.status' ? { ...signedIn, self_update: { manual: '2026.1204.1.1' } } : {});
+    const dispose = await mountAccount(root as any, call, route('account'));
+    for (const text of ['Update RZN', '2026.1204.1.1', 'href="https://app.rzn.ai/join"']) expect(root.innerHTML).toContain(text);
+    dispose();
+  });
+
   it('a browser revoked in the app is told and signs in again', async () => {
     const root = new TestRoot(); const button = new TestElement(); root.children.set('[data-sign-in]', button);
     const call: any = vi.fn(async (method: string): Promise<any> => method === 'account.status' ? { ...signedIn, fleet: { state: 'stopped_revoked' } } : method === 'settings.get' ? {} : { runs: [] });

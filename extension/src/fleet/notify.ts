@@ -3,19 +3,21 @@
 // install, so there is no prompt; the switch "Notify me when RZN needs me" (on by default, on the
 // setup screen and in Settings) is the person's consent. Off means no notification of any kind.
 //
-// Five reasons, each with a fixed id per (reason, site) and at most one notification a day:
+// Six reasons, each with a fixed id per (reason, site) and at most one notification a day:
 //   logged_out        an added account is signed out of its site      -> the site's login page
 //   different_account a re-check found another handle than the added  -> the Account page
 //   signed_out        RZN signed this browser out / device removed    -> the Account page
 //   failed_in_a_row   three failed jobs in a row on one site          -> the Runs page for that site
 //   update_needed     below the server's minimum extension version    -> the download link
+//   update_manual     a newer release this browser cannot install     -> the join page
+//                     itself (updater.ts fallback)
 // A single failed job never notifies.
 
 import { chromeKeyValueStore, type KeyValueStore } from './catalog';
 import { loginUrlFor, TOP_SITES } from './accounts_list';
 import { assetURL } from '../assetPath';
 
-export type NotifyReason = 'logged_out' | 'different_account' | 'signed_out' | 'failed_in_a_row' | 'update_needed';
+export type NotifyReason = 'logged_out' | 'different_account' | 'signed_out' | 'failed_in_a_row' | 'update_needed' | 'update_manual';
 
 export const NOTIFY_ON_KEY = 'fleet.notify';
 export const NOTIFY_SENT_KEY = 'fleet.notifySent';
@@ -24,6 +26,8 @@ export const UPDATE_NOTICE_STORE_KEY = 'fleet.updateNotice';
 export const NOTIFY_PREFIX = 'rzn-needs:';
 export const NOTIFY_EVERY_MS = 24 * 60 * 60 * 1000;
 export const FAILS_IN_A_ROW = 3;
+/** Where a person gets the current extension by hand. */
+export const JOIN_URL = 'https://app.rzn.ai/join';
 
 export interface NotifyDeps {
   kv: KeyValueStore;
@@ -43,6 +47,8 @@ export interface Notifier {
   differentAccount(system: string): Promise<boolean>;
   signedOut(why?: string): Promise<boolean>;
   updateNeeded(minVersion?: string | null): Promise<boolean>;
+  /** A newer release is out and this browser cannot write it itself. */
+  updateManual(version: string): Promise<boolean>;
   /** One finished job on a site. Three failures in a row notify; a success starts the count again. */
   jobResult(workflowId: string, status: string): Promise<void>;
   /** The notification was clicked; false when the id is not ours. */
@@ -89,6 +95,8 @@ export function createNotifier(deps: NotifyDeps): Notifier {
         const notice = await deps.kv.get<{ downloadUrl?: string | null }>(UPDATE_NOTICE_STORE_KEY);
         return /^https:\/\//.test(notice?.downloadUrl ?? '') ? notice!.downloadUrl! : dashboard('account');
       }
+      case 'update_manual':
+        return JOIN_URL;
       default:
         return dashboard('account');
     }
@@ -103,6 +111,8 @@ export function createNotifier(deps: NotifyDeps): Notifier {
     signedOut: (why) => show('signed_out', '', 'RZN needs you to sign in again', why || 'This browser was signed out of RZN, so it gets no jobs.'),
     updateNeeded: (minVersion) =>
       show('update_needed', '', 'Update the RZN extension', minVersion ? `RZN needs extension ${minVersion} or later to give this browser jobs.` : 'This extension is out of date, so it gets no jobs.'),
+    updateManual: (version) =>
+      show('update_manual', '', 'Update RZN', `RZN ${version} is out, and this browser can't update itself. Get it from the join page.`),
     async jobResult(workflowId, status) {
       if (status !== 'succeeded' && status !== 'failed' && status !== 'timed_out') return; // cancelled or interrupted says nothing about the site
       const site = siteOfWorkflow(workflowId);

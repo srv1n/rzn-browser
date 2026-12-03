@@ -64,6 +64,8 @@ export async function mountAccount(root: HTMLElement, helperCall: RpcClient, _ro
     const revoked = state.includes('revoked');
     // BFL-T-0040: the server's minimum extension version is above this one (fleet/boot.ts).
     const update = account.update_notice?.updateNeeded ? `<div data-update class="banner warn" role="status"><p><b>Update needed.</b> This browser keeps checking in, but RZN needs extension ${esc(account.update_notice.minVersion || '')} or later. Download it, replace the extension folder, then press Reload on the Extensions page.</p>${/^https:\/\//.test(account.update_notice.downloadUrl || '') ? `<a class="button primary" data-update-download href="${esc(account.update_notice.downloadUrl)}" target="_blank" rel="noopener">Download</a>` : ''}</div>` : '';
+    // BFL-T-0052: a newer release is out and this browser cannot write it itself (fleet/updater.ts).
+    const selfUpdate = account.self_update?.manual ? `<div data-self-update class="banner warn" role="status"><p><b>Update RZN.</b> RZN ${esc(account.self_update.manual)} is out, and this browser can't update itself. Get it from the join page, replace the rzn-extension folder, then press Reload on the Extensions page.</p><a class="button primary" data-self-update-link href="https://app.rzn.ai/join" target="_blank" rel="noopener">Update RZN</a></div>` : '';
     const error = message || account.notice ? `<p data-error class="alert bad" role="alert">${esc(message || account.notice)}</p>` : '';
     let html: string;
     if (!account.signed_in && account.machine_signed_in) {
@@ -84,7 +86,7 @@ export async function mountAccount(root: HTMLElement, helperCall: RpcClient, _ro
       } else {
       const pool = standalone && !stopped ? await readPool(ownCall) : null;
       const banner = stopped ? `<div class="banner ${revoked ? 'bad' : 'warn'}" role="status"><p><b>This browser is ${revoked ? 'signed out from the app' : 'inactive'}.</b> Sign in again to keep saving pages.</p><button class="primary" data-sign-in>Sign in again</button></div>` : '';
-      html = `<section class="narrow"><header class="page-head"><h1>Account</h1><p class="lede">Who this browser saves pages for.</p></header>${banner}${update}${error}
+      html = `<section class="narrow"><header class="page-head"><h1>Account</h1><p class="lede">Who this browser saves pages for.</p></header>${banner}${update}${selfUpdate}${error}
 <div class="card user"><span class="avatar lg">${esc((who.match(/[a-z0-9]/i)?.[0] || '?').toUpperCase())}</span><div class="user-text"><span class="label">Signed in as</span><span class="user-email">${esc(who)}</span></div>${status}</div>
 <div class="card"><div class="card-head"><h2>This browser</h2><p>Pages you switch on here are saved to your account.</p></div><div class="device-row"><span class="avatar site">${laptop}</span><div class="device-text"><b>${esc(account.device_name || 'This browser')}</b><span class="muted small">RZN at ${esc(server.replace(/^https?:\/\//, ''))}</span></div><button data-sign-out>Sign out</button></div></div>
 ${pool ? poolAccountCard(pool) : ''}${fa ? accountsCard(fa, view) : sitesCard(Array.isArray(account.accounts) ? account.accounts : [])}${standalone ? '' : `<p class="muted small"><button class="quiet" data-move-browser>Move this browser to the extension</button> signs this browser in on its own, with no helper.</p><p class="muted small"><button class="quiet" data-sign-out-machine>Sign out of this computer</button> signs out every browser here.</p>`}</section>`;

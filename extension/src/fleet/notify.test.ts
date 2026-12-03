@@ -62,6 +62,16 @@ describe('A1: each reason shows one notification that opens the right page', () 
     expect(opened).toEqual(['https://get.rzn.ai/ext.zip', 'chrome-extension://ext/dashboard.html#account']);
   });
 
+  it('a release this browser cannot install: "Update RZN" opens the join page, once a day', async () => {
+    const { notifier, shown, opened } = make();
+    expect(await notifier.updateManual('2026.1204.1.1')).toBe(true);
+    expect(await notifier.updateManual('2026.1204.1.1')).toBe(false);
+    expect(shown).toHaveLength(1);
+    expect(shown[0]).toMatchObject({ id: 'rzn-needs:update_manual:', title: 'Update RZN' });
+    await notifier.clicked(shown[0].id);
+    expect(opened).toEqual(['https://app.rzn.ai/join']);
+  });
+
   it('ignores a notification that is not its own', async () => {
     const { notifier, opened } = make();
     expect(await notifier.clicked('other:1')).toBe(false);

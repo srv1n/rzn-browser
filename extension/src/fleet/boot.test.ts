@@ -305,7 +305,7 @@ describe('notifications from the boot (BFL-T-0044)', () => {
   const recorder = () => ({
     enabled: vi.fn(async () => true), setEnabled: vi.fn(async () => undefined),
     loggedOut: vi.fn(async () => true), differentAccount: vi.fn(async () => true), signedOut: vi.fn(async () => true),
-    updateNeeded: vi.fn(async () => true), jobResult: vi.fn(async () => undefined), clicked: vi.fn(async () => true),
+    updateNeeded: vi.fn(async () => true), updateManual: vi.fn(async () => true), jobResult: vi.fn(async () => undefined), clicked: vi.fn(async () => true),
   });
 
   it('a re-check that finds a logout or another handle notifies', async () => {

@@ -275,6 +275,29 @@ sites (the top sites and every host in a held workflow) get the content script a
 - A reload needs Developer mode on (Chrome disables a reloaded unpacked extension without it). It is on
   for anyone who used Load unpacked.
 
+### Updates itself (BFL-T-0052)
+
+`fleet/updater.ts` writes a newer release into its own folder, so a person who unzipped the release to
+`Downloads/rzn-extension` never updates by hand.
+
+- Hourly (alarm `rzn-extension-update`), and within 5 minutes of a check-in that says this version is
+  below the server's minimum, it fetches `https://files.rzn.ai/extension/latest.json` and verifies the
+  signature against the key compiled into the extension. A list that fails is ignored; a version at or
+  below the running one is ignored.
+- It probes once per running version that `chrome.downloads` lands in its own folder, writes every file
+  of the new version under `v/<version>/` (downloads bubble hidden, each file read back and its sha256
+  checked), then `manifest.json` last from bytes checked before writing. Self-reload then reloads when
+  idle. The next version deletes the files the extension downloaded for older versions.
+- Fallback, "Update RZN" on the Account page and at most one notification a day, both linking
+  `https://app.rzn.ai/join`: the probe fails (folder not in Downloads, "Ask where to save each file" on),
+  a file does not land exactly, or Windows (way A untested there, gate BFL-G-0007). A failed update never
+  writes `manifest.json`, so the old version keeps running and the next hour retries.
+- A flat dev build (`dist/chrome`) never updates itself. Code finds its own files in both layouts through
+  `src/assetPath.ts`.
+- Proof: `tests/self-update.spec.ts` (new version running with no click; bad signature and bad hash
+  leave the old one; probe failure shows the notice), `tests/release-loads.spec.ts` (the released zip
+  injects its content script, opens its dashboard and loads the runner).
+
 ## Accounts and notifications
 
 Accounts are added by the person. After sign-in the extension reads no site on its own.

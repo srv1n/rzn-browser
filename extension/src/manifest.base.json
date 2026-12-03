@@ -59,6 +59,7 @@
     "debugger",
     "tabs",
     "downloads",
+    "downloads.ui",
     "webNavigation"
   ],
   "host_permissions": [

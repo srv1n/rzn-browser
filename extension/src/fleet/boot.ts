@@ -34,6 +34,8 @@ import { brokerStepFunction, runWithStep, type BrokerDispatch } from '../runner'
 import type { RunResultLike } from './contract';
 
 export const UPDATE_NOTICE_KEY = 'fleet.updateNotice';
+/** The updater's record (`updater.ts` UPDATER_KEY), read here for the Account page. */
+const SELF_UPDATE_KEY = 'fleet.updater';
 export const UPDATE_BADGE = { text: 'UPD', color: '#d74455' } as const;
 /** A site's whoami holds the gate at most this long (the helper bounds it to 60 s). */
 export const WHOAMI_DEADLINE_MS = 60_000;
@@ -352,6 +354,8 @@ export function createFleetBoot(deps: FleetBootDeps): FleetBoot {
             accounts: (await accounts?.list()) ?? [],
             fleet_accounts: accounts ? { added: await accounts.added(), sites: await catalogSites(), setup_done: await accounts.setupDone() } : undefined,
             update_notice: notice,
+            // updater.ts fallback: a newer release this browser cannot install itself.
+            self_update: { manual: (await deps.kv.get<{ manual?: string | null }>(SELF_UPDATE_KEY))?.manual ?? null },
             notify: deps.notify ? await deps.notify.enabled() : undefined,
           };
           break;
