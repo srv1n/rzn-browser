@@ -52,12 +52,15 @@ passed (6 of 6). `vitest` passed for the account, manifest and messaging tests.
   address (backend migration 0048). It needs a migration that adds
   `https://b052a0f17a662df83ba60299fab60f5fa7bb5b2b.extensions.allizom.org/`. The hash comes from
   the gecko id, so the id must stay `browser@rzn.ai`.
-- **Stale job leases (bug, likely in Chrome too):** each attempt to reach the missing native host
+- **Stale job leases (fixed):** each attempt to reach the missing native host
   advances the native port epoch. An in-extension job whose lease was taken before the attempt
-  then fails with "broker request lease is stale". This caused the 2 failed alarm-driven runs.
+  then failed with "broker request lease is stale". This caused the 2 failed alarm-driven runs.
   - Dev builds retry every 1 s; production retries every 5 min, but alarm wake-ups also reconnect.
-  - Runner leases should not depend on the native port.
-  - Not verified on Chrome.
+  - Chrome had it too: test A4 in `extension-fleet-job.spec.ts` (a 4 s page load) failed this way.
+  - Fix: in-extension steps take leases on no native port, so a helper connecting, failing or
+    dropping cannot cancel them. "Connected to native host" is logged, and the helper counts as
+    connected, only after the host's first message; `connectNative` returns a port even with no
+    host installed.
 - **No `debugger` API:**
   - Fails: the CDP rungs of trusted typing and key presses, `upload_file`
     (`DOM.setFileInputFiles`), the cross-origin frame router, `x/x_screenshot` (the only

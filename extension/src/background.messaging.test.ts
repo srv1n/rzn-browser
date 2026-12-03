@@ -126,6 +126,7 @@ describe('content-script navigation and cancellation', () => {
       normalizeSessionId: (session: string) => session,
       registerBrokerRequestLease: () => lease,
       nativePortEpoch: 1,
+      nativePortEpochIsStale: (epoch: number) => epoch !== 1,
       assertBrokerLeaseCurrent: vi.fn(),
       clearBrokerRequestLease: vi.fn(),
       cancelBrokerRequestLease: vi.fn(),

@@ -525,7 +525,29 @@ interface ExtensionResponse {
 
 let nativePort: chrome.runtime.Port | null = null;
 let nativePortEpoch = 0;
+// connectNative() hands back a port even when no helper is installed; the failure arrives later
+// as a disconnect. A port counts as a helper only once the host has sent something over it.
+let nativeHostConfirmedPort: chrome.runtime.Port | null = null;
+// Leases for steps this worker runs itself (fleet jobs, no helper) carry this epoch: they belong
+// to no native port, so a helper connecting, failing or flapping can never cancel them.
+const IN_WORKER_PORT_EPOCH = -1;
 let lastNativePortDisconnectReason: string | null = null;
+
+function nativeHostConfirmed(): boolean {
+  return nativePort !== null && nativeHostConfirmedPort === nativePort;
+}
+
+function confirmNativeHost(port: chrome.runtime.Port): void {
+  if (nativeHostConfirmedPort === port) return;
+  nativeHostConfirmedPort = port;
+  console.log('Connected to native host');
+  logInfo('Connected to native host');
+}
+
+/** A lease's native port is gone. In-worker leases never go stale this way. */
+function nativePortEpochIsStale(epoch: number): boolean {
+  return epoch !== IN_WORKER_PORT_EPOCH && epoch !== nativePortEpoch;
+}
 const EXTENSION_WORKER_BOOT_ID =
   typeof crypto?.randomUUID === 'function'
     ? `extension-worker-${crypto.randomUUID()}`
@@ -1484,7 +1506,7 @@ function brokerLeaseIsCurrent(lease: BrokerRequestLease | null): boolean {
   if (lease.cancelled) {
     return false;
   }
-  if (lease.nativePortEpoch !== nativePortEpoch) {
+  if (nativePortEpochIsStale(lease.nativePortEpoch)) {
     return false;
   }
   return lease.workflowSessionEpoch === getWorkflowSessionState(lease.workflowSessionId).brokerEpoch;
@@ -4079,7 +4101,7 @@ async function handleBrokerMessageWithWatchdog(
   const watchdogMs = brokerMessageWatchdogMs(message);
   const workflowSessionId = normalizeSessionId(sessionId || resolveSessionId(message));
   const lease = registerBrokerRequestLease(message, workflowSessionId, sourceNativePortEpoch, watchdogMs);
-  if (sourceNativePortEpoch !== nativePortEpoch) {
+  if (nativePortEpochIsStale(sourceNativePortEpoch)) {
     cancelBrokerRequestLease(lease, 'native port epoch became stale before queued work started');
     clearBrokerRequestLease(lease);
     return;
@@ -4315,6 +4337,7 @@ function connectToNative(): void {
           });
           return;
         }
+        confirmNativeHost(port);
         if (isNativeHostStdoutHeartbeat(message)) {
           handleNativeHostStdoutHeartbeat(message);
           return;
@@ -4350,8 +4373,9 @@ function connectToNative(): void {
       });
     }
 
-    console.log('Connected to native host successfully');
-    logInfo('Connected to native host successfully');
+    // Not connected yet: a missing host still yields a port. confirmNativeHost logs the connection
+    // on the host's first message.
+    console.log('Native port opened; waiting for the host');
     // A connection is not healthy until the first pong or stdout heartbeat.
     clearReconnectTimer();
     nativeConnectInFlight = false;
@@ -6584,7 +6608,7 @@ function sendResponseToBroker(
   }
   if (
     lease &&
-    lease.nativePortEpoch !== nativePortEpoch &&
+    nativePortEpochIsStale(lease.nativePortEpoch) &&
     !options.allowStalePortEpoch
   ) {
     console.warn('[NativeReconnect] Dropping stale response from previous native port epoch', {
@@ -6848,7 +6872,7 @@ if (chrome.runtime?.onConnect?.addListener) {
       try {
         port.postMessage({
           type: 'RZN_CONTENT_KEEPALIVE_ACK',
-          nativeHostConnected: !!nativePort,
+          nativeHostConnected: nativeHostConfirmed(),
           nativeConnectInFlight,
           host: brokerHostInUse || null,
           ts: now,
@@ -7094,7 +7118,7 @@ async function dispatchBrokerMessageInWorker(message: any, sessionId?: string): 
     correlationId,
     Math.max(20000, brokerMessageWatchdogMs(normalizedMessage as BrokerMessage) + 5000),
   );
-  void dispatchBrokerMessageWithWatchdog(normalizedMessage as BrokerMessage, nativePortEpoch).catch((err) => {
+  void dispatchBrokerMessageWithWatchdog(normalizedMessage as BrokerMessage, IN_WORKER_PORT_EPOCH).catch((err) => {
     console.error('[RZN] in-worker broker message failed:', err);
   });
   return await response;
@@ -7105,7 +7129,7 @@ installExternalVersionReply(chrome.runtime?.onMessageExternal, () => chrome.runt
 // No device token (signed out, or the browser is the helper's) means it never checks in.
 const fleet = installFleet({
   dispatch: dispatchBrokerMessageInWorker,
-  brokerConnected: () => !!nativePort,
+  brokerConnected: nativeHostConfirmed,
   helperAccountStatus: async (browserInstanceId) => {
     if (!nativePort) return null;
     const response: any = await callNativeHostControl('supervisor_rpc', { method: 'account.status', params: { browser_instance_id: browserInstanceId } }, { timeoutMs: 5_000 });
@@ -7118,6 +7142,7 @@ installSelfReload(fleet);
 // broker dispatcher above (no native host); see src/runner/index.ts.
 if (RZN_PAGE_TEST_BRIDGE_ENABLED) {
   (globalThis as any).__rznFleet = fleet; // dev builds: tests trigger a check-in without waiting 30 s
+  (globalThis as any).__rznNativeHostConfirmed = nativeHostConfirmed;
   installRunnerSpike((message, sessionId) => (globalThis as any).__rznTestHandleBrokerMessageWithWatchdog(message, sessionId));
 }
 
@@ -8397,7 +8422,7 @@ async function getCloudUiState(): Promise<any> {
 
   return {
     success: true,
-    nativeHostConnected: !!nativePort,
+    nativeHostConnected: nativeHostConfirmed(),
     nativeHostName: brokerHostInUse,
     cloudStatus: status,
     error,
@@ -8679,7 +8704,7 @@ if (guardListener(chrome.runtime?.onMessage, 'chrome.runtime.onMessage')) {
       }
       sendResponse({
         ok: true,
-        nativeHostConnected: !!nativePort,
+        nativeHostConnected: nativeHostConfirmed(),
         host: brokerHostInUse || null,
       });
     } catch (e: any) {

@@ -100,6 +100,14 @@ async function startRedditFixture(dir: string): Promise<number> {
       hangSeen = true;
       return;
     }
+    // /r/Slow/ answers after 4 s: dev builds retry the missing helper every 1 s meanwhile.
+    if (req.url?.startsWith('/r/Slow/')) {
+      setTimeout(() => {
+        res.writeHead(200, { 'Content-Type': 'text/html' });
+        res.end(LISTING_HTML);
+      }, 4_000);
+      return;
+    }
     res.writeHead(200, { 'Content-Type': 'text/html' });
     res.end(LISTING_HTML);
   });
@@ -201,6 +209,26 @@ test('A1: a queued reddit/listing job is claimed, run and its result posted, wit
   // The job is gone from the device: the next check-in reports nothing running and asks again.
   await checkIn(worker);
   expect(fleet.polls.at(-1)).toMatchObject({ active_job_ids: [], max_jobs: 1 });
+});
+
+test('A4: retries to reach a missing helper during a job never cancel it', async () => {
+  fleet.results = [];
+  // No helper in this profile: each retry opens a native port that fails at once.
+  fleet.queue.push({
+    job_id: 'job_a4',
+    workflow_id: 'reddit/listing',
+    workflow_hash: LISTING_HASH,
+    params: { subreddit: 'Slow', limit: 25 },
+    lease_expires_at_ms: Date.now() + 10 * 60_000,
+    execution_deadline_seconds: 120,
+  });
+  await checkIn(worker);
+  await expect.poll(() => fleet.results.length, { timeout: 30_000 }).toBe(1);
+  const body = fleet.results[0].body;
+  expect(body.status, JSON.stringify(body.run_result?.error)).toBe('succeeded');
+  expect(body.run_result.output.items.map((i: any) => i.key)).toEqual(['reddit:thread:aaa111', 'reddit:thread:bbb222']);
+  // A port that failed is never reported as a helper.
+  expect(await worker.evaluate(() => (globalThis as any).__rznNativeHostConfirmed?.() ?? null)).toBe(false);
 });
 
 test('A3: stopping the service worker mid-job posts an interrupted result on restart', async () => {
