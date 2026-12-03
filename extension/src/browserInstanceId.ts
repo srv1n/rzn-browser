@@ -24,8 +24,14 @@ type BrowserInstanceNavigator = {
   language?: string;
 };
 
+/** The Web Locks API (`navigator.locks`), shared by the worker and every page of the extension. */
+export type BrowserInstanceLocks = {
+  request<T>(name: string, callback: () => Promise<T>): Promise<T>;
+};
+
 type BrowserInstanceIdOptions = {
   storage?: BrowserInstanceStorage;
+  locks?: BrowserInstanceLocks;
   crypto?: BrowserInstanceCrypto;
   runtime?: BrowserInstanceRuntime;
   navigator?: BrowserInstanceNavigator;
@@ -84,18 +90,26 @@ export async function ensureBrowserInstanceId(
   }
 
   const storage = options.storage ?? browserInstanceStorage();
-  pendingBrowserInstanceId = (async () => {
+  const readOrCreate = async (): Promise<string> => {
     const stored = await storage.get(BROWSER_INSTANCE_ID_STORAGE_KEY);
     const existing = stored?.[BROWSER_INSTANCE_ID_STORAGE_KEY];
     if (isBrowserInstanceId(existing)) {
-      cachedBrowserInstanceId = existing;
       return existing;
     }
-
     const generated = generateBrowserInstanceId(options.crypto);
     await storage.set({ [BROWSER_INSTANCE_ID_STORAGE_KEY]: generated });
-    cachedBrowserInstanceId = generated;
     return generated;
+  };
+  // The worker and an extension page (the Account page on first install) each hold their own
+  // copy of this module: without a lock shared by both, each finds no id on a fresh profile and
+  // makes its own, and the page then names a browser the supervisor never sees.
+  const locks = options.locks ?? (globalThis as any).navigator?.locks;
+  pendingBrowserInstanceId = (async () => {
+    const id = locks?.request
+      ? await locks.request(BROWSER_INSTANCE_ID_STORAGE_KEY, readOrCreate)
+      : await readOrCreate();
+    cachedBrowserInstanceId = id;
+    return id;
   })().finally(() => {
     pendingBrowserInstanceId = null;
   });

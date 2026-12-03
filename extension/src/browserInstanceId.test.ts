@@ -66,6 +66,33 @@ describe('browser instance id', () => {
     expect(storage.data[BROWSER_INSTANCE_ID_STORAGE_KEY]).toBe(SECOND_UUID);
   });
 
+  it('agrees across the worker and a page that start together on a fresh profile', async () => {
+    // Shared storage whose reads are slow enough that both contexts read before either writes.
+    const storage = createStorage();
+    storage.get.mockImplementation(async (key: string) => {
+      await new Promise((resolve) => setTimeout(resolve, 5));
+      return { [key]: storage.data[key] };
+    });
+    let tail = Promise.resolve();
+    const locks = {
+      request<T>(_name: string, callback: () => Promise<T>): Promise<T> {
+        const run = tail.then(callback);
+        tail = run.then(() => undefined, () => undefined);
+        return run;
+      },
+    };
+    const ids = [FIRST_UUID, SECOND_UUID];
+    const randomUUID = () => ids.shift()!;
+
+    const worker = ensureBrowserInstanceId({ storage, locks, crypto: { randomUUID } });
+    resetBrowserInstanceIdCacheForTests(); // the page is another copy of the module
+    const page = ensureBrowserInstanceId({ storage, locks, crypto: { randomUUID } });
+
+    await expect(worker).resolves.toBe(FIRST_UUID);
+    await expect(page).resolves.toBe(FIRST_UUID);
+    expect(storage.data[BROWSER_INSTANCE_ID_STORAGE_KEY]).toBe(FIRST_UUID);
+  });
+
   it('includes the ID in ping metadata once initialized', async () => {
     const storage = createStorage();
 
