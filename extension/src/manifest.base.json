@@ -46,6 +46,9 @@
       "run_at": "document_idle"
     }
   ],
+  "externally_connectable": {
+    "matches": ["https://app.rzn.ai/*"]
+  },
   "permissions": [
     "nativeMessaging",
     "scripting",
