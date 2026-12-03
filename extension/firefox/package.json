@@ -1,0 +1,11 @@
+{
+  "name": "rzn-extension-firefox-spike",
+  "private": true,
+  "type": "module",
+  "description": "BFL-T-0055 spike: drive the Firefox build in a downloaded Firefox (never a personal profile)",
+  "devDependencies": {
+    "@puppeteer/browsers": "^2.10.0",
+    "puppeteer-core": "^24.20.0",
+    "web-ext": "^8.9.0"
+  }
+}

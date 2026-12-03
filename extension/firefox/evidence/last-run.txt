@@ -1,0 +1,13 @@
+2026-12-03T12:52:58.002Z
+Firefox firefox/161.0.1, throwaway profile
+installed temporary add-on browser@rzn.ai
+the extension opened moz-extension://6f1c3a52-0d7e-4c1b-9a55-2b7d1f0e4a11/dashboard.html#account on install
+environment {"runtimeId":"browser@rzn.ai","redirectUrl":"https://b052a0f17a662df83ba60299fab60f5fa7bb5b2b.extensions.allizom.org/","backgroundKind":"event page, fleet hook present","runner":true,"debuggerApi":"undefined","connectNative":"function","sessionStorage":"object","offscreen":"undefined"}
+authorize asked with redirect_uri=https://b052a0f17a662df83ba60299fab60f5fa7bb5b2b.extensions.allizom.org/
+token trade {"grant_type":"authorization_code","redirect_uri":"https://b052a0f17a662df83ba60299fab60f5fa7bb5b2b.extensions.allizom.org/"}
+enrolled {"platform":"macos","device_name":"Browser on Mac","capabilities":["fleet_poll","extension_actor"]}
+signed in: true
+claimed after 3 check-ins; health {"browser_running":true,"extension_bridge_up":true,"readiness_cause":null,"cli_version":"extension","extension_version":"0.1.6","uptime_seconds":1,"running_job_ids":[],"accounts":[]}
+result in 528 ms: status=succeeded error=null run_error=null
+items ["reddit:thread:aaa111","reddit:thread:bbb222"]
+PASS: reddit/listing ran in Firefox from a hand-fed job

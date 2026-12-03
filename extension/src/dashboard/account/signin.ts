@@ -11,7 +11,11 @@ export const CLIENT_ID = 'rzn-browser';
 
 type Tabs = Pick<typeof chrome.tabs, 'create' | 'remove' | 'onUpdated' | 'onRemoved'>;
 
-export const redirectUri = (extensionId = chrome.runtime.id): string => `https://${extensionId}.chromiumapp.org/`;
+// Firefox (BFL-T-0055): the id is an email-like gecko id, so the address comes from
+// identity.getRedirectURL() (https://<hash>.extensions.allizom.org/); the Chrome build has no
+// `identity` permission and keeps the chromiumapp.org address.
+export const redirectUri = (extensionId = chrome.runtime.id): string =>
+  (globalThis as any).chrome?.identity?.getRedirectURL?.() || `https://${extensionId}.chromiumapp.org/`;
 
 export function serverUrl(settings: { server_url?: string } | undefined): string {
   return (settings?.server_url || '').trim().replace(/\/+$/, '') || DEFAULT_SERVER_URL;

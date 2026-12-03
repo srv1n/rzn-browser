@@ -2180,9 +2180,9 @@ async function waitForNavigation(
     };
 
     if (waitCondition === 'domcontentloaded') {
-      chrome.webNavigation.onDOMContentLoaded.addListener(onDomContentLoaded, { tabId, frameId: 0 });
+      chrome.webNavigation.onDOMContentLoaded.addListener(onDomContentLoaded);
     } else {
-      chrome.webNavigation.onCompleted.addListener(onCompleted, { tabId, frameId: 0 });
+      chrome.webNavigation.onCompleted.addListener(onCompleted);
       if (waitCondition === 'load') {
         chrome.tabs.onUpdated.addListener(onUpdated);
       }
@@ -2318,7 +2318,7 @@ async function waitForNavigationOrUrlMatch(
       chrome.tabs.onUpdated.addListener(onUpdated);
     }
     if (guardListener(chrome.webNavigation?.onCommitted, 'chrome.webNavigation.onCommitted')) {
-      chrome.webNavigation.onCommitted.addListener(onCommitted, { tabId, frameId: 0 });
+      chrome.webNavigation.onCommitted.addListener(onCommitted);
     }
     if (
       guardListener(
@@ -2326,10 +2326,10 @@ async function waitForNavigationOrUrlMatch(
         'chrome.webNavigation.onHistoryStateUpdated'
       )
     ) {
-      chrome.webNavigation.onHistoryStateUpdated.addListener(onHistory, { tabId, frameId: 0 });
+      chrome.webNavigation.onHistoryStateUpdated.addListener(onHistory);
     }
     if (guardListener(chrome.webNavigation?.onCompleted, 'chrome.webNavigation.onCompleted')) {
-      chrome.webNavigation.onCompleted.addListener(onCompleted, { tabId, frameId: 0 });
+      chrome.webNavigation.onCompleted.addListener(onCompleted);
     }
 
     timeoutHandle = setTimeout(() => {
@@ -4206,7 +4206,8 @@ function dispatchBrokerMessageWithWatchdog(
 
 function isNativeHostUnavailableError(reason: string): boolean {
   const normalized = reason.toLowerCase();
-  return normalized.includes('not found') || normalized.includes('forbidden');
+  // Firefox: "No such native application <name>".
+  return normalized.includes('not found') || normalized.includes('forbidden') || normalized.includes('no such native application');
 }
 
 function handleNativePortDisconnect(
@@ -4241,7 +4242,7 @@ function handleNativePortDisconnect(
   if (
     errorMessage &&
     brokerHostIndex < BROKER_HOST_CANDIDATES.length - 1 &&
-    (errorMessage.toLowerCase().includes('host not found') || errorMessage.toLowerCase().includes('not found'))
+    (errorMessage.toLowerCase().includes('not found') || errorMessage.toLowerCase().includes('no such native application'))
   ) {
     brokerHostIndex++;
     reconnectAttempts = 0;
@@ -4344,7 +4345,8 @@ function connectToNative(): void {
 
     if (guardListener(port?.onDisconnect, 'nativePort.onDisconnect')) {
       port.onDisconnect.addListener(() => {
-        handleNativePortDisconnect(port, portEpoch, chrome.runtime.lastError?.message);
+        // Firefox reports the reason on the port, not runtime.lastError (BFL-T-0055).
+        handleNativePortDisconnect(port, portEpoch, chrome.runtime.lastError?.message ?? (port as any).error?.message);
       });
     }
 
