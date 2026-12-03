@@ -25,6 +25,14 @@ Source setup is in [`setup.sh`](../../setup.sh). Release setup is in
 [`scripts/release/install-runtime.sh`](../../scripts/release/install-runtime.sh)
 and its PowerShell counterpart.
 
+## Planned: the extension as the runner
+
+Not built. Today every machine that takes fleet jobs needs the helper (supervisor and native host)
+installed. The plan is for the extension to sign in, check in, claim server jobs and run them itself,
+with the helper needed only for local CLI and desktop-app runs. A fleet-only browser will then need no install beyond Load unpacked. What changes in this repo is in
+[`docs/features/extension_runner/README.md`](../features/extension_runner/README.md); the product spec is in the backend repo at
+`docs/plans/browser-fleet/extension-runner.md`.
+
 ## Runtime roots
 
 Default roots are selected by
