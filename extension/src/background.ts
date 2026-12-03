@@ -24,6 +24,7 @@ import { tabNavigationChanged, type TabNavigationState } from './tabNavigation';
 import { RZN_BUILD_SIGNATURE, RZN_EXTENSION_TARGET, RZN_PAGE_TEST_BRIDGE_ENABLED } from './buildInfo';
 import { installRunnerSpike } from './runner'; // BFL-T-0033 extension-runner spike
 import { installFleet, UPDATE_BADGE } from './fleet/boot';
+import { installSelfReload } from './fleet/self_reload'; // BFL-T-0049 reloads itself when the version on disk changes
 import { installExternalVersionReply } from './fleet/external'; // BFL-T-0053 join page asks the version
 import { BROKER_MISSING_RETRY_MS } from './fleet/gate'; // BFL-T-0034/0035/0040 the extension's own fleet client
 import { normalizeCloudServerUrl } from './cloudTransport';
@@ -7109,6 +7110,7 @@ const fleet = installFleet({
     return response?.success ? response.result : null;
   },
 });
+installSelfReload(fleet);
 
 // BFL-T-0033 extension-runner spike, dev builds only: the WASM runner's steps go through the
 // broker dispatcher above (no native host); see src/runner/index.ts.

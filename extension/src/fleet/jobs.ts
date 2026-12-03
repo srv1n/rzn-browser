@@ -81,6 +81,8 @@ export interface JobRunner {
   flushPending(): Promise<void>;
   /** Resolves when the running job (if any) has finished and its result has been offered. */
   idle(): Promise<void>;
+  /** Before a reload that cuts the running job short (self_reload.ts): offer it as interrupted now, since the reload clears session storage. */
+  interrupt(): Promise<void>;
 }
 
 export function createJobRunner(deps: JobRunnerDeps): JobRunner {
@@ -254,6 +256,9 @@ export function createJobRunner(deps: JobRunnerDeps): JobRunner {
     async idle() {
       await current?.done;
       await flushing;
+    },
+    async interrupt() {
+      if (current) await offer(await interruptedPost(current.record, now()));
     },
   };
 }

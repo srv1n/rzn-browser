@@ -125,14 +125,18 @@ export async function buildFor(browser: ExtensionBuildTarget, options: BuildOpti
   }
   await fs.rm(distDir, { recursive: true, force: true });
   await fs.mkdir(distDir, { recursive: true });
-  await fs.writeFile(path.join(distDir, 'manifest.json'), JSON.stringify(merged, null, 2));
+  if (options.copyFiles !== false) {
+    await copyBuiltFiles(browser, options);
+  }
   await fs.writeFile(
     path.join(distDir, 'rzn-build.json'),
     JSON.stringify(buildMetadataForTarget(browser, buildSignatureValue), null, 2)
   );
-  if (options.copyFiles !== false) {
-    await copyBuiltFiles(browser, options);
-  }
+  // Last, through a rename: a running extension reloads itself when this file names a new version
+  // (extension/src/fleet/self_reload.ts), so it must never see it before the other files.
+  const manifestPath = path.join(distDir, 'manifest.json');
+  await fs.writeFile(`${manifestPath}.tmp`, JSON.stringify(merged, null, 2));
+  await fs.rename(`${manifestPath}.tmp`, manifestPath);
 }
 
 async function main() {

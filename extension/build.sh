@@ -36,7 +36,9 @@ build_target() {
     echo "Building ${target} extension..."
     echo "Using RZN_EXTENSION_TARGET=${RZN_EXTENSION_TARGET}"
 
-    rm -rf "$build_dir" "${SCRIPT_DIR}/dist/${target}"
+    # dist/<target> is replaced at the end (scripts/build-ext.ts), so a loaded extension keeps its
+    # files while vite runs.
+    rm -rf "$build_dir"
     mkdir -p "$build_dir" "${SCRIPT_DIR}/dist"
 
     echo "Building background script..."
