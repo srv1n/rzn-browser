@@ -25,6 +25,8 @@ export interface RunOptions {
   deadlineMs?: number;
   snapshotMode?: 'none' | 'after_step' | 'on_error';
   stepRpcGraceMs?: number;
+  /** Hand screenshots to the event callback (type 'screenshot', with bytes); it answers with their reference. */
+  screenshots?: boolean;
   source?: string;
   isCancelled?: () => boolean;
 }
@@ -77,7 +79,7 @@ export async function runWithStep(
   params: Record<string, unknown>,
   options: RunOptions,
   step: StepFunction,
-  onEvent: (event: RunnerEvent) => void = () => {},
+  onEvent: (event: RunnerEvent) => void | string = () => {},
 ): Promise<any> {
   await loadRunner();
   return await runWorkflow(manifest, params, options, step, onEvent);

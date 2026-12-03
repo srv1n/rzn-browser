@@ -68,7 +68,10 @@ pub async fn run_workflow(
             _ => SnapshotMode::None,
         },
         workflow_path: source,
-        screenshots: false,
+        screenshots: options_json
+            .get("screenshots")
+            .and_then(Value::as_bool)
+            .unwrap_or(false),
         step_rpc_grace_ms: options_json
             .get("stepRpcGraceMs")
             .and_then(Value::as_u64)
@@ -171,6 +174,26 @@ impl RunEventSink for JsSink {
     }
     fn on_snapshot(&self, dom_hash: Option<&str>) {
         self.emit(json!({ "type": "snapshot", "dom_hash": dom_hash }));
+    }
+    fn on_screenshot(&self, step_id: &str, format: &str, bytes: &[u8]) -> anyhow::Result<String> {
+        // The caller stores the bytes and answers with the reference the result lists.
+        let event = js_sys::JSON::parse(
+            &json!({ "type": "screenshot", "step_id": step_id, "format": format }).to_string(),
+        )
+        .map_err(|err| anyhow!(js_message(err)))?;
+        js_sys::Reflect::set(
+            &event,
+            &JsValue::from_str("bytes"),
+            &js_sys::Uint8Array::from(bytes),
+        )
+        .map_err(|err| anyhow!(js_message(err)))?;
+        let reply = self
+            .on_event
+            .call1(&JsValue::NULL, &event)
+            .map_err(|err| anyhow!(js_message(err)))?;
+        reply
+            .as_string()
+            .ok_or_else(|| anyhow!("screenshot step {step_id}: this caller keeps no screenshots"))
     }
     fn on_session_close(&self) {
         self.emit(json!({ "type": "session_close" }));

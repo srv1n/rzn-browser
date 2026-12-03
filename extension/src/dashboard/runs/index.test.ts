@@ -1,5 +1,7 @@
 import { describe, expect, it, vi } from 'vitest';
 import { mountRuns } from '.';
+import { createFileStore } from '../../fleet/files';
+import { memoryRoot } from '../../fleet/files_testkit';
 import { TestElement, TestRoot, route } from '../testDom';
 
 const run = (id: string, status = 'failed') => ({ run_id: id, workflow_id: 'checkout', origin: 'fleet:job-1', status, started_at: 1_000, ended_at: 3_000, failing_step_index: 2, error_class: 'selector_not_found', fingerprint: 'fp', error_message: 'button missing' });
@@ -25,5 +27,12 @@ describe('Runs tab DOM', () => {
     const root = new TestRoot(); root.children.set('[data-rerun]', new TestElement()); root.children.set('[data-copy-result]', new TestElement()); root.children.set('[data-action-error]', new TestElement());
     const call = vi.fn().mockResolvedValueOnce({ ok: true, record: run('bad'), result: {} }).mockResolvedValueOnce({ paused: true }).mockResolvedValueOnce({ runs: [] }).mockResolvedValueOnce({ workflows: [{ workflow_id: 'checkout' }] }).mockResolvedValueOnce({ capture_unavailable: 'none' });
     await mountRuns(root as any, call, route('runs', 'bad'), { navigate: vi.fn() }); expect(root.innerHTML).toContain('disabled title="Automation is paused."');
+  });
+  it('lists a run\'s stored files with a Download button', async () => {
+    const root = new TestRoot(); root.children.set('[data-rerun]', new TestElement()); root.children.set('[data-copy-result]', new TestElement()); root.children.set('[data-action-error]', new TestElement());
+    const store = createFileStore({ root: memoryRoot().root }); await store.put('bad', 'shot.png', new Uint8Array(2048));
+    const call = vi.fn().mockResolvedValueOnce({ ok: true, record: run('bad'), result: {} }).mockResolvedValueOnce({ paused: false }).mockResolvedValueOnce({ runs: [] }).mockResolvedValueOnce({ workflows: [] }).mockResolvedValueOnce({ capture_unavailable: 'none' });
+    await mountRuns(root as any, call, route('runs', 'bad'), { navigate: vi.fn(), files: store });
+    expect(root.innerHTML).toContain('shot.png'); expect(root.innerHTML).toContain('2.0 KB'); expect(root.innerHTML).toContain('data-download="opfs:bad/shot.png"');
   });
 });

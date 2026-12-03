@@ -1,8 +1,22 @@
+import { createFileStore, FileStore } from '../../fleet/files';
 import { DashboardRoute, dot, duration, esc, isPaused, relativeTime, RpcClient, statusClass } from '../shared';
 
 type Run = { run_id: string; workflow_id: string; origin: string; status: string; started_at: number; ended_at?: number; failing_step_index?: number; error_class?: string; fingerprint?: string; error_message?: string };
-type MountOptions = { navigate: (hash: string) => void };
+type MountOptions = { navigate: (hash: string) => void; files?: FileStore };
 const pageSize = 50;
+const fileStore = createFileStore();
+const size = (bytes: number) => bytes < 1024 ? `${bytes} B` : bytes < 1048576 ? `${(bytes / 1024).toFixed(1)} KB` : `${(bytes / 1048576).toFixed(1)} MB`;
+
+// Dashboard and background share the extension's origin-private storage, so no RPC is needed.
+async function download(store: FileStore, ref: string, name: string): Promise<void> {
+  const file = await store.read(ref);
+  if (!file) return;
+  const url = URL.createObjectURL(file);
+  const link = document.createElement('a');
+  link.href = url; link.download = name; link.click();
+  setTimeout(() => URL.revokeObjectURL(url), 1000);
+}
+
 
 const originLabel = (origin: string) => origin.startsWith('fleet:') ? 'fleet' : origin;
 const option = (value: string, current: string) => `<option value="${esc(value)}" ${value === current ? 'selected' : ''}>${esc(value || 'All')}</option>`;
@@ -67,13 +81,17 @@ async function mountDetail(root: HTMLElement, call: RpcClient, id: string, optio
   const disabled = isPaused(snapshot) || !available;
   const disabledReason = isPaused(snapshot) ? 'Automation is paused.' : 'This workflow is no longer available.';
   const steps = result.steps || [];
+  const store = options.files ?? fileStore;
+  const files = await store.list(decoded).catch(() => []);
   root.innerHTML = `<section><a href="#runs">← All runs</a><header class="page-header"><div><h1>Run ${esc(decoded)}</h1><p>Execution detail and captured failure context.</p></div></header>
     <div class="run-meta">${dot(record.status)} ${esc(record.workflow_id)} <span class="chip">${esc(originLabel(record.origin))}</span></div>
     <h2>Steps</h2><ol class="timeline">${steps.map((step: any, index: number) => `<li class="${index === record.failing_step_index ? 'failed-step' : ''}">${dot(step.status)} <b>${esc(step.step_id || `Step ${index + 1}`)}</b> <small>${esc(step.duration_ms != null ? `${step.duration_ms}ms` : step.duration || '')}</small></li>`).join('') || '<li>No step timeline recorded.</li>'}</ol>
     ${record.error_class || record.fingerprint || record.error_message ? `<section class="error-block"><h2>Failure</h2><span class="chip ${statusClass('failed')}">${esc(record.error_class || 'unknown')}</span><p>${esc(record.error_message || result.error?.message || result.failure_summary?.message || '')}</p><code>${esc(record.fingerprint || result.failure_summary?.fingerprint || '')}</code>${firstSeen ? `<p>First seen ${relativeTime(firstSeen)}</p>` : ''}</section>` : ''}
     <section><h2>Failure context</h2>${context.console_tail ? `<details><summary>Console tail</summary><pre class="console">${esc(context.console_tail)}</pre></details>` : ''}${context.screenshot_b64 ? `<img class="failure-screenshot" alt="Failure screenshot" src="data:image/png;base64,${esc(context.screenshot_b64)}">` : ''}${context.dom_excerpt ? `<details><summary>DOM excerpt</summary><pre>${esc(context.dom_excerpt)}</pre></details>` : ''}${context.capture_unavailable ? `<p class="muted">${esc(context.capture_unavailable)}</p>` : ''}</section>
+    ${files.length ? `<section><h2>Files</h2><ul class="run-files">${files.map(file => `<li>${esc(file.name)} <small>${size(file.size)}</small> <button data-download="${esc(file.ref)}" data-name="${esc(file.name)}">Download</button></li>`).join('')}</ul></section>` : ''}
     <section><h2>Result</h2><button data-copy-result>Copy JSON</button><details><summary>Show result JSON</summary><pre data-result>${esc(JSON.stringify(result, null, 2))}</pre></details></section>
     <button data-rerun ${disabled ? 'disabled title="' + esc(disabledReason) + '"' : ''}>Re-run with same params</button><p data-action-error class="error"></p></section>`;
+  root.querySelectorAll<HTMLElement>('[data-download]').forEach(button => button.addEventListener('click', () => { void download(store, button.dataset.download!, button.dataset.name!); }));
   root.querySelector('[data-copy-result]')?.addEventListener('click', async () => { await navigator.clipboard?.writeText(JSON.stringify(result, null, 2)); });
   root.querySelector('[data-rerun]')?.addEventListener('click', async () => {
     const error = root.querySelector<HTMLElement>('[data-action-error]')!;

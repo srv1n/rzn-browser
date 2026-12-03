@@ -238,7 +238,7 @@ mod tests {
     impl RunEventSink for NoSink {}
 
     #[tokio::test]
-    async fn screenshots_are_written_under_the_artifacts_dir() {
+    async fn persist_screenshot_writes_under_the_artifacts_dir() {
         let manifest = json!({
             "schema_version": "rzn.workflow_manifest", "id": "x/shot", "name": "Shot",
             "version": "1.0.0", "system": "x", "capability": "x.shot",
