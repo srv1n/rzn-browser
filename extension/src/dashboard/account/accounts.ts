@@ -57,13 +57,13 @@ function row(system: string, whoami: boolean, held: AddedAccount | undefined, vi
 }
 
 /** The disclaimer, the daily-re-check line, every row, and the typeahead. */
-export function accountsCard(fa: FleetAccounts, view: AccountsView): string {
+export function accountsCard(fa: FleetAccounts, view: AccountsView, disclaimer = true): string {
   const whoamiOf = new Map(fa.sites.map(s => [s.system, s.whoami]));
   const systems = [...new Set([...TOP_SITES.map(s => s.system), ...fa.added.map(a => a.system), ...view.picked])];
   const rows = systems.map(system => row(system, whoamiOf.get(system) ?? false, fa.added.find(a => a.system === system), view)).join('');
   const options = fa.sites.map(s => `<option value="${esc(s.system)}">`).join('');
   return `<div class="card" data-accounts><div class="card-head"><h2>Accounts RZN may use</h2><p>Only the accounts you add here are used. RZN never reads a site you have not added. It looks again once a day at the accounts you checked, so a sign-out stops their jobs.</p></div>
-<p class="banner warn small" data-disclaimer role="note">${esc(BETA_DISCLAIMER)}</p>${rows}
+${disclaimer ? `<p class="banner warn small" data-disclaimer role="note">${esc(BETA_DISCLAIMER)}</p>` : ''}${rows}
 <div class="device-row"><input data-site-pick list="rzn-sites" aria-label="Find a site" placeholder="Find another site" autocomplete="off" spellcheck="false"><datalist id="rzn-sites">${options}</datalist><button data-pick-add>Add a site</button></div></div>`;
 }
 

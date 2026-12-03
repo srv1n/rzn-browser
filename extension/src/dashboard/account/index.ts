@@ -11,6 +11,7 @@ const laptop = '<svg width="18" height="18" viewBox="0 0 24 24" fill="none" stro
 import { DEFAULT_SERVER_URL as DEFAULT_SERVER, serverUrl, signIn } from './signin';
 import { noBroker, standaloneCall } from './standalone';
 import { EMAIL_NEEDS_EXTENSION, emailAlertsCard, readEmailAlerts, wireEmailAlerts, type EmailAlertsView } from './email_alerts';
+import { poolAccountCard, poolConsentCard, readPool, wirePool } from './pool_card';
 import { accountsCard, newAccountsView, wireAccounts, type FleetAccounts } from './accounts';
 
 type SignIn = (server: string, call: RpcClient) => Promise<unknown>;
@@ -78,13 +79,15 @@ export async function mountAccount(root: HTMLElement, helperCall: RpcClient, _ro
       if (fa && !fa.setup_done && !stopped) {
         // The first sign-in lands here: the person adds accounts before anything is read or run.
         const email: EmailAlertsView = standalone ? await readEmailAlerts(ownCall) : { note: EMAIL_NEEDS_EXTENSION };
-        html = `<section class="narrow"><header class="page-head"><h1>Add your accounts</h1><p class="lede">You are signed in to RZN as ${esc(who)}. Choose the site accounts RZN may use in this browser. Nothing is read until you press Check.</p></header>${error}${accountsCard(fa, view)}${typeof account.notify === 'boolean' ? `<div class="card"><label class="check"><input type="checkbox" data-notify ${account.notify ? 'checked' : ''}> <b>Notify me when RZN needs me</b></label><p class="muted small">A browser notification, at most once a day for each thing, when a site needs you to sign in again or RZN needs your attention. You can change this in Settings.</p></div>` : ''}${emailAlertsCard(email)}<div class="actions"><button class="primary large" data-finish-setup>Done</button></div></section>`;
+        const pool = standalone ? await readPool(ownCall) : null;
+        html = `<section class="narrow"><header class="page-head"><h1>Add your accounts</h1><p class="lede">You are signed in to RZN as ${esc(who)}. Choose the site accounts RZN may use in this browser. Nothing is read until you press Check.</p></header>${error}${pool ? poolConsentCard(pool) : ''}${accountsCard(fa, view, !pool)}${typeof account.notify === 'boolean' ? `<div class="card"><label class="check"><input type="checkbox" data-notify ${account.notify ? 'checked' : ''}> <b>Notify me when RZN needs me</b></label><p class="muted small">A browser notification, at most once a day for each thing, when a site needs you to sign in again or RZN needs your attention. You can change this in Settings.</p></div>` : ''}${emailAlertsCard(email)}<div class="actions"><button class="primary large" data-finish-setup>Done</button></div></section>`;
       } else {
+      const pool = standalone && !stopped ? await readPool(ownCall) : null;
       const banner = stopped ? `<div class="banner ${revoked ? 'bad' : 'warn'}" role="status"><p><b>This browser is ${revoked ? 'signed out from the app' : 'inactive'}.</b> Sign in again to keep saving pages.</p><button class="primary" data-sign-in>Sign in again</button></div>` : '';
       html = `<section class="narrow"><header class="page-head"><h1>Account</h1><p class="lede">Who this browser saves pages for.</p></header>${banner}${update}${error}
 <div class="card user"><span class="avatar lg">${esc((who.match(/[a-z0-9]/i)?.[0] || '?').toUpperCase())}</span><div class="user-text"><span class="label">Signed in as</span><span class="user-email">${esc(who)}</span></div>${status}</div>
 <div class="card"><div class="card-head"><h2>This browser</h2><p>Pages you switch on here are saved to your account.</p></div><div class="device-row"><span class="avatar site">${laptop}</span><div class="device-text"><b>${esc(account.device_name || 'This browser')}</b><span class="muted small">RZN at ${esc(server.replace(/^https?:\/\//, ''))}</span></div><button data-sign-out>Sign out</button></div></div>
-${fa ? accountsCard(fa, view) : sitesCard(Array.isArray(account.accounts) ? account.accounts : [])}${standalone ? '' : `<p class="muted small"><button class="quiet" data-move-browser>Move this browser to the extension</button> signs this browser in on its own, with no helper.</p><p class="muted small"><button class="quiet" data-sign-out-machine>Sign out of this computer</button> signs out every browser here.</p>`}</section>`;
+${pool ? poolAccountCard(pool) : ''}${fa ? accountsCard(fa, view) : sitesCard(Array.isArray(account.accounts) ? account.accounts : [])}${standalone ? '' : `<p class="muted small"><button class="quiet" data-move-browser>Move this browser to the extension</button> signs this browser in on its own, with no helper.</p><p class="muted small"><button class="quiet" data-sign-out-machine>Sign out of this computer</button> signs out every browser here.</p>`}</section>`;
       }
     }
     if (!show(html)) return;
@@ -120,6 +123,7 @@ ${fa ? accountsCard(fa, view) : sitesCard(Array.isArray(account.accounts) ? acco
       try { await call('account.set_notify', { on: (event.target as HTMLInputElement).checked }); }
       catch (cause) { await render(`Couldn't change that. ${friendly(cause, 'RZN account').line}`); }
     });
+    wirePool(root, ownCall, message => { void render(message); });
     wireEmailAlerts(root, ownCall, message => { void render(message); });
     wireAccounts(root, call, view, render);
     root.querySelectorAll<HTMLButtonElement>('[data-site-save]').forEach(button => button.addEventListener('click', async () => {

@@ -6708,8 +6708,12 @@ if (chrome.runtime?.onStartup?.addListener) {
 }
 
 if (chrome.runtime?.onInstalled?.addListener) {
-  chrome.runtime.onInstalled.addListener(async () => {
+  chrome.runtime.onInstalled.addListener(async (details) => {
     logInfo('Extension installed/updated event');
+    // First install only (not an update or a self-reload): lead the person through setup.
+    if (details?.reason === 'install') {
+      chrome.tabs.create({ url: chrome.runtime.getURL('dashboard.html#account') }).catch(error => console.warn('open setup failed:', error));
+    }
     initializeBrowserInstanceId();
     ensureNativeKeepaliveAlarm();
     connectToNative();

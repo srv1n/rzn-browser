@@ -27,6 +27,7 @@ import {
 } from './gate';
 import { chromeNotifier, type Notifier } from './notify';
 import { createEmailAlerts, type EmailAlerts } from './email_alerts';
+import { createPool, type Pool } from './pool';
 import { createFileStore } from './files';
 import { createStandaloneSink, refuseUploadStandalone } from './files_sink';
 import { brokerStepFunction, runWithStep, type BrokerDispatch } from '../runner';
@@ -82,6 +83,7 @@ export interface FleetBootDeps {
   notify?: Notifier;
   /** The server-held "email me if my browser stops working" choice; built from the device token when absent. */
   emailAlerts?: EmailAlerts;
+  pool?: Pool;
   /** Extra client wiring (busy). */
   client?: Partial<FleetClientDeps>;
 }
@@ -124,6 +126,7 @@ export function createFleetBoot(deps: FleetBootDeps): FleetBoot {
   let enrolled = false;
   const serverUrl = async () => (await deps.account.getDeviceToken())?.server_url ?? '';
   const emailAlerts = deps.emailAlerts ?? createEmailAlerts({ getDeviceToken: () => deps.account.getDeviceToken(), fetch: deps.fetch });
+  const pool = deps.pool ?? createPool({ kv: deps.kv, getDeviceToken: () => deps.account.getDeviceToken(), fetch: deps.fetch, now: deps.now });
   const getDeviceToken = async () => (await deps.account.getDeviceToken())?.device_token ?? null;
   const jobs = deps.runJob
     ? createJobRunner({
@@ -134,7 +137,7 @@ export function createFleetBoot(deps: FleetBootDeps): FleetBoot {
         loadManifest: (id, hash) => loadJobManifest(deps.catalog, client.fetchManifest, id, hash),
         run: deps.runJob,
         keepalive: deps.keepalive,
-        onResult: (workflowId, status) => deps.notify?.jobResult(workflowId, status),
+        onResult: async (workflowId, status) => { await pool.record(workflowId, status); await deps.notify?.jobResult(workflowId, status); },
         fetch: deps.fetch,
         now: deps.now,
         log: (message) => console.warn(`[fleet] ${message}`),
@@ -315,6 +318,12 @@ export function createFleetBoot(deps: FleetBootDeps): FleetBoot {
         if (!allowed.success) return allowed;
         if (message.method === 'account.set_notify') await deps.notify.setEnabled(message.params?.on !== false);
         return { success: true, result: { on: await deps.notify.enabled() } };
+      }
+      if (message?.method === 'account.get_pool' || message?.method === 'account.set_pool') {
+        const allowed = await deps.account.handleMessage({ method: 'account.status' }, sender);
+        if (!allowed.success) return allowed;
+        try { return { success: true, result: message.method === 'account.set_pool' ? await pool.setJoined(message.params?.join === true) : await pool.view() }; }
+        catch (cause) { return { success: false, error: cause instanceof Error ? cause.message : 'Something went wrong.' }; }
       }
       if (message?.method === 'account.get_email_alerts' || message?.method === 'account.set_email_alerts') {
         const allowed = await deps.account.handleMessage({ method: 'account.status' }, sender);
