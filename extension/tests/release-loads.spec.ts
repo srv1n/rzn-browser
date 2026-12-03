@@ -16,7 +16,8 @@ import { fileURLToPath } from 'url';
 import { layoutRelease } from '../scripts/release';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
-const releaseDir = path.resolve(__dirname, '../../dist/release');
+// RZN_RELEASE_DIR: a folder holding a downloaded latest.json and rzn-extension.zip (the public release).
+const releaseDir = process.env.RZN_RELEASE_DIR || path.resolve(__dirname, '../../dist/release');
 const zipPath = path.join(releaseDir, 'rzn-extension.zip');
 const devBuild = path.resolve(__dirname, '../dist/chrome');
 
