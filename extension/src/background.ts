@@ -4463,6 +4463,9 @@ async function handleBrokerMessage(
     const workflowSessionId = normalizeSessionId(sessionId || resolveSessionId(message));
     // Health checks must not wait for startup persistence. Identity is included once
     // the asynchronous browser-instance initialization has populated the memory cache.
+    // The one exception is short: claims_fleet_jobs comes from the stored device, read once per
+    // worker, so the first ping after a restart already tells the supervisor (BFL-T-0037).
+    await Promise.race([fleet.ready, new Promise((resolve) => setTimeout(resolve, 250))]);
     sendResponseToBrokerRaw({
       req_id: isOrchestratorFormat ? undefined : requestId,
       task_id: isOrchestratorFormat ? requestId : undefined,
@@ -7091,7 +7094,15 @@ async function dispatchBrokerMessageInWorker(message: any, sessionId?: string): 
 
 // The extension's own fleet account, check-in, server jobs and update notice (src/fleet/boot.ts).
 // No device token (signed out, or the browser is the helper's) means it never checks in.
-const fleet = installFleet({ dispatch: dispatchBrokerMessageInWorker, brokerConnected: () => !!nativePort });
+const fleet = installFleet({
+  dispatch: dispatchBrokerMessageInWorker,
+  brokerConnected: () => !!nativePort,
+  helperAccountStatus: async (browserInstanceId) => {
+    if (!nativePort) return null;
+    const response: any = await callNativeHostControl('supervisor_rpc', { method: 'account.status', params: { browser_instance_id: browserInstanceId } }, { timeoutMs: 5_000 });
+    return response?.success ? response.result : null;
+  },
+});
 
 // BFL-T-0033 extension-runner spike, dev builds only: the WASM runner's steps go through the
 // broker dispatcher above (no native host); see src/runner/index.ts.

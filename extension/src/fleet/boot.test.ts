@@ -1,5 +1,6 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { createFleetBoot, installFleet, UPDATE_BADGE, UPDATE_NOTICE_KEY, type AccountApi } from './boot';
+import { createFleetBoot, installFleet, OLD_HELPER_MESSAGE, UPDATE_BADGE, UPDATE_NOTICE_KEY, whoamiOutcome, type AccountApi, type FleetBootDeps } from './boot';
+import { gateLocalStep, serverHolder } from './gate';
 import { MemoryCatalogStorage, MemoryKeyValueStore } from './catalog';
 import { CHECK_IN_ALARM, CHECK_IN_PERIOD_MINUTES, type AlarmsApi } from './client';
 import type { FleetPollResponse } from './contract';
@@ -181,6 +182,115 @@ describe('server jobs', () => {
     await boot.start();
     expect(polls[0].body.max_jobs).toBe(0);
     expect(boot.jobs).toBeNull();
+  });
+});
+
+/** A boot with a runner, a scripted poll and a catalog holding the whoami workflows. */
+async function jobBoot(extra: Partial<FleetBootDeps> = {}, runJob: FleetBootDeps['runJob'] = async () => ({ version: 'rzn.run_result', run_id: 'r', workflow_id: 'w', status: 'succeeded' })) {
+  const bodies: any[] = [];
+  const catalog = new MemoryCatalogStorage();
+  for (const site of ['x', 'reddit', 'linkedin']) {
+    await catalog.putWorkflow({ workflow_id: `${site}/whoami`, content_hash: `h-${site}`, manifest: { id: `${site}/whoami` } });
+  }
+  const fetchFn = (async (_u: unknown, init?: RequestInit) => {
+    bodies.push(JSON.parse(String(init?.body)));
+    return new Response(JSON.stringify({ device_status: 'active' }), { status: 200 });
+  }) as typeof fetch;
+  const kv = new MemoryKeyValueStore();
+  const boot = createFleetBoot({
+    account: fakeAccount().api, kv, session: new MemoryKeyValueStore(), catalog,
+    extensionVersion: '0.1.6', alarms: fakeAlarms().api, fetch: fetchFn, runJob, ...extra,
+  });
+  return { boot, bodies, kv };
+}
+
+describe('site-account report', () => {
+  it('runs one site whoami per check-in through the gate and reports what it found', async () => {
+    const seen: Array<{ id: unknown; gate: string | undefined }> = [];
+    const { boot, bodies } = await jobBoot({}, async (manifest: any) => {
+      seen.push({ id: manifest.id, gate: boot.gate.current()?.holder });
+      return { version: 'rzn.run_result', run_id: 'r', workflow_id: manifest.id, status: 'succeeded', output: { account: '@Alice' } };
+    });
+    await boot.start();
+    expect(seen).toEqual([{ id: 'x/whoami', gate: serverHolder('whoami:x') }]);
+    expect(boot.gate.current()).toBeNull();
+    await boot.handleAlarm({ name: CHECK_IN_ALARM });
+    expect(bodies[1].health.accounts).toEqual([expect.objectContaining({ system: 'x', account: 'alice', source: 'whoami' })]);
+    expect(seen.map((s) => s.id)).toEqual(['x/whoami', 'reddit/whoami']);
+    const status = await boot.handleMessage({ method: 'account.status' }, OWN_PAGE);
+    expect(status.result.accounts.map((a: any) => a.system)).toEqual(['x', 'reddit']);
+  });
+
+  it('skips the refresh while a local run or a server job holds the gate, and tries again later', async () => {
+    const runJob = vi.fn(async () => ({ version: 'rzn.run_result', run_id: 'r', workflow_id: 'w', status: 'succeeded', output: { account: 'bob' } }));
+    const { boot, bodies } = await jobBoot({}, runJob);
+    await boot.ready;
+    gateLocalStep(boot.gate, 'cli', Date.now());
+    await boot.start();
+    expect(runJob).not.toHaveBeenCalled();
+    expect(bodies[0].max_jobs).toBe(0);
+    boot.gate.release('local:cli');
+    boot.gate.acquire(serverHolder('job_1'), Date.now() + 60_000);
+    await boot.handleAlarm({ name: CHECK_IN_ALARM });
+    expect(runJob).not.toHaveBeenCalled();
+    boot.gate.release(serverHolder('job_1'));
+    await boot.handleAlarm({ name: CHECK_IN_ALARM });
+    expect(runJob).toHaveBeenCalledTimes(1);
+  });
+
+  it('reads whoami as the helper does: a handle, null for a login wall, a throw otherwise', () => {
+    const base = { version: 'rzn.run_result', run_id: 'r', workflow_id: 'x/whoami' };
+    expect(whoamiOutcome({ ...base, status: 'succeeded', output: { data: { account: 'Alice' } } })).toBe('Alice');
+    expect(whoamiOutcome({ ...base, status: 'failed', error: { code: 'login_required', message: 'log in' } })).toBeNull();
+    expect(whoamiOutcome({ ...base, status: 'failed', error: { code: 'x', message: 'y' }, failure_summary: { error_class: 'auth_wall' } })).toBeNull();
+    expect(() => whoamiOutcome({ ...base, status: 'failed', error: { code: 'timeout', message: 'timed out' } })).toThrow();
+    expect(() => whoamiOutcome({ ...base, status: 'succeeded', output: {} })).toThrow();
+  });
+
+  it('keeps an account the person types on the Account page', async () => {
+    const { boot } = await jobBoot();
+    expect((await boot.handleMessage({ method: 'account.set_site_account', params: { system: 'reddit', account: 'u/Bob' } }, OWN_PAGE)).success).toBe(true);
+    const status = await boot.handleMessage({ method: 'account.status' }, OWN_PAGE);
+    expect(status.result.accounts).toEqual([expect.objectContaining({ system: 'reddit', account: 'bob', source: 'typed' })]);
+  });
+});
+
+describe('claims_fleet_jobs for the bridge hello', () => {
+  it('is known from the stored device before the first check-in', async () => {
+    const { boot } = await jobBoot();
+    await boot.ready;
+    expect(boot.claimsFleetJobs()).toBe(true);
+  });
+
+  it('is false with no device, or with no runner', async () => {
+    const none = await jobBoot({ account: fakeAccount(null).api });
+    await none.boot.ready;
+    expect(none.boot.claimsFleetJobs()).toBe(false);
+    const { boot } = setup([{ device_status: 'active' }]);
+    await boot.ready;
+    expect(boot.claimsFleetJobs()).toBe(false);
+  });
+});
+
+describe('a helper that holds this browser and predates claims_fleet_jobs', () => {
+  const signIn = { method: 'account.sign_in', params: { browser_instance_id: 'b1', server_url: 'https://s', code: 'c', code_verifier: 'v', redirect_uri: 'r' } };
+
+  it('blocks the extension sign-in with a plain next step', async () => {
+    const account = fakeAccount();
+    const { boot } = await jobBoot({ account: account.api, helperAccountStatus: async () => ({ enrolled: true, signed_in: true }) });
+    expect(await boot.handleMessage(signIn, OWN_PAGE)).toEqual({ success: false, error: OLD_HELPER_MESSAGE });
+    expect(await boot.handleMessage({ ...signIn, method: 'account.add_browser' }, OWN_PAGE)).toEqual({ success: false, error: OLD_HELPER_MESSAGE });
+    expect(account.api.calls).not.toContain('account.sign_in');
+    expect(OLD_HELPER_MESSAGE.length).toBeLessThanOrEqual(140);
+  });
+
+  it('lets it through with a current helper, a helper without this browser, or no broker', async () => {
+    for (const helper of [{ enrolled: true, understands_claims_fleet_jobs: true }, { enrolled: false }, null]) {
+      const account = fakeAccount();
+      const { boot } = await jobBoot({ account: account.api, helperAccountStatus: async () => helper });
+      expect((await boot.handleMessage(signIn, OWN_PAGE)).success).toBe(true);
+      expect(account.api.calls).toContain('account.sign_in');
+    }
   });
 });
 

@@ -193,8 +193,16 @@ So the build runs the Rust runner over the `execute_step` dispatcher and does no
   loop back.
 - No native host installed: noted once in session storage, then retried every 5 minutes, also
   across worker restarts; the 30 s keepalive alarm no longer reconnects in that state.
-- Not wired yet: the daily site-account report (`createAccountReporter`), so check-ins from the
-  extension carry no `accounts`.
+- Site accounts: each check-in with no job running reads one due site with the catalog's
+  `<site>/whoami` (daily per site, as the helper). The read takes the gate like a job, so it never
+  runs beside a server job or a local run; a held gate skips it until a later check-in. Check-ins
+  carry the result in `accounts`; the Account page lists them and keeps a typed account.
+- `claims_fleet_jobs` is read from the stored device when the worker starts; the ping reply waits
+  for that read (250 ms at most), so the first ping after a restart already carries it.
+- A helper older than this change keeps claiming for its browsers. The helper's `account.status`
+  now carries `understands_claims_fleet_jobs: true`; when the broker is connected and the helper
+  holds a device for this browser without that field, the extension refuses to sign in or add the
+  browser and says to update the desktop helper or move the browser to the extension.
 - Proof so far: `src/fleet/{boot,jobs,gate}.test.ts`; `tests/extension-fleet-job.spec.ts` (headless,
   loopback fake fleet: a `reddit/listing` job claimed, run and posted; a worker stopped mid-job
   reports the job interrupted on restart); `cargo test -p rzn-browser claims_fleet_jobs`.

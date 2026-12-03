@@ -10,7 +10,7 @@
 
 import * as account from './account';
 import { chromeKeyValueStore, idbCatalogStorage, type CatalogStorage, type KeyValueStore } from './catalog';
-import { CHECK_IN_ALARM, createFleetClient, type AlarmsApi, type FleetClient, type FleetClientDeps, type FleetClientState } from './client';
+import { CHECK_IN_ALARM, createAccountReporter, createFleetClient, type AlarmsApi, type FleetClient, type FleetClientDeps, type FleetClientState } from './client';
 import { NO_NOTICE, updateNoticeFor, type UpdateNotice } from './version';
 import { createJobRunner, loadJobManifest, type JobRunner, type JobRunnerDeps } from './jobs';
 import {
@@ -21,14 +21,20 @@ import {
   isLocalHold,
   localHolder,
   noteBrokerMissing,
+  serverHolder,
   type JobGate,
 } from './gate';
 import { createFileStore } from './files';
 import { createStandaloneSink, refuseUploadStandalone } from './files_sink';
 import { brokerStepFunction, runWithStep, type BrokerDispatch } from '../runner';
+import type { RunResultLike } from './contract';
 
 export const UPDATE_NOTICE_KEY = 'fleet.updateNotice';
 export const UPDATE_BADGE = { text: 'UPD', color: '#d74455' } as const;
+/** A site's whoami holds the gate at most this long (the helper bounds it to 60 s). */
+export const WHOAMI_DEADLINE_MS = 60_000;
+export const OLD_HELPER_MESSAGE =
+  'This browser is signed in through an older desktop helper. Update the desktop helper, or move this browser to the extension.';
 
 type DeviceCredentials = Awaited<ReturnType<typeof account.getDeviceToken>>;
 
@@ -54,7 +60,13 @@ export interface FleetBootDeps {
   /** `chrome.storage.session` in the extension: the running job and the results not yet taken. */
   session?: KeyValueStore;
   keepalive?: () => unknown;
-  /** Extra client wiring (accounts, busy). */
+  /**
+   * The helper's `account.status` for a browser, or null with no broker connected. Used at sign-in:
+   * a helper that holds a device for this browser and does not know `claims_fleet_jobs` would keep
+   * claiming for it, so the extension does not also enroll.
+   */
+  helperAccountStatus?: (browserInstanceId: string) => Promise<any | null>;
+  /** Extra client wiring (busy). */
   client?: Partial<FleetClientDeps>;
 }
 
@@ -65,6 +77,8 @@ export interface FleetBoot {
   gate: JobGate;
   /** For the bridge hello: this extension is signed in and enrolled itself, so it claims for its browser. */
   claimsFleetJobs(): boolean;
+  /** Resolves once `claimsFleetJobs()` reflects the stored device (read at worker start). */
+  ready: Promise<void>;
   /**
    * The gate for one native-broker message of a local run: `execute_step` takes or renews the
    * hold (refused while a server job runs), `session_close` frees it. Null means go ahead.
@@ -108,10 +122,40 @@ export function createFleetBoot(deps: FleetBootDeps): FleetBoot {
         log: (message) => console.warn(`[fleet] ${message}`),
       })
     : null;
+  const now = deps.now ?? Date.now;
+
+  /**
+   * The site's `<site>/whoami` from the catalog, run like a job: it takes the gate, so it never
+   * runs beside a server job or a local run. A held gate throws, which skips this refresh and keeps
+   * what is known (the site is tried again at a later check-in).
+   */
+  async function runWhoami(site: string): Promise<string | null> {
+    const holder = serverHolder(`whoami:${site}`);
+    await gate.ready;
+    if (jobs?.isRunning() || !gate.acquire(holder, now() + WHOAMI_DEADLINE_MS + 5_000).ok) {
+      throw new Error('the browser is busy');
+    }
+    try {
+      const held = await deps.catalog.getWorkflow(`${site}/whoami`);
+      if (!held) throw new Error(`no ${site}/whoami in the catalog`);
+      const result = await deps.runJob!(held.manifest, {}, {
+        runId: `whoami-${site}-${now()}`,
+        workflowHash: held.content_hash,
+        deadlineMs: WHOAMI_DEADLINE_MS,
+        isCancelled: () => false,
+      });
+      return whoamiOutcome(result);
+    } finally {
+      gate.release(holder);
+    }
+  }
+  const accounts = jobs ? createAccountReporter({ kv: deps.kv, runWhoami, enabled: () => true, now: deps.now }) : undefined;
+
   const client: FleetClient = createFleetClient({
     serverUrl,
     getDeviceToken,
     claimJobs: jobs !== null,
+    accounts,
     // A local run holding the browser: claim nothing and report busy.
     isBusy: async () => {
       await gate.ready;
@@ -142,11 +186,19 @@ export function createFleetBoot(deps: FleetBootDeps): FleetBoot {
   }
 
   /** After a check-in: forget a revoked device, recompute the notice from the last reply. */
+  /** Claiming for this browser: a runner, a stored device, and no revoke/dormant stop. */
+  async function refreshEnrolled(state?: FleetClientState) {
+    const status = (state ?? (await client.getState())).status;
+    enrolled = jobs !== null && !!(await deps.account.getDeviceToken()) && status !== 'stopped_revoked' && status !== 'stopped_dormant';
+  }
+  // Read at construction, so the first ping after a worker restart already answers correctly.
+  const ready = refreshEnrolled().catch(() => undefined);
+
   async function settle(state: FleetClientState) {
     if (state.status === 'stopped_revoked' && (await deps.account.getDeviceToken())) {
       await deps.account.forgetDevice();
     }
-    enrolled = jobs !== null && !!(await deps.account.getDeviceToken()) && state.status !== 'stopped_revoked' && state.status !== 'stopped_dormant';
+    await refreshEnrolled(state);
     if (state.status === 'online') {
       await showNotice(
         updateNoticeFor(
@@ -162,6 +214,7 @@ export function createFleetBoot(deps: FleetBootDeps): FleetBoot {
     jobs,
     gate,
     claimsFleetJobs: () => enrolled,
+    ready,
     gateLocalMessage(cmd, sessionId, stepBudgetMs) {
       if (!sessionId) return null;
       if (cmd === 'session_close') {
@@ -191,6 +244,18 @@ export function createFleetBoot(deps: FleetBootDeps): FleetBoot {
       return true;
     },
     async handleMessage(message, sender) {
+      if (message?.method === 'account.sign_in' || message?.method === 'account.add_browser') {
+        const browserId = typeof message?.params?.browser_instance_id === 'string' ? message.params.browser_instance_id : '';
+        const helper = browserId ? await deps.helperAccountStatus?.(browserId).catch(() => null) : null;
+        if (helper?.enrolled && helper.understands_claims_fleet_jobs !== true) return { success: false, error: OLD_HELPER_MESSAGE };
+      }
+      if (message?.method === 'account.set_site_account' && accounts) {
+        // The same caller check as every other account call: a status call answers it.
+        const allowed = await deps.account.handleMessage({ method: 'account.status' }, sender);
+        if (!allowed.success) return allowed;
+        const ok = await accounts.setTypedAccount(String(message.params?.system ?? ''), String(message.params?.account ?? ''));
+        return ok ? { success: true, result: { ok: true } } : { success: false, error: 'That account name could not be read.' };
+      }
       const reply = await deps.account.handleMessage(message, sender);
       if (!reply.success) return reply;
       switch (message?.method) {
@@ -199,6 +264,7 @@ export function createFleetBoot(deps: FleetBootDeps): FleetBoot {
           reply.result = {
             ...reply.result,
             fleet: { state: state.status, reason: state.reason, last_check_in_ms: state.lastCheckInMs },
+            accounts: (await accounts?.list()) ?? [],
             update_notice: notice,
           };
           break;
@@ -218,6 +284,37 @@ export function createFleetBoot(deps: FleetBootDeps): FleetBoot {
     },
     updateNotice: () => notice,
   };
+}
+
+/** The helper's `whoami_outcome`: a handle, null for a login wall, a throw for anything else. */
+export function whoamiOutcome(result: RunResultLike): string | null {
+  if (result.status === 'succeeded') {
+    const found = findStringField(result.output, 'account');
+    if (found) return found;
+    throw new Error('whoami found no account');
+  }
+  const error = result.error as { code?: string; message?: string } | undefined;
+  const summary = result.failure_summary as { error_class?: string } | undefined;
+  const text = `${error?.code ?? ''} ${error?.message ?? ''} ${summary?.error_class ?? ''}`.toLowerCase();
+  if (['login_required', 'login required', 'auth_wall'].some((marker) => text.includes(marker))) return null;
+  throw new Error(error?.message || 'whoami failed');
+}
+
+function findStringField(value: unknown, key: string): string | null {
+  if (Array.isArray(value)) {
+    for (const item of value) {
+      const found = findStringField(item, key);
+      if (found) return found;
+    }
+  } else if (value && typeof value === 'object') {
+    const own = (value as Record<string, unknown>)[key];
+    if (typeof own === 'string' && own) return own;
+    for (const nested of Object.values(value)) {
+      const found = findStringField(nested, key);
+      if (found) return found;
+    }
+  }
+  return null;
 }
 
 /**
