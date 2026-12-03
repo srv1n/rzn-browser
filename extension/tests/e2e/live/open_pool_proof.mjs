@@ -162,6 +162,48 @@ async function run() {
   log('stopped');
 }
 
+// Row 3: the contributor's own credentials against every operator route of the pool tenant.
+// Runs in the extension's worker, which holds them; only statuses and short bodies come out.
+async function probe() {
+  const [jobId, deviceId] = rest;
+  const ctx = await launch(true);
+  const worker = ctx.serviceWorkers()[0] ?? (await ctx.waitForEvent('serviceworker', { timeout: 15_000 }));
+  const W = encodeURIComponent('reddit/listing');
+  const routes = [
+    ['GET', '/v1/fleet/jobs'], ['POST', '/v1/fleet/jobs', { workflow_id: 'reddit/listing', params: { subreddit: 'rust' }, lane: 'pool', target: { kind: 'tag', value: 'site:reddit' } }],
+    ['GET', `/v1/fleet/jobs/${jobId}`], ['POST', `/v1/fleet/jobs/${jobId}/cancel`],
+    ['GET', '/v1/fleet/devices'], ['POST', `/v1/fleet/devices/${deviceId}/revoke`], ['POST', `/v1/fleet/devices/${deviceId}/reactivate`],
+    ['PATCH', `/v1/fleet/devices/${deviceId}`, { name: 'x' }],
+    ['GET', '/v1/fleet/enrollment-codes'], ['POST', '/v1/fleet/enrollment-codes', {}],
+    ['GET', '/v1/fleet/workflows'], ['POST', '/v1/fleet/workflows', { id: 'probe/x' }], ['GET', `/v1/fleet/workflows/${W}/versions`],
+    ['POST', `/v1/fleet/catalog/${W}/release`, { content_hash: '0', force: true, pool_safe: true }],
+    ['POST', `/v1/fleet/catalog/${W}/pause`, { reason: 'probe' }], ['POST', `/v1/fleet/catalog/${W}/rollback`, {}],
+    ['POST', `/v1/fleet/catalog/${W}/retire`], ['PUT', '/v1/fleet/families/reddit-browser', {}],
+    ['GET', '/v1/fleet/candidates'], ['GET', '/v1/fleet/schedules'], ['POST', '/v1/fleet/schedules', {}],
+    ['GET', '/v1/fleet/health/workflows'], ['GET', `/v1/fleet/health/devices/${deviceId}`], ['GET', '/v1/fleet/history'],
+    ['GET', `/v1/fleet/jobs/${jobId}/artifacts`],
+  ];
+  const out = await worker.evaluate(async ({ routes }) => {
+    const stored = (await chrome.storage.local.get('rzn_fleet_account')).rzn_fleet_account || {};
+    const creds = { device: stored.device?.device_token, user: stored.access_token };
+    const result = { stored_keys: Object.keys(stored).sort(), rows: [] };
+    for (const [who, token] of Object.entries(creds)) {
+      if (!token) { result.rows.push({ who, missing: true }); continue; }
+      for (const [method, path, body] of routes) {
+        const r = await fetch(`${stored.server_url}${path}`, { method, headers: { Authorization: `Bearer ${token}`, ...(body ? { 'Content-Type': 'application/json' } : {}) }, body: body ? JSON.stringify(body) : undefined });
+        const text = (await r.text()).slice(0, 160);
+        result.rows.push({ who, method, path, status: r.status, body: text });
+      }
+    }
+    return result;
+  }, { routes });
+  fs.writeFileSync(path.join(dir, 'probe.json'), JSON.stringify({ at: stamp(), ...out }, null, 2));
+  for (const r of out.rows) log(r.who, r.method || '', r.path || '', r.status ?? 'missing', (r.body || '').replace(/\s+/g, ' ').slice(0, 100));
+  log('stored keys:', out.stored_keys.join(','));
+  await ctx.close();
+}
+
 if (cmd === 'join') await join();
 else if (cmd === 'run') await run();
+else if (cmd === 'probe') await probe();
 else { console.error(`unknown command ${cmd}`); process.exit(2); }
