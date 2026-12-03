@@ -306,8 +306,16 @@ if [[ -n "$RUNTIME_ROOT_DIR" ]]; then
   RZN_RUNTIME_DIR="$RUNTIME_ROOT_DIR" "$CLI_PATH" workflow pull --repo-root "$(pwd)"
 
   if [[ "$OSTYPE" == "darwin"* && "$PROFILE" == "release" ]]; then
-    echo "Installing the per-user launchd runtime owner"
-    "$CLI_PATH" supervisor service install --app-base "$RUNTIME_ROOT_DIR" --restart --json
+    # The runtime owner is a per-user launchd agent in the user's screen session. A user with
+    # no screen session (an SSH-only account) has none: say so and finish the rest, since the
+    # browser that would use it runs in that session too.
+    if launchctl print "gui/$(id -u)" >/dev/null 2>&1; then
+      echo "Installing the per-user launchd runtime owner"
+      "$CLI_PATH" supervisor service install --app-base "$RUNTIME_ROOT_DIR" --restart --json
+    else
+      echo "[WARN] $(id -un) has no screen session on this Mac, so the launchd runtime owner was not"
+      echo "       installed. Run make install again from a Terminal in the account whose browser joins the fleet."
+    fi
   fi
 fi
 
