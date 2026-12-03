@@ -54,5 +54,5 @@ test('join page: another origin gets no answer', async () => {
   const page = await openJoin('https://example.test');
   await page.waitForTimeout(5_000);
   await expect(page.locator('.step.done')).toHaveCount(0);
-  await expect(page.locator('#status')).toHaveText('Waiting for the extension…');
+  await expect(page.locator('#status')).toHaveText('This page will notice when RZN is installed.');
 });
