@@ -69,6 +69,7 @@ help:
 	@echo "  make install       - Release install (CLI + native host + Chrome/Edge/Chromium extension bundles)"
 	@echo "  make setup         - Dev setup (debug-first, lighter local wiring)"
 	@echo "  make release VERSION=1.2.3 - Sync versions, tag v1.2.3, and push it so GitHub Actions publishes the release"
+	@echo "  make release-extension [DRY_RUN=1] - Build, sign and upload the Chrome extension zip + latest.json"
 	@echo "  make doctor        - Validate local wiring (sock/manifest)"
 	@echo "  make run W=...     - Run a workflow via CLI factory"
 	@echo "  make x-export-threads HANDLE=... [WINDOW=week|month|custom] [SINCE=YYYY-MM-DD UNTIL=YYYY-MM-DD] [MODE=live|top] [LIMIT=10] [DOWNLOAD=1]"
@@ -324,6 +325,15 @@ release:
 	fi
 	@echo "🏷️ Preparing release v$(VERSION)..."
 	bash ./scripts/release/release.sh "$(VERSION)"
+
+# Publish the Chrome extension for the join page and the self-updater (open-pool spec 4.4):
+# dist/release/{rzn-extension/,rzn-extension.zip,latest.json}, signed, then uploaded to R2.
+# DRY_RUN=1 builds and signs only. See extension/scripts/release.ts.
+.PHONY: release-extension
+release-extension:
+	cd extension && bun scripts/release.ts ensure-key
+	$(MAKE) build-ext
+	cd extension && DRY_RUN=$(DRY_RUN) bun scripts/release.ts publish
 
 # Validate local native-host wiring for primary Chromium-family browsers.
 doctor:
