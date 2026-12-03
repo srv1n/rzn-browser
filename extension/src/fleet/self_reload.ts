@@ -12,6 +12,7 @@
 // - After a reload or update, open tabs of catalog sites get the content script again, so the
 //   next job there needs no manual refresh.
 
+import { assetPath, assetURL } from '../assetPath';
 import { TOP_SITES } from './accounts_list';
 import { chromeKeyValueStore, idbCatalogStorage, type CatalogStorage, type KeyValueStore } from './catalog';
 import { CHECK_IN_ALARM } from './client';
@@ -157,14 +158,14 @@ export async function reinjectCatalogTabs(catalog: CatalogStorage = idbCatalogSt
   const done: number[] = [];
   for (const tabId of ids) {
     try {
-      await chrome.scripting.executeScript({ target: { tabId }, files: ['contentScript.js'] });
+      await chrome.scripting.executeScript({ target: { tabId }, files: [assetPath('contentScript.js')] });
       const [bridge] = await chrome.scripting.executeScript({
         target: { tabId },
         world: 'MAIN',
         func: () => (window as any).__rznPageBridgeInstalled === true,
       });
       if (bridge?.result !== true) {
-        await chrome.scripting.executeScript({ target: { tabId }, files: ['pageBridge.js'], world: 'MAIN' });
+        await chrome.scripting.executeScript({ target: { tabId }, files: [assetPath('pageBridge.js')], world: 'MAIN' });
       }
       done.push(tabId);
     } catch (error) {
@@ -206,7 +207,7 @@ export function installSelfReload(fleet: FleetForReload): SelfReload {
 
   // Every 5 s while a dashboard page is open. Each tick calls an extension API, which keeps the
   // worker alive exactly as long as a dashboard is open.
-  const dashboardUrl = chrome.runtime.getURL('dashboard.html');
+  const dashboardUrl = assetURL('dashboard.html');
   let timer: ReturnType<typeof setInterval> | null = null;
   const tick = async () => {
     const tabs = await chrome.tabs.query({}).catch(() => [] as chrome.tabs.Tab[]);

@@ -13,6 +13,7 @@
 
 import { chromeKeyValueStore, type KeyValueStore } from './catalog';
 import { loginUrlFor, TOP_SITES } from './accounts_list';
+import { assetURL } from '../assetPath';
 
 export type NotifyReason = 'logged_out' | 'different_account' | 'signed_out' | 'failed_in_a_row' | 'update_needed';
 
@@ -125,12 +126,12 @@ export function createNotifier(deps: NotifyDeps): Notifier {
 export function chromeNotifier(): Notifier {
   return createNotifier({
     kv: chromeKeyValueStore(),
-    getURL: (path) => chrome.runtime.getURL(path),
+    getURL: (path) => assetURL(path),
     openTab: (url) => void chrome.tabs.create({ url }),
     log: (message) => console.warn(`[fleet] ${message}`),
     create: (id, options) => {
       if (!chrome.notifications?.create) throw new Error('chrome.notifications is unavailable');
-      return chrome.notifications.create(id, { type: 'basic', iconUrl: 'icons/brain-128.png', ...options });
+      return chrome.notifications.create(id, { type: 'basic', iconUrl: assetURL('icons/brain-128.png'), ...options });
     },
   });
 }

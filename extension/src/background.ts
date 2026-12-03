@@ -1,6 +1,7 @@
 // Background script for RZN Browser Automation
 // Handles communication between broker and content script
 import { pruneDOM } from './domPrune';
+import { assetPath, assetURL } from './assetPath';
 
 import { logInfo, logError, logDebug, logWarn, setNativePort } from './logger';
 import { cdpIntegration } from './cdp/integration';
@@ -2615,14 +2616,14 @@ async function ensureContentReady(tabId: number, injectPath = 'contentScript.js'
 
   // 3) Fallback: inject content script
   try {
-    await chrome.scripting.executeScript({ target: { tabId }, files: [injectPath] });
+    await chrome.scripting.executeScript({ target: { tabId }, files: [assetPath(injectPath)] });
     const [bridge] = await chrome.scripting.executeScript({
       target: { tabId },
       world: 'MAIN',
       func: () => (window as any).__rznPageBridgeInstalled === true,
     });
     if (bridge?.result !== true) {
-      await chrome.scripting.executeScript({ target: { tabId }, files: ['pageBridge.js'], world: 'MAIN' });
+      await chrome.scripting.executeScript({ target: { tabId }, files: [assetPath('pageBridge.js')], world: 'MAIN' });
     }
   } catch (e) {
     console.warn('[ensureContentReady] executeScript returned:', e);
@@ -2863,7 +2864,7 @@ async function ensureEvalBridgeReady(tabId: number, timeoutMs = 8000): Promise<v
   try {
     await chrome.scripting.executeScript({
       target: { tabId },
-      files: ['pageBridge.js'],
+      files: [assetPath('pageBridge.js')],
       world: 'MAIN',
     });
   } catch (error) {
@@ -6740,7 +6741,7 @@ if (chrome.runtime?.onInstalled?.addListener) {
     logInfo('Extension installed/updated event');
     // First install only (not an update or a self-reload): lead the person through setup.
     if (details?.reason === 'install') {
-      chrome.tabs.create({ url: chrome.runtime.getURL('dashboard.html#account') }).catch(error => console.warn('open setup failed:', error));
+      chrome.tabs.create({ url: assetURL('dashboard.html#account') }).catch(error => console.warn('open setup failed:', error));
     }
     initializeBrowserInstanceId();
     ensureNativeKeepaliveAlarm();
@@ -6748,9 +6749,11 @@ if (chrome.runtime?.onInstalled?.addListener) {
 
     // Register content scripts for auto-injection
     try {
+      // A registration outlives a self-update, and its old v/<version>/ path goes away: register afresh.
+      await chrome.scripting.unregisterContentScripts({ ids: ['rzn_main'] }).catch(() => undefined);
       await chrome.scripting.registerContentScripts([{
         id: 'rzn_main',
-        js: ['contentScript.js'],
+        js: [assetPath('contentScript.js')],
         matches: ['http://*/*','https://*/*'],
         allFrames: true,
         runAt: 'document_idle'

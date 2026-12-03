@@ -9,6 +9,7 @@
 // check-in and claiming are not wired here.
 
 import initRunner, { runWorkflow } from './pkg/rzn_runner.js';
+import { assetURL } from '../assetPath';
 
 export const RUNNER_WASM_PATH = 'runner/rzn_runner_bg.wasm';
 export const RUNNER_SPIKE_MESSAGE = 'rzn_runner_spike_run';
@@ -50,7 +51,7 @@ export async function loadRunner(path: string = RUNNER_WASM_PATH): Promise<{ loa
     const started = performance.now();
     let response: Response;
     try {
-      response = await fetch(chrome.runtime.getURL(path));
+      response = await fetch(assetURL(path));
     } catch (error: any) {
       throw new RunnerLoadError(`runner module ${path} could not be fetched: ${error?.message || error}`);
     }
