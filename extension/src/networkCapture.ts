@@ -12,6 +12,8 @@ export interface CaptureSpec {
   max_body_bytes?: unknown;
   max_total_bytes?: unknown;
   stop?: unknown;
+  /** "page" (default): kept in the page by pageBridge, no debugger. "cdp": the debugger's Network domain. */
+  backend?: unknown;
 }
 
 export interface CapturedResponse {
@@ -57,7 +59,7 @@ export function captureError(code: string, message: string): Error {
   return error;
 }
 
-interface Config {
+export interface Config {
   pattern: RegExp;
   urlPattern: string;
   resourceTypes: Set<string> | null;
@@ -82,13 +84,9 @@ interface Capture {
   ownsAttachment: boolean;
   held: boolean;
   requests: Map<string, Request>;
-  responses: CapturedResponse[];
+  keeper: ResponseKeeper;
   bodyReads: Set<Promise<void>>;
-  bodyKeys: Set<string>;
-  totalBytes: number;
   seq: number;
-  duplicates: number;
-  dropped: CaptureRead['dropped'];
   detached: string | null;
 }
 
@@ -125,6 +123,72 @@ export function parseCaptureSpec(spec: CaptureSpec): Config {
   };
 }
 
+/** A body the page received, before it is parsed for the workflow. */
+export interface KeptBody {
+  seq: number;
+  url: string;
+  method: string;
+  status: number;
+  mime_type: string;
+  resource_type: string;
+  text: string;
+}
+
+export type Dropped = CaptureRead['dropped'];
+
+export function noDrops(): Dropped {
+  return { too_large: 0, over_budget: 0, failed: 0, body_unavailable: 0 };
+}
+
+/**
+ * The caps both backends apply, in one place: one body at most max_body_bytes, at most
+ * max_responses bodies and max_total_bytes in all, a body seen twice for the same URL kept once.
+ */
+export class ResponseKeeper {
+  kept: KeptBody[] = [];
+  duplicates = 0;
+  dropped: Dropped = noDrops();
+  private keys = new Set<string>();
+  private count = 0;
+  private totalBytes = 0;
+
+  constructor(readonly config: Config) {}
+
+  /** True when no further body fits; the caller then skips reading it. */
+  full(): boolean {
+    return this.count >= this.config.maxResponses;
+  }
+
+  add(body: KeptBody): void {
+    const { config } = this;
+    if (body.text.length > config.maxBodyBytes) {
+      this.dropped.too_large++;
+      return;
+    }
+    const key = bodyKey(body.url, body.text);
+    if (this.keys.has(key)) {
+      this.duplicates++;
+      return;
+    }
+    if (this.totalBytes + body.text.length > config.maxTotalBytes || this.full()) {
+      this.dropped.over_budget++;
+      return;
+    }
+    this.keys.add(key);
+    this.count++;
+    this.totalBytes += body.text.length;
+    this.kept.push(body);
+  }
+
+  /** The kept bodies parsed for the workflow, in the order the responses arrived. */
+  responses(): CapturedResponse[] {
+    return this.kept
+      .slice()
+      .sort((a, b) => a.seq - b.seq)
+      .map(({ text, ...meta }) => ({ ...meta, bytes: text.length, ...parseBody(text, meta.mime_type) }));
+  }
+}
+
 /** FNV-1a; with the URL and length it keys duplicate bodies without keeping a second copy. */
 function bodyKey(url: string, text: string): string {
   let hash = 0x811c9dc5;
@@ -143,7 +207,7 @@ function decodeBody(body: string, base64Encoded: boolean): string {
   return new TextDecoder().decode(bytes);
 }
 
-function parseBody(text: string, mimeType: string): { json?: unknown; text?: string } {
+export function parseBody(text: string, mimeType: string): { json?: unknown; text?: string } {
   const trimmed = text.trimStart();
   if (/json/i.test(mimeType) || trimmed.startsWith('{') || trimmed.startsWith('[')) {
     try {
@@ -186,13 +250,9 @@ export class NetworkCapture {
       ownsAttachment: false,
       held: false,
       requests: new Map(),
-      responses: [],
+      keeper: new ResponseKeeper(config),
       bodyReads: new Set(),
-      bodyKeys: new Set(),
-      totalBytes: 0,
       seq: 0,
-      duplicates: 0,
-      dropped: { too_large: 0, over_budget: 0, failed: 0, body_unavailable: 0 },
       detached: null,
     };
     this.captures.set(sessionId, capture);
@@ -278,9 +338,9 @@ export class NetworkCapture {
     }
     return {
       url_pattern: capture.config.urlPattern,
-      responses: capture.responses.slice().sort((a, b) => a.seq - b.seq),
-      duplicates: capture.duplicates,
-      dropped: { ...capture.dropped },
+      responses: capture.keeper.responses(),
+      duplicates: capture.keeper.duplicates,
+      dropped: { ...capture.keeper.dropped },
       detached: capture.detached,
     };
   }
@@ -330,7 +390,7 @@ export class NetworkCapture {
         break;
       }
       case 'Network.loadingFailed':
-        if (requests.delete(params.requestId)) capture.dropped.failed++;
+        if (requests.delete(params.requestId)) capture.keeper.dropped.failed++;
         break;
       case 'Network.loadingFinished': {
         const request = requests.get(params.requestId);
@@ -345,9 +405,9 @@ export class NetworkCapture {
   }
 
   private async keepBody(capture: Capture, tabId: number, requestId: string, request: Request): Promise<void> {
-    const { config } = capture;
-    if (capture.responses.length >= config.maxResponses) {
-      capture.dropped.over_budget++;
+    const { keeper } = capture;
+    if (keeper.full()) {
+      keeper.dropped.over_budget++;
       return;
     }
     let text: string;
@@ -356,33 +416,17 @@ export class NetworkCapture {
       text = decodeBody(String(body?.body ?? ''), body?.base64Encoded === true);
     } catch {
       // Evicted from the browser's buffer, or the page navigated away first.
-      capture.dropped.body_unavailable++;
+      keeper.dropped.body_unavailable++;
       return;
     }
-    if (text.length > config.maxBodyBytes) {
-      capture.dropped.too_large++;
-      return;
-    }
-    const key = bodyKey(request.url, text);
-    if (capture.bodyKeys.has(key)) {
-      capture.duplicates++;
-      return;
-    }
-    if (capture.totalBytes + text.length > config.maxTotalBytes || capture.responses.length >= config.maxResponses) {
-      capture.dropped.over_budget++;
-      return;
-    }
-    capture.bodyKeys.add(key);
-    capture.totalBytes += text.length;
-    capture.responses.push({
+    keeper.add({
       seq: request.seq ?? ++capture.seq,
       url: request.url,
       method: request.method,
       status: request.status ?? 0,
       mime_type: request.mimeType ?? '',
       resource_type: request.resourceType,
-      bytes: text.length,
-      ...parseBody(text, request.mimeType ?? ''),
+      text,
     });
   }
 }

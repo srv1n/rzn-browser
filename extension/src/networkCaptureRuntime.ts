@@ -1,9 +1,12 @@
-// The extension's one NetworkCapture: it shares this extension's debugger attachment with the
-// frame router (see FrameRouter.holdAttachment) and never issues a request.
+// The extension's one response capture. capture_responses runs on the page backend by default
+// (pageBridge keeps the bodies in the page; no debugger, no banner) and on the debugger backend
+// when its step says `backend: "cdp"`; the debugger one shares this extension's attachment with
+// the frame router (see FrameRouter.holdAttachment). Neither issues a request.
 import { frameRouter } from './cdp/frameRouter';
 import { NetworkCapture } from './networkCapture';
+import { CaptureRouter, PageCapture } from './pageCaptureBackend';
 
-export const networkCapture = new NetworkCapture({
+const cdpCapture = new NetworkCapture({
   attach: (tabId) => chrome.debugger.attach({ tabId }, '1.3'),
   detach: (tabId) => chrome.debugger.detach({ tabId }),
   send: (tabId, method, params) => chrome.debugger.sendCommand({ tabId }, method, params),
@@ -11,7 +14,28 @@ export const networkCapture = new NetworkCapture({
   release: (tabId) => frameRouter.releaseAttachment(tabId),
 });
 
+const pageCapture = new PageCapture({
+  exec: async (tabId, func, args) => {
+    const [first] = await chrome.scripting.executeScript({
+      target: { tabId, frameIds: [0] },
+      world: 'MAIN',
+      injectImmediately: true,
+      func: func as any,
+      args: args as any[],
+    });
+    return first?.result as any;
+  },
+});
+
+export const networkCapture = new CaptureRouter(cdpCapture, pageCapture);
+
 if (typeof chrome !== 'undefined' && chrome.debugger?.onEvent?.addListener) {
-  chrome.debugger.onEvent.addListener((source, method, params) => networkCapture.onEvent(source as any, method, params));
-  chrome.debugger.onDetach.addListener((source, reason) => networkCapture.onDetach(source?.tabId, String(reason || '')));
+  chrome.debugger.onEvent.addListener((source, method, params) => cdpCapture.onEvent(source as any, method, params));
+  chrome.debugger.onDetach.addListener((source, reason) => cdpCapture.onDetach(source?.tabId, String(reason || '')));
+}
+
+if (typeof chrome !== 'undefined' && chrome.webNavigation?.onCommitted?.addListener) {
+  chrome.webNavigation.onBeforeNavigate.addListener((d) => pageCapture.onBeforeNavigate(d.tabId, d.frameId));
+  chrome.webNavigation.onCommitted.addListener((d) => pageCapture.onDocument(d.tabId, d.frameId));
+  chrome.webNavigation.onDOMContentLoaded.addListener((d) => pageCapture.onDocument(d.tabId, d.frameId));
 }

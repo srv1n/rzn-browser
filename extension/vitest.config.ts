@@ -7,6 +7,7 @@ export default defineConfig({
     passWithNoTests: true,
     exclude: [
       'tests/e2e/**',
+      'tests/*.spec.ts',
       'dist/**',
       'node_modules/**',
     ],

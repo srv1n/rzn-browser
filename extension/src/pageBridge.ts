@@ -7,6 +7,15 @@
 // the isolated-world content script consumes them and writes responses back.
 
 import { RZN_BUILD_SIGNATURE, RZN_PAGE_TEST_BRIDGE_ENABLED } from './buildInfo';
+import { installPageCapture } from './pageCapture';
+
+// capture_responses' page backend: wrap fetch and XMLHttpRequest before the page's own scripts
+// run, in the top frame only (the debugger backend also watches only the top target).
+try {
+  if (window === window.top) installPageCapture(window);
+} catch {
+  // Never break the page.
+}
 
 declare global {
   interface Window {

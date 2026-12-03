@@ -9,7 +9,9 @@ const headless = process.env.RZN_PW_HEADFUL !== '1';
 const channel = (process.env.RZN_PW_CHANNEL || (headless ? 'chromium' : undefined)) as any;
 
 export default defineConfig({
-  testDir: 'tests/e2e',
+  testDir: 'tests',
+  // tests/e2e, plus the specs kept directly under tests/ (x-capture-no-debugger.spec.ts and others).
+  testMatch: ['e2e/**/*.spec.ts', '*.spec.ts'],
   timeout: 60_000,
   retries: 0,
   fullyParallel: true,
