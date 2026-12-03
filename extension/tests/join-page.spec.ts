@@ -47,7 +47,7 @@ async function openJoin(origin: string) {
 test('join page: steps turn green when the extension answers', async () => {
   const page = await openJoin('https://app.rzn.ai');
   await expect(page.locator('#status')).toHaveText('Now sign in, in the tab that just opened.', { timeout: 15_000 });
-  await expect(page.locator('.step.done')).toHaveCount(4);
+  await expect(page.locator('.step.done')).toHaveCount(6);
 });
 
 test('join page: another origin gets no answer', async () => {
