@@ -13,6 +13,16 @@ import { chromeKeyValueStore, idbCatalogStorage, type CatalogStorage, type KeyVa
 import { CHECK_IN_ALARM, createFleetClient, type AlarmsApi, type FleetClient, type FleetClientDeps, type FleetClientState } from './client';
 import { NO_NOTICE, updateNoticeFor, type UpdateNotice } from './version';
 import { createJobRunner, loadJobManifest, type JobRunner, type JobRunnerDeps } from './jobs';
+import {
+  brokerRetryDue,
+  clearBrokerMissing,
+  createJobGate,
+  gateLocalStep,
+  isLocalHold,
+  localHolder,
+  noteBrokerMissing,
+  type JobGate,
+} from './gate';
 import { createFileStore } from './files';
 import { createStandaloneSink, refuseUploadStandalone } from './files_sink';
 import { brokerStepFunction, runWithStep, type BrokerDispatch } from '../runner';
@@ -51,6 +61,20 @@ export interface FleetBootDeps {
 export interface FleetBoot {
   client: FleetClient;
   jobs: JobRunner | null;
+  /** One job at a time across server jobs and local runs. */
+  gate: JobGate;
+  /** For the bridge hello: this extension is signed in and enrolled itself, so it claims for its browser. */
+  claimsFleetJobs(): boolean;
+  /**
+   * The gate for one native-broker message of a local run: `execute_step` takes or renews the
+   * hold (refused while a server job runs), `session_close` frees it. Null means go ahead.
+   */
+  gateLocalMessage(cmd: string, sessionId: string, stepBudgetMs: number): ReturnType<typeof gateLocalStep>;
+  /** No native host installed: true the first time (log it once), then quiet. */
+  brokerMissing(): Promise<boolean>;
+  /** A connect attempt is due (never missing, or the 5 min retry has come). */
+  brokerRetryDue(): Promise<boolean>;
+  brokerFound(): Promise<void>;
   /** Worker start: the alarm, one check-in, the notice. */
   start(): Promise<void>;
   /** True when the alarm was the fleet's. */
@@ -65,11 +89,15 @@ export function createFleetBoot(deps: FleetBootDeps): FleetBoot {
   let notice: UpdateNotice = NO_NOTICE;
   let badgeShown = false;
 
+  const session = deps.session ?? deps.kv;
+  const gate = createJobGate(session, deps.now);
+  let enrolled = false;
   const serverUrl = async () => (await deps.account.getDeviceToken())?.server_url ?? '';
   const getDeviceToken = async () => (await deps.account.getDeviceToken())?.device_token ?? null;
   const jobs = deps.runJob
     ? createJobRunner({
-        session: deps.session ?? deps.kv,
+        session,
+        gate,
         serverUrl,
         getDeviceToken,
         loadManifest: (id, hash) => loadJobManifest(deps.catalog, client.fetchManifest, id, hash),
@@ -84,7 +112,11 @@ export function createFleetBoot(deps: FleetBootDeps): FleetBoot {
     serverUrl,
     getDeviceToken,
     claimJobs: jobs !== null,
-    isBusy: () => jobs?.isRunning() ?? false,
+    // A local run holding the browser: claim nothing and report busy.
+    isBusy: async () => {
+      await gate.ready;
+      return (jobs?.isRunning() ?? false) || isLocalHold(gate.current());
+    },
     getActiveJobIds: () => jobs?.activeJobIds() ?? [],
     onAssignments: jobs ? (assigned) => jobs.onAssignments(assigned) : undefined,
     onCancellations: jobs ? (ids) => jobs.onCancellations(ids) : undefined,
@@ -114,6 +146,7 @@ export function createFleetBoot(deps: FleetBootDeps): FleetBoot {
     if (state.status === 'stopped_revoked' && (await deps.account.getDeviceToken())) {
       await deps.account.forgetDevice();
     }
+    enrolled = jobs !== null && !!(await deps.account.getDeviceToken()) && state.status !== 'stopped_revoked' && state.status !== 'stopped_dormant';
     if (state.status === 'online') {
       await showNotice(
         updateNoticeFor(
@@ -127,6 +160,19 @@ export function createFleetBoot(deps: FleetBootDeps): FleetBoot {
   return {
     client,
     jobs,
+    gate,
+    claimsFleetJobs: () => enrolled,
+    gateLocalMessage(cmd, sessionId, stepBudgetMs) {
+      if (!sessionId) return null;
+      if (cmd === 'session_close') {
+        gate.release(localHolder(sessionId));
+        return null;
+      }
+      return cmd === 'execute_step' ? gateLocalStep(gate, sessionId, (deps.now ?? Date.now)(), stepBudgetMs) : null;
+    },
+    brokerMissing: () => noteBrokerMissing(session, (deps.now ?? Date.now)()),
+    brokerRetryDue: () => brokerRetryDue(session, (deps.now ?? Date.now)()),
+    brokerFound: () => clearBrokerMissing(session),
     async start() {
       // A job on record from a worker that died is reported before this worker asks for another.
       await jobs?.recover();
@@ -165,6 +211,7 @@ export function createFleetBoot(deps: FleetBootDeps): FleetBoot {
           break;
         case 'account.sign_out':
           await client.stop();
+          enrolled = false;
           break;
       }
       return reply;

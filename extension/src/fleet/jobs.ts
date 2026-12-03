@@ -14,6 +14,7 @@
 
 import type { CatalogStorage, KeyValueStore, ManifestFetcher } from './catalog';
 import { manifestContentHash } from './catalog';
+import { SERVER_HOLD_FALLBACK_MS, serverHolder, waitForGate, type JobGate } from './gate';
 import {
   BROWSER_UNAVAILABLE,
   parseFleetError,
@@ -59,6 +60,8 @@ export interface JobRunnerDeps {
   /** Runs the manifest through the runner; rejects when the manifest does not load. */
   run: (manifest: unknown, params: Record<string, unknown>, options: RunJobOptions) => Promise<RunResultLike>;
   keepalive?: () => unknown;
+  /** One job at a time with local runs (gate.ts): a job waits for a local run inside its deadline. */
+  gate?: JobGate;
   fetch?: typeof fetch;
   now?: () => number;
   log?: (message: string) => void;
@@ -146,28 +149,43 @@ export function createJobRunner(deps: JobRunnerDeps): JobRunner {
     const runId = `fleet-${job.job_id}`;
     const timer = deps.keepalive ? setInterval(() => void deps.keepalive?.(), KEEPALIVE_MS) : undefined;
     let result: RunResultLike;
+    const holder = serverHolder(job.job_id);
+    const deadlineSecs = job.execution_deadline_seconds && job.execution_deadline_seconds > 0 ? job.execution_deadline_seconds : DEFAULT_JOB_DEADLINE_SECS;
+    const deadlineAt = record.started_at_ms + deadlineSecs * 1000;
     try {
+      if (deps.gate) {
+        const holdUntil = record.lease_expires_at_ms ?? record.started_at_ms + SERVER_HOLD_FALLBACK_MS;
+        // A local run holding the browser makes the job wait inside its deadline, as the helper does.
+        if (!(await waitForGate(deps.gate, holder, holdUntil, deadlineAt, () => state.cancelled, now))) {
+          throw state.cancelled
+            ? new EarlyFailure('cancelled while waiting for the browser')
+            : new WaitedOut();
+        }
+      }
       let manifest: unknown;
       try {
         manifest = await deps.loadManifest(job.workflow_id, job.workflow_hash);
       } catch (error) {
         throw new EarlyFailure(`workflow cache/fetch failed: ${messageOf(error)}`);
       }
-      const deadlineSecs = job.execution_deadline_seconds && job.execution_deadline_seconds > 0 ? job.execution_deadline_seconds : DEFAULT_JOB_DEADLINE_SECS;
       try {
         result = await deps.run(manifest, paramsObject(job.params), {
           runId,
           workflowHash: job.workflow_hash,
-          deadlineMs: deadlineSecs * 1000,
+          deadlineMs: Math.max(1, deadlineAt - now()),
           isCancelled: () => state.cancelled,
         });
       } catch (error) {
         throw new EarlyFailure(`workflow load failed: ${messageOf(error)}`);
       }
     } catch (error) {
-      result = failedResult(runId, job.workflow_id, 'fleet_execution_error', error instanceof EarlyFailure ? error.message : messageOf(error));
+      result =
+        error instanceof WaitedOut
+          ? { ...failedResult(runId, job.workflow_id, 'execution_deadline_exceeded', 'execution deadline exceeded'), status: 'timed_out' }
+          : failedResult(runId, job.workflow_id, 'fleet_execution_error', error instanceof EarlyFailure ? error.message : messageOf(error));
     } finally {
       if (timer !== undefined) clearInterval(timer);
+      deps.gate?.release(holder);
     }
     if (result.status !== 'succeeded' && !result.failure_summary) {
       const error = result.error as { code?: string; message?: string } | undefined;
@@ -218,6 +236,8 @@ export function createJobRunner(deps: JobRunnerDeps): JobRunner {
     async recover() {
       const record = await deps.session.get<JobRecord | null>(JOB_RECORD_KEY);
       if (record && !current) {
+        await deps.gate?.ready;
+        deps.gate?.release(serverHolder(record.job_id));
         await hold(await interruptedPost(record, now()));
         await deps.session.set(JOB_RECORD_KEY, null);
       }
@@ -349,4 +369,5 @@ function messageOf(error: unknown): string {
 }
 
 class EarlyFailure extends Error {}
+class WaitedOut extends Error {}
 

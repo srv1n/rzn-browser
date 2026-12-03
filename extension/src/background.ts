@@ -23,7 +23,8 @@ import { buildScriptEvalBody } from './scriptingEvalBody';
 import { tabNavigationChanged, type TabNavigationState } from './tabNavigation';
 import { RZN_BUILD_SIGNATURE, RZN_EXTENSION_TARGET, RZN_PAGE_TEST_BRIDGE_ENABLED } from './buildInfo';
 import { installRunnerSpike } from './runner'; // BFL-T-0033 extension-runner spike
-import { installFleet, UPDATE_BADGE } from './fleet/boot'; // BFL-T-0034/0035/0040 the extension's own fleet client
+import { installFleet, UPDATE_BADGE } from './fleet/boot';
+import { BROKER_MISSING_RETRY_MS } from './fleet/gate'; // BFL-T-0034/0035/0040 the extension's own fleet client
 import { normalizeCloudServerUrl } from './cloudTransport';
 import {handleFleetRunNotice,installFleetNotificationClickHandler} from './ui/notifications';
 import { FleetWindowRegistry } from './ui/fleetWindow';
@@ -681,7 +682,8 @@ let nativeConnectStartedAtMs = 0;
 let nativeReconnectSlowMode = false;
 const RECONNECT_BASE_DELAY_MS = 1000;
 const RECONNECT_MAX_DELAY_MS = 15000;
-const NATIVE_UNAVAILABLE_RETRY_DELAY_MS = RZN_PAGE_TEST_BRIDGE_ENABLED ? 1000 : 60_000;
+// No host installed: a standalone browser looks again every 5 minutes (BFL-T-0037).
+const NATIVE_UNAVAILABLE_RETRY_DELAY_MS = RZN_PAGE_TEST_BRIDGE_ENABLED ? 1000 : BROKER_MISSING_RETRY_MS;
 const RECONNECT_ALARM_NAME = 'rzn_native_reconnect';
 const NATIVE_KEEPALIVE_ALARM_NAME = 'rzn_native_keepalive';
 const NATIVE_KEEPALIVE_PERIOD_MINUTES = 0.5;
@@ -768,6 +770,7 @@ async function runNativeHeartbeat(timeoutMs = HEARTBEAT_TIMEOUT_MS): Promise<voi
     missedNativeHeartbeats = 0;
     reconnectAttempts = 0;
     nativeReconnectSlowMode = false;
+    void fleet.brokerFound();
   } catch (error) {
     // disconnectNativePort rejects outstanding callbacks. Ignore those stale failures
     // after a replacement port has been installed.
@@ -4246,7 +4249,10 @@ function handleNativePortDisconnect(
   }
   if (errorMessage && isNativeHostUnavailableError(errorMessage)) {
     nativeReconnectSlowMode = true;
-    logError('Native host unavailable; run `rzn-browser native-host doctor`', { error: errorMessage });
+    // Standalone (no helper installed) is a normal state: say it once, then retry quietly.
+    void fleet.brokerMissing().then((first) => {
+      if (first) logInfo('No native host installed; running standalone', { error: errorMessage });
+    });
     scheduleReconnect();
     return;
   }
@@ -4324,6 +4330,12 @@ function connectToNative(): void {
           return;
         }
         if(message.cmd==='fleet_run_notice'){void handleFleetRunNotice(message.payload as any);return;}
+        // One job at a time: a local run's step is refused while a server job holds the browser.
+        const busy = fleet.gateLocalMessage(brokerDispatchCommandName(message), normalizeSessionId(resolveSessionId(message)), brokerMessageWatchdogMs(message));
+        if (busy) {
+          sendResponseToBroker({ req_id: message.req_id, task_id: message.task_id, success: false, error_code: busy.error_code, error_msg: busy.error_msg, result: { remaining_ms: busy.remaining_ms, job_id: busy.job_id } });
+          return;
+        }
         void dispatchBrokerMessageWithWatchdog(message, portEpoch);
       });
     }
@@ -4512,6 +4524,8 @@ async function handleBrokerMessage(
           watchdog_session_quarantine: true,
           port_scoped_disconnect_suppression: true,
           native_message_frame_cap: true,
+          // BFL-T-0037: signed in and enrolled itself, so the supervisor skips its fleet loop here.
+          claims_fleet_jobs: fleet.claimsFleetJobs(),
         },
       },
     }, { lease: brokerLease });
@@ -6765,10 +6779,14 @@ if (chrome.alarms?.onAlarm?.addListener) {
       if (nativePort) return;
       // Connect now. scheduleReconnect() would return early if an earlier backoff timer is
       // still recorded, and a native port that stays down for minutes (seen 2026-11-11, 18 min)
-      // fails every unattended run in that window.
-      console.log('[NativeKeepalive] Alarm fired; native port missing, connecting now');
-      clearReconnectTimer();
-      connectToNative();
+      // fails every unattended run in that window. With no host installed only the 5 minute
+      // retry tries again (fleet/gate.ts), so a standalone browser stays quiet.
+      void fleet.brokerRetryDue().then((due) => {
+        if (!due || nativePort) return;
+        console.log('[NativeKeepalive] Alarm fired; native port missing, connecting now');
+        clearReconnectTimer();
+        connectToNative();
+      });
       return;
     }
 

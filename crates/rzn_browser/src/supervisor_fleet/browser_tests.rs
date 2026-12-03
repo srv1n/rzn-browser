@@ -10,15 +10,27 @@ use crate::supervisor_fleet::browsers::{report_cleared_in, status_of};
 use rzn_contracts::fleet::DeviceAccount;
 use std::collections::HashSet;
 
-/// Bridges connected now, by `browser_instance_id`.
-struct Bridges(Mutex<HashSet<String>>);
+/// Bridges connected now, by `browser_instance_id`, and those whose extension claims for itself.
+struct Bridges(Mutex<HashSet<String>>, Mutex<HashSet<String>>);
 
 impl Bridges {
     fn new(ids: &[&str]) -> Arc<Self> {
-        Arc::new(Self(Mutex::new(ids.iter().map(|s| s.to_string()).collect())))
+        Arc::new(Self(
+            Mutex::new(ids.iter().map(|s| s.to_string()).collect()),
+            Mutex::new(HashSet::new()),
+        ))
     }
     fn close(&self, id: &str) {
         self.0.lock().unwrap().remove(id);
+    }
+    /// The browser's next hello carries `claims_fleet_jobs` (or no longer does).
+    fn set_claims(&self, id: &str, claims: bool) {
+        let mut claiming = self.1.lock().unwrap();
+        if claims {
+            claiming.insert(id.to_string());
+        } else {
+            claiming.remove(id);
+        }
     }
 }
 
@@ -31,6 +43,7 @@ impl HealthProbe for Bridges {
             extension_bridge_up: up,
             readiness_cause: (!up).then(|| "bridge_down".to_string()),
             extension_version: None,
+            claims_fleet_jobs: up && self.1.lock().unwrap().contains(browser),
         }
     }
 }
@@ -129,6 +142,58 @@ async fn a_job_runs_in_its_browser_and_holds_the_machine() {
     .await;
     stop(b).await;
     stop(a).await;
+    let _ = fs::remove_dir_all(dir);
+}
+
+// BFL-T-0037 A2: a browser whose extension claims fleet jobs itself is not polled for, so no job
+// is claimed twice; the loop comes back when a later hello drops the capability. A job the loop
+// already holds when the capability appears still finishes and posts.
+#[tokio::test]
+async fn an_extension_that_claims_fleet_jobs_stops_the_loop_for_its_browser() {
+    let dir = temp_dir("claims-fleet-jobs");
+    let bridges = Bridges::new(&["browser-a", "browser-b"]);
+    let machine = Arc::new(MachineSlot::default());
+    bridges.set_claims("browser-b", true);
+    let empty = || MockApi::new(Vec::new(), poll_active_empty());
+    let a = start(&dir, "browser-a", empty(), ExecBehavior::Succeed, &bridges, &machine);
+    let b = start(&dir, "browser-b", empty(), ExecBehavior::Succeed, &bridges, &machine);
+    wait_until(|| a.api.poll_count() >= 3, "a checks in").await;
+    wait_until(
+        || b.shared.status_json()["state"] == "extension_claims",
+        "b defers",
+    )
+    .await;
+    assert_eq!(b.api.poll_count(), 0, "the loop never checks in for a claiming extension");
+
+    bridges.set_claims("browser-b", false);
+    wait_until(|| b.api.poll_count() >= 1, "b back after a hello without the capability").await;
+    stop(a).await;
+    stop(b).await;
+
+    // A job the loop holds when the capability appears keeps its check-ins (so it can post).
+    let c_bridges = Bridges::new(&["browser-c"]);
+    let c_api = MockApi::new(
+        vec![MockPoll::Ok(poll_with_job(assignment("job_c")))],
+        poll_active_empty(),
+    );
+    let c = start(
+        &dir,
+        "browser-c",
+        c_api,
+        ExecBehavior::RunUntilCancelled,
+        &c_bridges,
+        &machine,
+    );
+    wait_until(|| c.executor.executed() == vec!["job_c"], "c runs its job").await;
+    c_bridges.set_claims("browser-c", true);
+    let polls = c.api.poll_count();
+    wait_until(
+        || c.api.poll_count() >= polls + 2,
+        "c keeps checking in while it holds a job",
+    )
+    .await;
+    assert!(c.api.requests()[polls..].iter().all(|r| r.active_job_ids == vec!["job_c"]));
+    stop(c).await;
     let _ = fs::remove_dir_all(dir);
 }
 

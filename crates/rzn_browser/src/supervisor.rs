@@ -395,6 +395,9 @@ struct NativeHostBridgeMetadata {
     bridge_contract_version: Option<u64>,
     extension_worker_boot_id: Option<String>,
     browser_diagnostics: Option<Value>,
+    /// The extension checks in and claims server jobs itself (BFL-T-0037): the fleet loop skips
+    /// this browser. Read from every ping, so a later hello without it brings the loop back.
+    claims_fleet_jobs: bool,
     identity_match: Option<bool>,
     identity_status: String,
     launch: NativeHostBridgeLaunchMetadata,
@@ -557,6 +560,10 @@ impl NativeHostBridgeMetadata {
             .pointer("/result/browser_diagnostics")
             .filter(|value| !value.is_null())
             .cloned();
+        self.claims_fleet_jobs = ping_response
+            .pointer("/result/capabilities/claims_fleet_jobs")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
     }
 }
 
@@ -2618,6 +2625,7 @@ impl SupervisorState {
                     "browser": metadata.extension_target.clone(),
                     "extension_target": metadata.extension_target.clone(),
                     "extension_target_hint": metadata.extension_target_hint.clone(),
+                    "claims_fleet_jobs": metadata.claims_fleet_jobs,
                     "extension_id": metadata
                         .extension_reported_id
                         .clone()
@@ -8316,6 +8324,22 @@ mod tests {
             true
         )
         .is_err());
+    }
+
+    // BFL-T-0037 A2: the capability is read from every ping, so it switches the fleet loop off
+    // for that browser and back on when a later hello no longer carries it.
+    #[test]
+    fn claims_fleet_jobs_is_read_from_every_extension_ping() {
+        let mut metadata = NativeHostBridgeMetadata::missing();
+        assert!(!metadata.claims_fleet_jobs);
+        metadata.update_extension_reported_metadata(&json!({
+            "result": { "capabilities": { "claims_fleet_jobs": true } }
+        }));
+        assert!(metadata.claims_fleet_jobs);
+        metadata.update_extension_reported_metadata(&json!({
+            "result": { "capabilities": { "health_beacon": true } }
+        }));
+        assert!(!metadata.claims_fleet_jobs);
     }
 
     #[test]

@@ -406,6 +406,8 @@ pub(super) struct ConnectedBrowser {
     /// `chrome`, `edge`, `chromium`, ... as the extension build reports it.
     pub(super) kind: String,
     pub(super) extension_version: Option<String>,
+    /// Its extension checks in and claims server jobs itself.
+    pub(super) claims_fleet_jobs: bool,
 }
 
 /// Every connected bridge that names its browser profile.
@@ -423,6 +425,7 @@ pub(super) async fn connected_browsers(state: &SupervisorState) -> Vec<Connected
                 kind: target["browser"].as_str().unwrap_or_default().to_string(),
                 extension_version: find_string_field(target, "extension_version")
                     .or_else(|| find_string_field(target, "extension_build_signature")),
+                claims_fleet_jobs: target["claims_fleet_jobs"].as_bool().unwrap_or(false),
             })
         })
         .collect()
@@ -454,6 +457,7 @@ impl HealthProbe for StateHealthProbe {
             browser_running: found.is_some(),
             extension_bridge_up: found.is_some(),
             readiness_cause: found.is_none().then(|| "bridge_down".to_string()),
+            claims_fleet_jobs: found.as_ref().is_some_and(|b| b.claims_fleet_jobs),
             extension_version: found.and_then(|b| b.extension_version),
         }
     }

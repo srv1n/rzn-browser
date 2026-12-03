@@ -290,6 +290,7 @@ impl HealthProbe for StubHealth {
             extension_bridge_up: true,
             readiness_cause: None,
             extension_version: Some("test-ext".to_string()),
+            claims_fleet_jobs: false,
         }
     }
 }

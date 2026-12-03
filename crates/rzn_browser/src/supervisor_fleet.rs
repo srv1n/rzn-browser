@@ -139,6 +139,8 @@ enum LoopState {
     Crashed,
     /// The browser is closed: no check-in until its bridge is back.
     BrowserClosed,
+    /// The browser's extension checks in and claims for itself (`claims_fleet_jobs`).
+    ExtensionClaims,
 }
 
 impl LoopState {
@@ -150,6 +152,7 @@ impl LoopState {
             LoopState::Disabled => "disabled",
             LoopState::Crashed => "crashed",
             LoopState::BrowserClosed => "browser_closed",
+            LoopState::ExtensionClaims => "extension_claims",
         }
     }
 }
@@ -717,6 +720,8 @@ struct HealthSnapshot {
     extension_bridge_up: bool,
     readiness_cause: Option<String>,
     extension_version: Option<String>,
+    /// The extension's bridge hello says it claims server jobs itself (BFL-T-0037).
+    claims_fleet_jobs: bool,
 }
 
 /// The health of one browser profile (`browsers::StateHealthProbe` in production).
@@ -1059,12 +1064,23 @@ impl FleetLoop {
                 .unwrap_or_default();
             self.shared.set_active_job(active_ids.first().cloned());
 
-            let health = self.build_health(&active_ids).await;
+            let (health, claims_fleet_jobs) = self.build_health(&active_ids).await;
             let base = self.base_interval_ms(server_interval);
             // A closed browser does not check in: the server sees it offline and sends it nothing.
             if !health.extension_bridge_up && current.is_none() {
                 self.machine.release(&self.browser);
                 self.shared.set_state(LoopState::BrowserClosed, None);
+                self.shared
+                    .sleep_or_wake(base.min(BROWSER_CLOSED_RECHECK_MS))
+                    .await;
+                continue;
+            }
+            // The extension checks in and claims for this browser itself: this loop does not, so
+            // no job is claimed twice. A job it already holds still finishes and posts. A later
+            // hello without the capability (an older extension, signed out) brings the loop back.
+            if claims_fleet_jobs && current.is_none() {
+                self.machine.release(&self.browser);
+                self.shared.set_state(LoopState::ExtensionClaims, None);
                 self.shared
                     .sleep_or_wake(base.min(BROWSER_CLOSED_RECHECK_MS))
                     .await;
@@ -1245,10 +1261,11 @@ impl FleetLoop {
         crate::fleet_cli::repair::tidy_after_pull(&sync.forks, &self.app_base);
     }
 
-    async fn build_health(&self, active_ids: &[String]) -> DeviceHealth {
+    /// The check-in health, and whether the browser's extension claims jobs itself.
+    async fn build_health(&self, active_ids: &[String]) -> (DeviceHealth, bool) {
         let snapshot = self.health.probe(&self.browser).await;
         let uptime_seconds = ((now_ms() - self.started_at_ms).max(0) as u64) / 1_000;
-        DeviceHealth {
+        let health = DeviceHealth {
             browser_running: snapshot.browser_running,
             extension_bridge_up: snapshot.extension_bridge_up,
             readiness_cause: snapshot.readiness_cause,
@@ -1261,7 +1278,8 @@ impl FleetLoop {
                 .as_ref()
                 .map(|a| a.store.accounts(&self.browser))
                 .unwrap_or_default(),
-        }
+        };
+        (health, snapshot.claims_fleet_jobs)
     }
 
     fn base_interval_ms(&self, server_interval: Option<u64>) -> u64 {

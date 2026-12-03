@@ -165,6 +165,40 @@ So the build runs the Rust runner over the `execute_step` dispatcher and does no
   the extension submits no reports today.
 - The `.wasm` ships in production builds although only the dev message uses it so far.
 
+## Server jobs and the gate
+
+3 Dec 2026, BFL-T-0036 and BFL-T-0037 (with the BFL-T-0034, 0035 and 0040 modules wired in).
+
+- `extension/src/fleet/boot.ts` is the service-worker wiring: `installFleet()` at the top of
+  `background.ts` keeps the 30 s check-in alarm, routes the `fleet_account` message, forgets a
+  revoked device, and turns the update notice into the toolbar badge (`UPD`) and an "Update
+  needed" banner on the Account page. No device token (signed out, or a helper-enrolled browser)
+  means no check-in and no claiming.
+- `extension/src/fleet/jobs.ts`: the claimed job goes to `chrome.storage.session` before any work,
+  its manifest comes from the catalog store (or by its exact hash, verified), and it runs through
+  the WASM runner over an in-worker broker dispatch. The result is the helper's `FleetResultPost`;
+  it stays in session storage until the server takes it, is posted again after each check-in while
+  the lease lasts, and a 409 is dropped. A worker that restarts with a job on record posts the
+  helper's restart result (aborted, `browser_unavailable`), so the job is requeued unspent. A
+  `chrome.runtime.getPlatformInfo` call every 20 s keeps the worker awake during a job.
+- `extension/src/fleet/gate.ts`: one holder, `server:<job_id>` or `local:<session_id>`, each with a
+  lease, mirrored to session storage. A local run's step (native `execute_step`) takes or renews a
+  2 minute hold; `session_close` frees it. While a server job holds the gate a local step is
+  refused with `BROWSER_BUSY_FLEET_JOB` and the job's remaining time; a job that arrives while a
+  local run holds it waits inside its deadline, else ends `timed_out`. While a local run holds it
+  the check-in asks for no job.
+- The ping reply's `capabilities.claims_fleet_jobs` is true once the extension is signed in and
+  enrolled itself. The supervisor reads it on every ping and its fleet loop for that browser stays
+  quiet (state `extension_claims`), finishing a job it already holds; a reply without it brings the
+  loop back.
+- No native host installed: noted once in session storage, then retried every 5 minutes, also
+  across worker restarts; the 30 s keepalive alarm no longer reconnects in that state.
+- Not wired yet: the daily site-account report (`createAccountReporter`), so check-ins from the
+  extension carry no `accounts`.
+- Proof so far: `src/fleet/{boot,jobs,gate}.test.ts`; `tests/extension-fleet-job.spec.ts` (headless,
+  loopback fake fleet: a `reddit/listing` job claimed, run and posted; a worker stopped mid-job
+  reports the job interrupted on restart); `cargo test -p rzn-browser claims_fleet_jobs`.
+
 ## LinkedIn and the debugger
 
 3 Dec 2026, BFL-T-0038. **The page's security policy blocks string evaluation, so every LinkedIn
