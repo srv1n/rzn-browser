@@ -1,11 +1,11 @@
 import { describe, expect, it } from 'vitest';
+import { createAccountsList } from './accounts_list';
 import { MemoryCatalogStorage, MemoryKeyValueStore, activeSitePauses, manifestContentHash } from './catalog';
 import {
   CHECK_IN_ALARM,
   CHECK_IN_PERIOD_MINUTES,
   backoffMs,
   canonicalHandle,
-  createAccountReporter,
   createFleetClient,
   type AlarmsApi,
   type FleetClientDeps,
@@ -260,9 +260,9 @@ describe('A3: accounts in the check-in', () => {
   it('carries the held accounts per site', async () => {
     const server = fakeServer({ poll: [active] });
     const kv = new MemoryKeyValueStore();
-    const reporter = createAccountReporter({ kv, runWhoami: async () => null });
-    await reporter.setTypedAccount('x', '@Alice');
-    await reporter.setTypedAccount('reddit', 'u/Bob');
+    const reporter = createAccountsList({ kv, runWhoami: async () => null });
+    await reporter.add('x', '@Alice', 'typed');
+    await reporter.add('reddit', 'u/Bob', 'typed');
     const { client } = setup(server, { kv, accounts: reporter });
     await client.checkIn();
     expect(server.polls()[0].body.health.accounts).toEqual([
@@ -271,73 +271,12 @@ describe('A3: accounts in the check-in', () => {
     ]);
   });
 
-  it('is off by default: the flag keeps whoami from running, and the next check-in then carries what it read', async () => {
-    const server = fakeServer({ poll: [active] });
-    const kv = new MemoryKeyValueStore();
-    const ran: string[] = [];
-    let flag = false;
-    const reporter = createAccountReporter({
-      kv,
-      enabled: () => flag,
-      runWhoami: async (site) => {
-        ran.push(site);
-        return site === 'x' ? '@Carol' : null;
-      },
-    });
-    const { client, clock } = setup(server, { kv, accounts: reporter });
-    await client.checkIn();
-    expect(ran).toEqual([]);
-
-    flag = true;
-    clock.t += 30_000;
-    await client.checkIn(); // refresh reads one site (x) after this check-in
-    await client.checkIn();
-    expect(ran).toEqual(['x', 'reddit']);
-    clock.t += 30_000;
-    await client.checkIn();
-    expect(ran).toEqual(['x', 'reddit', 'linkedin']);
-    const accounts = server.polls().slice(-1)[0].body.health.accounts;
-    expect(accounts).toEqual([{ system: 'x', account: 'carol', source: 'whoami', checked_at_ms: expect.any(Number) }]);
-  });
-
-  it('merge rules: found replaces typed, null removes, a thrown failure keeps', async () => {
-    const kv = new MemoryKeyValueStore();
-    let answer: string | null | Error = 'Dave';
-    const reporter = createAccountReporter({
-      kv,
-      enabled: () => true,
-      sites: ['x'],
-      now: () => 5,
-      runWhoami: async () => {
-        if (answer instanceof Error) throw answer;
-        return answer;
-      },
-    });
-    await reporter.setTypedAccount('x', 'typed_one');
-    reporter.force('x');
-    await reporter.refresh(false);
-    expect(await reporter.list()).toEqual([{ system: 'x', account: 'dave', source: 'whoami', checked_at_ms: 5 }]);
-    answer = new Error('timeout');
-    reporter.force('x');
-    await reporter.refresh(false);
-    expect((await reporter.list()).map((a) => a.account)).toEqual(['dave']);
-    answer = null;
-    reporter.force('x');
-    await reporter.refresh(false);
-    expect(await reporter.list()).toEqual([]);
-    // busy: no run
-    answer = 'eve';
-    reporter.force('x');
-    await reporter.refresh(true);
-    expect(await reporter.list()).toEqual([]);
-  });
-
   it('cleared sites ride the next check-in once and force a re-read', async () => {
     const server = fakeServer({ poll: [active] });
     const kv = new MemoryKeyValueStore();
-    const reporter = createAccountReporter({ kv, enabled: () => true, sites: ['x'], now: () => 1_000_000, runWhoami: async () => 'frank' });
+    const reporter = createAccountsList({ kv, now: () => 1_000_000, runWhoami: async () => 'frank' });
     const { client } = setup(server, { kv, accounts: reporter });
-    await client.checkIn(); // x is due (never read): reads frank
+    await client.checkIn();
     await client.reportSiteCleared('x');
     await client.reportSiteCleared('x');
     await client.checkIn();

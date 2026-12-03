@@ -257,3 +257,22 @@ To update:
 
 The notice clears on the next check-in after the reload. Until then the browser keeps checking in but is
 given no jobs.
+
+## Accounts and notifications
+
+Accounts are added by the person. After sign-in the extension reads no site on its own.
+
+- The setup screen (shown once, right after the first sign-in) and the Account page list X, Reddit and
+  LinkedIn, each with a **Check** button. Check runs that one site's `<site>/whoami` once, through the
+  job gate, in a background tab, and says "Signed in as ..." (with **Add this account**) or "Not signed
+  in" (with a sign-in link). If a job or a local run holds the browser it says "busy, try in a minute".
+- A typeahead lists every catalog site. A site without a whoami takes a typed handle, shown as "added by
+  you, not checked". **Remove** drops an account.
+- The list is `fleet.addedAccounts` in `chrome.storage.local` (`fleet/accounts_list.ts`). Only active
+  entries ride the check-in, so only they get jobs. Signing out of RZN keeps the list.
+- The daily re-check runs for added, checked accounts only (one per check-in, never beside a job). A
+  logout or a different handle stops that site being reported; a different handle shows "Confirm account".
+- The earlier background whoami for every catalog site is gone. The helper's own whoami
+  (`supervisor_fleet/accounts.rs`) is untouched.
+- Both screens show: "RZN is in beta. Use a spare account, not your main one. Jobs run in your browser as
+  that account and a site may limit or suspend it."

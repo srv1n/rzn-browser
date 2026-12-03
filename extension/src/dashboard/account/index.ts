@@ -10,6 +10,7 @@ import { DashboardRoute, esc, RpcClient } from '../shared';
 const laptop = '<svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="4" y="5" width="16" height="11" rx="1.5"/><path d="M2 19h20"/></svg>';
 import { DEFAULT_SERVER_URL as DEFAULT_SERVER, serverUrl, signIn } from './signin';
 import { noBroker, standaloneCall } from './standalone';
+import { accountsCard, newAccountsView, wireAccounts, type FleetAccounts } from './accounts';
 
 type SignIn = (server: string, call: RpcClient) => Promise<unknown>;
 type SiteAccount = { system: string; account: string; source: string };
@@ -33,6 +34,7 @@ export async function mountAccount(root: HTMLElement, helperCall: RpcClient, _ro
   let standalone = false;
   const call: RpcClient = (method, params) => (standalone && method.startsWith('account.') ? ownCall : helperCall)(method, params);
   const startSignIn = options.signIn || ((server: string, rpc: RpcClient) => signIn(server, rpc));
+  const view = newAccountsView();
   let timer: ReturnType<typeof setTimeout> | undefined; let disposed = false; let busy = false; let shown = '';
   // The page refreshes every 5 s; replacing unchanged markup would drop keyboard focus.
   const show = (html: string): boolean => { if (html === shown) return false; shown = html; root.innerHTML = html; return true; };
@@ -71,11 +73,17 @@ export async function mountAccount(root: HTMLElement, helperCall: RpcClient, _ro
     } else {
       const who = account.user_email || account.user_id || '';
       const status = stopped ? `<span class="chip ${revoked ? 'bad' : 'warn'}">${revoked ? 'Signed out from the app' : 'Inactive'}</span>` : '<span class="chip ok">Connected</span>';
+      const fa: FleetAccounts | undefined = account.fleet_accounts;
+      if (fa && !fa.setup_done && !stopped) {
+        // The first sign-in lands here: the person adds accounts before anything is read or run.
+        html = `<section class="narrow"><header class="page-head"><h1>Add your accounts</h1><p class="lede">You are signed in to RZN as ${esc(who)}. Choose the site accounts RZN may use in this browser. Nothing is read until you press Check.</p></header>${error}${accountsCard(fa, view)}<div class="actions"><button class="primary large" data-finish-setup>Done</button></div></section>`;
+      } else {
       const banner = stopped ? `<div class="banner ${revoked ? 'bad' : 'warn'}" role="status"><p><b>This browser is ${revoked ? 'signed out from the app' : 'inactive'}.</b> Sign in again to keep saving pages.</p><button class="primary" data-sign-in>Sign in again</button></div>` : '';
       html = `<section class="narrow"><header class="page-head"><h1>Account</h1><p class="lede">Who this browser saves pages for.</p></header>${banner}${update}${error}
 <div class="card user"><span class="avatar lg">${esc((who.match(/[a-z0-9]/i)?.[0] || '?').toUpperCase())}</span><div class="user-text"><span class="label">Signed in as</span><span class="user-email">${esc(who)}</span></div>${status}</div>
 <div class="card"><div class="card-head"><h2>This browser</h2><p>Pages you switch on here are saved to your account.</p></div><div class="device-row"><span class="avatar site">${laptop}</span><div class="device-text"><b>${esc(account.device_name || 'This browser')}</b><span class="muted small">RZN at ${esc(server.replace(/^https?:\/\//, ''))}</span></div><button data-sign-out>Sign out</button></div></div>
-${sitesCard(Array.isArray(account.accounts) ? account.accounts : [])}${standalone ? '' : `<p class="muted small"><button class="quiet" data-move-browser>Move this browser to the extension</button> signs this browser in on its own, with no helper.</p><p class="muted small"><button class="quiet" data-sign-out-machine>Sign out of this computer</button> signs out every browser here.</p>`}</section>`;
+${fa ? accountsCard(fa, view) : sitesCard(Array.isArray(account.accounts) ? account.accounts : [])}${standalone ? '' : `<p class="muted small"><button class="quiet" data-move-browser>Move this browser to the extension</button> signs this browser in on its own, with no helper.</p><p class="muted small"><button class="quiet" data-sign-out-machine>Sign out of this computer</button> signs out every browser here.</p>`}</section>`;
+      }
     }
     if (!show(html)) return;
     root.querySelector('[data-sign-in]')?.addEventListener('click', async () => {
@@ -102,6 +110,11 @@ ${sitesCard(Array.isArray(account.accounts) ? account.accounts : [])}${standalon
       if (!confirm('Sign out of RZN in every browser on this computer?')) return;
       await call('account.sign_out', { machine: true }); await render();
     });
+    root.querySelector('[data-finish-setup]')?.addEventListener('click', async () => {
+      try { await call('account.finish_setup', {}); await render(); }
+      catch (cause) { await render(`Couldn't finish. ${friendly(cause, 'RZN account').line}`); }
+    });
+    wireAccounts(root, call, view, render);
     root.querySelectorAll<HTMLButtonElement>('[data-site-save]').forEach(button => button.addEventListener('click', async () => {
       const system = button.dataset.siteSave || '';
       const input = root.querySelector<HTMLInputElement>(`[data-site-input="${system}"]`);

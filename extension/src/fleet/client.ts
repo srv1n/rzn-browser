@@ -83,7 +83,7 @@ export interface AlarmsApi {
   get(name: string): Promise<unknown>;
 }
 
-/** Where the account list comes from. `refresh` and `force` are optional (see `createAccountReporter`). */
+/** Where the account list comes from. `refresh` and `force` are optional (see `accounts_list.ts`). */
 export interface AccountsSource {
   list(): Promise<DeviceAccount[]>;
   /** Read accounts that are due; called after a check-in when no job runs. */
@@ -340,15 +340,8 @@ async function withDeadline(work: Promise<void>, ms: number): Promise<void> {
 }
 
 // ---------------------------------------------------------------------------
-// Account report (behind a flag, off by default)
+// Accounts: the person adds them (`accounts_list.ts`); this module only reports the list.
 // ---------------------------------------------------------------------------
-
-/** The pilot's sites. */
-export const ACCOUNT_SITES = ['x', 'reddit', 'linkedin'] as const;
-export const ACCOUNTS_KEY = 'fleet.accounts';
-export const ACCOUNTS_CHECKED_KEY = 'fleet.accountsChecked';
-/** A site's account is read again after a day. */
-export const WHOAMI_EVERY_MS = 24 * 60 * 60 * 1000;
 
 /** A bare, lowercase handle (`@` / `u/` / profile URL stripped); null when nothing usable is left. */
 export function canonicalHandle(system: string, raw: string): string | null {
@@ -362,65 +355,6 @@ export function canonicalHandle(system: string, raw: string): string | null {
   }
   handle = handle.replace(/^\/+|\/+$/g, '');
   return handle && !/\s/.test(handle) && !handle.includes('/') ? handle : null;
-}
-
-export interface AccountReporterDeps {
-  kv: KeyValueStore;
-  /**
-   * Run the site's whoami workflow (the runner arrives with another task). Resolve a handle when
-   * signed in, null when the site shows a login wall; throw on any other failure.
-   */
-  runWhoami: (site: string) => Promise<string | null>;
-  /** The flag: false (default) lists what is held but never runs whoami. */
-  enabled?: () => boolean | Promise<boolean>;
-  sites?: readonly string[];
-  now?: () => number;
-}
-
-/**
- * Keeps one account per site. Merge rules (as the helper): a found handle replaces the site's
- * entry (a typed one too); null removes it; a thrown failure keeps what was there.
- */
-export function createAccountReporter(deps: AccountReporterDeps): AccountsSource & {
-  setTypedAccount(system: string, handle: string): Promise<boolean>;
-} {
-  const now = deps.now ?? Date.now;
-  const sites = deps.sites ?? ACCOUNT_SITES;
-  const forced = new Set<string>();
-  const list = async () => (await deps.kv.get<DeviceAccount[]>(ACCOUNTS_KEY)) ?? [];
-  const save = (accounts: DeviceAccount[]) => deps.kv.set(ACCOUNTS_KEY, accounts);
-
-  return {
-    list,
-    force(system) {
-      forced.add(system);
-    },
-    async setTypedAccount(system, handle) {
-      const account = canonicalHandle(system, handle);
-      if (!account) return false;
-      const rest = (await list()).filter((a) => a.system !== system);
-      await save([...rest, { system, account, source: 'typed', checked_at_ms: now() }]);
-      return true;
-    },
-    async refresh(busy) {
-      if (busy || !(await deps.enabled?.())) return;
-      const checked = (await deps.kv.get<Record<string, number>>(ACCOUNTS_CHECKED_KEY)) ?? {};
-      const due = sites.find((s) => forced.has(s) || now() - (checked[s] ?? 0) >= WHOAMI_EVERY_MS);
-      if (!due) return;
-      // One site per refresh, like the helper: a check-in is not held up by every site at once.
-      forced.delete(due);
-      let found: string | null;
-      try {
-        found = await deps.runWhoami(due);
-      } catch {
-        return;
-      }
-      await deps.kv.set(ACCOUNTS_CHECKED_KEY, { ...checked, [due]: now() });
-      const rest = (await list()).filter((a) => a.system !== due);
-      const handle = found === null ? null : canonicalHandle(due, found);
-      await save(handle ? [...rest, { system: due, account: handle, source: 'whoami', checked_at_ms: now() }] : rest);
-    },
-  };
 }
 
 /** The pauses currently in force, for the Account page. */

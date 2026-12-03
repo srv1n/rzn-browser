@@ -204,38 +204,86 @@ async function jobBoot(extra: Partial<FleetBootDeps> = {}, runJob: FleetBootDeps
   return { boot, bodies, kv };
 }
 
-describe('site-account report', () => {
-  it('runs one site whoami per check-in through the gate and reports what it found', async () => {
+describe('added accounts', () => {
+  const okResult = (manifest: any, account: string) => ({ version: 'rzn.run_result', run_id: 'r', workflow_id: manifest.id, status: 'succeeded' as const, output: { account } });
+
+  it('a fresh sign-in and every check-in after it read no site', async () => {
+    const runJob = vi.fn(async (manifest: any) => okResult(manifest, 'alice'));
+    const { boot, bodies } = await jobBoot({}, runJob);
+    await boot.start();
+    await boot.handleMessage({ method: 'account.sign_in', params: { browser_instance_id: 'b1' } }, OWN_PAGE);
+    await boot.handleAlarm({ name: CHECK_IN_ALARM });
+    await boot.handleAlarm({ name: CHECK_IN_ALARM });
+    expect(runJob).not.toHaveBeenCalled();
+    expect(bodies.every((b) => b.health.accounts.length === 0)).toBe(true);
+    const status = await boot.handleMessage({ method: 'account.status' }, OWN_PAGE);
+    expect(status.result.fleet_accounts).toMatchObject({ added: [], setup_done: false });
+  });
+
+  it('Check runs one whoami through the gate, then Add puts it in the next check-in', async () => {
     const seen: Array<{ id: unknown; gate: string | undefined }> = [];
     const { boot, bodies } = await jobBoot({}, async (manifest: any) => {
       seen.push({ id: manifest.id, gate: boot.gate.current()?.holder });
-      return { version: 'rzn.run_result', run_id: 'r', workflow_id: manifest.id, status: 'succeeded', output: { account: '@Alice' } };
+      return okResult(manifest, '@Alice');
     });
     await boot.start();
+    const checked = await boot.handleMessage({ method: 'account.check_site', params: { system: 'x' } }, OWN_PAGE);
+    expect(checked.result).toEqual({ result: 'signed_in', handle: 'alice' });
     expect(seen).toEqual([{ id: 'x/whoami', gate: serverHolder('whoami:x') }]);
     expect(boot.gate.current()).toBeNull();
     await boot.handleAlarm({ name: CHECK_IN_ALARM });
-    expect(bodies[1].health.accounts).toEqual([expect.objectContaining({ system: 'x', account: 'alice', source: 'whoami' })]);
-    expect(seen.map((s) => s.id)).toEqual(['x/whoami', 'reddit/whoami']);
-    const status = await boot.handleMessage({ method: 'account.status' }, OWN_PAGE);
-    expect(status.result.accounts.map((a: any) => a.system)).toEqual(['x', 'reddit']);
+    expect(bodies[1].health.accounts).toEqual([]);
+    expect((await boot.handleMessage({ method: 'account.add_site', params: { system: 'x', handle: 'alice', source: 'checked' } }, OWN_PAGE)).success).toBe(true);
+    await boot.handleAlarm({ name: CHECK_IN_ALARM });
+    expect(bodies[2].health.accounts).toEqual([expect.objectContaining({ system: 'x', account: 'alice', source: 'whoami' })]);
+    expect(seen).toHaveLength(1);
+    await boot.handleMessage({ method: 'account.remove_site', params: { system: 'x' } }, OWN_PAGE);
+    await boot.handleAlarm({ name: CHECK_IN_ALARM });
+    expect(bodies[3].health.accounts).toEqual([]);
   });
 
-  it('skips the refresh while a local run or a server job holds the gate, and tries again later', async () => {
-    const runJob = vi.fn(async () => ({ version: 'rzn.run_result', run_id: 'r', workflow_id: 'w', status: 'succeeded', output: { account: 'bob' } }));
-    const { boot, bodies } = await jobBoot({}, runJob);
+  it('Check while a job or a local run holds the gate says busy and queues nothing', async () => {
+    const runJob = vi.fn(async (manifest: any) => okResult(manifest, 'bob'));
+    const { boot } = await jobBoot({}, runJob);
     await boot.ready;
     gateLocalStep(boot.gate, 'cli', Date.now());
-    await boot.start();
-    expect(runJob).not.toHaveBeenCalled();
-    expect(bodies[0].max_jobs).toBe(0);
+    expect((await boot.handleMessage({ method: 'account.check_site', params: { system: 'x' } }, OWN_PAGE)).result).toEqual({ result: 'busy' });
     boot.gate.release('local:cli');
     boot.gate.acquire(serverHolder('job_1'), Date.now() + 60_000);
+    expect((await boot.handleMessage({ method: 'account.check_site', params: { system: 'x' } }, OWN_PAGE)).result).toEqual({ result: 'busy' });
+    expect(runJob).not.toHaveBeenCalled();
+  });
+
+  it('a site with no whoami in the catalog cannot be checked yet; it takes a typed handle', async () => {
+    const { boot } = await jobBoot();
+    expect((await boot.handleMessage({ method: 'account.check_site', params: { system: 'bing' } }, OWN_PAGE)).result).toEqual({ result: 'unsupported' });
+    expect((await boot.handleMessage({ method: 'account.add_site', params: { system: 'bing', handle: 'Me', source: 'typed' } }, OWN_PAGE)).success).toBe(true);
+    const status = await boot.handleMessage({ method: 'account.status' }, OWN_PAGE);
+    expect(status.result.fleet_accounts.added).toEqual([expect.objectContaining({ system: 'bing', handle: 'me', source: 'typed' })]);
+    expect(status.result.fleet_accounts.sites).toEqual(expect.arrayContaining([{ system: 'x', whoami: true }, { system: 'reddit', whoami: true }]));
+  });
+
+  it('the daily re-check runs for an added, checked account only, after a day, never beside a job', async () => {
+    let t = 1_000_000;
+    const runJob = vi.fn(async (manifest: any) => okResult(manifest, 'alice'));
+    const { boot } = await jobBoot({ now: () => t }, runJob);
+    await boot.start();
+    await boot.handleMessage({ method: 'account.add_site', params: { system: 'x', handle: 'alice', source: 'checked' } }, OWN_PAGE);
+    await boot.handleMessage({ method: 'account.add_site', params: { system: 'reddit', handle: 'bob', source: 'typed' } }, OWN_PAGE);
     await boot.handleAlarm({ name: CHECK_IN_ALARM });
     expect(runJob).not.toHaveBeenCalled();
-    boot.gate.release(serverHolder('job_1'));
+    t += 25 * 60 * 60 * 1000;
     await boot.handleAlarm({ name: CHECK_IN_ALARM });
     expect(runJob).toHaveBeenCalledTimes(1);
+    expect((runJob.mock.calls as any)[0][0].id).toBe('x/whoami');
+  });
+
+  it('setup is finished once and a second sign-in does not bring it back', async () => {
+    const { boot } = await jobBoot();
+    await boot.handleMessage({ method: 'account.finish_setup' }, OWN_PAGE);
+    await boot.handleMessage({ method: 'account.sign_in', params: { browser_instance_id: 'b1' } }, OWN_PAGE);
+    const status = await boot.handleMessage({ method: 'account.status' }, OWN_PAGE);
+    expect(status.result.fleet_accounts.setup_done).toBe(true);
   });
 
   it('reads whoami as the helper does: a handle, null for a login wall, a throw otherwise', () => {
@@ -245,13 +293,6 @@ describe('site-account report', () => {
     expect(whoamiOutcome({ ...base, status: 'failed', error: { code: 'x', message: 'y' }, failure_summary: { error_class: 'auth_wall' } })).toBeNull();
     expect(() => whoamiOutcome({ ...base, status: 'failed', error: { code: 'timeout', message: 'timed out' } })).toThrow();
     expect(() => whoamiOutcome({ ...base, status: 'succeeded', output: {} })).toThrow();
-  });
-
-  it('keeps an account the person types on the Account page', async () => {
-    const { boot } = await jobBoot();
-    expect((await boot.handleMessage({ method: 'account.set_site_account', params: { system: 'reddit', account: 'u/Bob' } }, OWN_PAGE)).success).toBe(true);
-    const status = await boot.handleMessage({ method: 'account.status' }, OWN_PAGE);
-    expect(status.result.accounts).toEqual([expect.objectContaining({ system: 'reddit', account: 'bob', source: 'typed' })]);
   });
 });
 

@@ -10,7 +10,8 @@
 
 import * as account from './account';
 import { chromeKeyValueStore, idbCatalogStorage, type CatalogStorage, type KeyValueStore } from './catalog';
-import { CHECK_IN_ALARM, createAccountReporter, createFleetClient, type AlarmsApi, type FleetClient, type FleetClientDeps, type FleetClientState } from './client';
+import { BusyError, createAccountsList, NoWhoamiError, TOP_SITES } from './accounts_list';
+import { CHECK_IN_ALARM, createFleetClient, type AlarmsApi, type FleetClient, type FleetClientDeps, type FleetClientState } from './client';
 import { NO_NOTICE, updateNoticeFor, type UpdateNotice } from './version';
 import { createJobRunner, loadJobManifest, type JobRunner, type JobRunnerDeps } from './jobs';
 import {
@@ -35,6 +36,15 @@ export const UPDATE_BADGE = { text: 'UPD', color: '#d74455' } as const;
 export const WHOAMI_DEADLINE_MS = 60_000;
 export const OLD_HELPER_MESSAGE =
   'This browser is signed in through an older desktop helper. Update the desktop helper, or move this browser to the extension.';
+
+/** The account-page calls that read or change the person's added accounts (handled here, not in `account.ts`). */
+const SITE_CALLS: Record<string, true> = {
+  'account.check_site': true,
+  'account.add_site': true,
+  'account.remove_site': true,
+  'account.confirm_site': true,
+  'account.finish_setup': true,
+};
 
 type DeviceCredentials = Awaited<ReturnType<typeof account.getDeviceToken>>;
 
@@ -126,18 +136,18 @@ export function createFleetBoot(deps: FleetBootDeps): FleetBoot {
 
   /**
    * The site's `<site>/whoami` from the catalog, run like a job: it takes the gate, so it never
-   * runs beside a server job or a local run. A held gate throws, which skips this refresh and keeps
-   * what is known (the site is tried again at a later check-in).
+   * runs beside a server job or a local run. Only the person's Check press and the daily re-check of
+   * an added account call this. A held gate throws `BusyError`: nothing is queued.
    */
   async function runWhoami(site: string): Promise<string | null> {
     const holder = serverHolder(`whoami:${site}`);
     await gate.ready;
     if (jobs?.isRunning() || !gate.acquire(holder, now() + WHOAMI_DEADLINE_MS + 5_000).ok) {
-      throw new Error('the browser is busy');
+      throw new BusyError();
     }
     try {
       const held = await deps.catalog.getWorkflow(`${site}/whoami`);
-      if (!held) throw new Error(`no ${site}/whoami in the catalog`);
+      if (!held) throw new NoWhoamiError(site);
       const result = await deps.runJob!(held.manifest, {}, {
         runId: `whoami-${site}-${now()}`,
         workflowHash: held.content_hash,
@@ -149,7 +159,7 @@ export function createFleetBoot(deps: FleetBootDeps): FleetBoot {
       gate.release(holder);
     }
   }
-  const accounts = jobs ? createAccountReporter({ kv: deps.kv, runWhoami, enabled: () => true, now: deps.now }) : undefined;
+  const accounts = jobs ? createAccountsList({ kv: deps.kv, runWhoami, now: deps.now }) : undefined;
 
   const client: FleetClient = createFleetClient({
     serverUrl,
@@ -209,6 +219,39 @@ export function createFleetBoot(deps: FleetBootDeps): FleetBoot {
     }
   }
 
+  /** The catalog's systems for the typeahead, and whether each can be checked. The top sites are always listed. */
+  async function catalogSites() {
+    const ids = await deps.catalog.listWorkflowIds().catch(() => [] as string[]);
+    const systems = new Map<string, boolean>(TOP_SITES.map((s) => [s.system, false]));
+    for (const id of ids) {
+      const [system, name] = id.split('/');
+      if (system && name) systems.set(system, (systems.get(system) ?? false) || name === 'whoami');
+    }
+    return [...systems].map(([system, whoami]) => ({ system, whoami }));
+  }
+
+  /** The Account page's calls on the added-accounts list. */
+  async function siteCall(method: string, params: Record<string, any>): Promise<{ success: boolean; result?: any; error?: string }> {
+    const list = accounts!;
+    const system = String(params.system ?? '');
+    switch (method) {
+      case 'account.check_site':
+        return { success: true, result: await list.check(system) };
+      case 'account.add_site': {
+        const ok = await list.add(system, String(params.handle ?? ''), params.source === 'checked' ? 'checked' : 'typed');
+        return ok ? { success: true, result: { ok: true } } : { success: false, error: 'That account name could not be read.' };
+      }
+      case 'account.remove_site':
+        await list.remove(system);
+        return { success: true, result: { ok: true } };
+      case 'account.confirm_site':
+        return { success: true, result: { ok: await list.confirm(system) } };
+      default:
+        await list.finishSetup();
+        return { success: true, result: { ok: true } };
+    }
+  }
+
   return {
     client,
     jobs,
@@ -249,12 +292,11 @@ export function createFleetBoot(deps: FleetBootDeps): FleetBoot {
         const helper = browserId ? await deps.helperAccountStatus?.(browserId).catch(() => null) : null;
         if (helper?.enrolled && helper.understands_claims_fleet_jobs !== true) return { success: false, error: OLD_HELPER_MESSAGE };
       }
-      if (message?.method === 'account.set_site_account' && accounts) {
+      if (typeof message?.method === 'string' && message.method in SITE_CALLS && accounts) {
         // The same caller check as every other account call: a status call answers it.
         const allowed = await deps.account.handleMessage({ method: 'account.status' }, sender);
         if (!allowed.success) return allowed;
-        const ok = await accounts.setTypedAccount(String(message.params?.system ?? ''), String(message.params?.account ?? ''));
-        return ok ? { success: true, result: { ok: true } } : { success: false, error: 'That account name could not be read.' };
+        return await siteCall(message.method, message.params ?? {});
       }
       const reply = await deps.account.handleMessage(message, sender);
       if (!reply.success) return reply;
@@ -265,6 +307,7 @@ export function createFleetBoot(deps: FleetBootDeps): FleetBoot {
             ...reply.result,
             fleet: { state: state.status, reason: state.reason, last_check_in_ms: state.lastCheckInMs },
             accounts: (await accounts?.list()) ?? [],
+            fleet_accounts: accounts ? { added: await accounts.added(), sites: await catalogSites(), setup_done: await accounts.setupDone() } : undefined,
             update_notice: notice,
           };
           break;

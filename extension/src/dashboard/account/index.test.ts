@@ -151,3 +151,97 @@ describe('sign-in flow', () => {
     dispose();
   });
 });
+
+describe('Account tab, accounts the person adds', () => {
+  const fleetAccounts = (extra: any = {}) => ({ added: [], sites: [{ system: 'x', whoami: true }, { system: 'reddit', whoami: true }, { system: 'linkedin', whoami: true }, { system: 'bing', whoami: false }], setup_done: true, ...extra });
+  const page = (fa: any, answers: Record<string, any> = {}) => {
+    const root = new TestRoot();
+    const call: any = vi.fn(async (method: string): Promise<any> => method === 'account.status' ? { ...signedIn, fleet_accounts: fa } : answers[method] ?? { ok: true });
+    return { root, call };
+  };
+  const button = (root: TestRoot, selector: string, dataset: Record<string, string>) => { const el = Object.assign(new TestElement(), { dataset }); root.all.set(selector, [el]); return el; };
+  const SAME = /RZN is in beta\. Use a spare account, not your main one\. Jobs run in your browser as that account and a site may limit or suspend it\./;
+
+  it('lists the top sites each with Check and what it reads, and the beta disclaimer, reading nothing', async () => {
+    const { root, call } = page(fleetAccounts());
+    const dispose = await mountAccount(root as any, call, route('account'));
+    for (const text of ['data-check="x"', 'data-check="reddit"', 'data-check="linkedin"', 'Opens x.com in a background tab and reads only your handle.', 'data-site-pick', 'rzn-sites']) expect(root.innerHTML).toContain(text);
+    expect(root.innerHTML).toMatch(SAME);
+    expect(call.mock.calls.map(([m]: any) => m).filter((m: string) => m.includes('check_site'))).toEqual([]);
+    dispose();
+  });
+
+  it('Check shows the handle with Add, and Add stores it as checked', async () => {
+    const { root, call } = page(fleetAccounts(), { 'account.check_site': { result: 'signed_in', handle: 'alice' } });
+    const check = button(root, '[data-check]', { check: 'x' });
+    const add = button(root, '[data-add-checked]', { addChecked: 'x', handle: 'alice' });
+    const dispose = await mountAccount(root as any, call, route('account'));
+    await check.fire('click');
+    expect(call).toHaveBeenCalledWith('account.check_site', { system: 'x' });
+    expect(root.innerHTML).toContain('Signed in as <b>alice</b>');
+    await add.fire('click');
+    expect(call).toHaveBeenCalledWith('account.add_site', { system: 'x', handle: 'alice', source: 'checked' });
+    expect(root.innerHTML).not.toContain('Signed in as <b>alice</b>');
+    dispose();
+  });
+
+  it('Not signed in comes with a sign-in link; busy and unsupported say so', async () => {
+    for (const [outcome, text] of [
+      [{ result: 'not_signed_in', login_url: 'https://x.com/i/flow/login' }, 'Sign in to X'],
+      [{ result: 'busy' }, 'busy right now, try in a minute'],
+      [{ result: 'unsupported' }, "Can't check this site yet"],
+    ] as const) {
+      const { root, call } = page(fleetAccounts(), { 'account.check_site': outcome });
+      const check = button(root, '[data-check]', { check: 'x' });
+      const dispose = await mountAccount(root as any, call, route('account'));
+      await check.fire('click');
+      expect(root.innerHTML).toContain(text);
+      if (outcome.result === 'unsupported') expect(root.innerHTML).toContain('data-handle-input="x"');
+      dispose();
+    }
+  });
+
+  it('the typeahead adds a catalog site; one without a check takes a typed handle, saved as typed', async () => {
+    const { root, call } = page(fleetAccounts());
+    const pick = Object.assign(new TestElement(), { value: 'Bing' }); root.children.set('[data-site-pick]', pick);
+    const add = new TestElement(); root.children.set('[data-pick-add]', add);
+    const save = button(root, '[data-handle-save]', { handleSave: 'bing' });
+    const dispose = await mountAccount(root as any, call, route('account'));
+    expect(root.innerHTML).toContain('<option value="bing">');
+    await add.fire('click');
+    expect(root.innerHTML).toContain('data-site-row="bing"');
+    expect(root.innerHTML).toContain('data-handle-input="bing"');
+    expect(root.innerHTML).toContain('Added by you, not checked');
+    expect(root.innerHTML).not.toContain('data-check="bing"');
+    const input = Object.assign(new TestElement(), { value: 'Me' }); root.children.set('[data-handle-input="bing"]', input);
+    await save.fire('click');
+    expect(call).toHaveBeenCalledWith('account.add_site', { system: 'bing', handle: 'Me', source: 'typed' });
+    dispose();
+  });
+
+  it('shows added accounts with Remove, and the confirm and signed-out states', async () => {
+    const added = [
+      { system: 'x', handle: 'alice', source: 'checked', state: 'active', checked_at: 1 },
+      { system: 'reddit', handle: 'bob', source: 'checked', state: 'confirm', seen_handle: 'carol', checked_at: 1 },
+      { system: 'linkedin', handle: 'jane', source: 'checked', state: 'logged_out', checked_at: 1 },
+      { system: 'bing', handle: 'me', source: 'typed', state: 'active', checked_at: 1 },
+    ];
+    const { root, call } = page(fleetAccounts({ added }));
+    const remove = button(root, '[data-remove-site]', { removeSite: 'x' });
+    const dispose = await mountAccount(root as any, call, route('account'));
+    for (const text of ['alice · checked', 'Confirm account', 'carol', 'signed out of LinkedIn', 'Sign in to LinkedIn', 'me · added by you, not checked', 'data-remove-site="bing"']) expect(root.innerHTML).toContain(text);
+    await remove.fire('click');
+    expect(call).toHaveBeenCalledWith('account.remove_site', { system: 'x' });
+    dispose();
+  });
+
+  it('the setup screen after the first sign-in has the accounts and the disclaimer, and Done finishes it', async () => {
+    const { root, call } = page(fleetAccounts({ setup_done: false }));
+    const done = new TestElement(); root.children.set('[data-finish-setup]', done);
+    const dispose = await mountAccount(root as any, call, route('account'));
+    expect(root.innerHTML).toContain('Add your accounts'); expect(root.innerHTML).toContain('data-check="x"'); expect(root.innerHTML).toMatch(SAME);
+    await done.fire('click');
+    expect(call).toHaveBeenCalledWith('account.finish_setup', {});
+    dispose();
+  });
+});
