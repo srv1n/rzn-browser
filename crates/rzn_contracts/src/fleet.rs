@@ -175,6 +175,13 @@ pub struct FleetPollResponse {
     /// Sites paused on this device; the device takes no local run for them until `until_ms`.
     #[serde(default)]
     pub sites_paused: Vec<FleetSitePause>,
+    /// Least extension version the server accepts. A device below it gets no job; absent when
+    /// the server sets none. Old clients ignore it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub min_extension_version: Option<String>,
+    /// Where to download the current extension, sent with `min_extension_version`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub extension_download_url: Option<String>,
 }
 
 /// A site paused on one device, carried in [`FleetPollResponse::sites_paused`].
@@ -418,6 +425,26 @@ mod tests {
         assert_eq!(value, &back, "round-trip mismatch");
     }
 
+    #[test]
+    fn poll_response_min_extension_version_is_optional() {
+        // An old server's reply, with neither field, still parses and serializes without them.
+        let old: FleetPollResponse =
+            serde_json::from_value(json!({"device_status": "active"})).expect("old reply");
+        assert_eq!(old.min_extension_version, None);
+        let out = serde_json::to_value(&old).expect("to_value");
+        assert!(out.get("min_extension_version").is_none());
+        assert!(out.get("extension_download_url").is_none());
+        // A new reply round-trips.
+        let new: FleetPollResponse = serde_json::from_value(json!({
+            "device_status": "active",
+            "min_extension_version": "0.4.0",
+            "extension_download_url": "https://example.test/ext.zip"
+        }))
+        .expect("new reply");
+        assert_eq!(new.min_extension_version.as_deref(), Some("0.4.0"));
+        round_trip(&new);
+    }
+
     fn assert_snapshot<T: Serialize>(value: &T, expected: Value) {
         assert_eq!(
             serde_json::to_value(value).expect("to_value"),
@@ -638,6 +665,8 @@ mod tests {
                 until_ms: None,
                 reason: "auth_wall".to_string(),
             }],
+            min_extension_version: None,
+            extension_download_url: None,
         };
         round_trip(&value);
         assert_snapshot(

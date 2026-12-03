@@ -54,6 +54,8 @@ fn poll_active_empty() -> FleetPollResponse {
         device_status: FleetDeviceStatus::Active,
         catalog_changed: false,
         sites_paused: Vec::new(),
+        min_extension_version: None,
+        extension_download_url: None,
     }
 }
 

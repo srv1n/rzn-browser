@@ -78,3 +78,17 @@ Not run yet (BFL-T-0033). To record here: WebAssembly or TypeScript, module size
 ## LinkedIn and the debugger
 
 Not investigated yet (BFL-T-0038).
+
+## Updating the extension
+
+A Load-unpacked extension never updates itself. When the server's minimum extension version is above
+the one installed, the Account page and the toolbar badge say "Update needed" with a download link.
+To update:
+
+1. Download the current extension from the link in the notice.
+2. Replace the extension folder you loaded with the downloaded one (same path, so Chrome keeps the
+   extension and its sign-in).
+3. Open `chrome://extensions`, find the extension card and press Reload.
+
+The notice clears on the next check-in after the reload. Until then the browser keeps checking in but is
+given no jobs.
