@@ -323,13 +323,13 @@ if [[ "$INSTALL_GLOBAL_BIN" == "1" ]]; then
   install_bin_entry "$NATIVE_HOST_PATH" "$GLOBAL_BIN_TARGET_DIR/rzn-native-host"
 fi
 
-echo "Installing native host manifests for Chrome, Chromium, and Edge..."
+echo "Installing native host manifests for Chrome, Chromium, Edge and Brave..."
 "$CLI_PATH" native-host install \
-  --browser chrome,chromium,edge \
+  --browser chrome,chromium,edge,brave \
   --native-host-path "$NATIVE_HOST_PATH"
 
 echo "Installed native host registrations:"
-"$CLI_PATH" native-host list --browser chrome,chromium,edge || true
+"$CLI_PATH" native-host list --browser chrome,chromium,edge,brave || true
 
 if [[ "$INSTALL_CODEX_SKILL" != "0" && -x "$(pwd)/scripts/install_rzn_workflow_builder_skill.sh" ]]; then
   echo "Installing Codex workflow-builder skill (${CODEX_SKILL_SCOPE})..."
@@ -345,13 +345,27 @@ fi
 
 echo "===== Setup Complete ====="
 echo ""
+EXTENSION_HANDOFF_DIR="${INSTALLED_EXTENSION_ROOT:-$(pwd)/extension/dist}/chrome"
 echo "IMPORTANT: Next steps to complete setup:"
-echo "1. Open chrome://extensions/, edge://extensions/, or chromium://extensions/."
-echo "2. Enable 'Developer mode'."
-echo "3. Click 'Load unpacked' and select the matching extension directory below."
-echo "4. Verify the extension ID is: $EXTENSION_ID"
-echo "5. Restart the browser fully to ensure the Native Messaging Host is registered."
+echo "First install in a browser (Chrome, Brave, Edge; once per browser profile):"
+echo "1. Open chrome://extensions (brave://extensions, edge://extensions) and turn on 'Developer mode'."
+echo "2. Drag the 'chrome' folder from the Finder window this opened onto that page"
+echo "   (or click 'Load unpacked' and pick it): $EXTENSION_HANDOFF_DIR"
+echo "3. Verify the extension ID is: $EXTENSION_ID"
+echo "4. Quit and reopen the browser so it finds the native host."
+echo "Already installed: click the reload arrow on the RZN card in chrome://extensions; the folder"
+echo "is updated in place, so nothing needs loading again."
 echo ""
+# Show the folder instead of making people browse ~/Library: Finder with it selected, and the
+# extensions page in Chrome. Only on a Mac with a screen session (not over SSH);
+# RZN_SETUP_OPEN_EXTENSION=0 turns it off.
+if [[ "$OSTYPE" == "darwin"* && -z "${SSH_CONNECTION:-}" && "${RZN_SETUP_OPEN_EXTENSION:-1}" == "1" \
+      && -d "$EXTENSION_HANDOFF_DIR" ]]; then
+  open -R "$EXTENSION_HANDOFF_DIR" || true
+  if [[ -d "/Applications/Google Chrome.app" ]]; then
+    open -a "Google Chrome" "chrome://extensions/" || true
+  fi
+fi
 if [[ "$INSTALL_GLOBAL_BIN" == "1" ]]; then
   echo "Installed CLI/runtime binaries:"
   if [[ "$GLOBAL_CLI_NAME" != "rzn-browser" ]]; then
