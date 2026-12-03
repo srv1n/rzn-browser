@@ -19,6 +19,7 @@ members = [
     "crates/rzn_browser",
     "crates/rzn_core",
     "crates/rzn_contracts",
+    "crates/rzn_runner",
     "crates/rzn_plan",
     "crates/rzn_sdk",
     "crates/rzn_plugin_devkit",

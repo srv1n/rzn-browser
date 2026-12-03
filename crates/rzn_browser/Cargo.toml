@@ -19,6 +19,7 @@ hex = "0.4"
 rzn_core = { path = "../rzn_core" }
 rzn_contracts = { path = "../rzn_contracts" }
 rzn_plan = { path = "../rzn_plan" }
+rzn_runner = { path = "../rzn_runner" }
 rzn_sdk = { path = "../rzn_sdk", features = ["native_host"] }
 # rzn_session = { path = "../rzn_session" }
 chrono = { version = "0.4", default-features = false, features = ["std", "clock"] }

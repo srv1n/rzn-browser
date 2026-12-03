@@ -1,7 +1,10 @@
+//! Manifest parameter substitution: `{name}` placeholders in step inputs, with script fields
+//! escaped as JS string fragments.
+
 use serde_json::{Map, Value};
 use std::collections::HashMap;
 
-pub(crate) fn apply_parameters(mut value: Value, params: &HashMap<String, String>) -> Value {
+pub fn apply_parameters(mut value: Value, params: &HashMap<String, String>) -> Value {
     substitute_value(&mut value, params, false);
     inject_script_params(&mut value, params);
     value
@@ -85,7 +88,7 @@ fn escape_js_string_fragment(input: &str) -> String {
     out.replace("${", "\\${")
 }
 
-pub(crate) fn inject_script_params(value: &mut Value, params: &HashMap<String, String>) {
+pub fn inject_script_params(value: &mut Value, params: &HashMap<String, String>) {
     match value {
         Value::Array(items) => {
             for item in items {

@@ -9,9 +9,9 @@
 //! `auth wall: x account is bob, expected alice` (the server keeps that text as the wall's
 //! account). The whoami manifests are compiled in, so a run needs no catalog lookup.
 
-use super::{find_string_field, load_workflow_value_for_run, RuntimeStep};
-use crate::workflow_failure_report::WorkflowRunFailure;
-use crate::workflow_health::{classify_error, fingerprint, ErrorClass};
+use crate::failure::WorkflowRunFailure;
+use crate::health::{classify_error, fingerprint, ErrorClass};
+use crate::{find_string_field, load_workflow_value_for_run, RuntimeStep};
 use anyhow::{anyhow, Result};
 use rzn_contracts::workflow::FailureSummary;
 use serde_json::Value;
@@ -23,12 +23,10 @@ const STEP_PREFIX: &str = "expect_account.";
 
 fn whoami_manifest(system: &str) -> Option<&'static str> {
     match system {
-        "x" => Some(include_str!("../../../../workflows/x/x_whoami.json")),
-        "reddit" => Some(include_str!(
-            "../../../../workflows/reddit/reddit-whoami.json"
-        )),
+        "x" => Some(include_str!("../../../workflows/x/x_whoami.json")),
+        "reddit" => Some(include_str!("../../../workflows/reddit/reddit-whoami.json")),
         "linkedin" => Some(include_str!(
-            "../../../../workflows/linkedin/linkedin_whoami.json"
+            "../../../workflows/linkedin/linkedin_whoami.json"
         )),
         _ => None,
     }

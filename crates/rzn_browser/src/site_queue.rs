@@ -24,7 +24,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 pub const CHALLENGE_COOLDOWN_MS: u64 = 15 * 60 * 1000;
 
 /// Marker a workflow puts in its error message when the page is a bot challenge.
-pub const CHALLENGE_MARKER: &str = "site_challenge";
+pub const CHALLENGE_MARKER: &str = rzn_runner::health::CHALLENGE_MARKER;
 
 /// Step kinds that open, switch or close tabs; such workflows own their tabs.
 const TAB_STEPS: [&str; 3] = ["open_new_tab", "switch_to_tab", "close_current_tab"];

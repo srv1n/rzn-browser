@@ -72,12 +72,135 @@ and show nothing. On 3 Dec, across the X, Reddit and LinkedIn workflows:
 
 ## Spike result
 
-Not run yet (BFL-T-0033). To record here: WebAssembly or TypeScript, module size, load time, one
-`reddit-listing` run, and what the extension's existing `executeWorkflow` lacks next to the Rust runner.
+3 Dec 2026, BFL-T-0033. **Decision: WebAssembly.** The Rust runner compiled for
+`wasm32-unknown-unknown` without rewriting `rzn_core::dsl` or the run loop, and ran
+`reddit/listing` inside the extension with no helper process.
+
+### What moved
+
+- New crate `crates/rzn_runner`: the run loop and `expect_account` (moved from
+  `crates/rzn_browser/src/workflow_runner/`), the param substitution (`workflow_params.rs`, moved
+  whole), the pure half of `workflow_failure_report.rs` (`WorkflowRunFailure`, the report context
+  builder) and the failure classes and fingerprint from `workflow_health.rs`. No file, environment,
+  process or network use.
+- Time goes through a `Timer` trait (`timer.rs`): tokio natively, `Date.now()` and `setTimeout`
+  in the browser. Step watchdog, transient retry, run deadline, cancellation polling and the
+  session-close bound all use it.
+- The manifest arrives as a value (`load_manifest_value`); screenshot bytes go to
+  `RunEventSink::on_screenshot`, which returns the URI the result lists; the step grace and the
+  approval overrides arrive in `RunOptions` (`step_rpc_grace_ms`, `step_overrides`).
+- `rzn_browser/src/workflow_runner/mod.rs` is now the native glue: file reads, the `RZN_*`
+  environment settings, writing screenshots under the run's artifact folder, and the
+  `schema/actions.json` step lint. The CLI, supervisor, fleet loop, capture and cloud callers are
+  unchanged.
+- `rzn_core::dsl` needed nothing: the run loop never called it. Its only use, the pre-run step lint
+  (`jsonschema`, which does not build for WebAssembly), stays in the CLI glue. Duplicated: the
+  40-line base64 decoder (also in `main.rs`).
+- Tests: the 1,523 lines of runner tests moved with the crate (44 tests including the param tests,
+  `cargo test -p rzn_runner`); `rzn-browser` keeps one test for writing screenshots to disk, and its
+  full suite (368 + 11 + 8) passes.
+
+### In the extension
+
+- `extension/src/runner/pkg/` is the generated module (committed, so the extension builds without a
+  Rust toolchain); `extension/src/runner/build-wasm.sh` regenerates it (wasm-bindgen 0.2.100, the
+  version the crate pins). `build.sh` copies the `.wasm` to `runner/` in every build.
+- `extension/src/runner/index.ts`: the step function maps the runner's four calls onto the broker
+  dispatcher the native host feeds (`browser.session_open` mints a session id,
+  `browser.execute_step` and `browser.session_close` become the `execute_step` and `session_close`
+  broker messages, `browser.snapshot` is not wired). The module loads on first use with `fetch` +
+  `WebAssembly.instantiateStreaming`; service workers cannot `import()`.
+- Dev builds only (`RZN_PAGE_TEST_BRIDGE_ENABLED=1`): the message
+  `{ cmd: 'rzn_runner_spike_run', manifest, params }` from an extension page runs the manifest and
+  answers with the `RunResult`, the event types and the timings. A module that does not load answers
+  `RUNNER_WASM_LOAD_FAILED`; broker runs are unaffected. The hook in `background.ts` is one marked import and one
+  marked five-line block.
+- `manifest.base.json`: `extension_pages` is now `script-src 'self' 'wasm-unsafe-eval'; object-src 'self'`.
+
+### Numbers (MacBook, headless Chromium 140, Playwright)
+
+| | |
+|---|---|
+| Module | 477,762 bytes `.wasm` (184,296 gzipped), 17 KB JS glue; release profile `opt-level = "z"`, LTO, stripped, no `wasm-opt` |
+| Production `background.js` | up to about 7.5 KB of minified glue stays in (the module's top-level state survives tree shaking); the dev message is dropped |
+| Load (fetch + instantiate, first use in a fresh worker) | 2.3 to 4.7 ms over four runs |
+| `reddit/listing` end to end (3 steps, session open to result) | 89 to 130 ms over four runs; returns `rzn.items/v2` with the fixture's three posts (the promoted row skipped) and `next_cursor` |
+
+`extension/tests/extension-runner-spike.spec.ts` runs the catalog's `reddit-listing.json` unchanged.
+Live old.reddit.com sends a logged-out headless browser to `/login?reason=lor2` (seen 3 Dec), and
+Playwright's routing does not see the tab the extension opens, so the spec maps `old.reddit.com` to a
+local HTTPS server (`--host-resolver-rules`, self-signed certificate) serving a listing fixture.
+`RZN_SPIKE_LIVE_REDDIT=1` runs it against the live site. The spec also checks the failure cases on the
+browser side, with the same outcomes as the native tests: a step that outlives its watchdog fails the run
+with `timed out after 200ms` and class `timeout`; cancellation mid-step ends it `cancelled` /
+`run_cancelled`; both close the session.
+
+### `executeWorkflow` next to the Rust runner
+
+`executeWorkflow` (`background.ts`, about 1,230 lines) runs a broker task's `steps` array. It has its
+own copy of the step handling for navigation, waits, page source and more, rather than calling the
+`execute_step` dispatcher. Next to the Rust runner it lacks:
+
+| | Rust runner | `executeWorkflow` |
+|---|---|---|
+| Input | Canonical manifest + params: validation, defaults, enum and type checks, `{param}` substitution, script param injection | Pre-built executor steps; no params |
+| Transient retry | Up to 2 retries on bridge errors, never on rate limits | Only `get_page_source` retries its own script call |
+| Write guard | Steps declaring `external_write` are never retried | None |
+| Account check | `expect_account` runs the site's whoami first and ends the run as an auth wall on a mismatch | None |
+| Output | `result.output_selector` step and path; `rzn.run_result` envelope | `{ results: [...] }` of every step, plus HTML for page-source steps |
+| Stop | `stop_workflow` from a step ends the run early as a success | Not read |
+| Step watchdog and run deadline | Per step (timeout + grace) and per run | Per action timeouts; the broker lease watchdog over the whole task |
+| Failure report | `failure_summary` class, failing step, fingerprint; snapshot on error | `STEP_EXECUTION_ERROR` with a message |
+| Cancellation | Polled before and during every step; the session is closed | The broker lease is cancelled; the response is dropped |
+
+So the build runs the Rust runner over the `execute_step` dispatcher and does not grow
+`executeWorkflow` into a third runner.
+
+### Left for the build tasks
+
+- Screenshots stay in the step output in the extension (`screenshots: false`); origin-private storage
+  is section 3.5.
+- `browser.snapshot` (snapshot modes) is not wired in the step function.
+- The failure-report `platform` field comes from the compile target and reads `linux` in WebAssembly;
+  the extension submits no reports today.
+- The `.wasm` ships in production builds although only the dev message uses it so far.
 
 ## LinkedIn and the debugger
 
-Not investigated yet (BFL-T-0038).
+3 Dec 2026, BFL-T-0038. **The page's security policy blocks string evaluation, so every LinkedIn
+script step needs the debugger. No flag was removed; `linkedin_whoami` gained the one it lacked.**
+
+- A workflow script is a string. Without the debugger the extension runs it with
+  `chrome.scripting` in the page's world by building an `AsyncFunction` from it. That is string
+  evaluation, which the page's Content-Security-Policy governs. The only fallback is a `<script>`
+  element that carries the page's nonce.
+- LinkedIn's signed-in pages send a `script-src` of hashes and hosts, with no `'unsafe-eval'` and no
+  nonce. The `/feed/` response, read with `curl -sI` on 3 Dec without a login, shows this.
+  `AsyncFunction` throws, no nonce is found, and the step fails with "CSP blocks unsafe-eval and no
+  script[nonce] available on the page" before its first line runs. Guest pages
+  (`www.linkedin.com/`, `/login`) sometimes carry a nonce, so a logged-out check can pass and
+  mislead.
+- `use_cdp_eval` sends the step to `Runtime.evaluate` through `chrome.debugger`. The page's policy
+  does not apply there, and the debugger is what brings up the banner.
+- No trusted-types header (`require-trusted-types-for`) was seen. The block is the policy alone.
+- Proof: `extension/tests/linkedin-csp-eval.spec.ts` serves a page at `www.linkedin.com` with that
+  policy and runs all 27 LinkedIn script steps with the flag off. Each fails with the error above.
+  The same kind of step with the flag on runs.
+- That set includes `linkedin_whoami` step `s3`, which ran on `/feed/` without the flag and would fail
+  the same way on a signed-in browser. It now sets `use_cdp_eval`. Not yet confirmed live: no
+  LinkedIn login was available.
+
+Ways to drop the banner for LinkedIn, none built:
+
+1. Ship the extractors as extension functions passed to `chrome.scripting.executeScript({ func })`.
+   That injects compiled code, not a string, so the page's policy does not apply. The cost: a
+   LinkedIn selector fix becomes an extension release, and a Load-unpacked extension does not update
+   itself (section "Updating the extension").
+2. `chrome.userScripts.execute` (Chrome 135 and later) runs a code string in a `USER_SCRIPT` world
+   whose policy the extension sets. It needs the `userScripts` permission and the person must switch
+   on "Allow user scripts" for the extension. Whether that world can read everything the extractors
+   use is not yet checked.
+3. Keep the banner on LinkedIn jobs. This is the current state.
 
 ## Updating the extension
 

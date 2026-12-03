@@ -29,7 +29,6 @@ mod workflow_catalog;
 mod workflow_contract_lint;
 mod workflow_failure_report;
 mod workflow_health;
-mod workflow_params;
 mod workflow_runner;
 
 use anyhow::Context;

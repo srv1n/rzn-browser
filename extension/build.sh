@@ -71,6 +71,10 @@ build_target() {
         mv "${build_dir}/pageBridge.iife.js" "${build_dir}/pageBridge.js"
     fi
 
+    echo "Copying the workflow runner module..."
+    mkdir -p "${build_dir}/runner"
+    cp "${SCRIPT_DIR}/src/runner/pkg/rzn_runner_bg.wasm" "${build_dir}/runner/"
+
     echo "Generating ${target} manifest..."
     (cd "$ROOT_DIR" && bun scripts/build-ext.ts \
         --target "$target" \

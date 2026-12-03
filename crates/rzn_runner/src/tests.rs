@@ -19,6 +19,51 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use uuid::Uuid;
 
+// The callers' side of the seam, as the CLI glue provides it: file reads, schema lint and
+// tokio's timer.
+
+fn load_workflow_value(path: &str) -> anyhow::Result<Value> {
+    let value: Value = serde_json::from_str(&fs::read_to_string(path)?)?;
+    validate_manifest_value(&value).map_err(|issues| {
+        anyhow!(
+            "Invalid workflow manifest: {}",
+            format_contract_issues(issues)
+        )
+    })?;
+    Ok(value)
+}
+
+fn load_workflow_for_run(
+    path: &str,
+    params: &HashMap<String, String>,
+) -> anyhow::Result<LoadedWorkflow> {
+    let value: Value = serde_json::from_str(&fs::read_to_string(path)?)?;
+    load_manifest_value(value, params, path)
+}
+
+fn validate_steps(steps: &[RuntimeStep]) -> anyhow::Result<()> {
+    for step in steps {
+        rzn_core::dsl::validate_action_value(&step.executor_step()).map_err(|err| anyhow!(err))?;
+    }
+    Ok(())
+}
+
+async fn execute_workflow(
+    transport: &dyn StepTransport,
+    sink: &dyn RunEventSink,
+    workflow: LoadedWorkflow,
+    opts: RunOptions,
+) -> RunResult {
+    crate::execute_workflow(
+        transport,
+        sink,
+        &timer::TokioTimer::default(),
+        workflow,
+        opts,
+    )
+    .await
+}
+
 // ---------------------------------------------------------------------------
 // Relocated unit tests for moved helpers.
 // ---------------------------------------------------------------------------
@@ -97,6 +142,7 @@ fn step_payload_threads_manifest_identity_and_side_effect_policy() {
         &json!({ "id": "extract", "type": "extract_structured_data" }),
         true,
         Some(&context),
+        &StepOverrides::default(),
     );
 
     assert_eq!(payload.get("workflow_id"), Some(&json!("x.open")));
@@ -540,6 +586,7 @@ impl StepTransport for MockTransport {
 struct RecordingSink {
     stops: Mutex<Vec<String>>,
     sessions: Mutex<Vec<Option<String>>>,
+    screenshots: Mutex<Vec<(String, String, Vec<u8>)>>,
 }
 
 impl RunEventSink for RecordingSink {
@@ -552,6 +599,14 @@ impl RunEventSink for RecordingSink {
     fn on_stop(&self, _step_id: &str, _step_type: &str, reason: &str) {
         self.stops.lock().unwrap().push(reason.to_string());
     }
+    fn on_screenshot(&self, step_id: &str, format: &str, bytes: &[u8]) -> anyhow::Result<String> {
+        self.screenshots.lock().unwrap().push((
+            step_id.to_string(),
+            format.to_string(),
+            bytes.to_vec(),
+        ));
+        Ok(format!("mem://{step_id}.{format}"))
+    }
 }
 
 fn test_opts(snapshot_mode: SnapshotMode) -> RunOptions {
@@ -563,7 +618,9 @@ fn test_opts(snapshot_mode: SnapshotMode) -> RunOptions {
         session: SessionSpec::default(),
         snapshot_mode,
         workflow_path: "test-workflow.json".to_string(),
-        artifacts_dir: None,
+        screenshots: false,
+        step_rpc_grace_ms: DEFAULT_STEP_RPC_GRACE_MS,
+        step_overrides: StepOverrides::default(),
     }
 }
 
@@ -981,7 +1038,7 @@ async fn execute_workflow_applies_output_selector_path() {
 }
 
 #[tokio::test]
-async fn execute_workflow_saves_screenshot_artifact_beside_selected_output() {
+async fn execute_workflow_hands_screenshot_bytes_to_the_sink_beside_selected_output() {
     let context = WorkflowRuntimeContext {
         workflow_id: "x/screenshot".to_string(),
         workflow_version: "1.0.0".to_string(),
@@ -1023,11 +1080,11 @@ async fn execute_workflow_saves_screenshot_artifact_beside_selected_output() {
             } })),
         ],
     );
-    let dir = std::env::temp_dir().join(format!("rzn-shot-{}", Uuid::new_v4()));
     let mut opts = test_opts(SnapshotMode::None);
-    opts.artifacts_dir = Some(dir.clone());
+    opts.screenshots = true;
+    let sink = RecordingSink::default();
 
-    let result = execute_workflow(&transport, &RecordingSink::default(), workflow, opts).await;
+    let result = execute_workflow(&transport, &sink, workflow, opts).await;
 
     assert_eq!(result.status, RunStatus::Succeeded);
     assert_eq!(result.run_id, "test-run");
@@ -1037,12 +1094,17 @@ async fn execute_workflow_saves_screenshot_artifact_beside_selected_output() {
         .pointer("/artifacts/screenshots/0/path")
         .and_then(Value::as_str)
         .expect("screenshot path");
-    assert_eq!(PathBuf::from(path), dir.join("shot.png"));
-    assert_eq!(fs::read(path).unwrap(), b"\x89PNG\r\n\x1a\n");
+    assert_eq!(path, "mem://shot.png");
+    assert_eq!(
+        sink.screenshots.lock().unwrap().as_slice(),
+        &[(
+            "shot".to_string(),
+            "png".to_string(),
+            b"\x89PNG\r\n\x1a\n".to_vec()
+        )]
+    );
     assert_eq!(result.artifacts[0].uri, path);
     assert_eq!(result.artifacts[0].media_type.as_deref(), Some("image/png"));
-
-    let _ = fs::remove_dir_all(&dir);
 }
 
 #[tokio::test]
@@ -1061,7 +1123,7 @@ async fn execute_workflow_fails_when_screenshot_has_no_image() {
     };
     let transport = MockTransport::new(Some("s"), vec![Ok(json!({ "success": true }))]);
     let mut opts = test_opts(SnapshotMode::None);
-    opts.artifacts_dir = Some(std::env::temp_dir().join(format!("rzn-shot-{}", Uuid::new_v4())));
+    opts.screenshots = true;
 
     let result = execute_workflow(&transport, &RecordingSink::default(), workflow, opts).await;
 

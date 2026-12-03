@@ -22,6 +22,7 @@ import { RZN_EVAL_ERROR_KEY, evalErrorFromScriptingResult } from './scriptingEva
 import { buildScriptEvalBody } from './scriptingEvalBody';
 import { tabNavigationChanged, type TabNavigationState } from './tabNavigation';
 import { RZN_BUILD_SIGNATURE, RZN_EXTENSION_TARGET, RZN_PAGE_TEST_BRIDGE_ENABLED } from './buildInfo';
+import { installRunnerSpike } from './runner'; // BFL-T-0033 extension-runner spike
 import { normalizeCloudServerUrl } from './cloudTransport';
 import {handleFleetRunNotice,installFleetNotificationClickHandler} from './ui/notifications';
 import { FleetWindowRegistry } from './ui/fleetWindow';
@@ -7049,6 +7050,12 @@ if (RZN_PAGE_TEST_BRIDGE_ENABLED) {
   });
   return await responsePromise;
   };
+}
+
+// BFL-T-0033 extension-runner spike, dev builds only: the WASM runner's steps go through the
+// broker dispatcher above (no native host); see src/runner/index.ts.
+if (RZN_PAGE_TEST_BRIDGE_ENABLED) {
+  installRunnerSpike((message, sessionId) => (globalThis as any).__rznTestHandleBrokerMessageWithWatchdog(message, sessionId));
 }
 
 // Add workflow execution handler
