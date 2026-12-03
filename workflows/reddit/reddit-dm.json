@@ -32,6 +32,14 @@
       ]
     },
     {
+      "class": "external_write",
+      "idempotency": "never_retry",
+      "confirmation_required": true,
+      "scopes": [
+        "reddit.com"
+      ]
+    },
+    {
       "class": "read_only",
       "idempotency": "safe_retry",
       "confirmation_required": false,
