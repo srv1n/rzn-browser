@@ -69,9 +69,9 @@ export interface AccountsListDeps {
   runWhoami: (site: string) => Promise<string | null>;
   now?: () => number;
   /** A re-check found an added account logged out. */
-  onLoggedOut?: (system: string) => void | Promise<void>;
+  onLoggedOut?: (system: string) => unknown;
   /** A re-check found another handle than the added one. */
-  onDifferent?: (system: string) => void | Promise<void>;
+  onDifferent?: (system: string) => unknown;
 }
 
 export interface AccountsList extends AccountsSource {

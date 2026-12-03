@@ -25,6 +25,7 @@ import {
   serverHolder,
   type JobGate,
 } from './gate';
+import { chromeNotifier, type Notifier } from './notify';
 import { createFileStore } from './files';
 import { createStandaloneSink, refuseUploadStandalone } from './files_sink';
 import { brokerStepFunction, runWithStep, type BrokerDispatch } from '../runner';
@@ -76,6 +77,8 @@ export interface FleetBootDeps {
    * claiming for it, so the extension does not also enroll.
    */
   helperAccountStatus?: (browserInstanceId: string) => Promise<any | null>;
+  /** Browser notifications when RZN needs the person (BFL-T-0044); none when absent. */
+  notify?: Notifier;
   /** Extra client wiring (busy). */
   client?: Partial<FleetClientDeps>;
 }
@@ -127,6 +130,7 @@ export function createFleetBoot(deps: FleetBootDeps): FleetBoot {
         loadManifest: (id, hash) => loadJobManifest(deps.catalog, client.fetchManifest, id, hash),
         run: deps.runJob,
         keepalive: deps.keepalive,
+        onResult: (workflowId, status) => deps.notify?.jobResult(workflowId, status),
         fetch: deps.fetch,
         now: deps.now,
         log: (message) => console.warn(`[fleet] ${message}`),
@@ -159,7 +163,13 @@ export function createFleetBoot(deps: FleetBootDeps): FleetBoot {
       gate.release(holder);
     }
   }
-  const accounts = jobs ? createAccountsList({ kv: deps.kv, runWhoami, now: deps.now }) : undefined;
+  const accounts = jobs ? createAccountsList({
+        kv: deps.kv,
+        runWhoami,
+        now: deps.now,
+        onLoggedOut: (system) => deps.notify?.loggedOut(system),
+        onDifferent: (system) => deps.notify?.differentAccount(system),
+      }) : undefined;
 
   const client: FleetClient = createFleetClient({
     serverUrl,
@@ -209,6 +219,9 @@ export function createFleetBoot(deps: FleetBootDeps): FleetBoot {
       await deps.account.forgetDevice();
     }
     await refreshEnrolled(state);
+    if (state.status === 'stopped_revoked' || state.status === 'stopped_dormant') {
+      await deps.notify?.signedOut(state.status === 'stopped_revoked' ? 'This browser was removed from your RZN account, so it gets no jobs.' : 'This browser went inactive, so it gets no jobs.');
+    }
     if (state.status === 'online') {
       await showNotice(
         updateNoticeFor(
@@ -216,6 +229,7 @@ export function createFleetBoot(deps: FleetBootDeps): FleetBoot {
           deps.extensionVersion,
         ),
       );
+      if (notice.updateNeeded) await deps.notify?.updateNeeded(notice.minVersion);
     }
   }
 
@@ -292,6 +306,12 @@ export function createFleetBoot(deps: FleetBootDeps): FleetBoot {
         const helper = browserId ? await deps.helperAccountStatus?.(browserId).catch(() => null) : null;
         if (helper?.enrolled && helper.understands_claims_fleet_jobs !== true) return { success: false, error: OLD_HELPER_MESSAGE };
       }
+      if ((message?.method === 'account.get_notify' || message?.method === 'account.set_notify') && deps.notify) {
+        const allowed = await deps.account.handleMessage({ method: 'account.status' }, sender);
+        if (!allowed.success) return allowed;
+        if (message.method === 'account.set_notify') await deps.notify.setEnabled(message.params?.on !== false);
+        return { success: true, result: { on: await deps.notify.enabled() } };
+      }
       if (typeof message?.method === 'string' && message.method in SITE_CALLS && accounts) {
         // The same caller check as every other account call: a status call answers it.
         const allowed = await deps.account.handleMessage({ method: 'account.status' }, sender);
@@ -309,6 +329,7 @@ export function createFleetBoot(deps: FleetBootDeps): FleetBoot {
             accounts: (await accounts?.list()) ?? [],
             fleet_accounts: accounts ? { added: await accounts.added(), sites: await catalogSites(), setup_done: await accounts.setupDone() } : undefined,
             update_notice: notice,
+            notify: deps.notify ? await deps.notify.enabled() : undefined,
           };
           break;
         }
@@ -395,6 +416,7 @@ export function installFleet(extra: Partial<FleetBootDeps> & { dispatch?: Broker
       handleMessage: account.handleFleetAccountMessage,
     },
     kv: extra.kv ?? chromeKeyValueStore(),
+    notify: extra.notify ?? chromeNotifier(),
     catalog: extra.catalog ?? idbCatalogStorage(),
     extensionVersion: chrome.runtime.getManifest().version,
     setBadge: async (badge) => {

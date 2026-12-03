@@ -60,6 +60,8 @@ export interface JobRunnerDeps {
   /** Runs the manifest through the runner; rejects when the manifest does not load. */
   run: (manifest: unknown, params: Record<string, unknown>, options: RunJobOptions) => Promise<RunResultLike>;
   keepalive?: () => unknown;
+  /** A finished job's site and status, for the three-failures-in-a-row notice (notify.ts). */
+  onResult?: (workflowId: string, status: FleetJobTerminalStatus) => unknown;
   /** One job at a time with local runs (gate.ts): a job waits for a local run inside its deadline. */
   gate?: JobGate;
   fetch?: typeof fetch;
@@ -192,6 +194,11 @@ export function createJobRunner(deps: JobRunnerDeps): JobRunner {
       result.failure_summary = await failureSummary(job.workflow_hash, null, error?.code ?? 'unknown', error?.message ?? 'workflow failed');
     }
     const status = terminalStatus(result, state.cancelled);
+    try {
+      await deps.onResult?.(job.workflow_id, status);
+    } catch (error) {
+      log(`result hook failed: ${messageOf(error)}`);
+    }
     const finished: FleetResultPost = {
       job_id: job.job_id,
       status,

@@ -98,3 +98,27 @@ describe('Settings tab DOM', () => {
     expect(siteEntry('  ')).toBe('');
   });
 });
+
+describe('Settings: Notify me when RZN needs me', () => {
+  const mountWith = async (own: any) => {
+    const root = new TestRoot(); root.children.set('[data-settings]', new TestElement());
+    const box = new TestElement(); root.children.set('[data-notify]', box);
+    await mountSettings(root as any, helper(() => stored), route('settings'), { own });
+    return { root, box };
+  };
+
+  it('shows the switch on by default, outside Advanced, and saves a change', async () => {
+    const own: any = vi.fn(async (method: string) => method === 'account.get_notify' ? { on: true } : { on: false });
+    const { root, box } = await mountWith(own);
+    const html = root.innerHTML; const advancedAt = html.indexOf('<details class="advanced" data-advanced>');
+    const main = html.slice(0, advancedAt);
+    expect(main).toContain('Notify me when RZN needs me'); expect(main).toContain('data-notify checked');
+    box.checked = false; await box.fire('change');
+    expect(own).toHaveBeenCalledWith('account.set_notify', { on: false });
+  });
+
+  it('shows it off when the extension says off, and is absent when the extension does not answer', async () => {
+    expect((await mountWith(async () => ({ on: false }))).root.innerHTML).not.toContain('data-notify checked');
+    expect((await mountWith(async () => { throw new Error('no extension'); })).root.innerHTML).not.toContain('Notify me when RZN needs me');
+  });
+});

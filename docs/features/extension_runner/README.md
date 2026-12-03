@@ -276,3 +276,19 @@ Accounts are added by the person. After sign-in the extension reads no site on i
   (`supervisor_fleet/accounts.rs`) is untouched.
 - Both screens show: "RZN is in beta. Use a spare account, not your main one. Jobs run in your browser as
   that account and a site may limit or suspend it."
+
+Notifications (`fleet/notify.ts`, section 3.9 first layer): the switch "Notify me when RZN needs me" is on
+by default, on the setup screen and in Settings; off means none at all. Five reasons, each at most once a
+day per reason and site (state in `chrome.storage.local`), each opening the page that fixes it:
+
+| Reason | Opens |
+| --- | --- |
+| An added account is signed out (re-check) | the site's login page |
+| A re-check found a different account | the Account page |
+| RZN signed this browser out, or the device was removed or went inactive | the Account page |
+| Three failed jobs in a row on one site (a success or a cancelled job resets or skips; one failure is silent) | Runs, filtered to the site |
+| The extension is below the server's minimum version | the download link |
+
+The helper's per-run notices (`ui/notifications.ts`) feed the same three-in-a-row count instead of
+notifying per run. If `chrome.notifications` is missing or throws, it is logged once and nothing else
+changes. Notifications reach the person only while the browser runs; the email layer is server-side.

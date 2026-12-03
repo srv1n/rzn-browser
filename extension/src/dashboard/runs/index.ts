@@ -27,7 +27,7 @@ export async function mountRuns(root: HTMLElement, call: RpcClient, route: Dashb
   let workflow = '';
   let status = '';
   let origin = '';
-  let text = '';
+  let text = route.query.get('site') ? `${route.query.get('site')}/` : '';
 
   const render = async (): Promise<void> => {
     root.innerHTML = '<p>Loading runs…</p>';

@@ -72,6 +72,23 @@ function setup(extra: Partial<JobRunnerDeps> = {}, statuses?: Array<number | Err
   return { runner, server, session, clock, runs };
 }
 
+describe('result hook for the failure notice', () => {
+  it('reports the workflow and terminal status of each finished job, and a throwing hook breaks nothing', async () => {
+    const seen: Array<[string, string]> = [];
+    const { runner, server } = setup({
+      onResult: (id, status) => {
+        seen.push([id, status]);
+        throw new Error('hook broke');
+      },
+      run: async (_m, _p, options) => ({ ...succeeded(options.runId), status: 'failed', error: { code: 'x', message: 'y' } }),
+    });
+    await runner.onAssignments([job()]);
+    await runner.idle();
+    expect(seen).toEqual([['reddit/listing', 'failed']]);
+    expect(server.posts).toHaveLength(1);
+  });
+});
+
 describe('A1: claim, run, post', () => {
   it('records the job, runs the manifest with the params and deadline, posts the helper-shaped result', async () => {
     let release!: () => void;

@@ -76,7 +76,7 @@ export async function mountAccount(root: HTMLElement, helperCall: RpcClient, _ro
       const fa: FleetAccounts | undefined = account.fleet_accounts;
       if (fa && !fa.setup_done && !stopped) {
         // The first sign-in lands here: the person adds accounts before anything is read or run.
-        html = `<section class="narrow"><header class="page-head"><h1>Add your accounts</h1><p class="lede">You are signed in to RZN as ${esc(who)}. Choose the site accounts RZN may use in this browser. Nothing is read until you press Check.</p></header>${error}${accountsCard(fa, view)}<div class="actions"><button class="primary large" data-finish-setup>Done</button></div></section>`;
+        html = `<section class="narrow"><header class="page-head"><h1>Add your accounts</h1><p class="lede">You are signed in to RZN as ${esc(who)}. Choose the site accounts RZN may use in this browser. Nothing is read until you press Check.</p></header>${error}${accountsCard(fa, view)}${typeof account.notify === 'boolean' ? `<div class="card"><label class="check"><input type="checkbox" data-notify ${account.notify ? 'checked' : ''}> <b>Notify me when RZN needs me</b></label><p class="muted small">A browser notification, at most once a day for each thing, when a site needs you to sign in again or RZN needs your attention. You can change this in Settings.</p></div>` : ''}<div class="actions"><button class="primary large" data-finish-setup>Done</button></div></section>`;
       } else {
       const banner = stopped ? `<div class="banner ${revoked ? 'bad' : 'warn'}" role="status"><p><b>This browser is ${revoked ? 'signed out from the app' : 'inactive'}.</b> Sign in again to keep saving pages.</p><button class="primary" data-sign-in>Sign in again</button></div>` : '';
       html = `<section class="narrow"><header class="page-head"><h1>Account</h1><p class="lede">Who this browser saves pages for.</p></header>${banner}${update}${error}
@@ -113,6 +113,10 @@ ${fa ? accountsCard(fa, view) : sitesCard(Array.isArray(account.accounts) ? acco
     root.querySelector('[data-finish-setup]')?.addEventListener('click', async () => {
       try { await call('account.finish_setup', {}); await render(); }
       catch (cause) { await render(`Couldn't finish. ${friendly(cause, 'RZN account').line}`); }
+    });
+    root.querySelector<HTMLInputElement>('[data-notify]')?.addEventListener('change', async event => {
+      try { await call('account.set_notify', { on: (event.target as HTMLInputElement).checked }); }
+      catch (cause) { await render(`Couldn't change that. ${friendly(cause, 'RZN account').line}`); }
     });
     wireAccounts(root, call, view, render);
     root.querySelectorAll<HTMLButtonElement>('[data-site-save]').forEach(button => button.addEventListener('click', async () => {

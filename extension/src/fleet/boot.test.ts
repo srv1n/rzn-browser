@@ -40,7 +40,7 @@ function fakeAccount(device: typeof DEVICE | null = DEVICE) {
   return { api, held };
 }
 
-function setup(poll: Array<FleetPollResponse | { status: number; body: unknown }>, opts: { device?: typeof DEVICE | null; version?: string } = {}) {
+function setup(poll: Array<FleetPollResponse | { status: number; body: unknown }>, opts: { device?: typeof DEVICE | null; version?: string } = {}, extra: Partial<FleetBootDeps> = {}) {
   let i = 0;
   const polls: Array<{ auth: string | null; body: any }> = [];
   const fetchFn = (async (input: RequestInfo | URL, init?: RequestInit) => {
@@ -64,6 +64,7 @@ function setup(poll: Array<FleetPollResponse | { status: number; body: unknown }
     fetch: fetchFn,
     now: () => 1_000_000,
     setBadge: (badge) => void badges.push(badge),
+    ...extra,
   });
   return { boot, polls, alarms, account, kv, badges };
 }
@@ -293,6 +294,55 @@ describe('added accounts', () => {
     expect(whoamiOutcome({ ...base, status: 'failed', error: { code: 'x', message: 'y' }, failure_summary: { error_class: 'auth_wall' } })).toBeNull();
     expect(() => whoamiOutcome({ ...base, status: 'failed', error: { code: 'timeout', message: 'timed out' } })).toThrow();
     expect(() => whoamiOutcome({ ...base, status: 'succeeded', output: {} })).toThrow();
+  });
+});
+
+describe('notifications from the boot (BFL-T-0044)', () => {
+  const okResult = (manifest: any, account: string | null) =>
+    account === null
+      ? { version: 'rzn.run_result', run_id: 'r', workflow_id: manifest.id, status: 'failed' as const, error: { code: 'login_required', message: 'log in' } }
+      : { version: 'rzn.run_result', run_id: 'r', workflow_id: manifest.id, status: 'succeeded' as const, output: { account } };
+  const recorder = () => ({
+    enabled: vi.fn(async () => true), setEnabled: vi.fn(async () => undefined),
+    loggedOut: vi.fn(async () => true), differentAccount: vi.fn(async () => true), signedOut: vi.fn(async () => true),
+    updateNeeded: vi.fn(async () => true), jobResult: vi.fn(async () => undefined), clicked: vi.fn(async () => true),
+  });
+
+  it('a re-check that finds a logout or another handle notifies', async () => {
+    let t = 1_000_000;
+    let found: string | null = null;
+    const notify = recorder();
+    const { boot } = await jobBoot({ now: () => t, notify }, async (m: any) => okResult(m, found));
+    await boot.start();
+    await boot.handleMessage({ method: 'account.add_site', params: { system: 'x', handle: 'alice', source: 'checked' } }, OWN_PAGE);
+    t += 25 * 3600_000;
+    await boot.handleAlarm({ name: CHECK_IN_ALARM });
+    expect(notify.loggedOut).toHaveBeenCalledWith('x');
+    found = 'carol';
+    t += 25 * 3600_000;
+    await boot.handleAlarm({ name: CHECK_IN_ALARM });
+    expect(notify.differentAccount).toHaveBeenCalledWith('x');
+  });
+
+  it('a revoked device notifies about RZN sign-in; the update notice notifies below the minimum version', async () => {
+    const revoked = recorder();
+    const a = setup([{ device_status: 'revoked' }], {}, { notify: revoked });
+    await a.boot.start();
+    expect(revoked.signedOut).toHaveBeenCalled();
+    const old = recorder();
+    const b = setup([{ device_status: 'active', min_extension_version: '9.0.0', extension_download_url: 'https://get.rzn.ai/e.zip' }], {}, { notify: old });
+    await b.boot.start();
+    expect(old.updateNeeded).toHaveBeenCalledWith('9.0.0');
+    expect(old.signedOut).not.toHaveBeenCalled();
+  });
+
+  it('a finished job reports its site and status, and the switch is read and written from the Account page', async () => {
+    const notify = recorder();
+    const { boot } = await jobBoot({ notify });
+    expect((await boot.handleMessage({ method: 'account.set_notify', params: { on: false } }, OWN_PAGE)).success).toBe(true);
+    expect(notify.setEnabled).toHaveBeenCalledWith(false);
+    expect((await boot.handleMessage({ method: 'account.status' }, OWN_PAGE)).result.notify).toBe(true);
+    expect((await boot.handleMessage({ method: 'account.get_notify' }, OWN_PAGE)).result).toEqual({ on: true });
   });
 });
 

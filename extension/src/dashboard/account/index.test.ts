@@ -235,6 +235,17 @@ describe('Account tab, accounts the person adds', () => {
     dispose();
   });
 
+  it('the setup screen has the notification switch, on by default, and saves a change', async () => {
+    const root = new TestRoot();
+    const call: any = vi.fn(async (method: string): Promise<any> => method === 'account.status' ? { ...signedIn, fleet_accounts: fleetAccounts({ setup_done: false }), notify: true } : { ok: true });
+    const box = new TestElement(); root.children.set('[data-notify]', box);
+    const dispose = await mountAccount(root as any, call, route('account'));
+    expect(root.innerHTML).toContain('Notify me when RZN needs me'); expect(root.innerHTML).toContain('data-notify checked');
+    box.checked = false; await box.fire('change');
+    expect(call).toHaveBeenCalledWith('account.set_notify', { on: false });
+    dispose();
+  });
+
   it('the setup screen after the first sign-in has the accounts and the disclaimer, and Done finishes it', async () => {
     const { root, call } = page(fleetAccounts({ setup_done: false }));
     const done = new TestElement(); root.children.set('[data-finish-setup]', done);
