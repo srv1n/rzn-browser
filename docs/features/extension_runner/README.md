@@ -253,10 +253,27 @@ To update:
 1. Download the current extension from the link in the notice.
 2. Replace the extension folder you loaded with the downloaded one (same path, so Chrome keeps the
    extension and its sign-in).
-3. Open `chrome://extensions`, find the extension card and press Reload.
+3. Nothing else: the extension sees the new version in its folder and reloads itself.
 
 The notice clears on the next check-in after the reload. Until then the browser keeps checking in but is
 given no jobs.
+
+### Reloads itself (BFL-T-0049)
+
+`fleet/self_reload.ts` reads its own `manifest.json` from disk (uncached) every 5 s while a dashboard page
+is open, on each check-in alarm and at each worker start. A different version reloads the extension when
+the job gate is free. A running job or local run is waited on for up to 10 minutes; then the job is posted
+back as interrupted (the server requeues it) and the extension reloads. It reloads once per on-disk
+version (`fleet.selfReload` in `chrome.storage.local`). After any reload or update, open tabs of catalog
+sites (the top sites and every host in a held workflow) get the content script again.
+
+- Every dev build stamps a new version from the build time (`scripts/build-ext.ts`), writes
+  `manifest.json` last through a rename, and keeps the loaded folder in place while vite runs. So after
+  `make build-ext` the extension reloads itself within about 5 s with a dashboard open (measured 4.9 s,
+  `tests/self-reload.spec.ts`), or within 30 s otherwise.
+- Chrome closes extension pages on a reload, so the dashboard tab goes away; reopen it if wanted.
+- A reload needs Developer mode on (Chrome disables a reloaded unpacked extension without it). It is on
+  for anyone who used Load unpacked.
 
 ## Accounts and notifications
 
@@ -294,3 +311,35 @@ day per reason and site (state in `chrome.storage.local`), each opening the page
 The helper's per-run notices (`ui/notifications.ts`) feed the same three-in-a-row count instead of
 notifying per run. If `chrome.notifications` is missing or throws, it is logged once and nothing else
 changes. Notifications reach the person only while the browser runs; the email layer is server-side.
+
+## Self-update spike
+
+BFL-T-0050, run 3 Dec 2026 on macOS (Darwin 25.5, Apple silicon) in Playwright's bundled Chromium
+140.0.7339.16, headless, a fresh profile whose downloads folder was a test `Downloads`. Never in a
+person's Chrome. Code: `extension/spikes/self-update/` (`bun spikes/self-update/run.ts`, and `... ask`).
+A toy extension (`manifest.json` at the root, everything else under `v/1/`) was unzipped to
+`Downloads/rzn-extension`, loaded with `--load-extension`, and its worker ran each probe.
+
+| # | Question | Result on macOS |
+| --- | --- | --- |
+| 1 | Way A: does `chrome.downloads.download` with `filename: 'rzn-extension/v/2/x'` and `conflictAction: 'overwrite'` land in the loaded folder? | Yes. Each file landed at `Downloads/rzn-extension/v/2/...` and read back through `chrome.runtime.getURL` at once. A second download to the same name overwrote it (no ` (1)` copy); `manifest.json` at the root was overwritten the same way. A `data:` URL works too, so the updater can verify bytes first and then write them |
+| 1 | Held as dangerous? | No. `.js`, `.wasm`, `.html`, `.json` all finished `complete` with `danger: safe`. macOS puts `com.apple.quarantine` on each file; Chrome loads them anyway. Caveat: this Chromium has no Safe Browsing key; Google Chrome also runs Safe Browsing download checks, not run here |
+| 1 | What the person sees | `chrome.downloads.setUiOptions({ enabled: false })` succeeds (needs the `downloads.ui` permission, which the RZN manifest lacks today); `chrome.downloads.erase` clears each entry from the list. The bubble itself cannot be seen headless: not observed |
+| 1 | "Ask where to save each file" on | Way A fails: every download ends `interrupted`, `USER_CANCELED`, with `saveAs: false` as well as with it left out. Headless cancels the dialog; a person would get a Save dialog per file. The probe catches it, so this goes to the fallback |
+| 2 | Way B: `showDirectoryPicker` on the extension folder, grant after a restart, worker writes with a stored handle | Not answered. The picker needs a person's click and Chromium has no test mode for it (Playwright handles only `<input type=file>`). Way A works on macOS, so way B is only needed where way A fails |
+| 3 | Worker, content scripts and `web_accessible_resources` under `v/<version>/` | All accepted: the worker ran from `/v/1/sw.js` (and `/v/2/sw.js`), the content script from `v/1/cs.js` injected into a page, and a web page could fetch `v/1/war.txt` but not a file the manifest does not list |
+| 4 | Does `chrome.runtime.reload()` pick up a rewritten `manifest.json` with a new worker path? | Yes. After writing `v/2/*` and then `manifest.json` (version 2.0, worker `v/2/sw.js`) by way A, the reload started version 2.0 from `/v/2/sw.js`; the content script and the resource switched to `v/2/` and `v/1/war.txt` was no longer reachable. Needs Developer mode on (as in section "Reloads itself") |
+| 5 | Deleting old `v/` folders | Way A: `chrome.downloads.removeFile(id)` deletes a file this extension downloaded (it then 404s through `getURL`), and `erase` drops the entry. Files that came in the zip have no download id, so way A cannot delete them; they stay (small). Keep the ids of each version's downloads in `storage.local` to remove them later. Way B `removeEntry`: not answered (see 2) |
+| 6 | Windows | Not run: no Windows machine here. Gate for Sarav's PC. From memory, unverified: Chrome on Windows treats `.js` downloads as dangerous file types, which would hold way A |
+
+Decision:
+
+- **macOS: way A.** Probe once (spec step 2); if the probe fails (folder not in `Downloads`, "Ask where to
+  save" on, a held file), show the fallback notice.
+- **Windows: unknown until run on Sarav's PC.** Ship the fallback notice there; enable way A only if the
+  PC run shows `.js` is not held.
+- **Way B: not built** for now. It needs a person's click and was not testable; revisit only if Windows
+  holds `.js`.
+- **Folder layout:** `manifest.json` alone at the root; every other file (worker, content scripts, pages,
+  wasm, icons, web-accessible resources) under `v/<version>/`. No root `sw-<version>.js` is needed.
+  Add `downloads.ui` to the manifest so the updater can hide the downloads bubble and erase its entries.
