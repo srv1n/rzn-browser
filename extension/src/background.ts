@@ -7053,13 +7053,32 @@ if (RZN_PAGE_TEST_BRIDGE_ENABLED) {
   };
 }
 
-// The extension's own fleet account, check-in and update notice (src/fleet/boot.ts). No device
-// token (signed out, or the browser is the helper's) means it never checks in.
-const fleet = installFleet();
+// One broker message handled in this worker with no native host, answered through the same
+// response waiters the test bridge uses: the step function of the extension runner (fleet jobs).
+async function dispatchBrokerMessageInWorker(message: any, sessionId?: string): Promise<any> {
+  await loadWorkflowSessionsFromStorage();
+  const { normalizedMessage, correlationId } = normalizeTestBrokerMessage(message);
+  if (sessionId && !extractSessionIdCandidate(normalizedMessage as BrokerMessage)) {
+    normalizedMessage.payload = { ...(normalizedMessage.payload || {}), session_id: normalizeSessionId(sessionId) };
+  }
+  const response = waitForTestBrokerResponse(
+    correlationId,
+    Math.max(20000, brokerMessageWatchdogMs(normalizedMessage as BrokerMessage) + 5000),
+  );
+  void dispatchBrokerMessageWithWatchdog(normalizedMessage as BrokerMessage, nativePortEpoch).catch((err) => {
+    console.error('[RZN] in-worker broker message failed:', err);
+  });
+  return await response;
+}
+
+// The extension's own fleet account, check-in, server jobs and update notice (src/fleet/boot.ts).
+// No device token (signed out, or the browser is the helper's) means it never checks in.
+const fleet = installFleet({ dispatch: dispatchBrokerMessageInWorker, brokerConnected: () => !!nativePort });
 
 // BFL-T-0033 extension-runner spike, dev builds only: the WASM runner's steps go through the
 // broker dispatcher above (no native host); see src/runner/index.ts.
 if (RZN_PAGE_TEST_BRIDGE_ENABLED) {
+  (globalThis as any).__rznFleet = fleet; // dev builds: tests trigger a check-in without waiting 30 s
   installRunnerSpike((message, sessionId) => (globalThis as any).__rznTestHandleBrokerMessageWithWatchdog(message, sessionId));
 }
 

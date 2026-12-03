@@ -1,6 +1,6 @@
 // Wires the extension's own fleet modules into the service worker (backend
 // docs/plans/browser-fleet/extension-runner.md section 3.3): the account (`account.ts`), the
-// check-in client (`client.ts`) and the update notice (`version.ts`). background.ts only calls
+// check-in client (`client.ts`), server jobs (`jobs.ts`) and the update notice (`version.ts`). background.ts only calls
 // `installFleet()` at top level and routes the `fleet_account` message here.
 //
 // - Every worker start checks in once and keeps the 30 s alarm; the alarm checks in again.
@@ -12,6 +12,10 @@ import * as account from './account';
 import { chromeKeyValueStore, idbCatalogStorage, type CatalogStorage, type KeyValueStore } from './catalog';
 import { CHECK_IN_ALARM, createFleetClient, type AlarmsApi, type FleetClient, type FleetClientDeps, type FleetClientState } from './client';
 import { NO_NOTICE, updateNoticeFor, type UpdateNotice } from './version';
+import { createJobRunner, loadJobManifest, type JobRunner, type JobRunnerDeps } from './jobs';
+import { createFileStore } from './files';
+import { createStandaloneSink, refuseUploadStandalone } from './files_sink';
+import { brokerStepFunction, runWithStep, type BrokerDispatch } from '../runner';
 
 export const UPDATE_NOTICE_KEY = 'fleet.updateNotice';
 export const UPDATE_BADGE = { text: 'UPD', color: '#d74455' } as const;
@@ -35,12 +39,18 @@ export interface FleetBootDeps {
   alarms?: AlarmsApi;
   fetch?: typeof fetch;
   now?: () => number;
-  /** Extra client wiring (jobs, accounts, busy); see `jobs.ts`. */
+  /** Runs a server job's manifest. Present means this browser claims jobs (it has a device token only when signed in via the extension). */
+  runJob?: JobRunnerDeps['run'];
+  /** `chrome.storage.session` in the extension: the running job and the results not yet taken. */
+  session?: KeyValueStore;
+  keepalive?: () => unknown;
+  /** Extra client wiring (accounts, busy). */
   client?: Partial<FleetClientDeps>;
 }
 
 export interface FleetBoot {
   client: FleetClient;
+  jobs: JobRunner | null;
   /** Worker start: the alarm, one check-in, the notice. */
   start(): Promise<void>;
   /** True when the alarm was the fleet's. */
@@ -55,9 +65,29 @@ export function createFleetBoot(deps: FleetBootDeps): FleetBoot {
   let notice: UpdateNotice = NO_NOTICE;
   let badgeShown = false;
 
-  const client = createFleetClient({
-    serverUrl: async () => (await deps.account.getDeviceToken())?.server_url ?? '',
-    getDeviceToken: async () => (await deps.account.getDeviceToken())?.device_token ?? null,
+  const serverUrl = async () => (await deps.account.getDeviceToken())?.server_url ?? '';
+  const getDeviceToken = async () => (await deps.account.getDeviceToken())?.device_token ?? null;
+  const jobs = deps.runJob
+    ? createJobRunner({
+        session: deps.session ?? deps.kv,
+        serverUrl,
+        getDeviceToken,
+        loadManifest: (id, hash) => loadJobManifest(deps.catalog, client.fetchManifest, id, hash),
+        run: deps.runJob,
+        keepalive: deps.keepalive,
+        fetch: deps.fetch,
+        now: deps.now,
+        log: (message) => console.warn(`[fleet] ${message}`),
+      })
+    : null;
+  const client: FleetClient = createFleetClient({
+    serverUrl,
+    getDeviceToken,
+    claimJobs: jobs !== null,
+    isBusy: () => jobs?.isRunning() ?? false,
+    getActiveJobIds: () => jobs?.activeJobIds() ?? [],
+    onAssignments: jobs ? (assigned) => jobs.onAssignments(assigned) : undefined,
+    onCancellations: jobs ? (ids) => jobs.onCancellations(ids) : undefined,
     catalog: deps.catalog,
     kv: deps.kv,
     extensionVersion: deps.extensionVersion,
@@ -96,7 +126,10 @@ export function createFleetBoot(deps: FleetBootDeps): FleetBoot {
 
   return {
     client,
+    jobs,
     async start() {
+      // A job on record from a worker that died is reported before this worker asks for another.
+      await jobs?.recover();
       notice = (await deps.kv.get<UpdateNotice>(UPDATE_NOTICE_KEY)) ?? NO_NOTICE;
       if (notice.updateNeeded) {
         // A reload with a newer manifest clears the notice before the next check-in.
@@ -108,6 +141,7 @@ export function createFleetBoot(deps: FleetBootDeps): FleetBoot {
     async handleAlarm(alarm) {
       if (alarm.name !== CHECK_IN_ALARM) return false;
       await settle(await client.checkIn());
+      await jobs?.flushPending();
       return true;
     },
     async handleMessage(message, sender) {
@@ -140,11 +174,34 @@ export function createFleetBoot(deps: FleetBootDeps): FleetBoot {
 }
 
 /**
+ * A server job's run in this browser: the WASM runner over the background's broker dispatcher.
+ * Standalone, screenshots go to the origin-private file store and `upload_file` is refused; with a
+ * broker connected files are the helper's business, so screenshots stay off.
+ */
+export function extensionJobRun(dispatch: BrokerDispatch, brokerConnected: () => boolean): JobRunnerDeps['run'] {
+  return async (manifest, params, options) => {
+    const step = brokerStepFunction(dispatch);
+    const base = { ...options, source: 'fleet' };
+    if (brokerConnected()) return await runWithStep(manifest, params, { ...base, screenshots: false }, step);
+    const sink = createStandaloneSink(createFileStore(), options.runId);
+    try {
+      return await runWithStep(manifest, params, { ...base, screenshots: true }, refuseUploadStandalone(step), sink.onEvent);
+    } finally {
+      await sink.flush();
+    }
+  };
+}
+
+/**
  * The service-worker wiring. Call once at the top level of background.ts so the alarm listener is
  * registered before Chrome delivers the alarm that woke the worker.
  */
-export function installFleet(extra: Partial<FleetBootDeps> = {}): FleetBoot {
+export function installFleet(extra: Partial<FleetBootDeps> & { dispatch?: BrokerDispatch; brokerConnected?: () => boolean } = {}): FleetBoot {
+  const { dispatch, brokerConnected, ...rest } = extra;
   const boot = createFleetBoot({
+    runJob: dispatch ? extensionJobRun(dispatch, brokerConnected ?? (() => false)) : undefined,
+    session: chrome.storage?.session ? chromeKeyValueStore(chrome.storage.session) : undefined,
+    keepalive: () => chrome.runtime.getPlatformInfo?.(),
     account: extra.account ?? {
       getDeviceToken: account.getDeviceToken,
       forgetDevice: account.forgetDevice,
@@ -157,7 +214,7 @@ export function installFleet(extra: Partial<FleetBootDeps> = {}): FleetBoot {
       await chrome.action?.setBadgeText?.({ text: badge?.text ?? '' });
       if (badge) await chrome.action?.setBadgeBackgroundColor?.({ color: badge.color });
     },
-    ...extra,
+    ...rest,
   });
   chrome.alarms?.onAlarm?.addListener((alarm) => {
     void boot.handleAlarm(alarm).catch((error) => console.warn('[fleet] check-in failed:', error));

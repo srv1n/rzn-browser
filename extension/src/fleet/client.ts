@@ -1,7 +1,6 @@
 // Fleet client: the extension checks in with the server on a chrome.alarms alarm, keeps the
 // catalog in step, and reports site accounts (mirrors crates/rzn_browser/src/supervisor_fleet.rs).
-// No claiming yet: `max_jobs` is 0 unless `claimJobs` is on. Not wired into background.ts; the
-// owner of that file calls `createFleetClient(...)` and routes the alarm to `handleAlarm`.
+// `max_jobs` is 0 unless `claimJobs` is on; `boot.ts` turns it on and hands jobs to `jobs.ts`.
 
 import {
   activeSitePauses,
@@ -132,6 +131,8 @@ export interface FleetClient {
   /** The user reports a site's login wall cleared; sent on the next check-in. */
   reportSiteCleared(system: string): Promise<void>;
   stop(): Promise<void>;
+  /** One manifest by its exact hash (a job's workflow the catalog store does not hold). */
+  fetchManifest: ManifestFetcher;
 }
 
 export function createFleetClient(deps: FleetClientDeps): FleetClient {
@@ -311,6 +312,7 @@ export function createFleetClient(deps: FleetClientDeps): FleetClient {
       await alarms().clear(CHECK_IN_ALARM);
       await patch({ status: 'idle', reason: null });
     },
+    fetchManifest,
   };
 }
 
