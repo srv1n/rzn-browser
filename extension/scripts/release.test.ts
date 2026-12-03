@@ -3,7 +3,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { afterAll, describe, expect, it } from 'vitest';
-import { fileList, layoutRelease, publicKeyB64, signReleaseList } from './release';
+import { contentTypeFor, fileList, layoutRelease, publicKeyB64, signReleaseList } from './release';
 import { sha256Hex, verifyReleaseList, type ReleaseList } from '../src/fleet/release_verify';
 
 const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'rzn-release-test-'));
@@ -92,5 +92,15 @@ describe('latest.json', () => {
     const other = crypto.generateKeyPairSync('ed25519').privateKey.export({ format: 'pem', type: 'pkcs8' }) as string;
     expect(await verifyReleaseList(list, publicKeyB64(other))).toBe(false);
     expect(await verifyReleaseList({ ...list, signature: 'not base64!' }, pub)).toBe(false);
+  });
+});
+
+describe('upload types', () => {
+  it('uploads a version\'s HTML as bytes, so nothing in front of the bucket rewrites it', () => {
+    expect(contentTypeFor('files/v/1.2.3/v/1.2.3/dashboard.html')).toBe('application/octet-stream');
+    expect(contentTypeFor('files/v/1.2.3/v/1.2.3/background.js')).toBe('text/javascript');
+    expect(contentTypeFor('files/v/1.2.3/manifest.json')).toBe('application/json');
+    expect(contentTypeFor('rzn-extension.zip')).toBe('application/zip');
+    expect(contentTypeFor('latest.json')).toBe('application/json');
   });
 });

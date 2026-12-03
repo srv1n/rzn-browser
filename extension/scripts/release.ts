@@ -186,8 +186,20 @@ const CONTENT_TYPES: Record<string, string> = {
   '.txt': 'text/plain', '.zip': 'application/zip',
 };
 
+/**
+ * The Content-Type an object is uploaded with. A version's files are fetched by the updater and
+ * checked against their sha256, never shown, so their HTML goes up as bytes: Cloudflare in front of
+ * the bucket injects its analytics beacon into `text/html` answers to browsers, which broke every
+ * self-update (dashboard.html "does not match the list after writing", 3 Dec 2026).
+ */
+export function contentTypeFor(key: string): string {
+  const ext = path.extname(key);
+  if (key.startsWith('files/') && ext === '.html') return 'application/octet-stream';
+  return CONTENT_TYPES[ext] || 'application/octet-stream';
+}
+
 function put(key: string, file: string, cacheControl: string): void {
-  const type = CONTENT_TYPES[path.extname(file)] || 'application/octet-stream';
+  const type = contentTypeFor(key);
   const r = Bun.spawnSync(['wrangler', 'r2', 'object', 'put', `${BUCKET}/${PREFIX}/${key}`, '--file', file,
     '--remote', '--content-type', type, '--cache-control', cacheControl], { cwd: os.tmpdir(), stdout: 'pipe', stderr: 'pipe' });
   if (r.exitCode !== 0) throw new Error(`upload of ${key} failed: ${r.stderr.toString().slice(-500)}`);
@@ -225,7 +237,7 @@ async function publish(): Promise<void> {
     return;
   }
 
-  for (const f of list.files) put(`files/v/${version}/${f.path}`, path.join(folder, f.path), 'public, max-age=31536000, immutable');
+  for (const f of list.files) put(`files/v/${version}/${f.path}`, path.join(folder, f.path), 'public, max-age=31536000, immutable, no-transform');
   put('rzn-extension.zip', zipPath, 'no-cache');
   put('latest.json', latestPath, 'no-cache');
   console.log(`published ${PUBLIC_BASE}/latest.json`);

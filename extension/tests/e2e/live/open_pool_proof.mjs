@@ -203,7 +203,77 @@ async function probe() {
   await ctx.close();
 }
 
+// Row 7: the same browser started without Playwright. Playwright takes over Chrome's downloads, so
+// under `run` the updater's probe never reaches the extension folder; here Chromium is spawned
+// directly (as tests/self-update.spec.ts does) with downloads going to <dir>/Downloads, Developer
+// mode on, and watched over raw CDP until its worker runs a newer version or <dir>/stop exists.
+async function update() {
+  const { spawn } = await import('node:child_process');
+  const prefsPath = path.join(profile, 'Default', 'Preferences');
+  const prefs = JSON.parse(fs.readFileSync(prefsPath, 'utf8'));
+  prefs.download = { ...(prefs.download || {}), default_directory: downloads, prompt_for_download: false, directory_upgrade: true };
+  prefs.savefile = { ...(prefs.savefile || {}), default_directory: downloads };
+  prefs.extensions = { ...(prefs.extensions || {}), ui: { ...(prefs.extensions?.ui || {}), developer_mode: true } };
+  fs.writeFileSync(prefsPath, JSON.stringify(prefs));
+  fs.rmSync(path.join(profile, 'DevToolsActivePort'), { force: true });
+  const child = spawn(chromium.executablePath(), [
+    `--user-data-dir=${profile}`, process.env.RZN_PW_HEADFUL === '1' ? '' : '--headless=new', '--no-first-run', '--use-mock-keychain',
+    '--password-store=basic', '--no-default-browser-check', '--remote-debugging-port=0',
+    `--disable-extensions-except=${extDir}`, `--load-extension=${extDir}`, 'about:blank',
+  ].filter(Boolean), { stdio: 'ignore' });
+  const portFile = path.join(profile, 'DevToolsActivePort');
+  await waitFor('DevTools', async () => fs.existsSync(portFile) && fs.readFileSync(portFile, 'utf8').includes('\n'), 20_000);
+  const port = Number(fs.readFileSync(portFile, 'utf8').split('\n')[0]);
+  const { webSocketDebuggerUrl } = await (await fetch(`http://127.0.0.1:${port}/json/version`)).json();
+  const ws = new WebSocket(webSocketDebuggerUrl);
+  await new Promise((r) => (ws.onopen = r));
+  let next = 1; const pending = new Map();
+  ws.onmessage = (e) => { const m = JSON.parse(String(e.data)); if (m.id && pending.has(m.id)) { pending.get(m.id)(m); pending.delete(m.id); } };
+  const send = (method, params = {}, sessionId) => new Promise((resolve, reject) => {
+    const id = next++; pending.set(id, (m) => (m.error ? reject(new Error(`${method}: ${m.error.message}`)) : resolve(m.result)));
+    ws.send(JSON.stringify({ id, method, params, ...(sessionId ? { sessionId } : {}) }));
+  });
+  const evaluate = async (match, expression) => {
+    const { targetInfos } = await send('Target.getTargets');
+    const t = targetInfos.find(match); if (!t) throw new Error('no such target');
+    const { sessionId } = await send('Target.attachToTarget', { targetId: t.targetId, flatten: true });
+    try { const r = await send('Runtime.evaluate', { expression, awaitPromise: true, returnByValue: true }, sessionId); return r.result.value; }
+    finally { await send('Target.detachFromTarget', { sessionId }).catch(() => undefined); }
+  };
+  const workers = async () => (await send('Target.getTargets')).targetInfos.filter((t) => t.type === 'service_worker' && t.url.startsWith('chrome-extension://')).map((t) => t.url);
+  const { targetId } = await send('Target.createTarget', { url: 'chrome://extensions' });
+  await waitFor('Developer mode on', () => evaluate((t) => t.targetId === targetId,
+    `(() => { const t = document.querySelector('extensions-manager')?.shadowRoot?.querySelector('extensions-toolbar')?.shadowRoot?.querySelector('#devMode'); if (!t) return false; if (!t.checked) t.click(); return t.checked; })()`), 15_000);
+  await send('Target.closeTarget', { targetId });
+  const start = JSON.parse(fs.readFileSync(path.join(extDir, 'manifest.json'), 'utf8')).version;
+  log('started directly; version on disk', start);
+  if (process.env.RZN_CLEAR_PROBE === '1') {
+    // A probe recorded while Playwright owned the downloads says nothing about this launch.
+    const [w] = await waitFor('the worker', async () => { const u = await workers(); return u.length ? u : undefined; }, 15_000);
+    log('cleared probe', await evaluate((t) => t.url === w, `chrome.storage.local.get('fleet.updater').then((r) => { const x = r['fleet.updater'] || {}; const was = JSON.stringify(x.probe); delete x.probe; return chrome.storage.local.set({ 'fleet.updater': x }).then(() => was); })`));
+  }
+  const stop = path.join(dir, 'stop');
+  fs.rmSync(stop, { force: true });
+  let last = '';
+  while (!fs.existsSync(stop)) {
+    const urls = await workers().catch(() => []);
+    const running = urls.map((u) => (u.match(/\/v\/([^/]+)\/background\.js$/) || [])[1]).filter(Boolean);
+    const record = urls.length ? await evaluate((t) => t.type === 'service_worker' && t.url === urls[0],
+      `chrome.storage.local.get('fleet.updater').then((r) => { const x = r['fleet.updater'] || {}; return JSON.stringify({ last_check_ms: x.last_check_ms, manual: x.manual, probe: x.probe, status: x.last_status || x.status }); })`).catch((e) => String(e)) : '';
+    const disk = JSON.parse(fs.readFileSync(path.join(extDir, 'manifest.json'), 'utf8')).version;
+    const line = `disk=${disk} worker=${running.join(',') || '-'} updater=${record}`;
+    if (line !== last) { log(line); last = line; }
+    if (running.length && running.every((v) => v !== start)) { log('running the new version with no click'); break; }
+    await sleep(20_000);
+  }
+  if (!fs.existsSync(stop)) { await sleep(60_000); log('still running', (await workers()).join(',')); }
+  while (!fs.existsSync(stop)) await sleep(5_000);
+  child.kill('SIGTERM');
+  log('stopped');
+}
+
 if (cmd === 'join') await join();
+else if (cmd === 'update') await update();
 else if (cmd === 'run') await run();
 else if (cmd === 'probe') await probe();
 else { console.error(`unknown command ${cmd}`); process.exit(2); }
