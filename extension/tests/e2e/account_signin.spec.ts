@@ -37,10 +37,12 @@ function binary(name: 'rzn-browser' | 'rzn-native-host'): string {
   return env || path.join(repoRoot, 'target/debug', name);
 }
 
-function envFor(home: string, appBase: string): NodeJS.ProcessEnv {
+// The user workflow directory is a copy: after each catalog pull the supervisor moves a user
+// workflow identical to the fleet version to its trash, which must not touch the checkout.
+function envFor(home: string, appBase: string, workflows: string): NodeJS.ProcessEnv {
   const env: NodeJS.ProcessEnv = {
     ...process.env, HOME: home, XDG_CONFIG_HOME: path.join(home, '.config'), XDG_DATA_HOME: path.join(home, '.local/share'),
-    RZN_APP_BASE_DIR: appBase, RZN_SUPERVISOR_APP_BASE: appBase, RZN_WORKFLOWS_DIR: path.join(repoRoot, 'workflows'),
+    RZN_APP_BASE_DIR: appBase, RZN_SUPERVISOR_APP_BASE: appBase, RZN_WORKFLOWS_DIR: workflows,
     RZN_FLEET_CONFIG_PATH: path.join(appBase, 'fleet_config.json'),
   };
   for (const key of ['RZN_LOCAL_RUNTIME_SOCKET_PATH', 'RZN_SUPERVISOR_SOCKET_PATH', 'RZN_LOCAL_RUNTIME_TOKEN_PATH', 'RZN_SUPERVISOR_TOKEN_PATH']) delete env[key];
@@ -99,7 +101,9 @@ test.describe('sign in with an RZN account', () => {
     const home = path.join(root, 'home');
     const appBase = path.join(root, 'app-base');
     await fs.promises.mkdir(appBase, { recursive: true });
-    const env = envFor(home, appBase);
+    const workflows = path.join(root, 'workflows');
+    await fs.promises.cp(path.join(repoRoot, 'workflows'), workflows, { recursive: true });
+    const env = envFor(home, appBase, workflows);
 
     const first = await launch(path.join(root, 'profile-first'), env);
     const id = await extensionId(first);

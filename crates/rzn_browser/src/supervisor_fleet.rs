@@ -1602,14 +1602,25 @@ fn strip_hash_prefix(hash: &str) -> String {
         .to_ascii_lowercase()
 }
 
+/// The result of a claim the supervisor was running when it stopped. Its browser session ended
+/// with the supervisor, so it is `browser_unavailable`: the server gives the job back without
+/// spending the attempt (spec 14.6), as it does for a browser that closed mid-run.
 fn aborted_post(entry: &JournalEntry) -> FleetResultPost {
-    aborted_post_with(
+    let mut post = aborted_post_with(
         &entry.job_id,
         &entry.workflow_id,
         entry.lease_expires_at_ms,
         "supervisor_restarted",
         "supervisor restarted mid-run",
-    )
+    );
+    let class = crate::workflow_health::ErrorClass::BrowserUnavailable;
+    post.run_result.failure_summary = Some(rzn_contracts::workflow::FailureSummary {
+        error_class: class.as_str().into(),
+        failing_step_index: None,
+        fingerprint: crate::workflow_health::fingerprint(&entry.workflow_hash, None, class),
+        message: "supervisor restarted mid-run".to_string(),
+    });
+    post
 }
 
 fn aborted_post_with(

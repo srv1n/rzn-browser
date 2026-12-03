@@ -707,6 +707,14 @@ async fn a2_reconcile_running_entry_posts_aborted() {
     assert_eq!(posts.len(), 1);
     assert_eq!(posts[0].job_id, "job_crash");
     assert_eq!(posts[0].status, FleetJobTerminalStatus::Aborted);
+    // The run ended with the supervisor, not on the site: the server gives the job back
+    // without spending its attempt (spec 14.6), as for a browser that closed mid-run.
+    let summary = posts[0]
+        .run_result
+        .failure_summary
+        .as_ref()
+        .expect("a failure class");
+    assert_eq!(summary.error_class, "browser_unavailable");
     // Never executed; journaled through to posted.
     assert!(executor.executed().is_empty());
     assert_eq!(
