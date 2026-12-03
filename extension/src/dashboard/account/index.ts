@@ -9,6 +9,7 @@ import { DashboardRoute, esc, RpcClient } from '../shared';
 
 const laptop = '<svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="4" y="5" width="16" height="11" rx="1.5"/><path d="M2 19h20"/></svg>';
 import { DEFAULT_SERVER_URL as DEFAULT_SERVER, serverUrl, signIn } from './signin';
+import { noBroker, standaloneCall } from './standalone';
 
 type SignIn = (server: string, call: RpcClient) => Promise<unknown>;
 type SiteAccount = { system: string; account: string; source: string };
@@ -25,14 +26,27 @@ function sitesCard(accounts: SiteAccount[]): string {
   return `<div class="card"><div class="card-head"><h2>Sites</h2><p>The account this browser is signed in to on each site.</p></div>${rows}</div>`;
 }
 
-export async function mountAccount(root: HTMLElement, call: RpcClient, _route: DashboardRoute, options: { signIn?: SignIn } = {}): Promise<() => void> {
+export async function mountAccount(root: HTMLElement, helperCall: RpcClient, _route: DashboardRoute, options: { signIn?: SignIn; standalone?: RpcClient } = {}): Promise<() => void> {
+  // With no broker connected the extension holds the account itself (fleet/account.ts); with one,
+  // the helper does, and an older helper-enrolled browser can be moved to the extension.
+  const ownCall = options.standalone || standaloneCall;
+  let standalone = false;
+  const call: RpcClient = (method, params) => (standalone && method.startsWith('account.') ? ownCall : helperCall)(method, params);
   const startSignIn = options.signIn || ((server: string, rpc: RpcClient) => signIn(server, rpc));
   let timer: ReturnType<typeof setTimeout> | undefined; let disposed = false; let busy = false; let shown = '';
   // The page refreshes every 5 s; replacing unchanged markup would drop keyboard focus.
   const show = (html: string): boolean => { if (html === shown) return false; shown = html; root.innerHTML = html; return true; };
   const render = async (message = ''): Promise<void> => {
     if (busy) return;
-    const [accountResult, settingsResult] = await Promise.allSettled([call<any>('account.status', {}), call<any>('settings.get', {})]);
+    let [accountResult, settingsResult] = await Promise.allSettled([call<any>('account.status', {}), call<any>('settings.get', {})]);
+    if (!standalone && accountResult.status === 'rejected' && noBroker(accountResult.reason)) {
+      standalone = true;
+      accountResult = await Promise.allSettled([call<any>('account.status', {})]).then(([r]) => r);
+    } else if (!standalone && accountResult.status === 'fulfilled' && !accountResult.value?.signed_in) {
+      // A browser already moved to the extension is signed in there, whatever the helper says.
+      const own = await ownCall<any>('account.status', {}).catch(() => null);
+      if (own?.signed_in) { standalone = true; accountResult = { status: 'fulfilled', value: own }; }
+    }
     if (accountResult.status === 'rejected') {
       const { title, line } = friendly(accountResult.reason, 'RZN account');
       if (!show(`<section class="narrow"><div class="card empty"><h1>${esc(title)}</h1><p class="lede">${esc(line)}</p><div class="actions"><button class="primary" data-retry>Try again</button></div></div></section>`)) return;
@@ -44,7 +58,7 @@ export async function mountAccount(root: HTMLElement, call: RpcClient, _route: D
     const state = account.fleet?.state || 'disabled';
     const stopped = ['stopped_revoked', 'stopped_dormant', 'revoked', 'dormant'].includes(state);
     const revoked = state.includes('revoked');
-    const error = message ? `<p data-error class="alert bad" role="alert">${esc(message)}</p>` : '';
+    const error = message || account.notice ? `<p data-error class="alert bad" role="alert">${esc(message || account.notice)}</p>` : '';
     let html: string;
     if (!account.signed_in && account.machine_signed_in) {
       const who = account.user_email || account.user_id || 'your account';
@@ -59,12 +73,12 @@ export async function mountAccount(root: HTMLElement, call: RpcClient, _route: D
       html = `<section class="narrow"><header class="page-head"><h1>Account</h1><p class="lede">Who this browser saves pages for.</p></header>${banner}${error}
 <div class="card user"><span class="avatar lg">${esc((who.match(/[a-z0-9]/i)?.[0] || '?').toUpperCase())}</span><div class="user-text"><span class="label">Signed in as</span><span class="user-email">${esc(who)}</span></div>${status}</div>
 <div class="card"><div class="card-head"><h2>This browser</h2><p>Pages you switch on here are saved to your account.</p></div><div class="device-row"><span class="avatar site">${laptop}</span><div class="device-text"><b>${esc(account.device_name || 'This browser')}</b><span class="muted small">RZN at ${esc(server.replace(/^https?:\/\//, ''))}</span></div><button data-sign-out>Sign out</button></div></div>
-${sitesCard(Array.isArray(account.accounts) ? account.accounts : [])}<p class="muted small"><button class="quiet" data-sign-out-machine>Sign out of this computer</button> signs out every browser here.</p></section>`;
+${sitesCard(Array.isArray(account.accounts) ? account.accounts : [])}${standalone ? '' : `<p class="muted small"><button class="quiet" data-move-browser>Move this browser to the extension</button> signs this browser in on its own, with no helper.</p><p class="muted small"><button class="quiet" data-sign-out-machine>Sign out of this computer</button> signs out every browser here.</p>`}</section>`;
     }
     if (!show(html)) return;
     root.querySelector('[data-sign-in]')?.addEventListener('click', async () => {
       busy = true;
-      try { if (account.enrolled) await call('account.sign_out', {}); await startSignIn(server, call); busy = false; await render(); }
+      try { if (account.enrolled) await call('account.sign_out', {}); await startSignIn(server, standalone ? ownCall : helperCall); busy = false; await render(); }
       catch (cause) { busy = false; await render(`Couldn't sign in. ${friendly(cause, 'RZN account').line}`); }
     });
     root.querySelector('[data-add-browser]')?.addEventListener('click', async () => {
@@ -75,6 +89,12 @@ ${sitesCard(Array.isArray(account.accounts) ? account.accounts : [])}<p class="m
     root.querySelector('[data-sign-out]')?.addEventListener('click', async () => {
       if (!confirm('Sign out of RZN on this browser? Pages stop saving here until you sign in again.')) return;
       await call('account.sign_out', {}); await render();
+    });
+    root.querySelector('[data-move-browser]')?.addEventListener('click', async () => {
+      if (!confirm('Move this browser to the extension? It signs out of the helper, then signs in again here.')) return;
+      busy = true;
+      try { await helperCall('account.sign_out', {}); await startSignIn(server, ownCall); standalone = true; busy = false; await render(); }
+      catch (cause) { busy = false; await render(`Couldn't move this browser. ${friendly(cause, 'RZN account').line}`); }
     });
     root.querySelector('[data-sign-out-machine]')?.addEventListener('click', async () => {
       if (!confirm('Sign out of RZN in every browser on this computer?')) return;

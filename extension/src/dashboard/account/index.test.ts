@@ -114,4 +114,31 @@ describe('sign-in flow', () => {
     updated[0](7, {}, { url: `${redirect}?code=abc&state=st` });
     await expect(pending).resolves.toBe('abc'); expect(tabs.remove).toHaveBeenCalledWith(7);
   });
+
+  it('with no broker connected, the extension holds the account and sign-in goes to it', async () => {
+    const root = new TestRoot(); const button = new TestElement(); root.children.set('[data-sign-in]', button);
+    const unreachable = Object.assign(new Error('Supervisor unreachable'), { name: 'SupervisorUnreachable' });
+    const helper: any = vi.fn(async () => { throw unreachable; });
+    const standalone: any = vi.fn(async (method: string) => method === 'account.status' ? { signed_in: false, server_url: 'https://app.rzn.ai' } : { ok: true });
+    const signIn = vi.fn().mockResolvedValue({ ok: true });
+    const dispose = await mountAccount(root as any, helper, route('account'), { signIn, standalone });
+    expect(root.innerHTML).toContain('Sign in to RZN');
+    await button.fire('click');
+    expect(signIn).toHaveBeenCalledWith('https://app.rzn.ai', standalone);
+    dispose();
+  });
+
+  it('a helper-enrolled browser can move to the extension: helper signs out, then the extension signs in', async () => {
+    const root = new TestRoot(); const move = new TestElement(); root.children.set('[data-move-browser]', move);
+    vi.stubGlobal('confirm', () => true);
+    const helper: any = vi.fn(async (method: string) => method === 'account.status' ? { ...signedIn } : method === 'settings.get' ? { server_url: '' } : { ok: true });
+    const standalone: any = vi.fn(async () => ({ signed_in: false }));
+    const signIn = vi.fn().mockResolvedValue({ ok: true });
+    const dispose = await mountAccount(root as any, helper, route('account'), { signIn, standalone });
+    expect(root.innerHTML).toContain('Move this browser to the extension');
+    await move.fire('click');
+    expect(helper).toHaveBeenCalledWith('account.sign_out', {});
+    expect(signIn).toHaveBeenCalledWith('https://app.rzn.ai', standalone);
+    dispose();
+  });
 });

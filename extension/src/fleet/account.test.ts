@@ -1,0 +1,221 @@
+import { afterEach, describe, expect, it, vi } from 'vitest';
+import { AccountError, createFleetAccount, STORAGE_KEY } from './account';
+
+type Call = { url: string; method: string; headers: Record<string, string>; body: string };
+
+const SECRETS = ['ACC1', 'REF1', 'ACC2', 'REF2', 'fld_secret', 'ONETIME'];
+const json = (status: number, body: unknown) => new Response(JSON.stringify(body), { status });
+
+/** A fake server: `routes` keyed by path; the last matching entry answers each call (or a function). */
+function harness(routes: Record<string, (call: Call) => Response | Promise<Response>>) {
+  const calls: Call[] = [];
+  const store: Record<string, any> = {};
+  const storage = {
+    get: async (key: string) => (key in store ? { [key]: structuredClone(store[key]) } : {}),
+    set: async (items: Record<string, any>) => { Object.assign(store, structuredClone(items)); },
+    remove: async (key: string) => { delete store[key]; },
+  };
+  const fetchMock = vi.fn(async (input: any, init: any) => {
+    const url = String(input);
+    const call: Call = { url, method: init.method, headers: init.headers, body: init.body };
+    calls.push(call);
+    const handler = routes[new URL(url).pathname];
+    if (!handler) return json(404, { error: { code: 'not_found', message: 'no route' } });
+    return handler(call);
+  });
+  let clock = 1_000_000;
+  const account = createFleetAccount({
+    fetch: fetchMock as any, storage, now: () => clock,
+    browserInstanceId: async () => 'b1b1b1b1-0000-4000-8000-000000000001',
+    extensionVersion: () => '9.9.9', deviceName: () => 'Chrome on Mac', platform: () => 'macos',
+  });
+  return { account, calls, store, advance: (ms: number) => { clock += ms; }, fetchMock };
+}
+
+const TRADE = { grant_type: 'authorization_code' };
+const params = { server_url: 'https://app.rzn.ai/', code: 'authcode', code_verifier: 'ver', redirect_uri: 'https://ext.chromiumapp.org/' };
+const form = (call: Call) => Object.fromEntries(new URLSearchParams(call.body));
+
+const happy = (extra: Record<string, (call: Call) => Response | Promise<Response>> = {}) => ({
+  '/oauth/token': (call: Call) => {
+    const f = form(call);
+    return f.grant_type === 'refresh_token'
+      ? json(200, { access_token: 'ACC2', refresh_token: 'REF2', expires_in: 3600 })
+      : json(200, { access_token: 'ACC1', refresh_token: 'REF1', expires_in: 3600 });
+  },
+  '/v1/fleet/enrollment-codes': () => json(200, { code: 'ONETIME', expires_at_ms: 1 }),
+  '/v1/fleet/enroll': () => json(200, { device_id: 'dev_1', device_token: 'fld_secret', user_id: 'usr_1', user_email: 'me@example.com', poll_interval_seconds: 45 }),
+  '/v1/fleet/devices/dev_1/revoke': () => json(200, {}),
+  '/oauth/revoke': () => json(200, {}),
+  ...extra,
+});
+
+afterEach(() => vi.restoreAllMocks());
+
+describe('fleet account (BFL-T-0034)', () => {
+  it('A1: signs in, enrolls with the helper\'s request fields and stores the device token', async () => {
+    const { account, calls, store } = harness(happy());
+    const state = await account.signIn(params);
+    expect(state).toMatchObject({ signed_in: true, enrolled: true, user_email: 'me@example.com', device_id: 'dev_1', server_url: 'https://app.rzn.ai' });
+    expect(calls.map(c => new URL(c.url).pathname)).toEqual(['/oauth/token', '/v1/fleet/enrollment-codes', '/v1/fleet/enroll']);
+    expect(form(calls[0])).toEqual({ ...TRADE, code: 'authcode', redirect_uri: params.redirect_uri, client_id: 'rzn-browser', code_verifier: 'ver' });
+    expect(calls[1].headers.authorization).toBe('Bearer ACC1');
+    expect(calls[2].headers.authorization).toBeUndefined();
+    expect(JSON.parse(calls[2].body)).toEqual({
+      code: 'ONETIME', device_name: 'Chrome on Mac', platform: 'macos', capabilities: ['fleet_poll', 'extension_actor'],
+      cli_version: 'extension', extension_version: '9.9.9', browser_instance_id: 'b1b1b1b1-0000-4000-8000-000000000001',
+    });
+    expect(store[STORAGE_KEY].device.device_token).toBe('fld_secret');
+    expect(Object.keys(store)).toEqual([STORAGE_KEY]);
+    expect(await account.getDeviceToken()).toEqual({ server_url: 'https://app.rzn.ai', device_id: 'dev_1', device_token: 'fld_secret', poll_interval_seconds: 45 });
+  });
+
+  it('A2: tokens never reach the log, the state or the page-facing answers', async () => {
+    const spies = (['log', 'info', 'warn', 'error', 'debug'] as const).map(name => vi.spyOn(console, name).mockImplementation(() => {}));
+    const { account, store } = harness(happy());
+    const origin = 'chrome-extension://ext/';
+    const own = { id: 'ext', url: `${origin}dashboard.html` };
+    const answers = [
+      await account.handleMessage({ method: 'account.sign_in', params }, own, 'ext', origin),
+      await account.handleMessage({ method: 'account.status' }, own, 'ext', origin),
+      await account.handleMessage({ method: 'account.add_browser', params: {} }, own, 'ext', origin),
+    ];
+    const everything = JSON.stringify([answers, await account.state()]);
+    for (const secret of SECRETS) expect(everything).not.toContain(secret);
+    for (const spy of spies) expect(spy).not.toHaveBeenCalled();
+    expect(store[STORAGE_KEY].refresh_token).toBe('REF1');
+    // A content script (a page's url), another extension, or a page asking from outside is refused.
+    for (const sender of [{ id: 'ext', url: 'https://evil.example/' }, { id: 'other', url: `${origin}x` }, {}]) {
+      expect(await account.handleMessage({ method: 'account.status' }, sender, 'ext', origin)).toEqual({ success: false, error: 'not allowed' });
+    }
+  });
+
+  it('A2: a server error that echoes nothing secret is shown; no request token appears in errors', async () => {
+    const { account } = harness(happy({ '/v1/fleet/enroll': () => json(403, { error: { code: 'forbidden', message: 'device limit reached' } }) }));
+    const error = await account.signIn(params).catch(e => e);
+    expect(error).toBeInstanceOf(AccountError);
+    expect(error.message).toBe('enrollment failed: device limit reached (forbidden)');
+    for (const secret of SECRETS) expect(error.message).not.toContain(secret);
+  });
+
+  it('A4: a refused trade shows the server message and stores nothing', async () => {
+    const { account, store, calls } = harness(happy({ '/oauth/token': () => json(400, { error: 'invalid_grant', error_description: 'code already used' }) }));
+    await expect(account.signIn(params)).rejects.toThrow('sign-in refused: code already used');
+    expect(store).toEqual({});
+    expect(calls).toHaveLength(1);
+    expect((await account.state()).signed_in).toBe(false);
+  });
+
+  it('A4: network down on the trade stores nothing', async () => {
+    const { account, store, fetchMock } = harness(happy());
+    fetchMock.mockRejectedValueOnce(new TypeError('Failed to fetch'));
+    await expect(account.signIn(params)).rejects.toThrow(/could not reach app\.rzn\.ai/);
+    expect(store).toEqual({});
+  });
+
+  it('A4: a non-https server is refused before any request', async () => {
+    const { account, fetchMock } = harness(happy());
+    await expect(account.signIn({ ...params, server_url: 'http://app.rzn.ai' })).rejects.toThrow(/https/);
+    expect(fetchMock).not.toHaveBeenCalled();
+  });
+
+  it('A4: failed enrollment after a good trade keeps the session, is not signed in, and retries', async () => {
+    let enrollWorks = false;
+    const { account, store, calls } = harness(happy({
+      '/v1/fleet/enroll': () => (enrollWorks
+        ? json(200, { device_id: 'dev_1', device_token: 'fld_secret', user_id: 'usr_1', user_email: 'me@example.com' })
+        : json(503, { error: { code: 'unavailable', message: 'try later' } })),
+    }));
+    await expect(account.signIn(params)).rejects.toThrow('enrollment failed: try later (unavailable)');
+    expect(store[STORAGE_KEY].refresh_token).toBe('REF1');
+    expect(await account.state()).toMatchObject({ signed_in: false, machine_signed_in: true, enrolled: false, device_id: null });
+    expect(await account.getDeviceToken()).toBeNull();
+    enrollWorks = true;
+    const before = calls.length;
+    expect(await account.enroll()).toMatchObject({ signed_in: true, enrolled: true, device_id: 'dev_1' });
+    // Retry reuses the stored session: no second code trade.
+    expect(calls.slice(before).map(c => new URL(c.url).pathname)).toEqual(['/v1/fleet/enrollment-codes', '/v1/fleet/enroll']);
+  });
+
+  it('refresh stores the rotated token before the new one is used, one refresh at a time', async () => {
+    const seen: string[] = [];
+    const { account, store, advance } = harness(happy({
+      '/oauth/token': async (call) => {
+        const f = form(call);
+        if (f.grant_type === 'refresh_token') { seen.push(f.refresh_token); await Promise.resolve(); return json(200, { access_token: 'ACC2', refresh_token: 'REF2', expires_in: 3600 }); }
+        return json(200, { access_token: 'ACC1', refresh_token: 'REF1', expires_in: 3600 });
+      },
+      '/v1/fleet/enrollment-codes': (call) => {
+        // By the time the new access token is used the rotated refresh token is already stored.
+        if (call.headers.authorization === 'Bearer ACC2') expect(store[STORAGE_KEY].refresh_token).toBe('REF2');
+        return json(200, { code: 'ONETIME' });
+      },
+    }));
+    await account.signIn(params);
+    advance(2 * 3600 * 1000);
+    const [a, b] = await Promise.all([account.refresh(), account.refresh()]);
+    expect(a.token).toBe('ACC2'); expect(b.token).toBe('ACC2');
+    expect(seen).toEqual(['REF1']);
+    expect(store[STORAGE_KEY].refresh_token).toBe('REF2');
+    await account.enroll();
+  });
+
+  it('A4: a rejected refresh signs the browser out and stops it checking in', async () => {
+    const { account, store, advance } = harness(happy({
+      '/oauth/token': (call) => (form(call).grant_type === 'refresh_token'
+        ? json(400, { error: 'invalid_grant', error_description: 'refresh token revoked' })
+        : json(200, { access_token: 'ACC1', refresh_token: 'REF1', expires_in: 3600 })),
+    }));
+    await account.signIn(params);
+    advance(2 * 3600 * 1000);
+    await expect(account.refresh()).rejects.toThrow('sign-in refused: refresh token revoked');
+    expect(await account.getDeviceToken()).toBeNull();
+    expect(await account.state()).toMatchObject({ signed_in: false, machine_signed_in: false, enrolled: false, notice: 'Your RZN session ended. Sign in again.' });
+    expect(JSON.stringify(store)).not.toMatch(/REF1|fld_secret|ACC1/);
+  });
+
+  it('A4: a refresh that cannot reach the server keeps the session', async () => {
+    const { account, fetchMock, advance } = harness(happy());
+    await account.signIn(params);
+    advance(2 * 3600 * 1000);
+    fetchMock.mockRejectedValueOnce(new TypeError('offline'));
+    await expect(account.refresh()).rejects.toThrow(/could not reach/);
+    expect((await account.state()).signed_in).toBe(true);
+    expect(await account.getDeviceToken()).not.toBeNull();
+  });
+
+  it('A3: sign-out revokes this browser\'s device and the session, then clears the key', async () => {
+    const { account, calls, store } = harness(happy());
+    await account.signIn(params);
+    const before = calls.length;
+    expect(await account.signOut()).toEqual({ ok: true, device_revoked: true, session_revoked: true });
+    const out = calls.slice(before);
+    expect(out.map(c => new URL(c.url).pathname)).toEqual(['/v1/fleet/devices/dev_1/revoke', '/oauth/revoke']);
+    expect(out[0].headers.authorization).toBe('Bearer ACC1');
+    expect(form(out[1])).toEqual({ token: 'REF1' });
+    expect(store).toEqual({});
+    expect(await account.getDeviceToken()).toBeNull();
+    expect((await account.state()).signed_in).toBe(false);
+  });
+
+  it('A3: sign-out offline still forgets everything locally', async () => {
+    const { account, store, fetchMock } = harness(happy());
+    await account.signIn(params);
+    fetchMock.mockRejectedValue(new TypeError('offline'));
+    expect(await account.signOut()).toEqual({ ok: true, device_revoked: false, session_revoked: false });
+    expect(store).toEqual({});
+  });
+
+  it('forgetDevice drops a server-revoked device and keeps the session for a re-enroll', async () => {
+    const { account } = harness(happy());
+    await account.signIn(params);
+    await account.forgetDevice();
+    expect(await account.getDeviceToken()).toBeNull();
+    expect(await account.state()).toMatchObject({ signed_in: false, machine_signed_in: true });
+  });
+
+  it('not signed in: no access token', async () => {
+    const { account } = harness(happy());
+    await expect(account.userAccessToken()).rejects.toThrow('not signed in');
+  });
+});
