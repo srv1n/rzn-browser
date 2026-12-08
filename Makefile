@@ -153,30 +153,7 @@ test-setup-ext-sync:
 test-supervisor-owner:
 	python3 scripts/test_supervisor_owner_macos.py
 
-test-# Publish the extension on its own: a launchd job on this Mac runs
-# scripts/auto_release_extension.sh every 10 minutes and releases whenever extension code on
-# origin/main differs from the published release. Log: ~/Library/Application Support/rzn-release/.
-AUTO_RELEASE_LABEL := ai.rzn.extension-autorelease
-AUTO_RELEASE_PLIST := $(HOME)/Library/LaunchAgents/$(AUTO_RELEASE_LABEL).plist
-install-auto-release:
-	@mkdir -p "$(HOME)/Library/LaunchAgents"
-	@printf '%s\n' '<?xml version="1.0" encoding="UTF-8"?>' \
-	  '<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">' \
-	  '<plist version="1.0"><dict>' \
-	  '<key>Label</key><string>$(AUTO_RELEASE_LABEL)</string>' \
-	  '<key>ProgramArguments</key><array><string>/bin/bash</string><string>$(CURDIR)/scripts/auto_release_extension.sh</string></array>' \
-	  '<key>StartInterval</key><integer>600</integer>' \
-	  '<key>RunAtLoad</key><true/>' \
-	  '</dict></plist>' > "$(AUTO_RELEASE_PLIST)"
-	@launchctl bootout gui/$$(id -u)/$(AUTO_RELEASE_LABEL) 2>/dev/null || true
-	launchctl bootstrap gui/$$(id -u) "$(AUTO_RELEASE_PLIST)"
-	@echo "auto-release installed; log: $(HOME)/Library/Application Support/rzn-release/auto-release.log"
-
-uninstall-auto-release:
-	launchctl bootout gui/$$(id -u)/$(AUTO_RELEASE_LABEL) 2>/dev/null || true
-	rm -f "$(AUTO_RELEASE_PLIST)"
-
-release-extension:
+test-release-extension:
 	@if [ -z "$(VERSION)" ]; then \
 		echo "Usage: make test-release-extension VERSION=1.2.3"; \
 		exit 2; \
@@ -354,6 +331,29 @@ release:
 # dist/release/{rzn-extension/,rzn-extension.zip,latest.json}, signed, then uploaded to R2.
 # DRY_RUN=1 builds and signs only. See extension/scripts/release.ts.
 .PHONY: release-extension
+# Publish the extension on its own: a launchd job on this Mac runs
+# scripts/auto_release_extension.sh every 10 minutes and releases whenever extension code on
+# origin/main differs from the published release. Log: ~/Library/Application Support/rzn-release/.
+AUTO_RELEASE_LABEL := ai.rzn.extension-autorelease
+AUTO_RELEASE_PLIST := $(HOME)/Library/LaunchAgents/$(AUTO_RELEASE_LABEL).plist
+install-auto-release:
+	@mkdir -p "$(HOME)/Library/LaunchAgents"
+	@printf '%s\n' '<?xml version="1.0" encoding="UTF-8"?>' \
+	  '<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">' \
+	  '<plist version="1.0"><dict>' \
+	  '<key>Label</key><string>$(AUTO_RELEASE_LABEL)</string>' \
+	  '<key>ProgramArguments</key><array><string>/bin/bash</string><string>$(CURDIR)/scripts/auto_release_extension.sh</string></array>' \
+	  '<key>StartInterval</key><integer>600</integer>' \
+	  '<key>RunAtLoad</key><true/>' \
+	  '</dict></plist>' > "$(AUTO_RELEASE_PLIST)"
+	@launchctl bootout gui/$$(id -u)/$(AUTO_RELEASE_LABEL) 2>/dev/null || true
+	launchctl bootstrap gui/$$(id -u) "$(AUTO_RELEASE_PLIST)"
+	@echo "auto-release installed; log: $(HOME)/Library/Application Support/rzn-release/auto-release.log"
+
+uninstall-auto-release:
+	launchctl bootout gui/$$(id -u)/$(AUTO_RELEASE_LABEL) 2>/dev/null || true
+	rm -f "$(AUTO_RELEASE_PLIST)"
+
 release-extension:
 	cd extension && DRY_RUN=$(DRY_RUN) bun scripts/release.ts check-clean
 	cd extension && bun scripts/release.ts ensure-key
