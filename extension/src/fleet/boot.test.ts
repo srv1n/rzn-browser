@@ -163,8 +163,9 @@ describe('server jobs', () => {
       await gate;
       return { version: 'rzn.run_result', run_id: o.runId, workflow_id: 'reddit/listing', status: 'succeeded' };
     });
+    const kv = new MemoryKeyValueStore();
     const boot = createFleetBoot({
-      account: fakeAccount().api, kv: new MemoryKeyValueStore(), session: new MemoryKeyValueStore(), catalog,
+      account: fakeAccount().api, kv, session: new MemoryKeyValueStore(), catalog,
       extensionVersion: '0.1.6', alarms: fakeAlarms().api, fetch: fetchFn, now: () => 1_000_000, runJob,
     });
     await boot.start();
@@ -176,6 +177,7 @@ describe('server jobs', () => {
     release();
     await boot.jobs!.idle();
     expect(calls.filter((c) => c.path === '/v1/fleet/jobs/job_9/result')).toHaveLength(1);
+    expect(await kv.get('fleet.activity')).toEqual([expect.objectContaining({ kind: 'job', id: 'job_9', workflow_id: 'reddit/listing', status: 'succeeded' })]);
   });
 
   it('without a runner the browser never asks for a job', async () => {
@@ -202,7 +204,7 @@ async function jobBoot(extra: Partial<FleetBootDeps> = {}, runJob: FleetBootDeps
     account: fakeAccount().api, kv, session: new MemoryKeyValueStore(), catalog,
     extensionVersion: '0.1.6', alarms: fakeAlarms().api, fetch: fetchFn, runJob, ...extra,
   });
-  return { boot, bodies, kv };
+  return { boot, bodies, kv, catalog };
 }
 
 describe('added accounts', () => {
@@ -343,6 +345,55 @@ describe('notifications from the boot (BFL-T-0044)', () => {
     expect(notify.setEnabled).toHaveBeenCalledWith(false);
     expect((await boot.handleMessage({ method: 'account.status' }, OWN_PAGE)).result.notify).toBe(true);
     expect((await boot.handleMessage({ method: 'account.get_notify' }, OWN_PAGE)).result).toEqual({ on: true });
+  });
+});
+
+describe('activity and test runs', () => {
+  const listing = { id: 'reddit/listing', side_effects: [{ class: 'read_only' }], params: { properties: { subreddit: { kind: 'string', required: true }, limit: { kind: 'integer', default: 25 } } } };
+  const dm = { id: 'reddit/dm', side_effects: [{ class: 'external_write' }], params: { properties: {} } };
+
+  it('a test run of a read-only workflow takes the gate, posts nothing and lands on the Activity page', async () => {
+    const seen: any[] = [];
+    const { boot, bodies, catalog } = await jobBoot({ helperConnected: () => true }, async (manifest: any, params, o) => {
+      seen.push({ id: manifest.id, params, gate: boot.gate.current()?.holder });
+      return { version: 'rzn.run_result', run_id: o.runId, workflow_id: manifest.id, status: 'succeeded', output: { posts: [{ t: 1 }, { t: 2 }] } };
+    });
+    await catalog.putWorkflow({ workflow_id: 'reddit/listing', content_hash: 'h1', manifest: listing });
+    await catalog.putWorkflow({ workflow_id: 'reddit/dm', content_hash: 'h2', manifest: dm });
+    const before = await boot.handleMessage({ method: 'account.activity' }, OWN_PAGE);
+    expect(before.result).toMatchObject({ entries: [], helper: true, running: false });
+    expect(before.result.workflows.map((w: any) => w.workflow_id)).toEqual(['reddit/listing']);
+
+    const ran = await boot.handleMessage({ method: 'account.test_run', params: { workflow_id: 'reddit/listing', params: { subreddit: 'rust', limit: '3' } } }, OWN_PAGE);
+    expect(ran.success).toBe(true);
+    expect(seen).toEqual([{ id: 'reddit/listing', params: { subreddit: 'rust', limit: 3 }, gate: serverHolder('test:reddit/listing') }]);
+    expect(ran.result.entry).toMatchObject({ kind: 'test', workflow_id: 'reddit/listing', status: 'succeeded', items: 2 });
+    expect(ran.result.output).toContain('"posts"');
+    expect(bodies).toHaveLength(0);
+    expect(boot.gate.current()).toBeNull();
+    expect((await boot.handleMessage({ method: 'account.activity' }, OWN_PAGE)).result.entries).toHaveLength(1);
+  });
+
+  it('refuses a workflow that writes, a missing input, and a busy browser', async () => {
+    const runJob = vi.fn(async () => ({ version: 'rzn.run_result', run_id: 'r', workflow_id: 'w', status: 'succeeded' }));
+    const { boot, catalog } = await jobBoot({}, runJob);
+    await catalog.putWorkflow({ workflow_id: 'reddit/listing', content_hash: 'h1', manifest: listing });
+    await catalog.putWorkflow({ workflow_id: 'reddit/dm', content_hash: 'h2', manifest: dm });
+    expect((await boot.handleMessage({ method: 'account.test_run', params: { workflow_id: 'reddit/dm' } }, OWN_PAGE)).error).toContain("can't be test run");
+    expect((await boot.handleMessage({ method: 'account.test_run', params: { workflow_id: 'reddit/listing', params: {} } }, OWN_PAGE)).error).toBe('subreddit is needed.');
+    await boot.ready;
+    boot.gate.acquire(serverHolder('job_1'), Date.now() + 60_000);
+    expect((await boot.handleMessage({ method: 'account.test_run', params: { workflow_id: 'reddit/listing', params: { subreddit: 'a' } } }, OWN_PAGE)).error).toContain('Try again in a minute');
+    expect(runJob).not.toHaveBeenCalled();
+    expect((await boot.handleMessage({ method: 'account.helper' }, OWN_PAGE)).result).toEqual({ connected: false });
+  });
+
+  it('an account check is listed too', async () => {
+    const { boot, kv } = await jobBoot({}, async (manifest: any) => ({ version: 'rzn.run_result', run_id: 'r', workflow_id: manifest.id, status: 'succeeded', output: { account: 'alice' } }));
+    await boot.handleMessage({ method: 'account.check_site', params: { system: 'x' } }, OWN_PAGE);
+    const entries = (await boot.handleMessage({ method: 'account.activity' }, OWN_PAGE)).result.entries;
+    expect(entries).toEqual([expect.objectContaining({ kind: 'check', workflow_id: 'x/whoami', status: 'succeeded' })]);
+    expect(await kv.get('fleet.activity')).toHaveLength(1);
   });
 });
 

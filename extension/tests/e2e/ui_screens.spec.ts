@@ -31,6 +31,7 @@ function mock(page: Page, a: Answers) {
     const state = structuredClone(a); (window as any).__rznCalls = [];
     const runtime: any = chrome.runtime;
     runtime.sendMessage = async (message: any) => {
+      if (message?.cmd === 'fleet_account' && message.method in state) return { success: true, result: state[message.method] };
       if (message?.cmd !== 'supervisor_rpc') return { success: true };
       const { method, params } = message.payload; (window as any).__rznCalls.push({ method, params });
       if (state.unreachable) return { success: false, transport_error: true, error: 'native host disconnected' };
@@ -132,7 +133,7 @@ test.describe('end-user screens', () => {
   test('Account, signed out', async () => {
     const page = await dashboard('account', answers({ 'account.status': signedOut }));
     await expect(page.locator('[data-sign-in]')).toHaveText('Sign in to RZN');
-    await expect(page.locator('.sidebar nav a')).toHaveText(['Account', 'Settings']);
+    await expect(page.locator('.sidebar nav a')).toHaveText(['Account', 'Activity', 'Settings']);
     await expect(page.locator('.sidebar .mark svg')).toBeVisible();
     await expect(page.locator('.sidebar')).toHaveCount(1);
     expect(await text(page)).not.toMatch(banned);
@@ -145,7 +146,7 @@ test.describe('end-user screens', () => {
     await expect(page.locator('.user-email')).toHaveText('sam@example.com');
     await expect(page.locator('.user .chip')).toHaveText('Connected');
     await expect(page.locator('main')).toContainText('This browser');
-    await expect(page.locator('.device-row')).toContainText('Sam’s MacBook Air');
+    await expect(page.locator('.device-row').first()).toContainText('Sam’s MacBook Air');
     await expect(page.locator('[data-sign-out]')).toHaveText('Sign out');
     expect(await text(page)).not.toMatch(banned);
     await shot(page, 'account-signed-in'); await page.close();
@@ -198,4 +199,51 @@ test.describe('end-user screens', () => {
     await expect.poll(async () => (await sets()).at(-1)).toEqual({ capture_index: 'my-reading' });
     await page.close();
   });
+
+  test('Activity: what ran in this browser and a test run, with no helper', async () => {
+    const now = Date.now();
+    const entry = (id: string, kind: string, workflow_id: string, status: string, ago: number, took: number, over: Record<string, unknown> = {}) =>
+      ({ id, kind, workflow_id, status, started_at_ms: now - ago - took, finished_at_ms: now - ago, error_class: null, failing_step: null, message: null, items: null, ...over });
+    const activity = {
+      helper: false, running: false,
+      workflows: [
+        { workflow_id: 'reddit/listing', params: [
+          { name: 'subreddit', required: true, description: 'Subreddit name without r/, e.g. NewParents.', default: '', choices: [] },
+          { name: 'sort', required: false, description: 'Feed to read.', default: 'top', choices: ['top', 'hot'] },
+          { name: 'limit', required: false, description: 'Posts to return.', default: '25', choices: [] },
+        ] },
+        { workflow_id: 'x/profile_posts', params: [{ name: 'handle', required: true, description: 'X handle without the leading @.', default: '', choices: [] }] },
+      ],
+      entries: [
+        entry('t1', 'test', 'reddit/listing', 'succeeded', 40_000, 6_000, { items: 25 }),
+        entry('j2', 'job', 'reddit/thread', 'failed', 600_000, 31_000, { error_class: 'auth_wall', failing_step: 1, message: 'login required: old.reddit.com asked to sign in' }),
+        entry('j1', 'job', 'x/search_posts', 'succeeded', 3_600_000, 12_000, { items: 18 }),
+        entry('c1', 'check', 'reddit/whoami', 'succeeded', 86_400_000, 3_000),
+      ],
+    };
+    const page = await dashboard('activity', answers({ 'account.activity': activity, 'account.helper': { connected: false }, 'account.test_run': { entry: activity.entries[0], output: '{\n  "posts": [ … ]\n}' } }));
+    await expect(page.locator('h1')).toHaveText('Activity');
+    await expect(page.locator('nav')).toContainText('Activity');
+    await expect(page.locator('nav')).not.toContainText('Runs');
+    await expect(page.locator('[data-activity]')).toHaveCount(4);
+    await expect(page.locator('[data-activity="j2"]')).toContainText('auth_wall · step 1: login required');
+    await expect(page.locator('[data-param="subreddit"]')).toBeVisible();
+    await page.locator('[data-test-workflow]').selectOption('x/profile_posts');
+    await expect(page.locator('[data-param="handle"]')).toBeVisible();
+    await page.locator('[data-test-workflow]').selectOption('reddit/listing');
+    await page.locator('[data-param="subreddit"]').fill('NewParents');
+    await page.locator('[data-test-run]').click();
+    await expect(page.locator('[data-test-status]')).toContainText('succeeded in 6s · 25 items');
+    const call = await page.evaluate(() => (window as any).__rznCalls);
+    expect(call).toBeDefined();
+    await shot(page, 'activity');
+  });
+
+  test('With the helper connected, Runs, Workflows and Logs are in the navigation', async () => {
+    const page = await dashboard('account', answers({ 'account.helper': { connected: true } }));
+    await expect(page.locator('nav')).toContainText('Runs');
+    await expect(page.locator('nav')).toContainText('Logs');
+    await shot(page, 'nav-with-helper');
+  });
 });
+

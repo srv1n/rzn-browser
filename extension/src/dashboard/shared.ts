@@ -3,12 +3,12 @@ export type RpcClient = <T = any>(method: string, params?: Record<string, unknow
 
 export type DashboardRoute = { tab: string; id?: string; query: URLSearchParams };
 
-/** Pages in the side navigation. */
-export const mainTabs = ['account', 'settings'];
-/** Our own tools, reached from Settings › Advanced; not in the main navigation. */
+/** Pages in the side navigation. Activity is the extension's own; it works with no helper. */
+export const mainTabs = ['account', 'activity', 'settings'];
+/** The helper's tools: in the navigation while the helper is connected, else reached from Settings › Advanced. */
 export const advancedTabs = ['runs', 'workflows', 'logs'];
 export const tabs = [...mainTabs, ...advancedTabs];
-export const tabLabels: Record<string, string> = { account: 'Account', settings: 'Settings', runs: 'Runs', workflows: 'Workflows', logs: 'Logs' };
+export const tabLabels: Record<string, string> = { account: 'Account', activity: 'Activity', settings: 'Settings', runs: 'Runs', workflows: 'Workflows', logs: 'Logs' };
 
 export const esc = (value: unknown) => String(value ?? '').replace(/[&<>"']/g, char => ({
   '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;',

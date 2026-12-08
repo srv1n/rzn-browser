@@ -2,6 +2,8 @@ import './style.css';
 import { mark } from '../ui/brand';
 import { rpc, SupervisorUnreachable } from '../ui/rpc';
 import { mountAccount } from './account';
+import { standaloneCall } from './account/standalone';
+import { mountActivity } from './activity';
 import { mountLogs } from './logs';
 import { mountRuns } from './runs';
 import { advancedTabs, applicationError, DashboardRoute, mainTabs, tabLabels, tabs, unavailable } from './shared';
@@ -30,7 +32,10 @@ export async function render(): Promise<void> {
   };
   const current = route();
   const link = (tab: string) => `<a class="${tab === current.tab ? 'active' : ''}" href="#${tab}" ${tab === current.tab ? 'aria-current="page"' : ''}>${tabLabels[tab]}</a>`;
-  const advanced = advancedTabs.includes(current.tab) ? `<span class="label nav-label">Advanced</span>${advancedTabs.map(link).join('')}` : '';
+  // With the helper connected its tools sit in the navigation; without it they stay under Settings › Advanced.
+  const helper = await helperConnected();
+  if (generation !== renderGeneration) return;
+  const advanced = helper || advancedTabs.includes(current.tab) ? `<span class="label nav-label">Advanced</span>${advancedTabs.map(link).join('')}` : '';
   app.innerHTML = `<aside class="sidebar"><div class="brand mark">${mark(24)}</div><nav aria-label="RZN">${mainTabs.map(link).join('')}${advanced}</nav></aside><main><p class="muted">Loading…</p></main>`;
   const main = app.querySelector<HTMLElement>('main')!;
   const navigate = (hash: string) => { location.hash = hash; };
@@ -38,12 +43,19 @@ export async function render(): Promise<void> {
     if (current.tab === 'runs') await mountRuns(main, rpc, current, { navigate });
     else if (current.tab === 'workflows') await mountWorkflows(main, rpc, current, { navigate });
     else if (current.tab === 'account') adopt(await mountAccount(main, rpc, current));
+    else if (current.tab === 'activity') adopt(await mountActivity(main));
     else if (current.tab === 'logs') adopt(await mountLogs(main, rpc, current));
     else await mountSettings(main, rpc, current);
   } catch (error) {
     if (error instanceof SupervisorUnreachable) unavailable(main, error);
     else applicationError(main, error);
   }
+}
+
+/** The extension's worker knows whether the helper is connected; no answer means no helper. */
+async function helperConnected(): Promise<boolean> {
+  try { return (await standaloneCall<{ connected: boolean }>('account.helper', {})).connected === true; }
+  catch { return false; }
 }
 
 export function startDashboard(): void {

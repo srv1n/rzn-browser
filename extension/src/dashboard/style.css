@@ -144,6 +144,9 @@ pre { max-height: 560px; margin: 14px 0; padding: 14px; overflow: auto; border: 
 .failure-screenshot { max-width: 100%; border: 1px solid var(--line); border-radius: var(--radius); }
 .pagination { display: flex; align-items: center; justify-content: flex-end; gap: 12px; margin-top: 14px; color: var(--ink-3); }
 .run-meta { margin-bottom: 16px; }
+/* Activity page. */
+.test-actions { display: flex; align-items: center; gap: 12px; }
+td.when { white-space: nowrap; }
 
 @media (max-width: 760px) {
   #app { display: block; }

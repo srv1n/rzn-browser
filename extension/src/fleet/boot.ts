@@ -32,6 +32,7 @@ import { createFileStore } from './files';
 import { createStandaloneSink, refuseUploadStandalone } from './files_sink';
 import { brokerStepFunction, runWithStep, type BrokerDispatch } from '../runner';
 import type { RunResultLike } from './contract';
+import { activityEntry, coerceParams, createActivity, readOnly, testParams, type Activity, type TestableWorkflow } from './activity';
 
 export const UPDATE_NOTICE_KEY = 'fleet.updateNotice';
 /** The updater's record (`updater.ts` UPDATER_KEY), read here for the Account page. */
@@ -39,6 +40,10 @@ const SELF_UPDATE_KEY = 'fleet.updater';
 export const UPDATE_BADGE = { text: 'UPD', color: '#d74455' } as const;
 /** A site's whoami holds the gate at most this long (the helper bounds it to 60 s). */
 export const WHOAMI_DEADLINE_MS = 60_000;
+/** A test run from the Activity page gets three minutes. */
+export const TEST_RUN_DEADLINE_MS = 180_000;
+/** The test run's output shown on the Activity page is cut at this many characters. */
+const TEST_OUTPUT_CHARS = 20_000;
 export const OLD_HELPER_MESSAGE =
   'This browser is signed in through an older desktop helper. Update the desktop helper, or move this browser to the extension.';
 
@@ -86,6 +91,10 @@ export interface FleetBootDeps {
   /** The server-held "email me if my browser stops working" choice; built from the device token when absent. */
   emailAlerts?: EmailAlerts;
   pool?: Pool;
+  /** What this browser ran, for the Activity page; built on `kv` when absent. */
+  activity?: Activity;
+  /** True while the desktop helper is connected; the dashboard then shows Runs, Workflows and Logs. */
+  helperConnected?: () => boolean;
   /** Extra client wiring (busy). */
   client?: Partial<FleetClientDeps>;
 }
@@ -130,6 +139,7 @@ export function createFleetBoot(deps: FleetBootDeps): FleetBoot {
   const emailAlerts = deps.emailAlerts ?? createEmailAlerts({ getDeviceToken: () => deps.account.getDeviceToken(), fetch: deps.fetch });
   const pool = deps.pool ?? createPool({ kv: deps.kv, getDeviceToken: () => deps.account.getDeviceToken(), fetch: deps.fetch, now: deps.now });
   const getDeviceToken = async () => (await deps.account.getDeviceToken())?.device_token ?? null;
+  const activity = deps.activity ?? createActivity(deps.kv);
   const jobs = deps.runJob
     ? createJobRunner({
         session,
@@ -139,7 +149,11 @@ export function createFleetBoot(deps: FleetBootDeps): FleetBoot {
         loadManifest: (id, hash) => loadJobManifest(deps.catalog, client.fetchManifest, id, hash),
         run: deps.runJob,
         keepalive: deps.keepalive,
-        onResult: async (workflowId, status) => { await pool.record(workflowId, status); await deps.notify?.jobResult(workflowId, status); },
+        onResult: async (workflowId, status, done) => {
+          await activity.record(activityEntry('job', done.job_id, workflowId, status, done.started_at_ms, done.finished_at_ms, done.result));
+          await pool.record(workflowId, status);
+          await deps.notify?.jobResult(workflowId, status);
+        },
         fetch: deps.fetch,
         now: deps.now,
         log: (message) => console.warn(`[fleet] ${message}`),
@@ -153,24 +167,62 @@ export function createFleetBoot(deps: FleetBootDeps): FleetBoot {
    * an added account call this. A held gate throws `BusyError`: nothing is queued.
    */
   async function runWhoami(site: string): Promise<string | null> {
-    const holder = serverHolder(`whoami:${site}`);
+    const held = await deps.catalog.getWorkflow(`${site}/whoami`);
+    if (!held) throw new NoWhoamiError(site);
+    const result = await runHeld('check', `whoami:${site}`, `whoami-${site}-${now()}`, `${site}/whoami`, held, {}, WHOAMI_DEADLINE_MS);
+    return whoamiOutcome(result);
+  }
+
+  /**
+   * A held workflow run outside a server job (an account check or a test run): it takes the gate,
+   * so it never runs beside a server job or a local run, and lands on the Activity page. A held
+   * gate throws `BusyError`: nothing is queued.
+   */
+  async function runHeld(kind: 'check' | 'test', gateName: string, runId: string, workflowId: string, held: { manifest: unknown; content_hash: string }, params: Record<string, unknown>, deadlineMs: number): Promise<RunResultLike> {
+    const holder = serverHolder(gateName);
     await gate.ready;
-    if (jobs?.isRunning() || !gate.acquire(holder, now() + WHOAMI_DEADLINE_MS + 5_000).ok) {
+    if (jobs?.isRunning() || !gate.acquire(holder, now() + deadlineMs + 5_000).ok) {
       throw new BusyError();
     }
+    const started = now();
     try {
-      const held = await deps.catalog.getWorkflow(`${site}/whoami`);
-      if (!held) throw new NoWhoamiError(site);
-      const result = await deps.runJob!(held.manifest, {}, {
-        runId: `whoami-${site}-${now()}`,
-        workflowHash: held.content_hash,
-        deadlineMs: WHOAMI_DEADLINE_MS,
-        isCancelled: () => false,
-      });
-      return whoamiOutcome(result);
+      const result = await deps.runJob!(held.manifest, params, { runId, workflowHash: held.content_hash, deadlineMs, isCancelled: () => false });
+      await activity.record(activityEntry(kind, runId, workflowId, result.status, started, now(), result));
+      return result;
     } finally {
       gate.release(holder);
     }
+  }
+
+  /** The held read-only workflows with their parameters, for the test-run form. */
+  async function testableWorkflows(): Promise<TestableWorkflow[]> {
+    const ids = (await deps.catalog.listWorkflowIds().catch(() => [] as string[])).sort();
+    const out: TestableWorkflow[] = [];
+    for (const id of ids) {
+      const held = await deps.catalog.getWorkflow(id).catch(() => undefined);
+      if (held && readOnly(held.manifest)) out.push({ workflow_id: id, params: testParams(held.manifest) });
+    }
+    return out;
+  }
+
+  /** One test run from the Activity page: read-only workflows only, nothing goes to the server. */
+  async function testRun(workflowId: string, values: Record<string, unknown>) {
+    const held = await deps.catalog.getWorkflow(workflowId);
+    if (!held) throw new Error(`This browser does not hold ${workflowId}.`);
+    if (!readOnly(held.manifest)) throw new Error(`${workflowId} can change things on the site, so it can't be test run here.`);
+    const params = coerceParams(held.manifest, values);
+    let result: RunResultLike;
+    try {
+      result = await runHeld('test', `test:${workflowId}`, `test-${workflowId.replace('/', '-')}-${now()}`, workflowId, held, params, TEST_RUN_DEADLINE_MS);
+    } catch (error) {
+      if (error instanceof BusyError) throw new Error('RZN is running a job in this browser. Try again in a minute.');
+      throw error;
+    }
+    const text = result.output === undefined ? '' : JSON.stringify(result.output, null, 2) ?? '';
+    return {
+      entry: (await activity.list())[0] ?? null,
+      output: text.length > TEST_OUTPUT_CHARS ? `${text.slice(0, TEST_OUTPUT_CHARS)}\n… cut at ${TEST_OUTPUT_CHARS} characters` : text,
+    };
   }
   const accounts = jobs ? createAccountsList({
         kv: deps.kv,
@@ -327,6 +379,18 @@ export function createFleetBoot(deps: FleetBootDeps): FleetBoot {
         try { return { success: true, result: message.method === 'account.set_pool' ? await pool.setJoined(message.params?.join === true) : await pool.view() }; }
         catch (cause) { return { success: false, error: cause instanceof Error ? cause.message : 'Something went wrong.' }; }
       }
+      if (message?.method === 'account.activity' || message?.method === 'account.test_run' || message?.method === 'account.helper') {
+        const allowed = await deps.account.handleMessage({ method: 'account.status' }, sender);
+        if (!allowed.success) return allowed;
+        const helper = deps.helperConnected?.() ?? false;
+        if (message.method === 'account.helper') return { success: true, result: { connected: helper } };
+        if (message.method === 'account.activity') {
+          return { success: true, result: { entries: await activity.list(), workflows: jobs ? await testableWorkflows() : [], running: jobs?.isRunning() ?? false, helper } };
+        }
+        if (!jobs) return { success: false, error: 'This browser does not run workflows itself.' };
+        try { return { success: true, result: await testRun(String(message.params?.workflow_id ?? ''), message.params?.params ?? {}) }; }
+        catch (cause) { return { success: false, error: cause instanceof Error ? cause.message : 'Something went wrong.' }; }
+      }
       if (message?.method === 'account.get_email_alerts' || message?.method === 'account.set_email_alerts') {
         const allowed = await deps.account.handleMessage({ method: 'account.status' }, sender);
         if (!allowed.success) return allowed;
@@ -435,6 +499,7 @@ export function installFleet(extra: Partial<FleetBootDeps> & { dispatch?: Broker
   const { dispatch, brokerConnected, ...rest } = extra;
   const boot = createFleetBoot({
     runJob: dispatch ? extensionJobRun(dispatch, brokerConnected ?? (() => false)) : undefined,
+    helperConnected: brokerConnected,
     session: chrome.storage?.session ? chromeKeyValueStore(chrome.storage.session) : undefined,
     keepalive: () => chrome.runtime.getPlatformInfo?.(),
     account: extra.account ?? {

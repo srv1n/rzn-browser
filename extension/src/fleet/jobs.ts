@@ -43,6 +43,14 @@ export interface JobRecord {
   started_at_ms: number;
 }
 
+/** The finished job behind `onResult`, for the Activity page. */
+export interface JobOutcome {
+  job_id: string;
+  started_at_ms: number;
+  finished_at_ms: number;
+  result: RunResultLike;
+}
+
 export interface RunJobOptions {
   runId: string;
   workflowHash: string;
@@ -60,8 +68,8 @@ export interface JobRunnerDeps {
   /** Runs the manifest through the runner; rejects when the manifest does not load. */
   run: (manifest: unknown, params: Record<string, unknown>, options: RunJobOptions) => Promise<RunResultLike>;
   keepalive?: () => unknown;
-  /** A finished job's site and status, for the three-failures-in-a-row notice (notify.ts). */
-  onResult?: (workflowId: string, status: FleetJobTerminalStatus) => unknown;
+  /** A finished job's site and status, for the three-failures-in-a-row notice (notify.ts) and the Activity page (activity.ts). */
+  onResult?: (workflowId: string, status: FleetJobTerminalStatus, detail: JobOutcome) => unknown;
   /** One job at a time with local runs (gate.ts): a job waits for a local run inside its deadline. */
   gate?: JobGate;
   fetch?: typeof fetch;
@@ -197,7 +205,7 @@ export function createJobRunner(deps: JobRunnerDeps): JobRunner {
     }
     const status = terminalStatus(result, state.cancelled);
     try {
-      await deps.onResult?.(job.workflow_id, status);
+      await deps.onResult?.(job.workflow_id, status, { job_id: job.job_id, started_at_ms: record.started_at_ms, finished_at_ms: now(), result });
     } catch (error) {
       log(`result hook failed: ${messageOf(error)}`);
     }
