@@ -18,8 +18,8 @@ The two installers use different extension layouts.
 
 | Install | Extension path | Native-host registrations |
 | --- | --- | --- |
-| Source `make install` | `<runtime>/extension/dist/{chrome,edge,chromium}` | Chrome, Edge, Chromium |
-| Packaged release | `<runtime>/extension/dist/chrome` | Chrome |
+| Source `make install` | `~/Downloads/rzn-extension` (published release zip, self-updating) | Chrome, Edge, Chromium |
+| Packaged release (macOS/Linux) | `~/Downloads/rzn-extension` (published release zip, self-updating) | Chrome |
 
 Source setup is in [`setup.sh`](../../setup.sh). Release setup is in
 [`scripts/release/install-runtime.sh`](../../scripts/release/install-runtime.sh)

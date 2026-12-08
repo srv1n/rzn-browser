@@ -164,57 +164,34 @@ stop_previous_supervisor() {
   PREVIOUS_SUPERVISOR_CLI=""
 }
 
-validate_extension_tree() {
-  tree=$1
-  for required in manifest.json rzn-build.json background.js contentScript.js pageBridge.js popup.html dashboard.html; do
-    if [ ! -f "$tree/$required" ]; then
-      echo "[ERROR] Incomplete extension bundle; missing $tree/$required" >&2
+install_extension_release() {
+  ext_dir=${RZN_EXTENSION_DIR:-"$HOME/Downloads/rzn-extension"}
+  ext_url=${RZN_EXTENSION_RELEASE_URL:-"https://files.rzn.ai/extension/rzn-extension.zip"}
+  if [ -f "$ext_dir/manifest.json" ]; then
+    echo "[INFO] Extension already at $ext_dir; it updates itself every hour, leaving it untouched."
+    return 0
+  fi
+  mkdir -p "$(dirname "$ext_dir")"
+  ext_tmp=$(mktemp -d)
+  ext_staged=$(mktemp -d "$(dirname "$ext_dir")/.rzn-extension.new.XXXXXX")
+  echo "[INFO] Downloading $ext_url"
+  if ! curl -fsSL "$ext_url" -o "$ext_tmp/rzn-extension.zip" \
+    || ! unzip -q "$ext_tmp/rzn-extension.zip" -d "$ext_staged"; then
+    rm -rf "$ext_tmp" "$ext_staged"
+    echo "[ERROR] Could not download the RZN extension from $ext_url" >&2
+    return 1
+  fi
+  for required in manifest.json background.js dashboard.html; do
+    if [ ! -f "$ext_staged/$required" ]; then
+      rm -rf "$ext_tmp" "$ext_staged"
+      echo "[ERROR] Downloaded extension is incomplete; missing $required" >&2
       return 1
     fi
   done
-}
-
-install_extension_tree() {
-  source_tree=$1
-  dest_tree=$2
-  expected_root=$3
-  label=$4
-  parent=$(dirname "$dest_tree")
-
-  validate_extension_tree "$source_tree"
-  mkdir -p "$parent"
-  staged=$(mktemp -d "$parent/.rzn-extension.new.XXXXXX")
-  backup=$(mktemp -d "$parent/.rzn-extension.old.XXXXXX")
-  rmdir "$backup"
-
-  if ! cp -R "$source_tree/." "$staged/" || ! validate_extension_tree "$staged"; then
-    guarded_rm_rf "$staged" "$expected_root" "$label staging directory"
-    return 1
-  fi
-
-  had_previous=0
-  if [ -e "$dest_tree" ]; then
-    mv "$dest_tree" "$backup"
-    had_previous=1
-  fi
-
-  if mv "$staged" "$dest_tree" \
-    && cmp -s "$source_tree/manifest.json" "$dest_tree/manifest.json" \
-    && cmp -s "$source_tree/rzn-build.json" "$dest_tree/rzn-build.json"; then
-    if [ "$had_previous" = "1" ]; then
-      guarded_rm_rf "$backup" "$expected_root" "$label previous directory"
-    fi
-    return 0
-  fi
-
-  if [ -e "$dest_tree" ]; then
-    guarded_rm_rf "$dest_tree" "$expected_root" "$label failed directory"
-  fi
-  if [ "$had_previous" = "1" ]; then
-    mv "$backup" "$dest_tree"
-  fi
-  echo "[ERROR] Failed to install verified $label; previous copy restored." >&2
-  return 1
+  rm -rf "$ext_dir"
+  mv "$ext_staged" "$ext_dir"
+  rm -rf "$ext_tmp"
+  echo "[OK] Extension installed: $ext_dir"
 }
 
 case "$(uname -s)" in
@@ -233,23 +210,19 @@ case "$(uname -s)" in
 esac
 
 BIN_DIR="$INSTALL_ROOT/bin"
-EXT_DIR="$INSTALL_ROOT/extension/dist/chrome"
+EXT_DIR=${RZN_EXTENSION_DIR:-"$HOME/Downloads/rzn-extension"}
 MANIFEST_PATH="$CHROME_HOST_DIR/$HOST_NAME.json"
 GLOBAL_BIN_DIR=$(default_global_bin_dir)
 
 for required in \
   "$SCRIPT_DIR/bin/rzn-browser" \
-  "$SCRIPT_DIR/bin/rzn-native-host" \
-  "$SCRIPT_DIR/extension/dist/chrome/manifest.json" \
-  "$SCRIPT_DIR/extension/dist/chrome/rzn-build.json" \
-  "$SCRIPT_DIR/extension/dist/chrome/dashboard.html"
+  "$SCRIPT_DIR/bin/rzn-native-host"
 do
   if [ ! -e "$required" ]; then
     echo "[ERROR] Missing packaged file: $required" >&2
     exit 1
   fi
 done
-validate_extension_tree "$SCRIPT_DIR/extension/dist/chrome"
 
 mkdir -p "$BIN_DIR" "$CHROME_HOST_DIR" "$GLOBAL_BIN_DIR"
 
@@ -260,25 +233,7 @@ install_file_atomic "$SCRIPT_DIR/bin/rzn-browser" "$BIN_DIR/rzn-browser"
 install_file_atomic "$SCRIPT_DIR/bin/rzn-native-host" "$BIN_DIR/rzn-native-host"
 stop_previous_supervisor
 
-echo "[INFO] Installing stable extension copy into: $EXT_DIR"
-install_extension_tree \
-  "$SCRIPT_DIR/extension/dist/chrome" \
-  "$EXT_DIR" \
-  "$INSTALL_ROOT" \
-  "runtime extension"
-
-if [ "$(uname -s)" = "Darwin" ] && [ "$(basename "$INSTALL_ROOT")" = "RZN" ]; then
-  LEGACY_ROOT="$(dirname "$INSTALL_ROOT")/rzn"
-  LEGACY_EXT_DIR="$LEGACY_ROOT/extension/dist-chrome"
-  if [ -f "$LEGACY_EXT_DIR/manifest.json" ] && ! [ "$LEGACY_EXT_DIR" -ef "$EXT_DIR" ]; then
-    echo "[INFO] Refreshing legacy Chrome extension path still used by existing installations: $LEGACY_EXT_DIR"
-    install_extension_tree \
-      "$SCRIPT_DIR/extension/dist/chrome" \
-      "$LEGACY_EXT_DIR" \
-      "$LEGACY_ROOT" \
-      "legacy runtime extension"
-  fi
-fi
+install_extension_release
 
 if [ -d "$SCRIPT_DIR/skills" ]; then
   echo "[INFO] Installing bundled skills into: $INSTALL_ROOT/skills/builtin"
@@ -330,7 +285,7 @@ if ! path_contains_dir "$GLOBAL_BIN_DIR"; then
   echo ""
 fi
 echo "Next:"
-echo "1. Open chrome://extensions"
-echo "2. Click Reload on RZN"
-echo "3. If this is the first install, load unpacked from: $EXT_DIR"
-echo "4. Run: rzn-browser supervisor ensure-ready"
+echo "1. Open chrome://extensions and turn on Developer mode"
+echo "2. First install only: click Load unpacked and pick: $EXT_DIR"
+echo "   It updates itself every hour; never reload or replace it by hand."
+echo "3. Run: rzn-browser supervisor ensure-ready"

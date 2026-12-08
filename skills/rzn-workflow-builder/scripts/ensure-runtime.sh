@@ -45,9 +45,7 @@ cat <<'EOF'
 Manual steps:
 1. Open chrome://extensions
 2. Enable Developer mode
-3. Load unpacked from the stable extension copy
-   macOS: ~/Library/Application Support/RZN/extension/dist/chrome
-   Linux: ~/.local/share/RZN/extension/dist/chrome
+3. Load unpacked from ~/Downloads/rzn-extension (once; it updates itself)
 4. Keep a Chrome window open
 5. Rerun: make doctor
 EOF

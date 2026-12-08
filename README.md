@@ -132,7 +132,7 @@ irm https://raw.githubusercontent.com/srv1n/rzn-browser/main/install.ps1 | iex
 - Open `chrome://extensions`
 - Enable `Developer mode`
 - Click `Load unpacked`
-- Pick the installed `extension/dist/chrome` directory
+- Pick `~/Downloads/rzn-extension` (once; it updates itself every hour, never reload or replace it by hand)
 
 3. Optional but recommended: install the broad Agent Skill so LLMs can use workflows and `llm-auto` cleanly:
 
@@ -215,8 +215,8 @@ rzn-browser update --check   # only report installed vs available
 
 | OS | runtime root | what lands there |
 | --- | --- | --- |
-| macOS | `~/Library/Application Support/RZN` | `bin/`, `extension/dist/chrome/`, `workflows/` |
-| Linux | `~/.local/share/RZN` | `bin/`, `extension/dist/chrome/`, `workflows/` |
+| macOS | `~/Library/Application Support/RZN` | `bin/`, `workflows/` |
+| Linux | `~/.local/share/RZN` | `bin/`, `workflows/` |
 | Windows | `%LOCALAPPDATA%\\RZN` | `bin\\`, `extension\\dist\\chrome\\`, `workflows\\` |
 
 - Runtime binaries installed by the bundle: `rzn-browser`, `rzn-native-host`
@@ -232,13 +232,9 @@ This is the one manual browser step per browser.
 1. Open `chrome://extensions`.
 2. Enable Developer mode.
 3. Click `Load unpacked`.
-4. Pick the installed `extension/dist/chrome` directory.
+4. Pick `~/Downloads/rzn-extension`.
 
-Use these stable paths:
-
-- macOS Chrome: `~/Library/Application Support/RZN/extension/dist/chrome`
-- Linux Chrome: `~/.local/share/RZN/extension/dist/chrome`
-- Windows Chrome: `%LOCALAPPDATA%\\RZN\\extension\\dist\\chrome`
+The macOS/Linux installers download the published extension there (override with `RZN_EXTENSION_DIR`). Chrome only lets an extension update files under Downloads, so from that folder it updates itself every hour; never reload or replace it by hand. The Windows installer still uses `%LOCALAPPDATA%\\RZN\\extension\\dist\\chrome`.
 
 The expected dev extension ID is `bogjdnehdficgkhklinmnbgiiofbamji`. The Chrome Web Store build (`bifolknhnioahnjonpoceneflpmkakip`) is trusted by default too. After the first load, restart the browser once.
 

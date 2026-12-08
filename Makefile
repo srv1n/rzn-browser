@@ -144,8 +144,8 @@ test-ext-unit:
 	cd extension && bun x vitest run $(ARGS)
 
 test-setup-ext-sync:
-	@echo "🧪 Verifying runtime extension install sync..."
-	bash scripts/test_install_extension_runtime.sh
+	@echo "🧪 Verifying extension release install..."
+	bash scripts/test_install_extension_release.sh
 
 # Real launchd crash/hang recovery in a temporary profile; requires a clean macOS login.
 .PHONY: test-supervisor-owner

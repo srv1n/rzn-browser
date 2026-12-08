@@ -7,7 +7,6 @@ echo "===== RZN Browser Setup ====="
 # Override with RZN_SETUP_PROFILE=release if you need release binaries.
 PROFILE="${RZN_SETUP_PROFILE:-debug}" # debug | release
 SKIP_RUST="${RZN_SETUP_SKIP_RUST:-0}"
-SKIP_EXT="${RZN_SETUP_SKIP_EXT:-0}"
 SKIP_MANIFEST="${RZN_SETUP_SKIP_MANIFEST:-0}"
 INSTALL_GLOBAL_BIN="${RZN_SETUP_INSTALL_GLOBAL_BIN:-0}"
 GLOBAL_BIN_DIR="${RZN_SETUP_GLOBAL_BIN_DIR:-}"
@@ -27,16 +26,6 @@ EXTENSION_ID="${RZN_CHROME_EXTENSION_ID:-$DEFAULT_EXTENSION_ID}"
 path_contains_dir() {
   local dir="${1:-}"
   [[ -n "$dir" ]] && [[ ":$PATH:" == *":$dir:"* ]]
-}
-
-extension_bundles_ready() {
-  local target
-  for target in chrome edge chromium; do
-    if [[ ! -f "extension/dist/$target/manifest.json" ]]; then
-      return 1
-    fi
-  done
-  return 0
 }
 
 default_global_bin_dir() {
@@ -203,40 +192,6 @@ else
   echo "[INFO] RZN_SETUP_SKIP_RUST=1: skipping Rust build"
 fi
 
-if [[ "$SKIP_EXT" != "1" ]]; then
-  if [[ "${RZN_SETUP_FORCE_EXT_BUILD:-0}" != "1" ]] && extension_bundles_ready; then
-    echo "[INFO] extension/dist/{chrome,edge,chromium} already exists; skipping extension build"
-    echo "       Set RZN_SETUP_FORCE_EXT_BUILD=1 to rebuild"
-  else
-    if ! command -v bun >/dev/null 2>&1; then
-      if extension_bundles_ready; then
-        echo "[WARN] bun is not installed; reusing existing extension/dist/{chrome,edge,chromium}"
-      else
-        echo "[ERROR] bun is required to build the extension, and extension/dist/{chrome,edge,chromium} is incomplete"
-        exit 1
-      fi
-    else
-    echo "Building Chrome, Edge, and Chromium extension bundles..."
-    cd extension
-    if [ -f "bun.lock" ]; then
-      echo "Installing extension dependencies (bun install --frozen-lockfile)..."
-      bun install --frozen-lockfile
-    elif [ ! -d "node_modules" ]; then
-      echo "Installing extension dependencies (bun install)..."
-      bun install
-    else
-      echo "Dependencies already installed, skipping bun install."
-    fi
-
-    echo "Running bun build for extension..."
-    bun run build
-    cd ..
-    fi
-  fi
-else
-  echo "[INFO] RZN_SETUP_SKIP_EXT=1: skipping extension build"
-fi
-
 if [[ "$SKIP_MANIFEST" == "1" ]]; then
   echo "[INFO] RZN_SETUP_SKIP_MANIFEST=1: skipping native host manifest install"
   echo "Done."
@@ -296,11 +251,7 @@ fi
 if [[ -n "$RUNTIME_ROOT_DIR" ]]; then
   BUILTIN_WORKFLOWS_DIR="$RUNTIME_ROOT_DIR/workflows/builtin"
   USER_WORKFLOWS_DIR="$RUNTIME_ROOT_DIR/workflows/user"
-  INSTALLED_EXTENSION_ROOT="$RUNTIME_ROOT_DIR/extension/dist"
-  INSTALLED_EXTENSION_DIR="$INSTALLED_EXTENSION_ROOT/chrome"
-
-  echo "Installing stable extension copies to: $INSTALLED_EXTENSION_ROOT"
-  bash "$(pwd)/scripts/install_extension_runtime.sh" "$(pwd)/extension/dist" "$RUNTIME_ROOT_DIR"
+  bash "$(pwd)/scripts/install_extension_release.sh"
 
   echo "Installing bundled workflows and examples into: $BUILTIN_WORKFLOWS_DIR"
   RZN_RUNTIME_DIR="$RUNTIME_ROOT_DIR" "$CLI_PATH" workflow pull --repo-root "$(pwd)"
@@ -353,16 +304,15 @@ fi
 
 echo "===== Setup Complete ====="
 echo ""
-EXTENSION_HANDOFF_DIR="${INSTALLED_EXTENSION_ROOT:-$(pwd)/extension/dist}/chrome"
+EXTENSION_HANDOFF_DIR="${RZN_EXTENSION_DIR:-$HOME/Downloads/rzn-extension}"
 echo "IMPORTANT: Next steps to complete setup:"
 echo "First install in a browser (Chrome, Brave, Edge; once per browser profile):"
 echo "1. Open chrome://extensions (brave://extensions, edge://extensions) and turn on 'Developer mode'."
-echo "2. Drag the 'chrome' folder from the Finder window this opened onto that page"
-echo "   (or click 'Load unpacked' and pick it): $EXTENSION_HANDOFF_DIR"
+echo "2. Click 'Load unpacked' and pick this folder (once): $EXTENSION_HANDOFF_DIR"
 echo "3. Verify the extension ID is: $EXTENSION_ID"
 echo "4. Quit and reopen the browser so it finds the native host."
-echo "Already installed: click the reload arrow on the RZN card in chrome://extensions; the folder"
-echo "is updated in place, so nothing needs loading again."
+echo "The extension updates itself every hour from that folder. Never reload it or replace the"
+echo "folder by hand."
 echo ""
 # Show the folder instead of making people browse ~/Library: Finder with it selected, and the
 # extensions page in Chrome. Only on a Mac with a screen session (not over SSH);
@@ -391,10 +341,7 @@ fi
 echo "Installed workflow directories:"
 echo "  - builtin: $BUILTIN_WORKFLOWS_DIR"
 echo "  - user: $USER_WORKFLOWS_DIR"
-echo "Installed extension directory:"
-echo "  - Chrome:   $INSTALLED_EXTENSION_ROOT/chrome"
-echo "  - Edge:     $INSTALLED_EXTENSION_ROOT/edge"
-echo "  - Chromium: $INSTALLED_EXTENSION_ROOT/chromium"
+echo "Extension directory (load once): $EXTENSION_HANDOFF_DIR"
 echo "To run workflows (unified desktop wiring):"
 echo "1. Open the target browser. The extension will connect to '$HOST_NAME', causing the browser to launch rzn-native-host."
 echo "2. Run a workflow through the local supervisor:"
@@ -412,11 +359,7 @@ echo "5. Refresh bundled workflows/examples later:"
 echo "   rzn-browser workflow pull"
 echo "6. Import your own workflow JSON:"
 echo "   rzn-browser workflow add /path/to/my-workflow.json --system google --name my-flow"
-echo "7. Extension folders to load:"
-echo "   Chrome:   $INSTALLED_EXTENSION_ROOT/chrome"
-echo "   Edge:     $INSTALLED_EXTENSION_ROOT/edge"
-echo "   Chromium: $INSTALLED_EXTENSION_ROOT/chromium"
-echo "8. Optional: install the bundled Codex workflow-builder skill:"
+echo "7. Optional: install the bundled Codex workflow-builder skill:"
 echo "   bash scripts/install_rzn_workflow_builder_skill.sh --global"
 echo "   # or"
 echo "   bash scripts/install_rzn_workflow_builder_skill.sh --project"

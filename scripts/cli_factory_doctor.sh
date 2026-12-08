@@ -24,7 +24,7 @@ echo ""
 
 if [[ ! -f "$HOST_DIR/$MANIFEST_NAME" ]]; then
   echo "[FAIL] Native host manifest missing: $HOST_DIR/$MANIFEST_NAME"
-  echo "       Run: ./setup.sh (or set RZN_SETUP_SKIP_EXT=1 if extension already built)"
+  echo "       Run: ./setup.sh"
   exit 1
 fi
 

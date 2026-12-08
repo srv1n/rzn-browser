@@ -101,6 +101,7 @@ BROWSER
 exit 0
 HOST
   chmod +x "$bundle_root/bin/rzn-browser" "$bundle_root/bin/rzn-native-host"
+  # Only scripts/bundle/install-macos.sh still copies this tree; install-runtime.sh uses the release zip.
   printf '{"manifest_version":3,"version":"%s"}\n' "$version" > "$bundle_root/extension/dist/chrome/manifest.json"
   printf '{"extension_target":"chrome","build_signature":"v%s"}\n' "$version" > "$bundle_root/extension/dist/chrome/rzn-build.json"
   for required in background.js contentScript.js pageBridge.js popup.html dashboard.html; do
@@ -239,6 +240,11 @@ tmp_root="${TMPDIR:-/tmp}"
 tmp_root="${tmp_root%/}"
 [[ "$tmp_root" == /* ]] || fail "TMPDIR must be absolute"
 tmp_dir="$(mktemp -d "$tmp_root/rzn-install-verification.XXXXXX")"
+mkdir -p "$tmp_dir/ext-src"
+for f in manifest.json background.js dashboard.html; do echo ok > "$tmp_dir/ext-src/$f"; done
+(cd "$tmp_dir/ext-src" && zip -qr "$tmp_dir/rzn-extension.zip" .)
+export RZN_EXTENSION_RELEASE_URL="file://$tmp_dir/rzn-extension.zip"
+export RZN_EXTENSION_DIR="$tmp_dir/Downloads/rzn-extension"
 trap 'safe_rm_rf "$tmp_dir" "$tmp_root" "test workdir"' EXIT INT TERM
 
 bootstrap_dir="$tmp_dir/bootstrap"
@@ -282,14 +288,11 @@ verified_codesign_log="$tmp_dir/verified-codesign.log"
 run_runtime_install "$bundle_root" "$tmp_dir/runtime-verified" "$tmp_dir/global-verified" "$verified_xattr_log" "$verified_codesign_log" 1
 [[ -s "$verified_xattr_log" ]] || fail "xattr was not called after checksum verification"
 grep -q -- "--force" "$verified_codesign_log" || fail "codesign repair was not called after checksum verification"
-[[ -f "$tmp_dir/runtime-verified/extension/dist/chrome/dashboard.html" ]] || fail "runtime install omitted dashboard.html"
+[[ -f "$RZN_EXTENSION_DIR/dashboard.html" ]] || fail "runtime install omitted the release extension"
 
-printf 'stale\n' > "$tmp_dir/runtime-verified/extension/dist/chrome/stale.js"
 : > "$tmp_dir/runtime-verified/browser.log"
 write_fake_runtime_bundle "$bundle_root" "0.1.2"
 run_runtime_install "$bundle_root" "$tmp_dir/runtime-verified" "$tmp_dir/global-verified" "$verified_xattr_log" "$verified_codesign_log" 1
-grep -q '"version":"0.1.2"' "$tmp_dir/runtime-verified/extension/dist/chrome/manifest.json" || fail "runtime extension did not update in place"
-[[ ! -e "$tmp_dir/runtime-verified/extension/dist/chrome/stale.js" ]] || fail "runtime extension update retained stale files"
 grep -Fq "supervisor service install --app-base $tmp_dir/runtime-verified --restart --json" "$tmp_dir/runtime-verified/browser.log" || fail "runtime upgrade did not install/restart the managed runtime owner"
 
 legacy_upgrade_root="$tmp_dir/runtime-legacy-upgrade"
@@ -309,14 +312,6 @@ if RZN_TEST_SUPERVISOR_STATUS_FAIL=1 run_runtime_install "$bundle_root" "$blocke
   fail "runtime upgrade replaced binaries while a live supervisor could not authenticate"
 fi
 grep -q '^# old-runtime-marker$' "$blocked_root/bin/rzn-browser" || fail "blocked runtime upgrade replaced the old binary"
-
-case_install_root="$tmp_dir/case-runtime/RZN"
-case_legacy_root="$tmp_dir/case-runtime/rzn"
-mkdir -p "$case_legacy_root/extension/dist-chrome"
-printf '{"manifest_version":3,"version":"0.1.1"}\n' > "$case_legacy_root/extension/dist-chrome/manifest.json"
-run_runtime_install "$bundle_root" "$case_install_root" "$tmp_dir/case-global" "$tmp_dir/case-xattr.log" "$tmp_dir/case-codesign.log" 1
-grep -q '"version":"0.1.2"' "$case_legacy_root/extension/dist-chrome/manifest.json" || fail "legacy loaded extension path was not refreshed"
-[[ -f "$case_legacy_root/extension/dist-chrome/dashboard.html" ]] || fail "legacy loaded extension path omitted dashboard.html"
 
 bundle_macos_root="$tmp_dir/bundle-macos"
 write_fake_runtime_bundle "$bundle_macos_root"
