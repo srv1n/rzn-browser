@@ -40,11 +40,11 @@ describe('pool card', () => {
   it('the Account page shows the card only when the extension reports a pool', async () => {
     const own: any = vi.fn(async (m: string) => m === 'account.get_pool' ? view : m === 'account.status' ? signedIn : {});
     const root = new TestRoot();
-    const dispose = await mountAccount(root as any, vi.fn(async () => { throw Object.assign(new Error('x'), { name: 'SupervisorUnreachable' }); }) as any, route('account'), { standalone: own });
+    const dispose = await mountAccount(root as any, own, route('account'));
     expect(root.innerHTML).toContain('Jobs today'); dispose();
     const none: any = vi.fn(async (m: string) => m === 'account.get_pool' ? { ...view, available: false } : m === 'account.status' ? signedIn : {});
     const root2 = new TestRoot();
-    const d2 = await mountAccount(root2 as any, vi.fn(async () => { throw Object.assign(new Error('x'), { name: 'SupervisorUnreachable' }); }) as any, route('account'), { standalone: none });
+    const d2 = await mountAccount(root2 as any, none, route('account'));
     expect(root2.innerHTML).not.toContain('Jobs today'); d2();
   });
 });

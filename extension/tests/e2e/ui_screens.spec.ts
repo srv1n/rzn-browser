@@ -140,14 +140,19 @@ test.describe('end-user screens', () => {
     await shot(page, 'account-signed-out'); await page.close();
   });
 
-  test('Account, signed in: who, this browser, sign out', async () => {
-    const page = await dashboard('account', answers());
+  test('Account, signed in: who, this browser, sign out, and site accounts checked only by hand', async () => {
+    const fleet_accounts = { setup_done: true, sites: [{ system: 'x', whoami: true }, { system: 'reddit', whoami: true }, { system: 'linkedin', whoami: true }], added: [{ system: 'reddit', handle: 'valenciatangerine', source: 'checked', checked_at: Date.now() - 3_600_000, state: 'active' }] };
+    const page = await dashboard('account', answers({ 'account.status': { ...signedIn, fleet_accounts } }));
     await expect(page.locator('.user')).toContainText('Signed in as');
     await expect(page.locator('.user-email')).toHaveText('sam@example.com');
     await expect(page.locator('.user .chip')).toHaveText('Connected');
-    await expect(page.locator('main')).toContainText('This browser');
-    await expect(page.locator('.device-row').first()).toContainText('Sam’s MacBook Air');
+    await expect(page.locator('.user')).toContainText('This browser: Sam’s MacBook Air');
     await expect(page.locator('[data-sign-out]')).toHaveText('Sign out');
+    await expect(page.locator('[data-site-row="reddit"]')).toContainText('valenciatangerine');
+    await expect(page.locator('[data-check]')).toHaveText(['Check', 'Check again', 'Check']);
+    await expect(page.locator('main')).not.toContainText(/Move this browser|Sign out of this computer|helper/);
+    // Nothing is read on its own: rendering the page asks no site.
+    expect(await page.evaluate(() => (window as any).__rznCalls.filter((c: any) => c.method.includes('check')))).toEqual([]);
     expect(await text(page)).not.toMatch(banned);
     await shot(page, 'account-signed-in'); await page.close();
   });

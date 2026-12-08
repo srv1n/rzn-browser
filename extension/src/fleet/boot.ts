@@ -163,7 +163,7 @@ export function createFleetBoot(deps: FleetBootDeps): FleetBoot {
 
   /**
    * The site's `<site>/whoami` from the catalog, run like a job: it takes the gate, so it never
-   * runs beside a server job or a local run. Only the person's Check press and the daily re-check of
+   * runs beside a server job or a local run. Only the person's Check press and a re-read the person asked for (signed back in, in the app) of
    * an added account call this. A held gate throws `BusyError`: nothing is queued.
    */
   async function runWhoami(site: string): Promise<string | null> {

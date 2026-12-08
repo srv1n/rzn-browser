@@ -2,7 +2,7 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import { createFleetBoot, installFleet, OLD_HELPER_MESSAGE, UPDATE_BADGE, UPDATE_NOTICE_KEY, whoamiOutcome, type AccountApi, type FleetBootDeps } from './boot';
 import { gateLocalStep, serverHolder } from './gate';
 import { MemoryCatalogStorage, MemoryKeyValueStore } from './catalog';
-import { CHECK_IN_ALARM, CHECK_IN_PERIOD_MINUTES, type AlarmsApi } from './client';
+import { CHECK_IN_ALARM, CHECK_IN_PERIOD_MINUTES, SITES_CLEARED_KEY, type AlarmsApi } from './client';
 import type { FleetPollResponse } from './contract';
 
 const SERVER = 'https://fleet.example.test';
@@ -266,7 +266,7 @@ describe('added accounts', () => {
     expect(status.result.fleet_accounts.sites).toEqual(expect.arrayContaining([{ system: 'x', whoami: true }, { system: 'reddit', whoami: true }]));
   });
 
-  it('the daily re-check runs for an added, checked account only, after a day, never beside a job', async () => {
+  it('no timed re-check: added accounts are not read again on their own, even days later', async () => {
     let t = 1_000_000;
     const runJob = vi.fn(async (manifest: any) => okResult(manifest, 'alice'));
     const { boot } = await jobBoot({ now: () => t }, runJob);
@@ -275,10 +275,9 @@ describe('added accounts', () => {
     await boot.handleMessage({ method: 'account.add_site', params: { system: 'reddit', handle: 'bob', source: 'typed' } }, OWN_PAGE);
     await boot.handleAlarm({ name: CHECK_IN_ALARM });
     expect(runJob).not.toHaveBeenCalled();
-    t += 25 * 60 * 60 * 1000;
+    t += 3 * 25 * 60 * 60 * 1000;
     await boot.handleAlarm({ name: CHECK_IN_ALARM });
-    expect(runJob).toHaveBeenCalledTimes(1);
-    expect((runJob.mock.calls as any)[0][0].id).toBe('x/whoami');
+    expect(runJob).not.toHaveBeenCalled();
   });
 
   it('setup is finished once and a second sign-in does not bring it back', async () => {
@@ -310,18 +309,17 @@ describe('notifications from the boot (BFL-T-0044)', () => {
     updateNeeded: vi.fn(async () => true), updateManual: vi.fn(async () => true), jobResult: vi.fn(async () => undefined), clicked: vi.fn(async () => true),
   });
 
-  it('a re-check that finds a logout or another handle notifies', async () => {
-    let t = 1_000_000;
+  it('a re-read the person asked for (signed back in, reported in the app) that finds a logout or another handle notifies', async () => {
     let found: string | null = null;
     const notify = recorder();
-    const { boot } = await jobBoot({ now: () => t, notify }, async (m: any) => okResult(m, found));
+    const { boot, kv } = await jobBoot({ notify }, async (m: any) => okResult(m, found));
     await boot.start();
     await boot.handleMessage({ method: 'account.add_site', params: { system: 'x', handle: 'alice', source: 'checked' } }, OWN_PAGE);
-    t += 25 * 3600_000;
+    await kv.set(SITES_CLEARED_KEY, ['x']);
     await boot.handleAlarm({ name: CHECK_IN_ALARM });
     expect(notify.loggedOut).toHaveBeenCalledWith('x');
     found = 'carol';
-    t += 25 * 3600_000;
+    await kv.set(SITES_CLEARED_KEY, ['x']);
     await boot.handleAlarm({ name: CHECK_IN_ALARM });
     expect(notify.differentAccount).toHaveBeenCalledWith('x');
   });

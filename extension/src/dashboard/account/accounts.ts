@@ -1,7 +1,7 @@
 // The accounts the person added (backend docs/plans/browser-fleet/extension-runner.md section 3.8):
 // top sites with a Check button, a typeahead over the catalog, typed handles, Remove, and the beta
-// disclaimer. Nothing on this page reads a site until the person presses Check. Shown on the setup
-// screen after the first sign-in and on the Account page.
+// disclaimer. A site is read only when the person presses Check; nothing is re-read on a timer.
+// Shown on the setup screen after the first sign-in and on the Account page.
 import { friendly } from '../../ui/errors';
 import { BETA_DISCLAIMER, TOP_SITES, loginUrlFor, type AddedAccount, type CheckOutcome } from '../../fleet/accounts_list';
 import { esc, RpcClient } from '../shared';
@@ -47,10 +47,10 @@ function row(system: string, whoami: boolean, held: AddedAccount | undefined, vi
     if (held.state === 'confirm') state = `<span class="muted small" data-state="confirm">Confirm account: RZN found <b>${esc(held.seen_handle || '')}</b>, not ${esc(held.handle)}. Jobs for ${esc(name)} are paused. <button data-confirm-site="${system}">Use ${esc(held.seen_handle || '')}</button></span>`;
     else if (held.state === 'logged_out') state = `<span class="muted small" data-state="logged_out">${esc(held.handle)} is signed out of ${esc(name)}. Jobs for it are paused. <a href="${esc(loginUrlFor(system) || `https://${hostOf(system)}`)}" target="_blank" rel="noopener">Sign in to ${esc(name)}</a></span>`;
     else state = `<span class="muted small" data-state="active">${esc(held.handle)} · ${how}</span>`;
-  } else if (whoami) {
-    state = `<span class="muted small">Opens ${esc(hostOf(system))} in a background tab and reads only your handle.</span>`;
+  } else {
+    state = '<span class="muted small">Not added</span>';
   }
-  const check = whoami ? `<button data-check="${system}">${held ? 'Check again' : 'Check'}</button>` : '';
+  const check = whoami ? `<button data-check="${system}" title="Opens ${esc(hostOf(system))} in a background tab and reads only your account name">${held ? 'Check again' : 'Check'}</button>` : '';
   const remove = held ? `<button data-remove-site="${system}">Remove</button>` : '';
   const typed = manual && !held ? `<div class="device-row"><input data-handle-input="${system}" aria-label="${esc(name)} account" placeholder="your account name"><button data-handle-save="${system}">Add</button><span class="muted small">Added by you, not checked.</span></div>` : '';
   return `<div class="site-account" data-site-row="${system}"><div class="device-row"><div class="device-text"><b>${esc(name)}</b>${state}</div>${check}${remove}</div>${outcomeLine(system, outcome)}${typed}</div>`;
@@ -62,9 +62,10 @@ export function accountsCard(fa: FleetAccounts, view: AccountsView, disclaimer =
   const systems = [...new Set([...TOP_SITES.map(s => s.system), ...fa.added.map(a => a.system), ...view.picked])];
   const rows = systems.map(system => row(system, whoamiOf.get(system) ?? false, fa.added.find(a => a.system === system), view)).join('');
   const options = fa.sites.map(s => `<option value="${esc(s.system)}">`).join('');
-  return `<div class="card" data-accounts><div class="card-head"><h2>Accounts RZN may use</h2><p>Only the accounts you add here are used. RZN never reads a site you have not added. It looks again once a day at the accounts you checked, so a sign-out stops their jobs.</p></div>
-${disclaimer ? `<p class="banner warn small" data-disclaimer role="note">${esc(BETA_DISCLAIMER)}</p>` : ''}${rows}
-<div class="device-row"><input data-site-pick list="rzn-sites" aria-label="Find a site" placeholder="Find another site" autocomplete="off" spellcheck="false"><datalist id="rzn-sites">${options}</datalist><button data-pick-add>Add a site</button></div></div>`;
+  return `<div class="card" data-accounts><div class="card-head"><h2>Site accounts</h2><p>RZN uses only the accounts you add here. Press Check to see which account this browser is signed in to; RZN opens the site in a background tab and reads only the account name. Nothing is checked on its own.</p></div>
+<div class="stack tight">${rows}
+<div class="device-row"><input data-site-pick list="rzn-sites" aria-label="Find a site" placeholder="Another site, e.g. github" autocomplete="off" spellcheck="false"><datalist id="rzn-sites">${options}</datalist><button data-pick-add>Add a site</button></div></div>
+${disclaimer ? `<p class="muted small" data-disclaimer role="note">${esc(BETA_DISCLAIMER)}</p>` : ''}</div>`;
 }
 
 /** Wires the card's controls. `render` redraws the page after a change. */

@@ -1,9 +1,10 @@
 // The accounts the person added (backend docs/plans/browser-fleet/extension-runner.md section 3.8).
 //
-// Nothing here reads a site on its own initiative for a site the person did not add: a fresh sign-in
-// reads nothing. Check runs one site's whoami once when the person presses the button. Only added
-// accounts are reported in check-ins, so only they get jobs. The daily re-check covers added,
-// checked accounts only; a logout or a different handle stops that site being reported.
+// Nothing here reads a site on its own: a site is read only when the person presses Check, or when
+// they report in the app that they signed back in to a paused site (`force`, then the next
+// check-in reads that one site). There is no timed re-check (Sarav, 8 Dec 2026). Only added accounts
+// are reported in check-ins, so only they get jobs; a logout or a different handle found by that
+// read stops the site being reported.
 
 import type { KeyValueStore } from './catalog';
 import { canonicalHandle, type AccountsSource } from './client';
@@ -11,9 +12,6 @@ import type { DeviceAccount } from './contract';
 
 export const ADDED_KEY = 'fleet.addedAccounts';
 export const SETUP_DONE_KEY = 'fleet.setupDone';
-/** An added, checked account is read again after a day. */
-export const RECHECK_EVERY_MS = 24 * 60 * 60 * 1000;
-
 /** The sites with a whoami workflow today, in the order the setup screen lists them. */
 export const TOP_SITES = [
   { system: 'x', label: 'X', host: 'x.com', login_url: 'https://x.com/i/flow/login' },
@@ -140,23 +138,19 @@ export function createAccountsList(deps: AccountsListDeps): AccountsList {
     async finishSetup() {
       await deps.kv.set(SETUP_DONE_KEY, true);
     },
-    /** The daily re-check: one added, checked account per check-in, never a site that was not added. */
+    /** Reads only a site the person said they signed back in to, one per check-in; nothing on a timer. */
     async refresh(busy) {
       if (busy) return;
-      const due = (await added()).find(
-        (a) =>
-          a.source === 'checked' &&
-          a.state !== 'confirm' &&
-          (forced.has(a.system) || now() - (a.last_attempt ?? a.checked_at) >= RECHECK_EVERY_MS),
-      );
+      const due = (await added()).find((a) => a.state !== 'confirm' && forced.has(a.system));
       if (!due) return;
       forced.delete(due.system);
       let found: string | null;
       try {
         found = await deps.runWhoami(due.system);
       } catch (error) {
-        // A busy browser is tried again at the next check-in; any other failure waits a day.
-        if (!(error instanceof BusyError)) await update(due.system, { last_attempt: now() });
+        // A busy browser is tried again at the next check-in; any other failure drops the request.
+        if (error instanceof BusyError) forced.add(due.system);
+        else await update(due.system, { last_attempt: now() });
         return;
       }
       const handle = found === null ? null : canonicalHandle(due.system, found);

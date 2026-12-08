@@ -1,6 +1,8 @@
 import { describe, expect, it, vi } from 'vitest';
 import { MemoryKeyValueStore } from './catalog';
-import { ADDED_KEY, BusyError, NoWhoamiError, RECHECK_EVERY_MS, createAccountsList, type AddedAccount } from './accounts_list';
+import { ADDED_KEY, BusyError, NoWhoamiError, createAccountsList, type AddedAccount } from './accounts_list';
+
+const DAY = 24 * 60 * 60 * 1000;
 
 function make(answer: () => string | null | Error = () => 'Alice', extra: Partial<Parameters<typeof createAccountsList>[0]> = {}) {
   const kv = new MemoryKeyValueStore();
@@ -23,46 +25,40 @@ describe('A1: nothing is read until the person asks', () => {
   it('a fresh list reports nothing and a refresh reads no site', async () => {
     const { list, ran, clock } = make();
     expect(await list.list()).toEqual([]);
-    clock.t += 10 * RECHECK_EVERY_MS;
+    clock.t += 30 * DAY;
     await list.refresh(false);
     expect(ran).toEqual([]);
   });
 
-  it('the re-check reads only added, checked accounts: never a typed one', async () => {
+  it('no timed re-check: an added, checked account is never read again on its own', async () => {
     const { list, ran, clock } = make();
-    await list.add('reddit', 'u/Bob', 'typed');
-    clock.t += 2 * RECHECK_EVERY_MS;
-    await list.refresh(false);
-    expect(ran).toEqual([]);
     await list.add('x', '@Alice', 'checked');
-    clock.t += 2 * RECHECK_EVERY_MS;
-    await list.refresh(false);
-    expect(ran).toEqual(['x']);
+    await list.add('reddit', 'u/Bob', 'typed');
+    for (let day = 0; day < 5; day++) { clock.t += DAY; await list.refresh(false); }
+    expect(ran).toEqual([]);
   });
 
-  it('a busy browser skips the re-check, and a busy gate is tried again, not postponed a day', async () => {
+  it('a site the person signed back in to is read once; a busy browser tries it at the next check-in', async () => {
     let answer: string | Error = new BusyError();
-    const { list, ran, clock } = make(() => answer);
+    const { list, ran } = make(() => answer);
     await list.add('x', 'alice', 'checked');
-    clock.t += 2 * RECHECK_EVERY_MS;
+    list.force!('x');
     await list.refresh(true);
     expect(ran).toEqual([]);
     await list.refresh(false);
     answer = 'alice';
     await list.refresh(false);
+    await list.refresh(false);
     expect(ran).toEqual(['x', 'x']);
   });
 
-  it('a failing read waits a day before the next try', async () => {
-    const { list, ran, clock } = make(() => new Error('timed out'));
+  it('a failing read is not retried until asked again', async () => {
+    const { list, ran } = make(() => new Error('timed out'));
     await list.add('x', 'alice', 'checked');
-    clock.t += 2 * RECHECK_EVERY_MS;
+    list.force!('x');
     await list.refresh(false);
     await list.refresh(false);
     expect(ran).toEqual(['x']);
-    clock.t += RECHECK_EVERY_MS;
-    await list.refresh(false);
-    expect(ran).toEqual(['x', 'x']);
   });
 });
 
@@ -117,33 +113,33 @@ describe('A3 and A4: adding and removing', () => {
   });
 });
 
-describe('A5: a re-check that finds a logout or a different handle', () => {
+describe('A5: a requested re-read that finds a logout or a different handle', () => {
   it('a logout stops reporting the site and tells the hook; a later sign-in resumes it', async () => {
     let answer: string | null = null;
     const onLoggedOut = vi.fn();
-    const { list, clock } = make(() => answer, { onLoggedOut });
+    const { list } = make(() => answer, { onLoggedOut });
     await list.add('x', 'alice', 'checked');
-    clock.t += RECHECK_EVERY_MS;
+    list.force!('x');
     await list.refresh(false);
     expect(await list.list()).toEqual([]);
     expect(onLoggedOut).toHaveBeenCalledWith('x');
     expect((await list.added())[0].state).toBe('logged_out');
     answer = 'alice';
-    clock.t += RECHECK_EVERY_MS;
+    list.force!('x');
     await list.refresh(false);
     expect((await list.list()).map((a) => a.account)).toEqual(['alice']);
   });
 
   it('a different handle stops the site until the person confirms it', async () => {
     const onDifferent = vi.fn();
-    const { list, clock, ran } = make(() => 'carol', { onDifferent });
+    const { list, ran } = make(() => 'carol', { onDifferent });
     await list.add('x', 'alice', 'checked');
-    clock.t += RECHECK_EVERY_MS;
+    list.force!('x');
     await list.refresh(false);
     expect(await list.list()).toEqual([]);
     expect(onDifferent).toHaveBeenCalledWith('x');
     expect(await list.added()).toEqual([expect.objectContaining({ state: 'confirm', seen_handle: 'carol', handle: 'alice' })]);
-    clock.t += RECHECK_EVERY_MS;
+    list.force!('x');
     await list.refresh(false);
     expect(ran).toEqual(['x']);
     expect(await list.confirm('x')).toBe(true);

@@ -67,38 +67,26 @@ describe('Account tab', () => {
 describe('Account tab, one device per browser', () => {
   afterEach(() => vi.unstubAllGlobals());
 
-  it('a second browser on a signed-in computer is added with one click', async () => {
+  it('a browser disconnected in the app reconnects with one click, without a new sign-in', async () => {
     const root = new TestRoot(); const button = new TestElement(); root.children.set('[data-add-browser]', button);
     const call: any = vi.fn(async (method: string): Promise<any> => method === 'account.status' ? { signed_in: false, machine_signed_in: true, user_email: 'me@example.com' } : {});
     const signIn = vi.fn();
     const dispose = await mountAccount(root as any, call, route('account'), { signIn });
-    expect(root.innerHTML).toContain('Add this browser'); expect(root.innerHTML).toContain('me@example.com');
+    expect(root.innerHTML).toContain('Reconnect this browser'); expect(root.innerHTML).toContain('me@example.com');
+    expect(root.innerHTML).not.toMatch(/computer|helper/i);
     await button.fire('click');
     expect(call).toHaveBeenCalledWith('account.add_browser', {}); expect(signIn).not.toHaveBeenCalled();
     dispose();
   });
 
-  it('shows and saves the account this browser holds on each site', async () => {
-    const root = new TestRoot(); const save = Object.assign(new TestElement(), { dataset: { siteSave: 'reddit' } });
-    const input = Object.assign(new TestElement(), { value: 'u/Me' });
-    root.all.set('[data-site-save]', [save]); root.children.set('[data-site-input="reddit"]', input);
-    const accounts = [{ system: 'x', account: 'sarav', source: 'whoami', checked_at_ms: 1 }];
-    const call: any = vi.fn(async (method: string): Promise<any> => method === 'account.status' ? { ...signedIn, accounts } : { ok: true });
-    const dispose = await mountAccount(root as any, call, route('account'));
-    for (const text of ['Sites', 'X', 'sarav', 'Found by RZN', 'Reddit', 'LinkedIn']) expect(root.innerHTML).toContain(text);
-    await save.fire('click');
-    expect(call).toHaveBeenCalledWith('account.set_site_account', { system: 'reddit', account: 'u/Me' });
-    dispose();
-  });
-
-  it('signs out this browser, or every browser on the computer', async () => {
+  it('signs out this browser only; there is no helper move or computer-wide sign-out', async () => {
     vi.stubGlobal('confirm', () => true);
-    const root = new TestRoot(); const one = new TestElement(); const all = new TestElement();
-    root.children.set('[data-sign-out]', one); root.children.set('[data-sign-out-machine]', all);
+    const root = new TestRoot(); const one = new TestElement();
+    root.children.set('[data-sign-out]', one);
     const call: any = vi.fn(async (method: string): Promise<any> => method === 'account.status' ? signedIn : { ok: true });
     const dispose = await mountAccount(root as any, call, route('account'));
+    expect(root.innerHTML).not.toMatch(/data-move-browser|data-sign-out-machine|Move this browser|helper/i);
     await one.fire('click'); expect(call).toHaveBeenCalledWith('account.sign_out', {});
-    await all.fire('click'); expect(call).toHaveBeenCalledWith('account.sign_out', { machine: true });
     dispose();
   });
 });
@@ -132,30 +120,15 @@ describe('sign-in flow', () => {
     await expect(pending).resolves.toBe('abc'); expect(tabs.remove).toHaveBeenCalledWith(7);
   });
 
-  it('with no broker connected, the extension holds the account and sign-in goes to it', async () => {
+  it('sign-in goes to the account client; settings are read through the settings client', async () => {
     const root = new TestRoot(); const button = new TestElement(); root.children.set('[data-sign-in]', button);
-    const unreachable = Object.assign(new Error('Supervisor unreachable'), { name: 'SupervisorUnreachable' });
-    const helper: any = vi.fn(async () => { throw unreachable; });
-    const standalone: any = vi.fn(async (method: string) => method === 'account.status' ? { signed_in: false, server_url: 'https://app.rzn.ai' } : { ok: true });
+    const own: any = vi.fn(async (method: string) => method === 'account.status' ? { signed_in: false } : { ok: true });
+    const settings: any = vi.fn(async () => ({ server_url: 'https://build1-api.rzn.ai' }));
     const signIn = vi.fn().mockResolvedValue({ ok: true });
-    const dispose = await mountAccount(root as any, helper, route('account'), { signIn, standalone });
-    expect(root.innerHTML).toContain('Sign in to RZN');
+    const dispose = await mountAccount(root as any, own, route('account'), { signIn, settings });
     await button.fire('click');
-    expect(signIn).toHaveBeenCalledWith('https://app.rzn.ai', standalone);
-    dispose();
-  });
-
-  it('a helper-enrolled browser can move to the extension: helper signs out, then the extension signs in', async () => {
-    const root = new TestRoot(); const move = new TestElement(); root.children.set('[data-move-browser]', move);
-    vi.stubGlobal('confirm', () => true);
-    const helper: any = vi.fn(async (method: string) => method === 'account.status' ? { ...signedIn } : method === 'settings.get' ? { server_url: '' } : { ok: true });
-    const standalone: any = vi.fn(async () => ({ signed_in: false }));
-    const signIn = vi.fn().mockResolvedValue({ ok: true });
-    const dispose = await mountAccount(root as any, helper, route('account'), { signIn, standalone });
-    expect(root.innerHTML).toContain('Move this browser to the extension');
-    await move.fire('click');
-    expect(helper).toHaveBeenCalledWith('account.sign_out', {});
-    expect(signIn).toHaveBeenCalledWith('https://app.rzn.ai', standalone);
+    expect(signIn).toHaveBeenCalledWith('https://build1-api.rzn.ai', own);
+    expect(own.mock.calls.map(([m]: any) => m)).not.toContain('settings.get');
     dispose();
   });
 });
@@ -173,7 +146,7 @@ describe('Account tab, accounts the person adds', () => {
   it('lists the top sites each with Check and what it reads, and the beta disclaimer, reading nothing', async () => {
     const { root, call } = page(fleetAccounts());
     const dispose = await mountAccount(root as any, call, route('account'));
-    for (const text of ['data-check="x"', 'data-check="reddit"', 'data-check="linkedin"', 'Opens x.com in a background tab and reads only your handle.', 'data-site-pick', 'rzn-sites']) expect(root.innerHTML).toContain(text);
+    for (const text of ['data-check="x"', 'data-check="reddit"', 'data-check="linkedin"', 'Opens x.com in a background tab and reads only your account name', 'Nothing is checked on its own', 'data-site-pick', 'rzn-sites']) expect(root.innerHTML).toContain(text);
     expect(root.innerHTML).toMatch(SAME);
     expect(call.mock.calls.map(([m]: any) => m).filter((m: string) => m.includes('check_site'))).toEqual([]);
     dispose();
@@ -257,21 +230,11 @@ describe('Account tab, accounts the person adds', () => {
   describe('setup screen email switch', () => {
     const setup = async (own: any) => {
       const root = new TestRoot();
-      // No helper answers, so the extension holds the account.
-      const call: any = vi.fn(async (): Promise<any> => { throw Object.assign(new Error('no helper'), { name: 'SupervisorUnreachable' }); });
       const box = new TestElement(); root.children.set('[data-email-alerts]', box);
-      const dispose = await mountAccount(root as any, call, route('account'), { standalone: own });
+      const dispose = await mountAccount(root as any, own, route('account'));
       return { root, box, dispose };
     };
     const ownWith = (email: (method: string) => any) => vi.fn(async (method: string): Promise<any> => method === 'account.status' ? { ...signedIn, fleet_accounts: fleetAccounts({ setup_done: false }) } : email(method));
-
-    const mountHelperHeld = async () => {
-      const root = new TestRoot();
-      const call: any = vi.fn(async (method: string): Promise<any> => method === 'account.status' ? { ...signedIn, fleet_accounts: fleetAccounts({ setup_done: false }) } : { ok: true });
-      const own: any = vi.fn(async () => ({ signed_in: false }));
-      const dispose = await mountAccount(root as any, call, route('account'), { standalone: own }); dispose();
-      return root.innerHTML;
-    };
 
     it('is off by default and saves a change through the extension', async () => {
       const own = ownWith(m => m === 'account.get_email_alerts' ? { available: true, enabled: false } : { available: true, enabled: true });
@@ -285,7 +248,6 @@ describe('Account tab, accounts the person adds', () => {
     it('is disabled with a note when the extension is not signed in, and when the read fails', async () => {
       const a = await setup(ownWith(() => ({ available: false })));
       expect(a.root.innerHTML).toContain('data-email-alerts disabled'); expect(a.root.innerHTML).toContain('Available once'); a.dispose();
-      const h = await mountHelperHeld(); expect(h).toContain('data-email-alerts disabled');
       const b = await setup(ownWith(m => { if (m === 'account.get_email_alerts') throw new Error('RZN answered 503.'); return {}; }));
       expect(b.root.innerHTML).toContain('data-email-alerts disabled'); expect(b.root.innerHTML).toContain('RZN answered 503.'); b.dispose();
     });

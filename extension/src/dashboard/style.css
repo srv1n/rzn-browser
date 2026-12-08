@@ -45,6 +45,11 @@ button.large { min-height: 44px; padding: 0 24px; font-size: 15px; }
 .device-row .avatar { width: 36px; height: 36px; background: var(--card); color: var(--ink-2); }
 .device-text { display: grid; flex: 1; min-width: 0; }
 .device-text b { font-weight: 500; }
+.device-row input { flex: 1; min-width: 0; }
+.device-row button { flex: none; }
+.site-account { display: grid; gap: 8px; }
+.site-account > p { padding: 0 16px; }
+[data-accounts] [data-disclaimer] { margin-top: 16px; }
 .banner { display: flex; align-items: center; justify-content: space-between; gap: 16px; margin-bottom: 16px; padding: 16px 16px 16px 20px; border: 1px solid var(--danger-line); border-radius: var(--radius); background: var(--danger-soft); }
 .banner.warn { border-color: var(--warn-line); background: var(--warn-soft); }
 .banner p { color: var(--ink); font-size: 15px; }

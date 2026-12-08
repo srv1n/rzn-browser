@@ -42,7 +42,7 @@ export async function render(): Promise<void> {
   try {
     if (current.tab === 'runs') await mountRuns(main, rpc, current, { navigate });
     else if (current.tab === 'workflows') await mountWorkflows(main, rpc, current, { navigate });
-    else if (current.tab === 'account') adopt(await mountAccount(main, rpc, current));
+    else if (current.tab === 'account') adopt(await mountAccount(main, standaloneCall, current, { settings: rpc }));
     else if (current.tab === 'activity') adopt(await mountActivity(main));
     else if (current.tab === 'logs') adopt(await mountLogs(main, rpc, current));
     else await mountSettings(main, rpc, current);

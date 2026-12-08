@@ -10,7 +10,8 @@ describe('Settings tab DOM', () => {
 
   it('leads with saving pages and keeps every other control under one collapsed Advanced', async () => {
     const root = new TestRoot(); root.children.set('[data-settings]', new TestElement());
-    await mountSettings(root as any, helper(() => stored), route('settings'));
+    const both = helper(() => stored);
+    await mountSettings(root as any, both, route('settings'), { own: both });
     const html = root.innerHTML; const advancedAt = html.indexOf('<details class="advanced" data-advanced>');
     expect(advancedAt).toBeGreaterThan(0);
     const [main, advanced] = [html.slice(0, advancedAt), html.slice(advancedAt)];

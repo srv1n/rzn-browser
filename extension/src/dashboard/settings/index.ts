@@ -13,9 +13,9 @@ export function siteEntry(typed: string): string {
   return typed.trim().toLowerCase().replace(/^[a-z]+:\/\//, '').replace(/[/?#:].*$/, '').replace(/^\.+|\.+$/g, '');
 }
 
-/** Device and helper facts for Advanced; absent when the helper does not answer. */
-async function facts(call: RpcClient): Promise<{ account: any; snapshot: any }> {
-  const [account, snapshot] = await Promise.allSettled([call<any>('account.status', {}), call<any>('status.snapshot', {})]);
+/** This browser's account (the extension holds it) and the helper's facts, for Advanced; absent when either does not answer. */
+async function facts(call: RpcClient, own: RpcClient): Promise<{ account: any; snapshot: any }> {
+  const [account, snapshot] = await Promise.allSettled([own<any>('account.status', {}), call<any>('status.snapshot', {})]);
   return { account: account.status === 'fulfilled' ? account.value : {}, snapshot: snapshot.status === 'fulfilled' ? snapshot.value : {} };
 }
 
@@ -37,7 +37,7 @@ export async function mountSettings(root: HTMLElement, call: RpcClient, _route: 
   const own = options.own || standaloneCall;
   const notify: { on: boolean } | null = await own<any>('account.get_notify', {}).then(r => ({ on: r?.on !== false })).catch(() => null);
   const email = await readEmailAlerts(own);
-  const { account, snapshot } = await facts(call);
+  const { account, snapshot } = await facts(call, own);
   // Switched-off rows stay listed until the page reloads, so a slip can be undone.
   const sites: Site[] = (current.capture_sites || []).map((site: string) => ({ site, on: true }));
   const onSites = () => sites.filter(s => s.on).map(s => s.site);
