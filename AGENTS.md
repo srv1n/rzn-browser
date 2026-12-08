@@ -21,6 +21,16 @@ Local Rust compilation requires `sccache`. Keep the Makefile and `.cargo/config.
 enforcement. CI and release runners intentionally set `RUSTC_WRAPPER: ""` because
 sccache is absent there; preserve that exception.
 
+## Extension releases
+
+Extension code on `origin/main` publishes itself: a launchd job on the owner's Mac
+(`make install-auto-release`, script `scripts/auto_release_extension.sh`) checks every
+10 minutes, runs the extension unit tests and releases when `extension/` or
+`crates/rzn_runner/` differ from the commit in the public `latest.json`. Browsers loaded
+from `~/Downloads/rzn-extension` update themselves within the hour. Do not run
+`make release-extension` by hand; push to main and check
+`~/Library/Application Support/rzn-release/auto-release.log`.
+
 ## Skills
 
 Keep skill descriptions short and specific to the task they handle. Put essential

@@ -70,6 +70,7 @@ help:
 	@echo "  make setup         - Dev setup (debug-first, lighter local wiring)"
 	@echo "  make release VERSION=1.2.3 - Sync versions, tag v1.2.3, and push it so GitHub Actions publishes the release"
 	@echo "  make release-extension [DRY_RUN=1] - Build, sign and upload the Chrome extension zip + latest.json"
+	@echo "  make install-auto-release - launchd job: publish the extension whenever main changes it (every 10 min)"
 	@echo "  make doctor        - Validate local wiring (sock/manifest)"
 	@echo "  make run W=...     - Run a workflow via CLI factory"
 	@echo "  make x-export-threads HANDLE=... [WINDOW=week|month|custom] [SINCE=YYYY-MM-DD UNTIL=YYYY-MM-DD] [MODE=live|top] [LIMIT=10] [DOWNLOAD=1]"
@@ -152,7 +153,30 @@ test-setup-ext-sync:
 test-supervisor-owner:
 	python3 scripts/test_supervisor_owner_macos.py
 
-test-release-extension:
+test-# Publish the extension on its own: a launchd job on this Mac runs
+# scripts/auto_release_extension.sh every 10 minutes and releases whenever extension code on
+# origin/main differs from the published release. Log: ~/Library/Application Support/rzn-release/.
+AUTO_RELEASE_LABEL := ai.rzn.extension-autorelease
+AUTO_RELEASE_PLIST := $(HOME)/Library/LaunchAgents/$(AUTO_RELEASE_LABEL).plist
+install-auto-release:
+	@mkdir -p "$(HOME)/Library/LaunchAgents"
+	@printf '%s\n' '<?xml version="1.0" encoding="UTF-8"?>' \
+	  '<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">' \
+	  '<plist version="1.0"><dict>' \
+	  '<key>Label</key><string>$(AUTO_RELEASE_LABEL)</string>' \
+	  '<key>ProgramArguments</key><array><string>/bin/bash</string><string>$(CURDIR)/scripts/auto_release_extension.sh</string></array>' \
+	  '<key>StartInterval</key><integer>600</integer>' \
+	  '<key>RunAtLoad</key><true/>' \
+	  '</dict></plist>' > "$(AUTO_RELEASE_PLIST)"
+	@launchctl bootout gui/$$(id -u)/$(AUTO_RELEASE_LABEL) 2>/dev/null || true
+	launchctl bootstrap gui/$$(id -u) "$(AUTO_RELEASE_PLIST)"
+	@echo "auto-release installed; log: $(HOME)/Library/Application Support/rzn-release/auto-release.log"
+
+uninstall-auto-release:
+	launchctl bootout gui/$$(id -u)/$(AUTO_RELEASE_LABEL) 2>/dev/null || true
+	rm -f "$(AUTO_RELEASE_PLIST)"
+
+release-extension:
 	@if [ -z "$(VERSION)" ]; then \
 		echo "Usage: make test-release-extension VERSION=1.2.3"; \
 		exit 2; \
