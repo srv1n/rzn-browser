@@ -327,22 +327,25 @@ release:
 	@echo "🏷️ Preparing release v$(VERSION)..."
 	bash ./scripts/release/release.sh "$(VERSION)"
 
-# Publish the Chrome extension for the join page and the self-updater (open-pool spec 4.4):
-# dist/release/{rzn-extension/,rzn-extension.zip,latest.json}, signed, then uploaded to R2.
-# DRY_RUN=1 builds and signs only. See extension/scripts/release.ts.
-.PHONY: release-extension
 # Publish the extension on its own: a launchd job on this Mac runs
 # scripts/auto_release_extension.sh every 10 minutes and releases whenever extension code on
-# origin/main differs from the published release. Log: ~/Library/Application Support/rzn-release/.
+# origin/main differs from the published release. launchd may not read ~/Downloads, so the job
+# runs from its own GitHub clone, script copy and release-key copy under AUTO_RELEASE_STATE.
+.PHONY: install-auto-release uninstall-auto-release
 AUTO_RELEASE_LABEL := ai.rzn.extension-autorelease
 AUTO_RELEASE_PLIST := $(HOME)/Library/LaunchAgents/$(AUTO_RELEASE_LABEL).plist
+AUTO_RELEASE_STATE := $(HOME)/Library/Application Support/rzn-release
 install-auto-release:
-	@mkdir -p "$(HOME)/Library/LaunchAgents"
+	@mkdir -p "$(HOME)/Library/LaunchAgents" "$(AUTO_RELEASE_STATE)"
+	@test -d "$(AUTO_RELEASE_STATE)/rzn-browser/.git" || git clone -q "$$(git remote get-url origin)" "$(AUTO_RELEASE_STATE)/rzn-browser"
+	@test -d "$(AUTO_RELEASE_STATE)/rzn-browser/extension/node_modules" || cp -c -R extension/node_modules "$(AUTO_RELEASE_STATE)/rzn-browser/extension/node_modules"
+	@install -m 600 .secrets/extension-release/ed25519.private.pem "$(AUTO_RELEASE_STATE)/release-key.pem"
+	@install -m 755 scripts/auto_release_extension.sh "$(AUTO_RELEASE_STATE)/auto_release_extension.sh"
 	@printf '%s\n' '<?xml version="1.0" encoding="UTF-8"?>' \
 	  '<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">' \
 	  '<plist version="1.0"><dict>' \
 	  '<key>Label</key><string>$(AUTO_RELEASE_LABEL)</string>' \
-	  '<key>ProgramArguments</key><array><string>/bin/bash</string><string>$(CURDIR)/scripts/auto_release_extension.sh</string></array>' \
+	  '<key>ProgramArguments</key><array><string>/bin/bash</string><string>$(AUTO_RELEASE_STATE)/auto_release_extension.sh</string></array>' \
 	  '<key>StartInterval</key><integer>600</integer>' \
 	  '<key>RunAtLoad</key><true/>' \
 	  '</dict></plist>' > "$(AUTO_RELEASE_PLIST)"
@@ -354,6 +357,10 @@ uninstall-auto-release:
 	launchctl bootout gui/$$(id -u)/$(AUTO_RELEASE_LABEL) 2>/dev/null || true
 	rm -f "$(AUTO_RELEASE_PLIST)"
 
+# Publish the Chrome extension for the join page and the self-updater (open-pool spec 4.4):
+# dist/release/{rzn-extension/,rzn-extension.zip,latest.json}, signed, then uploaded to R2.
+# DRY_RUN=1 builds and signs only. See extension/scripts/release.ts.
+.PHONY: release-extension
 release-extension:
 	cd extension && DRY_RUN=$(DRY_RUN) bun scripts/release.ts check-clean
 	cd extension && bun scripts/release.ts ensure-key

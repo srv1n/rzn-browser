@@ -29,7 +29,9 @@ Extension code on `origin/main` publishes itself: a launchd job on the owner's M
 `crates/rzn_runner/` differ from the commit in the public `latest.json`. Browsers loaded
 from `~/Downloads/rzn-extension` update themselves within the hour. Do not run
 `make release-extension` by hand; push to main and check
-`~/Library/Application Support/rzn-release/auto-release.log`.
+`~/Library/Application Support/rzn-release/auto-release.log`. The job runs from its own
+GitHub clone and a copy of the script under that folder (launchd may not read ~/Downloads);
+after changing the script, run `make install-auto-release` again.
 
 ## Skills
 
