@@ -1,6 +1,10 @@
 declare const __RZN_BUILD_SIGNATURE__: string | undefined;
 declare const __RZN_EXTENSION_TARGET__: string | undefined;
 declare const __RZN_PAGE_TEST_BRIDGE_ENABLED__: boolean | undefined;
+declare const __RZN_STANDALONE_FIXTURE__: boolean | undefined;
+
+export const RZN_STANDALONE_FIXTURE =
+  typeof __RZN_STANDALONE_FIXTURE__ !== 'undefined' && __RZN_STANDALONE_FIXTURE__;
 
 export type RznExtensionTarget = 'chrome' | 'edge' | 'chromium' | 'unknown';
 

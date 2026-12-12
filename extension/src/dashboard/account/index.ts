@@ -5,6 +5,7 @@
 // The helper only adds the Advanced tools. Codes remain for headless machines
 // (`rzn-browser fleet enroll`).
 import { markSvg } from '../../ui/brand';
+import { RZN_STANDALONE_FIXTURE } from '../../buildInfo';
 import { friendly } from '../../ui/errors';
 import { DashboardRoute, esc, RpcClient } from '../shared';
 import { DEFAULT_SERVER_URL as DEFAULT_SERVER, serverUrl, signIn } from './signin';
@@ -19,6 +20,11 @@ type SignIn = (server: string, call: RpcClient) => Promise<unknown>;
  * dashboard. `settings` reads the server override (Settings, under Advanced); it defaults to `call`.
  */
 export async function mountAccount(root: HTMLElement, call: RpcClient, _route: DashboardRoute, options: { signIn?: SignIn; settings?: RpcClient } = {}): Promise<() => void> {
+  if (RZN_STANDALONE_FIXTURE) {
+    const status = await call<{ runner_ready?: boolean }>('account.status', {});
+    root.innerHTML = `<section class="narrow"><div class="card welcome"><span class="welcome-mark">${markSvg(44)}</span><h1>Standalone mode</h1><p class="lede" role="status">${status.runner_ready ? 'Ready for offline checks.' : 'The workflow runner could not start.'}</p><p class="muted small">This fixture runs offline without a desktop helper, account, or site permissions.</p></div></section>`;
+    return () => {};
+  }
   const startSignIn = options.signIn || ((server: string, rpc: RpcClient) => signIn(server, rpc));
   const settingsCall = options.settings || call;
   const view = newAccountsView();

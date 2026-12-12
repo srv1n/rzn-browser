@@ -1,6 +1,7 @@
 import { promises as fs } from 'fs';
 import crypto from 'node:crypto';
 import path from 'path';
+import { standaloneFixtureBuild } from '../extension/fixtureBuild';
 
 type JsonRecord = Record<string, any>;
 
@@ -18,6 +19,7 @@ type BuildOptions = {
   distRootDir?: string;
   copyFiles?: boolean;
   buildSignature?: string;
+  standaloneFixture?: boolean;
 };
 
 export function deepMerge(target: JsonRecord, source: JsonRecord): JsonRecord {
@@ -124,6 +126,16 @@ export async function buildFor(browser: ExtensionBuildTarget, options: BuildOpti
     delete merged.content_scripts;
     delete merged.externally_connectable;
   }
+  if (options.standaloneFixture) {
+    merged.name = 'RZN (Standalone Fixture)';
+    merged.description = 'An offline fixture for checking a clean standalone install.';
+    merged.permissions = ['storage', 'alarms'];
+    for (const field of ['key', 'update_url', 'content_scripts', 'externally_connectable',
+      'host_permissions', 'optional_permissions', 'optional_host_permissions', 'web_accessible_resources']) {
+      delete merged[field];
+    }
+    merged.content_security_policy.extension_pages += "; connect-src 'self'";
+  }
   const cachebusterVersion = (CHROMIUM_EXTENSION_TARGETS as readonly string[]).includes(browser)
     ? chromeManifestVersionForBuildSignature(buildSignatureValue)
     : undefined;
@@ -135,10 +147,13 @@ export async function buildFor(browser: ExtensionBuildTarget, options: BuildOpti
   if (options.copyFiles !== false) {
     await copyBuiltFiles(browser, options);
   }
-  await fs.writeFile(
-    path.join(distDir, 'rzn-build.json'),
-    JSON.stringify(buildMetadataForTarget(browser, buildSignatureValue), null, 2)
-  );
+  // The fixture has no production key or native host. Do not emit production install metadata.
+  if (!options.standaloneFixture) {
+    await fs.writeFile(
+      path.join(distDir, 'rzn-build.json'),
+      JSON.stringify(buildMetadataForTarget(browser, buildSignatureValue), null, 2)
+    );
+  }
   // Last, through a rename: a running extension reloads itself when this file names a new version
   // (extension/src/fleet/self_reload.ts), so it must never see it before the other files.
   const manifestPath = path.join(distDir, 'manifest.json');
@@ -201,6 +216,9 @@ function parseCliArgs(argv: string[]): { targets: ExtensionBuildTarget[]; option
       options.distRootDir = path.resolve(next());
     } else if (arg === '--build-signature') {
       options.buildSignature = next();
+    } else if (arg === '--standalone-fixture') {
+      if (!standaloneFixtureBuild) throw new Error('The standalone fixture requires the offline test build flags');
+      options.standaloneFixture = true;
     } else if (arg === '--no-copy') {
       options.copyFiles = false;
     } else {

@@ -1,4 +1,5 @@
 import './popup.css';
+import { RZN_STANDALONE_FIXTURE } from './buildInfo';
 import { siteOf } from './capture';
 import { rpc } from './ui/rpc';
 import { bindPopupActions, popupHtml, problemHtml, type Account, type PopupState, type Settings, type Snapshot } from './ui/popupView';
@@ -23,5 +24,9 @@ export async function refresh(){
     show(problemHtml(error),retry);
   }finally{refreshTimer=setTimeout(refresh,2000);}
 }
-app.innerHTML='<p class="skeleton muted">Connecting…</p>';
-void refresh();
+if (RZN_STANDALONE_FIXTURE) {
+  app.innerHTML = '<main class="hero"><h1>Standalone mode</h1><p>Offline fixture</p><a class="button primary wide" href="dashboard.html#account" target="_blank" rel="noopener">Open dashboard</a></main>';
+} else {
+  app.innerHTML='<p class="skeleton muted">Connecting…</p>';
+  void refresh();
+}

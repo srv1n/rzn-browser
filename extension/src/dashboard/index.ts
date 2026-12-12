@@ -1,4 +1,5 @@
 import './style.css';
+import { RZN_STANDALONE_FIXTURE } from '../buildInfo';
 import { mark } from '../ui/brand';
 import { rpc, SupervisorUnreachable } from '../ui/rpc';
 import { mountAccount } from './account';
@@ -30,13 +31,13 @@ export async function render(): Promise<void> {
     if (generation === renderGeneration) dispose = d;
     else d?.();
   };
-  const current = route();
+  const current = route(RZN_STANDALONE_FIXTURE ? '#account' : location.hash);
   const link = (tab: string) => `<a class="${tab === current.tab ? 'active' : ''}" href="#${tab}" ${tab === current.tab ? 'aria-current="page"' : ''}>${tabLabels[tab]}</a>`;
   // With the helper connected its tools sit in the navigation; without it they stay under Settings › Advanced.
   const helper = await helperConnected();
   if (generation !== renderGeneration) return;
   const advanced = helper || advancedTabs.includes(current.tab) ? `<span class="label nav-label">Advanced</span>${advancedTabs.map(link).join('')}` : '';
-  app.innerHTML = `<aside class="sidebar"><div class="brand mark">${mark(24)}</div><nav aria-label="RZN">${mainTabs.map(link).join('')}${advanced}</nav></aside><main><p class="muted">Loading…</p></main>`;
+  app.innerHTML = `<aside class="sidebar"><div class="brand mark">${mark(24)}</div><nav aria-label="RZN">${(RZN_STANDALONE_FIXTURE ? ['account'] : mainTabs).map(link).join('')}${advanced}</nav></aside><main><p class="muted">Loading…</p></main>`;
   const main = app.querySelector<HTMLElement>('main')!;
   const navigate = (hash: string) => { location.hash = hash; };
   try {

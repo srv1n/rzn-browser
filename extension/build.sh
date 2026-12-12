@@ -14,6 +14,24 @@ esac
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 ROOT_DIR="$(cd "${SCRIPT_DIR}/.." && pwd)"
 
+BUILD_ROOT="${SCRIPT_DIR}/.build"
+DIST_ROOT="${SCRIPT_DIR}/dist"
+MANIFEST_ARGS=()
+if [ "${RZN_STANDALONE_FIXTURE:-}" = "1" ]; then
+    if [ "${RZN_OFFLINE_FIXTURE:-}" != "1" ] ||
+        [ "${RZN_PAGE_TEST_BRIDGE_ENABLED:-}" != "1" ] ||
+        [ "${RZN_WHOLE_JOB_DEMO:-}" = "1" ]; then
+        echo "Standalone fixture needs RZN_OFFLINE_FIXTURE=1 and RZN_PAGE_TEST_BRIDGE_ENABLED=1, without RZN_WHOLE_JOB_DEMO." >&2
+        exit 2
+    fi
+    case "${RZN_BUILD_SIGNATURE:-}" in
+        v*) echo "Release signatures cannot label a standalone fixture" >&2; exit 2 ;;
+    esac
+    BUILD_ROOT="${BUILD_ROOT}/standalone-fixture"
+    DIST_ROOT="${BUILD_ROOT}/dist"
+    MANIFEST_ARGS=(--standalone-fixture)
+fi
+
 if [ -z "${RZN_BUILD_SIGNATURE:-}" ]; then
     RZN_BUILD_SIGNATURE="$(date -u +"%Y%m%dT%H%M%SZ")"
 fi
@@ -23,13 +41,13 @@ echo "Using RZN_BUILD_SIGNATURE=${RZN_BUILD_SIGNATURE}"
 TARGETS=("$TARGET")
 if [ "$TARGET" = "all" ]; then
     TARGETS=(chrome edge chromium)
-    rm -rf "${SCRIPT_DIR}/dist"
-    mkdir -p "${SCRIPT_DIR}/dist"
+    rm -rf "$DIST_ROOT"
+    mkdir -p "$DIST_ROOT"
 fi
 
 build_target() {
     local target="$1"
-    local build_dir="${SCRIPT_DIR}/.build/${target}"
+    local build_dir="${BUILD_ROOT}/${target}"
     export RZN_EXTENSION_TARGET="$target"
     export RZN_EXTENSION_OUT_DIR="$build_dir"
 
@@ -39,19 +57,21 @@ build_target() {
     # dist/<target> is replaced at the end (scripts/build-ext.ts), so a loaded extension keeps its
     # files while vite runs.
     rm -rf "$build_dir"
-    mkdir -p "$build_dir" "${SCRIPT_DIR}/dist"
+    mkdir -p "$build_dir" "$DIST_ROOT"
 
     echo "Building background script..."
     bun x vite build --config vite.config.background.ts
 
-    echo "Building content script..."
-    bun x vite build --config vite.config.content.ts
+    if [ "${RZN_STANDALONE_FIXTURE:-}" != "1" ]; then
+        echo "Building content script..."
+        bun x vite build --config vite.config.content.ts
 
-    echo "Building shadow DOM instrumentation..."
-    bun x vite build --config vite.config.shadow-dom.ts
+        echo "Building shadow DOM instrumentation..."
+        bun x vite build --config vite.config.shadow-dom.ts
 
-    echo "Building page bridge (MAIN world)..."
-    bun x vite build --config vite.config.pagebridge.ts
+        echo "Building page bridge (MAIN world)..."
+        bun x vite build --config vite.config.pagebridge.ts
+    fi
 
     echo "Building popup..."
     bun x vite build --config vite.config.popup.ts
@@ -81,8 +101,8 @@ build_target() {
     (cd "$ROOT_DIR" && bun scripts/build-ext.ts \
         --target "$target" \
         --source-dir "$build_dir" \
-        --dist-root "${SCRIPT_DIR}/dist" \
-        --build-signature "$RZN_BUILD_SIGNATURE")
+        --dist-root "$DIST_ROOT" \
+        --build-signature "$RZN_BUILD_SIGNATURE" ${MANIFEST_ARGS[@]+"${MANIFEST_ARGS[@]}"})
 
 }
 

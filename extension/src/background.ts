@@ -22,7 +22,7 @@ import { actionSuccess } from './actions/actionResult';
 import { RZN_EVAL_ERROR_KEY, evalErrorFromScriptingResult } from './scriptingEvalResult';
 import { buildScriptEvalBody } from './scriptingEvalBody';
 import { tabNavigationChanged, type TabNavigationState } from './tabNavigation';
-import { RZN_BUILD_SIGNATURE, RZN_EXTENSION_TARGET, RZN_PAGE_TEST_BRIDGE_ENABLED } from './buildInfo';
+import { RZN_BUILD_SIGNATURE, RZN_EXTENSION_TARGET, RZN_PAGE_TEST_BRIDGE_ENABLED, RZN_STANDALONE_FIXTURE } from './buildInfo';
 import { createWholeJobConsumer, validateWholeJob } from './runner/wholeJob';
 declare const __RZN_OFFLINE_FIXTURE__: boolean;
 declare const __RZN_WHOLE_JOB_DEMO__: boolean;
@@ -32,7 +32,7 @@ const documentCaptureDemo = wholeJobDemo && typeof __RZN_DOCUMENT_CAPTURE__ !== 
 import { captureOwnedFetch, waitInOwnedDocument } from './runner/documentCapture';
 const isolatedFixture = wholeJobDemo || (typeof __RZN_OFFLINE_FIXTURE__ !== 'undefined' && __RZN_OFFLINE_FIXTURE__);
 import { installOwnedWorkflowTabs } from './runner/ownedTabBrowser';
-import { installRunnerSpike, type ManagedTabGuard } from './runner'; // BFL-T-0033 extension-runner spike
+import { installRunnerSpike, loadRunner, type ManagedTabGuard } from './runner'; // BFL-T-0033 extension-runner spike
 import { installFleet, UPDATE_BADGE } from './fleet/boot';
 import { installSelfReload } from './fleet/self_reload'; // BFL-T-0049 reloads itself when the version on disk changes
 import { installUpdater } from './fleet/updater'; // BFL-T-0052 writes newer releases into its own folder
@@ -642,6 +642,7 @@ function maybeResolveNativeControlCallback(message: BrokerMessage): boolean {
 }
 
 async function ensureNativeHostConnected(timeoutMs = 1500): Promise<void> {
+  if (RZN_STANDALONE_FIXTURE) throw new Error('Native messaging is disabled in this fixture');
   if (nativePort) return;
   // A live request must not expire while a longer background backoff is pending.
   if (!nativeReconnectSlowMode) {
@@ -865,6 +866,7 @@ function scheduleReconnectAlarm(delayMs: number) {
 }
 
 function ensureNativeKeepaliveAlarm() {
+  if (RZN_STANDALONE_FIXTURE) return;
   // MV3 service workers can be suspended without an explicit native port disconnect callback.
   // A lightweight periodic alarm gives the extension a chance to wake up and reconnect the
   // native host before the next native-run attaches.
@@ -886,6 +888,7 @@ function ensureNativeKeepaliveAlarm() {
 }
 
 function ensureAutomationBadgeAlarm() {
+  if (RZN_STANDALONE_FIXTURE) return;
   try {
     chrome.alarms?.create?.(AUTOMATION_BADGE_ALARM_NAME, {
       periodInMinutes: AUTOMATION_BADGE_PERIOD_MINUTES,
@@ -896,6 +899,7 @@ function ensureAutomationBadgeAlarm() {
 }
 
 function scheduleReconnect() {
+  if (RZN_STANDALONE_FIXTURE) return;
   // Avoid duplicate timers
   if (reconnectTimer !== null) return;
   // Missing or temporarily forbidden host registration must not strand the
@@ -4305,6 +4309,7 @@ function handleNativePortDisconnect(
 
 // Connect to native messaging host
 function connectToNative(): void {
+  if (RZN_STANDALONE_FIXTURE) return;
   initializeBrowserInstanceId();
   const connectNative = chrome.runtime?.connectNative;
   if (typeof connectNative !== 'function') {
@@ -4452,7 +4457,7 @@ function connectToNative(): void {
   }
 }
 
-installFleetNotificationClickHandler();
+if (!RZN_STANDALONE_FIXTURE) installFleetNotificationClickHandler();
 
 // Handle delta DOM messages for efficient updates
 function handleDeltaMessage(message: BrokerMessage): void {
@@ -6849,6 +6854,7 @@ if (chrome.runtime?.onInstalled?.addListener) {
     ensureNativeKeepaliveAlarm();
     connectToNative();
 
+    if (RZN_STANDALONE_FIXTURE) return;
     // Register content scripts for auto-injection
     try {
       // A registration outlives a self-update, and its old v/<version>/ path goes away: register afresh.
@@ -6874,11 +6880,13 @@ if (chrome.runtime?.onInstalled?.addListener) {
 ensureNativeKeepaliveAlarm();
 
 // Initialize CDP integration with safe defaults
-cdpIntegration.initialize();
-initializeCdpLeaseDurability();
-ensureAutomationBadgeAlarm();
+if (!RZN_STANDALONE_FIXTURE) {
+  cdpIntegration.initialize();
+  initializeCdpLeaseDurability();
+  ensureAutomationBadgeAlarm();
+}
 
-if (chrome.runtime?.onStartup?.addListener) {
+if (!RZN_STANDALONE_FIXTURE && chrome.runtime?.onStartup?.addListener) {
   chrome.runtime.onStartup.addListener(() => {
     initializeCdpLeaseDurability();
     ensureAutomationBadgeAlarm();
@@ -6902,7 +6910,7 @@ if (chrome.debugger?.onDetach?.addListener) {
 }
 
 // Alarm-based reconnect fallback (MV3 timers can be dropped when the SW is suspended).
-if (chrome.alarms?.onAlarm?.addListener) {
+if (!RZN_STANDALONE_FIXTURE && chrome.alarms?.onAlarm?.addListener) {
   chrome.alarms.onAlarm.addListener((alarm) => {
     if (alarm?.name === CDP_LEASE_SWEEP_ALARM_NAME) {
       void sweepPersistedCdpLeases();
@@ -6949,7 +6957,7 @@ if (chrome.alarms?.onAlarm?.addListener) {
   });
 }
 
-if (chrome.runtime?.onConnect?.addListener) {
+if (!RZN_STANDALONE_FIXTURE && chrome.runtime?.onConnect?.addListener) {
   chrome.runtime.onConnect.addListener((port) => {
     if (port.name !== CONTENT_KEEPALIVE_PORT_NAME) {
       return;
@@ -7005,7 +7013,7 @@ if (chrome.runtime?.onConnect?.addListener) {
       });
     });
   });
-} else {
+} else if (!RZN_STANDALONE_FIXTURE) {
   console.warn('[RZN] chrome.runtime.onConnect not available in this context');
 }
 
@@ -7016,7 +7024,7 @@ ensureNativeKeepaliveAlarm();
 void loadWorkflowSessionsFromStorage();
 connectToNative();
 
-if (RZN_PAGE_TEST_BRIDGE_ENABLED) {
+if (RZN_PAGE_TEST_BRIDGE_ENABLED && !RZN_STANDALONE_FIXTURE) {
   // Expose test functions only in explicit dev/test extension builds.
   (globalThis as any).sendTestPing = sendTestPing;
   (globalThis as any).reconnectNative = connectToNative;
@@ -7127,7 +7135,7 @@ function waitForTestBrokerResponse(correlationId: string, timeoutMs = 20000): Pr
   });
 }
 
-if (RZN_PAGE_TEST_BRIDGE_ENABLED) {
+if (RZN_PAGE_TEST_BRIDGE_ENABLED && !RZN_STANDALONE_FIXTURE) {
   (globalThis as any).__rznTestHandleBrokerMessage = async (message: any, sessionId?: string) => {
   if (brokerDispatchCommandName(message as BrokerMessage) !== 'ping') {
     await loadWorkflowSessionsFromStorage();
@@ -7246,7 +7254,9 @@ async function dispatchBrokerMessageInWorker(message: any, sessionId?: string, m
   return await response;
 }
 
-installExternalVersionReply(chrome.runtime?.onMessageExternal, () => chrome.runtime.getManifest().version);
+if (!RZN_STANDALONE_FIXTURE) {
+  installExternalVersionReply(chrome.runtime?.onMessageExternal, () => chrome.runtime.getManifest().version);
+}
 // The extension's own fleet account, check-in, server jobs and update notice (src/fleet/boot.ts).
 // No device token (signed out, or the browser is the helper's) means it never checks in.
 const invocationIds: string[] = [];
@@ -7292,7 +7302,7 @@ const fleet = installFleet({
       return fetch(input, {...init, redirect: 'error'});
     },
   } : {}),
-  dispatch: dispatchBrokerMessageInWorker,
+  dispatch: RZN_STANDALONE_FIXTURE ? undefined : dispatchBrokerMessageInWorker,
   brokerConnected: nativeHostConfirmed,
   helperAccountStatus: async (browserInstanceId) => {
     if (!nativePort) return null;
@@ -7300,12 +7310,14 @@ const fleet = installFleet({
     return response?.success ? response.result : null;
   },
 });
-const selfReload = installSelfReload(fleet);
-const updater = isolatedFixture ? null : installUpdater({ selfReload, updateNeeded: () => fleet.updateNotice().updateNeeded, testOverrides: RZN_PAGE_TEST_BRIDGE_ENABLED });
+const selfReload = RZN_STANDALONE_FIXTURE ? null : installSelfReload(fleet);
+const updater = selfReload && !isolatedFixture
+  ? installUpdater({ selfReload, updateNeeded: () => fleet.updateNotice().updateNeeded, testOverrides: RZN_PAGE_TEST_BRIDGE_ENABLED })
+  : null;
 
 // BFL-T-0033 extension-runner spike, dev builds only: the WASM runner's steps go through the
 // broker dispatcher above (no native host); see src/runner/index.ts.
-if (RZN_PAGE_TEST_BRIDGE_ENABLED) {
+if (RZN_PAGE_TEST_BRIDGE_ENABLED && !RZN_STANDALONE_FIXTURE) {
   (globalThis as any).__rznFleet = fleet; // dev builds: tests trigger a check-in without waiting 30 s
   (globalThis as any).__rznUpdater = updater; // dev builds: tests run an update check
   (globalThis as any).__rznNativeHostConfirmed = nativeHostConfirmed;
@@ -8799,7 +8811,7 @@ async function capturePageLoad(details: { tabId: number; frameId: number; url: s
   });
 }
 // The owner stopped scrolling a page of posts (watchScroll): read it again from what is rendered.
-if (guardListener(chrome.runtime?.onMessage, 'chrome.runtime.onMessage')) {
+if (!RZN_STANDALONE_FIXTURE && guardListener(chrome.runtime?.onMessage, 'chrome.runtime.onMessage')) {
   chrome.runtime.onMessage.addListener((message, sender) => {
     if (message?.cmd !== RENDERED_MESSAGE) return false;
     const tabId = sender.tab?.id;
@@ -8807,12 +8819,12 @@ if (guardListener(chrome.runtime?.onMessage, 'chrome.runtime.onMessage')) {
     return false;
   });
 }
-if (guardListener(chrome.webNavigation?.onBeforeNavigate, 'chrome.webNavigation.onBeforeNavigate')) {
+if (!RZN_STANDALONE_FIXTURE && guardListener(chrome.webNavigation?.onBeforeNavigate, 'chrome.webNavigation.onBeforeNavigate')) {
   chrome.webNavigation.onBeforeNavigate.addListener((details) => {
     if (details.frameId === 0) captureNavigationStart.set(details.tabId, details.url);
   });
 }
-if (guardListener(chrome.webNavigation?.onCompleted, 'chrome.webNavigation.onCompleted')) {
+if (!RZN_STANDALONE_FIXTURE && guardListener(chrome.webNavigation?.onCompleted, 'chrome.webNavigation.onCompleted')) {
   chrome.webNavigation.onCompleted.addListener((details) => {
     if (details.frameId !== 0) return;
     const from = captureNavigationStart.get(details.tabId);
@@ -8820,13 +8832,30 @@ if (guardListener(chrome.webNavigation?.onCompleted, 'chrome.webNavigation.onCom
     void capturePageLoad(details, from !== details.url ? from : undefined);
   });
 }
-if (guardListener(chrome.webNavigation?.onHistoryStateUpdated, 'chrome.webNavigation.onHistoryStateUpdated')) {
+if (!RZN_STANDALONE_FIXTURE && guardListener(chrome.webNavigation?.onHistoryStateUpdated, 'chrome.webNavigation.onHistoryStateUpdated')) {
   chrome.webNavigation.onHistoryStateUpdated.addListener((details) => { void capturePageLoad(details); });
 }
 
 // Handle native input messages from content script
 if (guardListener(chrome.runtime?.onMessage, 'chrome.runtime.onMessage')) {
   chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
+  if (RZN_STANDALONE_FIXTURE) {
+    const method = message?.method;
+    if (message?.cmd !== 'fleet_account' || (method !== 'account.status' && method !== 'account.helper')) {
+      sendResponse({ success: false, error: 'Only account status is available in this offline fixture' });
+      return false;
+    }
+    void fleet.handleMessage(message, sender).then(async reply => {
+      if (method !== 'account.status' || !reply.success) return reply;
+      // Check the real packaged runner, and report its result through the normal account API.
+      const runnerReady = await loadRunner().then(() => true, (error) => {
+        console.error('[standalone fixture] Runner failed to load:', error);
+        return false;
+      });
+      return { ...reply, result: { ...reply.result, runner_ready: runnerReady } };
+    }).then(sendResponse, () => sendResponse({ success: false, error: 'Account status is unavailable' }));
+    return true;
+  }
   if (wholeJobDemo && typeof message?.cmd === 'string' && message.cmd.startsWith('demo_job_')) {
     sendResponse({ success: false, error_code: 'native_port_required' });
     return false;
