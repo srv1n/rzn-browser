@@ -9,11 +9,12 @@
 // still return the same.
 //
 //   cd extension && bun run build:dev && bun x playwright test tests/x-capture-no-debugger.spec.ts
-import { chromium, expect, test, type BrowserContext, type Worker } from '@playwright/test';
+import { chromium, expect, test, type BrowserContext, type Frame, type Page, type Worker } from '@playwright/test';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { broker, withSitePolicyFixture } from './fixtures/site-policy';
 // @ts-ignore plain ESM fixture module
 import { cards, listTimeline, postPage, searchTimeline, userTweets } from '../../scripts/workflow_samples/x_fixtures.mjs';
 
@@ -145,87 +146,232 @@ function chromiumExecutable(): string | undefined {
 
 const pageDone = 'return window.__fixtureDone === true;';
 
-let context: BrowserContext;
-let worker: Worker;
+test.describe('legacy workflow comparison', () => {
+  test.skip(process.env.RZN_WHOLE_JOB_DEMO === '1', 'legacy CDP comparisons are excluded from the isolated policy experiment');
 
-test.beforeAll(async () => {
-  test.setTimeout(60_000);
-  expect(fs.existsSync(path.join(extensionPath, 'pageBridge.js')), 'build the extension first: bun run build:dev').toBe(true);
-  const userDataDir = path.resolve(__dirname, '../.pw-user-data-x-capture');
-  fs.rmSync(userDataDir, { recursive: true, force: true });
-  context = await chromium.launchPersistentContext(userDataDir, {
-    headless: process.env.RZN_PW_HEADFUL !== '1',
-    channel: (process.env.RZN_PW_CHANNEL || (process.env.RZN_PW_HEADFUL === '1' ? undefined : 'chromium')) as any,
-    executablePath: chromiumExecutable(),
-    args: [`--disable-extensions-except=${extensionPath}`, `--load-extension=${extensionPath}`],
+  let context: BrowserContext;
+  let worker: Worker;
+
+  test.beforeAll(async () => {
+    test.setTimeout(60_000);
+    expect(fs.existsSync(path.join(extensionPath, 'pageBridge.js')), 'build the extension first: bun run build:dev').toBe(true);
+    const userDataDir = path.resolve(__dirname, '../.pw-user-data-x-capture');
+    fs.rmSync(userDataDir, { recursive: true, force: true });
+    context = await chromium.launchPersistentContext(userDataDir, {
+      headless: process.env.RZN_PW_HEADFUL !== '1',
+      channel: (process.env.RZN_PW_CHANNEL || (process.env.RZN_PW_HEADFUL === '1' ? undefined : 'chromium')) as any,
+      executablePath: chromiumExecutable(),
+      args: [`--disable-extensions-except=${extensionPath}`, `--load-extension=${extensionPath}`],
+    });
+    await routeX(context);
+    worker = context.serviceWorkers().find((w) => w.url().includes('background')) || (await context.waitForEvent('serviceworker'));
+    await expect.poll(() => worker.evaluate(() => typeof (globalThis as any).__rznTestHandleBrokerMessage), { timeout: 10_000 }).toBe('function');
+    // Every chrome.debugger attach the extension makes is recorded (and still made).
+    await worker.evaluate(() => {
+      const g = globalThis as any;
+      g.__debuggerAttaches = [];
+      const attach = chrome.debugger.attach.bind(chrome.debugger);
+      (chrome.debugger as any).attach = (target: any, ...rest: any[]) => {
+        g.__debuggerAttaches.push(target);
+        return (attach as any)(target, ...rest);
+      };
+    });
   });
-  await routeX(context);
-  worker = context.serviceWorkers().find((w) => w.url().includes('background')) || (await context.waitForEvent('serviceworker'));
-  await expect.poll(() => worker.evaluate(() => typeof (globalThis as any).__rznTestHandleBrokerMessage), { timeout: 10_000 }).toBe('function');
-  // Every chrome.debugger attach the extension makes is recorded (and still made).
-  await worker.evaluate(() => {
+
+  test.afterAll(async () => {
+    await context?.close();
+  });
+
+  const attaches = () => worker.evaluate(() => (globalThis as any).__debuggerAttaches.length as number);
+
+  test.describe.configure({ mode: 'serial' });
+
+  test('x/profile_posts, x/list_timeline and x/open return their samples with the debugger never attached', async () => {
+    test.setTimeout(120_000);
+    const profile = await runWorkflow(worker, 'pw-x-profile', 'x_profile_posts', { args: { wait: [pageDone], s6: ['jack', '20'] } });
+    expect(profile).toEqual(sampleOutput('x_profile_posts'));
+
+    const list = await runWorkflow(worker, 'pw-x-list', 'x_list_timeline', { args: { wait: [pageDone], s6: ['1234567890', '40'] } });
+    expect(list).toEqual(sampleOutput('x_list_timeline'));
+
+    const postUrl = 'https://x.com/jack/status/1790000000000000002';
+    const open = await runWorkflow(worker, 'pw-x-open', 'x_open', { url: postUrl, args: { wait: [pageDone], s5: [postUrl] } });
+    // x/open's sample is older than its mapping step; the expected output is that step run on the fixture.
     const g = globalThis as any;
-    g.__debuggerAttaches = [];
-    const attach = chrome.debugger.attach.bind(chrome.debugger);
-    (chrome.debugger as any).attach = (target: any, ...rest: any[]) => {
-      g.__debuggerAttaches.push(target);
-      return (attach as any)(target, ...rest);
+    const saved = g.location;
+    g.location = { pathname: new URL(postUrl).pathname, href: postUrl };
+    const AsyncFunction = Object.getPrototypeOf(async function () {}).constructor;
+    const expected = await new AsyncFunction('arg0', 'params', '"use strict";' + step(workflow('x_open'), 's5').inputs.script)(postUrl, { captured_responses: postPage });
+    g.location = saved;
+    expect(open).toEqual(expected);
+
+    expect(await attaches()).toBe(0);
+  });
+
+  test('x/search_posts and x/export_account keep the batches of the page they navigate to, debugger never attached', async () => {
+    test.setTimeout(120_000);
+    const searchDone = "return location.pathname === '/search' && window.__fixtureDone === true;";
+    const search = await runWorkflow(worker, 'pw-x-search', 'x_search_posts', {
+      args: { s1: ['jack', '', '', 'latest'], wait: [searchDone], s6: ['jack', '40'] },
+    });
+    expect(search).toEqual(sampleOutput('x_search_posts'));
+
+    const exported = await runWorkflow(worker, 'pw-x-export', 'x_export_account', {
+      args: { s1: ['jack', '2026-11-01', '2026-11-30'], wait: [searchDone], s3: ['jack', '2026-11-01', '2026-11-30', '250', '800'], s4: ['jack', '2026-11-01', '2026-11-30', '250'] },
+    });
+    const ok = exported.posts.filter((p: any) => p.status === 'ok').map((p: any) => p.id);
+    // Every post of @jack in the window the captured SearchTimeline batches carried (the repost is not his).
+    expect(ok.sort()).toEqual(['1788000000000000007', '1789000000000000005', '1790000000000000001', '1790000000000000002']);
+    expect(exported.posts.find((p: any) => p.id === '1785000000000000004')?.status).toBe('partial');
+
+    expect(await attaches()).toBe(0);
+  });
+
+  test('backend "cdp" still captures through the debugger and returns the same output', async () => {
+    test.setTimeout(60_000);
+    const list = await runWorkflow(worker, 'pw-x-list-cdp', 'x_list_timeline', { backend: 'cdp', args: { wait: [pageDone], s6: ['1234567890', '40'] } });
+    expect(list).toEqual(sampleOutput('x_list_timeline'));
+    expect(await attaches()).toBeGreaterThan(0);
+  });
+});
+
+/** These are synthetic site requests. The clone marker is metadata only; it detects an
+ * ungranted document's extension buffer without draining it or reading its body. */
+function scopeDocument(id: string, requests: string[], frame = false): string {
+  return `<!doctype html><html><head><title>${id}</title><script>
+const clones = [];
+const original = Response.prototype.clone;
+Response.prototype.clone = function () {
+  clones.push(new URL(this.url).pathname);
+  document.documentElement.dataset.clones = JSON.stringify(clones);
+  return original.call(this);
+};
+const read = (path) => fetch(path).then(r => r.json());
+const xhr = (path) => new Promise((resolve, reject) => {
+  const x = new XMLHttpRequest();
+  x.open('GET', path);
+  x.onload = () => resolve(JSON.parse(x.responseText));
+  x.onerror = reject;
+  x.send();
+});
+document.documentElement.dataset.captureHook = String(Boolean(window[Symbol.for('rzn.pageCapture')]));
+const requests = ${JSON.stringify(requests)};
+const carried = Promise.all(requests.map(path => path.endsWith('owned-xhr') ? xhr(path) : read(path)));
+carried.then(values => document.documentElement.dataset.responses = JSON.stringify(values));
+document.addEventListener('DOMContentLoaded', () => {
+  document.getElementById('after').addEventListener('click', async () => {
+    document.documentElement.dataset.after = JSON.stringify(await read('/responses/after-cancel'));
+  });
+});
+</script></head><body><button id="after">Synthetic read</button>
+${frame ? '<iframe src="/capture/frame" title="Same origin frame"></iframe>' : ''}
+</body></html>`;
+}
+
+test('two_tab_capture_scope', async () => {
+  test.skip(process.env.RZN_WHOLE_JOB_DEMO !== '1', 'requires the unpublished demo build');
+  test.setTimeout(90_000);
+  const requests: string[] = [];
+  const docs = new Map([
+    ['/capture/approved', scopeDocument('approved', ['/responses/fetch-redirect', '/responses/owned-xhr'], true)],
+    ['/capture/unrelated', scopeDocument('unrelated tab', ['/responses/unrelated'])],
+    ['/capture/frame', scopeDocument('same origin frame', ['/responses/frame'])],
+    ['/capture/outside-scope', scopeDocument('unapproved redirect destination', ['/responses/unapproved-redirect'])],
+    ['/capture/after-cancel', scopeDocument('new document after cancellation', ['/responses/after-navigation'])],
+  ]);
+  const redirects = new Map([
+    ['/capture/start', '/capture/approved'],
+    ['/capture/escape', '/capture/outside-scope'],
+    ['/responses/fetch-redirect', '/responses/owned-fetch'],
+  ]);
+  const ids = new Set(['owned-fetch', 'owned-xhr', 'unrelated', 'frame', 'unapproved-redirect', 'after-cancel', 'after-navigation']);
+  await withSitePolicyFixture((req, res) => {
+    const url = req.url ?? '';
+    requests.push(url);
+    const redirect = redirects.get(url);
+    const body = docs.get(url);
+    const id = url.slice('/responses/'.length);
+    if (redirect) return res.writeHead(302, { location: redirect, 'cache-control': 'no-store' }).end();
+    if (body) return res.writeHead(200, { 'content-type': 'text/html; charset=utf-8', 'cache-control': 'no-store' }).end(body);
+    if (url.startsWith('/responses/') && ids.has(id)) {
+      return res.writeHead(200, { 'content-type': 'application/json', 'cache-control': 'no-store' }).end(JSON.stringify({ id }));
+    }
+    res.writeHead(404).end();
+  }, async ({ context, worker, origin }) => {
+    const session = 'pw-policy-capture';
+    const captureStep = (step: Record<string, unknown>) => broker(worker, 'execute_step', session, { step });
+    const navigate = (url: string) => captureStep({ type: 'navigate_to_url', url: origin + url });
+    const capture = async () => {
+      const reply = await captureStep({
+        type: 'execute_javascript', world: 'main', script: 'return params.captured_responses;', captured_responses: true,
+      });
+      expect(reply, JSON.stringify(reply)).toMatchObject({ success: true });
+      return (reply.result.result.responses as Array<{ url: string; json: { id: string }; resource_type: string }>).map(r => ({
+        id: r.json.id, path: new URL(r.url).pathname, type: r.resource_type,
+      })).sort((a, b) => a.id.localeCompare(b.id));
     };
+    const waitForPageReads = async (page: Page | Frame, ids: string[]) => {
+      await expect(page.locator('html')).toHaveAttribute('data-responses', JSON.stringify(ids.map(id => ({ id }))));
+    };
+    const clones = async (page: Page | Frame): Promise<string[]> => JSON.parse((await page.locator('html').getAttribute('data-clones')) || '[]');
+
+    const other = context.pages()[0] ?? await context.newPage();
+    expect(await captureStep({
+      type: 'capture_responses', backend: 'page', url_pattern: '^' + origin.replaceAll('.', '\\.') + '/responses/',
+    })).toMatchObject({ success: true, result: { pending: true, backend: 'page' } });
+
+    // Navigate the other tab while the workflow capture is pending, then the owned tab.
+    await other.goto(origin + '/capture/unrelated');
+    const nav = await navigate('/capture/start');
+    const target = () => context.pages().find(p => p.url() === origin + '/capture/approved');
+    await expect.poll(() => Boolean(target())).toBe(true);
+    const owned = target()!;
+    expect(nav, JSON.stringify(nav)).toMatchObject({ success: true, current_tab_id: expect.any(Number) });
+    await expect(owned).toHaveURL(origin + '/capture/approved');
+    expect(owned).not.toBe(other);
+    await waitForPageReads(other, ['unrelated']);
+    await waitForPageReads(owned, ['owned-fetch', 'owned-xhr']);
+    const frame = owned.frame({ url: origin + '/capture/frame' });
+    expect(frame).not.toBeNull();
+    await waitForPageReads(frame!, ['frame']);
+    const approved = await capture();
+    expect(approved).toEqual([
+      { id: 'owned-fetch', path: '/responses/owned-fetch', type: 'Fetch' },
+      { id: 'owned-xhr', path: '/responses/owned-xhr', type: 'XHR' },
+    ]);
+    const unrelatedClones = await clones(other);
+    expect(unrelatedClones).toEqual(['/responses/unrelated']);
+    expect(await other.locator('html').getAttribute('data-capture-hook')).toBe('true');
+    expect(await clones(frame!)).toEqual([]);
+    expect(await frame!.locator('html').getAttribute('data-capture-hook')).toBe('false');
+
+    // There is no document or route grant in this backend. Keep this same-origin redirect
+    // entirely synthetic and demonstrate that the session still collects its destination.
+    expect(await navigate('/capture/escape')).toMatchObject({ success: true, current_tab_id: nav.current_tab_id });
+    await expect(owned).toHaveURL(origin + '/capture/outside-scope');
+    await waitForPageReads(owned, ['unapproved-redirect']);
+    const afterRedirect = await capture();
+    expect(afterRedirect).toEqual([...approved, {
+      id: 'unapproved-redirect', path: '/responses/unapproved-redirect', type: 'Fetch',
+    }]);
+
+    // Session cancellation with a retained tab disarms the active document and drops the
+    // session. A fresh document still installs the unconditional early buffer.
+    expect(await broker(worker, 'session_close', session, { keep_tab: true }))
+      .toMatchObject({ success: true, result: { tab_retained: true, tab_id: nav.current_tab_id } });
+    expect(await captureStep({ type: 'capture_responses', stop: true })).toMatchObject({ success: true, result: { stopped: false } });
+    const before = await clones(owned);
+    await owned.getByRole('button', { name: 'Synthetic read' }).click();
+    await expect(owned.locator('html')).toHaveAttribute('data-after', '{"id":"after-cancel"}');
+    expect(await clones(owned)).toEqual(before);
+    await owned.goto(origin + '/capture/after-cancel');
+    await waitForPageReads(owned, ['after-navigation']);
+    const postCancelNewDocumentClones = await clones(owned);
+    expect(postCancelNewDocumentClones).toEqual(['/responses/after-navigation']);
+    for (const url of [...docs.keys(), ...redirects.keys()]) expect(requests).toContain(url);
+    console.log('A2 capture scope: DEFER', JSON.stringify({
+      approved, afterRedirect, unrelatedClones, frameClones: [], postCancelNewDocumentClones,
+      sameDocumentDisarmed: true,
+    }));
   });
-});
-
-test.afterAll(async () => {
-  await context?.close();
-});
-
-const attaches = () => worker.evaluate(() => (globalThis as any).__debuggerAttaches.length as number);
-
-test.describe.configure({ mode: 'serial' });
-
-test('x/profile_posts, x/list_timeline and x/open return their samples with the debugger never attached', async () => {
-  test.setTimeout(120_000);
-  const profile = await runWorkflow(worker, 'pw-x-profile', 'x_profile_posts', { args: { wait: [pageDone], s6: ['jack', '20'] } });
-  expect(profile).toEqual(sampleOutput('x_profile_posts'));
-
-  const list = await runWorkflow(worker, 'pw-x-list', 'x_list_timeline', { args: { wait: [pageDone], s6: ['1234567890', '40'] } });
-  expect(list).toEqual(sampleOutput('x_list_timeline'));
-
-  const postUrl = 'https://x.com/jack/status/1790000000000000002';
-  const open = await runWorkflow(worker, 'pw-x-open', 'x_open', { url: postUrl, args: { wait: [pageDone], s5: [postUrl] } });
-  // x/open's sample is older than its mapping step; the expected output is that step run on the fixture.
-  const g = globalThis as any;
-  const saved = g.location;
-  g.location = { pathname: new URL(postUrl).pathname, href: postUrl };
-  const AsyncFunction = Object.getPrototypeOf(async function () {}).constructor;
-  const expected = await new AsyncFunction('arg0', 'params', '"use strict";' + step(workflow('x_open'), 's5').inputs.script)(postUrl, { captured_responses: postPage });
-  g.location = saved;
-  expect(open).toEqual(expected);
-
-  expect(await attaches()).toBe(0);
-});
-
-test('x/search_posts and x/export_account keep the batches of the page they navigate to, debugger never attached', async () => {
-  test.setTimeout(120_000);
-  const searchDone = "return location.pathname === '/search' && window.__fixtureDone === true;";
-  const search = await runWorkflow(worker, 'pw-x-search', 'x_search_posts', {
-    args: { s1: ['jack', '', '', 'latest'], wait: [searchDone], s6: ['jack', '40'] },
-  });
-  expect(search).toEqual(sampleOutput('x_search_posts'));
-
-  const exported = await runWorkflow(worker, 'pw-x-export', 'x_export_account', {
-    args: { s1: ['jack', '2026-11-01', '2026-11-30'], wait: [searchDone], s3: ['jack', '2026-11-01', '2026-11-30', '250', '800'], s4: ['jack', '2026-11-01', '2026-11-30', '250'] },
-  });
-  const ok = exported.posts.filter((p: any) => p.status === 'ok').map((p: any) => p.id);
-  // Every post of @jack in the window the captured SearchTimeline batches carried (the repost is not his).
-  expect(ok.sort()).toEqual(['1788000000000000007', '1789000000000000005', '1790000000000000001', '1790000000000000002']);
-  expect(exported.posts.find((p: any) => p.id === '1785000000000000004')?.status).toBe('partial');
-
-  expect(await attaches()).toBe(0);
-});
-
-test('backend "cdp" still captures through the debugger and returns the same output', async () => {
-  test.setTimeout(60_000);
-  const list = await runWorkflow(worker, 'pw-x-list-cdp', 'x_list_timeline', { backend: 'cdp', args: { wait: [pageDone], s6: ['1234567890', '40'] } });
-  expect(list).toEqual(sampleOutput('x_list_timeline'));
-  expect(await attaches()).toBeGreaterThan(0);
 });
