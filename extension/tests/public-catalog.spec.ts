@@ -62,7 +62,17 @@ test('anonymous_delta_only: signed data survives offline restart without replaci
     expect(await refresh()).toEqual({sequence: 1, downloaded: 2});
     const running = await worker.evaluate(async () => {
       const g = globalThis as any;
-      return g.running = await g.catalog.pin('title');
+      g.running = await g.catalog.pin('title');
+      // Pause an approved operation at the input boundary while the index changes.
+      // No strings from the catalog become code or selectors.
+      const sample = new Promise<{original: string; repair: string}>(resolve => { g.release = resolve; });
+      g.runTitle = async (selection: typeof g.running) => {
+        if (selection.operation !== 'read_title') throw new Error('unsupported operation');
+        const row = await sample;
+        return selection.variant === 'original' ? row.original : row.repair;
+      };
+      g.inFlight = g.runTitle(g.running);
+      return g.running;
     });
     expect(running.digest).toBe(first);
     expect(await refresh()).toEqual({sequence: 1, downloaded: 0});
@@ -74,6 +84,12 @@ test('anonymous_delta_only: signed data survives offline restart without replaci
     });
     expect(pins.running).toEqual(running);
     expect(pins.active).toMatchObject({digest: repaired, variant: 'repair', extensionVersion: running.extensionVersion});
+    const outputs = await worker.evaluate(async () => {
+      const g = globalThis as any;
+      g.release({original: 'Original title', repair: 'Repaired title'});
+      return [await g.inFlight, await g.runTitle(await g.catalog.pin('title'))];
+    });
+    expect(outputs).toEqual(['Original title', 'Repaired title']);
     const corrupt = publish(3, 'original');
     files.set('/public/v1/sha256/' + corrupt, 'damaged');
     await expect(refresh()).rejects.toThrow(/damaged catalog data/);
