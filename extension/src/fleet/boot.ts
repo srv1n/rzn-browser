@@ -77,6 +77,7 @@ export interface FleetBootDeps {
   now?: () => number;
   /** Runs a server job's manifest. Present means this browser claims jobs (it has a device token only when signed in via the extension). */
   runJob?: JobRunnerDeps['run'];
+  wholeJob?: JobRunnerDeps['wholeJob'];
   /** `chrome.storage.session` in the extension: the running job and the results not yet taken. */
   session?: KeyValueStore;
   keepalive?: () => unknown;
@@ -148,6 +149,7 @@ export function createFleetBoot(deps: FleetBootDeps): FleetBoot {
         getDeviceToken,
         loadManifest: (id, hash) => loadJobManifest(deps.catalog, client.fetchManifest, id, hash),
         run: deps.runJob,
+        wholeJob: deps.wholeJob,
         keepalive: deps.keepalive,
         onResult: async (workflowId, status, done) => {
           await activity.record(activityEntry('job', done.job_id, workflowId, status, done.started_at_ms, done.finished_at_ms, done.result));

@@ -23,6 +23,9 @@ import { RZN_EVAL_ERROR_KEY, evalErrorFromScriptingResult } from './scriptingEva
 import { buildScriptEvalBody } from './scriptingEvalBody';
 import { tabNavigationChanged, type TabNavigationState } from './tabNavigation';
 import { RZN_BUILD_SIGNATURE, RZN_EXTENSION_TARGET, RZN_PAGE_TEST_BRIDGE_ENABLED } from './buildInfo';
+import { createWholeJobConsumer } from './runner/wholeJob';
+declare const __RZN_WHOLE_JOB_DEMO__: boolean;
+const wholeJobDemo = typeof __RZN_WHOLE_JOB_DEMO__ !== 'undefined' && __RZN_WHOLE_JOB_DEMO__;
 import { installRunnerSpike } from './runner'; // BFL-T-0033 extension-runner spike
 import { installFleet, UPDATE_BADGE } from './fleet/boot';
 import { installSelfReload } from './fleet/self_reload'; // BFL-T-0049 reloads itself when the version on disk changes
@@ -424,7 +427,7 @@ async function recomputeCircuitBreakers() {
 setInterval(recomputeCircuitBreakers, 60_000);
 
 // Single canonical native host name (keep in sync with rznapp + setup.sh).
-const BROKER_HOST_CANDIDATES = ['com.rzn.browser.broker'] as const;
+const BROKER_HOST_CANDIDATES = [wholeJobDemo ? 'com.rzn.browser.whole_job_demo' : 'com.rzn.browser.broker'] as const;
 let brokerHostIndex = 0;
 let brokerHostInUse: string | null = null;
 
@@ -4357,6 +4360,34 @@ function connectToNative(): void {
         if (maybeResolveNativeControlCallback(message)) {
           return;
         }
+        if (wholeJobDemo && message.cmd === 'demo_job_submit') {
+          const job = message.payload?.job;
+          const frame = {jobId: job?.job_id, requestId: String(message.req_id), portEpoch, replied: false};
+          demoFrames.push(frame);
+          void (async () => {
+            await fleet.gate.ready;
+            const holder = 'local:' + crypto.randomUUID();
+            if (!fleet.gate.acquire(holder, Date.now() + 95_000).ok) {
+              if (nativePort === port) port.postMessage({cmd: 'demo_job_submit_response', req_id: message.req_id, success: false, error_msg: 'Browser busy'});
+              return;
+            }
+            try {
+              const result = await consumeWholeJob!(job, 'local');
+              if (nativePort === port && portEpoch === nativePortEpoch) {
+                port.postMessage({cmd: 'demo_job_submit_response', req_id: message.req_id, success: true, result});
+                frame.replied = true;
+              }
+            } finally {
+              fleet.gate.release(holder);
+            }
+          })().catch(error => console.warn('[whole job] native connection ended', String(error)));
+          return;
+        }
+        if (wholeJobDemo && !isBrokerControlPlaneMessage(message)) {
+          if (['execute_step', 'execute_workflow', 'execute_task'].includes(brokerDispatchCommandName(message))) nativeStepAttempts.push(String(message.req_id ?? message.task_id));
+          port.postMessage({req_id: message.req_id, success: false, error_code: 'whole_job_required'});
+          return;
+        }
         if(message.cmd==='fleet_run_notice'){void handleFleetRunNotice(message.payload as any);return;}
         // One job at a time: a local run's step is refused while a server job holds the browser.
         const busy = fleet.gateLocalMessage(brokerDispatchCommandName(message), normalizeSessionId(resolveSessionId(message)), brokerMessageWatchdogMs(message));
@@ -7131,7 +7162,35 @@ async function dispatchBrokerMessageInWorker(message: any, sessionId?: string): 
 installExternalVersionReply(chrome.runtime?.onMessageExternal, () => chrome.runtime.getManifest().version);
 // The extension's own fleet account, check-in, server jobs and update notice (src/fleet/boot.ts).
 // No device token (signed out, or the browser is the helper's) means it never checks in.
+const invocationIds: string[] = [];
+const nativeStepAttempts: string[] = [];
+const demoFrames: {jobId: string; requestId: string; portEpoch: number; replied: boolean}[] = [];
+const consumeWholeJob = wholeJobDemo ? createWholeJobConsumer(dispatchBrokerMessageInWorker, id => invocationIds.push(id)) : null;
+if (wholeJobDemo) {
+  (globalThis as any).__rznWholeJobFrames = demoFrames;
+  (globalThis as any).__rznWholeJobInvocations = invocationIds;
+  (globalThis as any).__rznWholeJobNativeStepAttempts = nativeStepAttempts;
+}
+// A demo worker serves one fixture device. Never send a held reply to a
+// different endpoint or credential after a storage change.
+let demoRecipient: { origin: string; authorization: string } | undefined;
 const fleet = installFleet({
+  ...(consumeWholeJob ? {
+    runJob: async () => { throw new Error('Demo accepts only complete pinned jobs'); },
+    wholeJob: (job, deadline, cancelled) => consumeWholeJob(job, 'fleet', deadline, cancelled),
+    fetch: (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = new URL(input instanceof Request ? input.url : String(input));
+      if (url.hostname !== '127.0.0.1' && url.hostname !== 'localhost') throw new Error('Demo fleet requires loopback');
+      if (url.pathname !== '/v1/fleet/poll' && !/^\/v1\/fleet\/jobs\/[^/]+\/result$/.test(url.pathname)) throw new Error('Demo fleet permits only poll and result delivery');
+      const authorization = new Headers(init?.headers).get('authorization');
+      if (!authorization || init?.method !== 'POST') throw new Error('Expected authenticated fixture POST');
+      if (!demoRecipient && url.pathname === '/v1/fleet/poll') demoRecipient = { origin: url.origin, authorization };
+      if (demoRecipient?.origin !== url.origin || demoRecipient.authorization !== authorization) {
+        throw new Error('Fixture recipient changed');
+      }
+      return fetch(input, {...init, redirect: 'error'});
+    },
+  } : {}),
   dispatch: dispatchBrokerMessageInWorker,
   brokerConnected: nativeHostConfirmed,
   helperAccountStatus: async (browserInstanceId) => {
@@ -7141,7 +7200,7 @@ const fleet = installFleet({
   },
 });
 const selfReload = installSelfReload(fleet);
-const updater = installUpdater({ selfReload, updateNeeded: () => fleet.updateNotice().updateNeeded, testOverrides: RZN_PAGE_TEST_BRIDGE_ENABLED });
+const updater = wholeJobDemo ? null : installUpdater({ selfReload, updateNeeded: () => fleet.updateNotice().updateNeeded, testOverrides: RZN_PAGE_TEST_BRIDGE_ENABLED });
 
 // BFL-T-0033 extension-runner spike, dev builds only: the WASM runner's steps go through the
 // broker dispatcher above (no native host); see src/runner/index.ts.
@@ -7149,7 +7208,7 @@ if (RZN_PAGE_TEST_BRIDGE_ENABLED) {
   (globalThis as any).__rznFleet = fleet; // dev builds: tests trigger a check-in without waiting 30 s
   (globalThis as any).__rznUpdater = updater; // dev builds: tests run an update check
   (globalThis as any).__rznNativeHostConfirmed = nativeHostConfirmed;
-  installRunnerSpike((message, sessionId) => (globalThis as any).__rznTestHandleBrokerMessageWithWatchdog(message, sessionId));
+  if (!wholeJobDemo) installRunnerSpike((message, sessionId) => (globalThis as any).__rznTestHandleBrokerMessageWithWatchdog(message, sessionId));
 }
 
 // Add workflow execution handler
@@ -8665,6 +8724,10 @@ if (guardListener(chrome.webNavigation?.onHistoryStateUpdated, 'chrome.webNaviga
 // Handle native input messages from content script
 if (guardListener(chrome.runtime?.onMessage, 'chrome.runtime.onMessage')) {
   chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
+  if (wholeJobDemo && message?.cmd === 'demo_job_submit') {
+    sendResponse({ success: false, error_code: 'native_port_required' });
+    return false;
+  }
   if (message?.cmd === 'fleet_account') {
     void fleet.handleMessage(message, sender).then(sendResponse);
     return true;

@@ -261,6 +261,25 @@ describe('A3: a worker restart mid-job', () => {
 });
 
 describe('A4: result post failures', () => {
+  it('does not post the held result twice when a check-in overlaps delivery', async () => {
+    let acknowledge!: () => void;
+    const waiting = new Promise<void>(resolve => { acknowledge = resolve; });
+    const post = vi.fn(async () => new Response('{}')).mockImplementationOnce(async () => {
+      await waiting;
+      return new Response('{}');
+    });
+    const { runner } = setup({ fetch: post });
+    await runner.onAssignments([job()]);
+    await vi.waitFor(() => expect(post).toHaveBeenCalledOnce());
+    await runner.flushPending();
+    const interrupt = runner.interrupt();
+    acknowledge();
+    await interrupt;
+    await runner.idle();
+    await runner.flushPending();
+    expect(post).toHaveBeenCalledOnce();
+  });
+
   it('a 409 is dropped without a retry loop', async () => {
     const { runner, server, session } = setup({}, [409]);
     await runner.onAssignments([job()]);

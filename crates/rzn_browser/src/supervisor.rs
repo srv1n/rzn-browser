@@ -2282,6 +2282,26 @@ impl SupervisorState {
     // FLA-T-0003: `pub(crate)` so the fleet loop's in-process transport can call it.
     pub(crate) async fn dispatch(&self, method: &str, params: Value) -> Result<Value> {
         match method {
+            #[cfg(feature = "whole-job-demo")]
+            crate::demo_job::METHOD => {
+                let job = crate::demo_job::Job::parse(params)?;
+                if self.control.paused() {
+                    bail!(AUTOMATION_PAUSED_MESSAGE);
+                }
+                let reply = self
+                    .try_call_native_bridge_raw_inner(
+                        "demo_job_submit",
+                        json!({ "job": &job }),
+                        None,
+                        Some(crate::demo_job::TIMEOUT_MS),
+                        None,
+                        false,
+                        BridgeTarget::Default,
+                    )
+                    .await?
+                    .context("demo job requires a connected native host")?;
+                job.terminal(reply)
+            }
             "runtime.hello" | "runtime.status" => Ok(self.runtime_status().await),
             "browser.targets" => Ok(self.browser_targets().await),
             "browser.cancel_pending" => Err(anyhow!(
@@ -7740,6 +7760,10 @@ fn supervisor_request_timeout_ms(method: &str, params: &Value) -> u64 {
                     })
             })
         });
+    #[cfg(feature = "whole-job-demo")]
+    if method == crate::demo_job::METHOD {
+        return crate::demo_job::TIMEOUT_MS + REQUEST_TIMEOUT_GRACE_MS;
+    }
     let default_timeout_ms = if method == "runtime.heal" {
         let probe_timeout_ms =
             bridge_probe_timeout_ms(params).saturating_add(BRIDGE_PROBE_TIMEOUT_GRACE_MS);

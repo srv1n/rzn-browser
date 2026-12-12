@@ -56,6 +56,8 @@ help:
 	@echo "  make ads-smoke     - Ads packs live smoke lane (selector-drift check; exits non-zero on degraded output)"
 	@echo "  make schema-check  - Verify actions schema ↔ generated types"
 	@echo "  make test-ext-unit [ARGS='path'] - Run extension Vitest tests"
+	@echo "  make test-whole-job-core - Exercise both transports and WASM with stubbed page steps"
+	@echo "  make test-whole-job-demo - Compare CLI and fake-fleet results on the local Reddit fixture"
 	@echo "  make test-setup-ext-sync - Verify canonical runtime extension sync"
 	@echo "  make test-release-extension VERSION=1.2.3 - Build and validate the exact release extension path"
 	@echo "  make test-release-install - Verify release installer upgrades and legacy-path refresh"
@@ -179,6 +181,20 @@ test-ext-e2e-run:
 test-ext-e2e: RZN_PAGE_TEST_BRIDGE_ENABLED=1
 test-ext-e2e: build-ext test-ext-e2e-install test-ext-e2e-run
 	@echo "✅ Extension e2e complete"
+
+# One controlled extraction over both transports. Build before Playwright install
+# so the installer uses the repository's pinned browser revision even on a clean clone.
+.PHONY: test-whole-job-core test-whole-job-demo
+test-whole-job-core test-whole-job-demo: export RZN_WHOLE_JOB_DEMO := 1
+test-whole-job-core test-whole-job-demo: export RZN_PAGE_TEST_BRIDGE_ENABLED := 1
+test-whole-job-core: build-ext
+	@$(MAKE) rust ARGS='build -p rzn-browser -p rzn-native-host --features rzn-browser/whole-job-demo'
+	@$(MAKE) rust ARGS='test -p rzn-browser --features whole-job-demo --bin rzn-browser demo_job::tests'
+	@$(MAKE) test-ext-unit ARGS='src/runner src/fleet/jobs.test.ts src/fleet/boot.test.ts'
+
+test-whole-job-demo: test-whole-job-core
+	@$(MAKE) test-ext-e2e-install
+	@$(MAKE) test-ext-e2e-run ARGS='tests/whole-job-demo.spec.ts --workers=1'
 
 # Verify generated action types match schema
 schema-check:

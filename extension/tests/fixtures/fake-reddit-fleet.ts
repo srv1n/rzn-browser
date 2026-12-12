@@ -1,0 +1,74 @@
+import { createHash } from 'node:crypto';
+import fs from 'node:fs';
+import http from 'node:http';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+
+const __dirname = path.dirname(fileURLToPath(import.meta.url));
+const listing = JSON.parse(fs.readFileSync(path.resolve(__dirname, '../../../workflows/reddit/reddit-listing.json'), 'utf8'));
+export const CHECK_IN_ALARM = 'rzn-fleet-check-in';
+
+const row = (id: string) => `
+  <div class="thing link" data-fullname="t3_${id}" data-author="parent_${id}" data-subreddit="NewParents"
+       data-permalink="/r/NewParents/comments/${id}/post_${id}/" data-timestamp="1764720000000"
+       data-score="42" data-comments-count="7" data-domain="self.NewParents"
+       data-url="/r/NewParents/comments/${id}/post_${id}/">
+    <a class="title" href="/r/NewParents/comments/${id}/post_${id}/">Post ${id}</a>
+  </div>`;
+export const LISTING_HTML = `<!doctype html><html><body><div id="siteTable">${row('aaa111')}${row('bbb222')}</div></body></html>`;
+
+/** `manifest_content_hash`: sha256 of the JSON with object keys sorted. */
+export function canonical(value: unknown): unknown {
+  if (Array.isArray(value)) return value.map(canonical);
+  if (value && typeof value === 'object') {
+    return Object.fromEntries(Object.keys(value as object).sort().map((k) => [k, canonical((value as any)[k])]));
+  }
+  return value;
+}
+export const LISTING_HASH = createHash('sha256').update(JSON.stringify(canonical(listing))).digest('hex');
+
+type Post = { path: string; auth: string | undefined; body: any };
+
+/** The fake fleet: hands out queued jobs on check-in and records every result. */
+export class FakeFleet {
+  constructor(private readonly syncCatalog = true) {}
+  requests: string[] = [];
+  queue: any[] = [];
+  polls: any[] = [];
+  results: Post[] = [];
+  server = http.createServer((req, res) => {
+    let raw = '';
+    req.on('data', (chunk) => (raw += chunk));
+    req.on('end', () => {
+      const url = new URL(req.url || '/', 'http://fleet');
+      this.requests.push(url.pathname);
+      const reply = (status: number, body: unknown) => {
+        res.writeHead(status, { 'content-type': 'application/json' });
+        res.end(JSON.stringify(body));
+      };
+      if (req.headers.authorization !== 'Bearer fld_test') return reply(401, { error: { code: 'unauthorized', message: 'bad token' } });
+      if (url.pathname === '/v1/fleet/poll') {
+        const body = JSON.parse(raw);
+        this.polls.push(body);
+        const jobs = body.max_jobs > 0 ? this.queue.splice(0, 1) : [];
+        return reply(200, { device_status: 'active', jobs, catalog_changed: this.syncCatalog && body.catalog_hash !== 'cat1' });
+      }
+      if (url.pathname === '/v1/fleet/catalog') {
+        return reply(200, { catalog_hash: 'cat1', workflows: [{ workflow_id: 'reddit/listing', content_hash: LISTING_HASH, status: 'active', system: 'reddit' }] });
+      }
+      if (url.pathname === `/v1/fleet/workflows/reddit%2Flisting/${LISTING_HASH}`) {
+        return reply(200, { workflow_id: 'reddit/listing', content_hash: LISTING_HASH, manifest: listing });
+      }
+      const m = /^\/v1\/fleet\/jobs\/([^/]+)\/result$/.exec(url.pathname);
+      if (m && req.method === 'POST') {
+        this.results.push({ path: url.pathname, auth: req.headers.authorization, body: JSON.parse(raw) });
+        return reply(200, { ok: true, job_status: 'stored' });
+      }
+      reply(404, { error: { code: 'not_found', message: url.pathname } });
+    });
+  });
+  async listen(): Promise<string> {
+    await new Promise<void>((resolve) => this.server.listen(0, '127.0.0.1', resolve));
+    return `http://127.0.0.1:${(this.server.address() as any).port}`;
+  }
+}

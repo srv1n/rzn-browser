@@ -65,6 +65,7 @@ export interface JobRunnerDeps {
   getDeviceToken: () => Promise<string | null>;
   /** The manifest the server dispatched (exact hash); throws when it cannot be had. */
   loadManifest: (workflowId: string, workflowHash: string) => Promise<unknown>;
+  wholeJob?: (job: FleetJobAssignment, deadlineMs: number, cancelled: () => boolean) => Promise<{run_result: RunResultLike; workflow_hash: string; result_hash: string}>;
   /** Runs the manifest through the runner; rejects when the manifest does not load. */
   run: (manifest: unknown, params: Record<string, unknown>, options: RunJobOptions) => Promise<RunResultLike>;
   keepalive?: () => unknown;
@@ -97,7 +98,7 @@ export function createJobRunner(deps: JobRunnerDeps): JobRunner {
   const now = deps.now ?? Date.now;
   const doFetch = deps.fetch ?? ((...args: Parameters<typeof fetch>) => fetch(...args));
   const log = deps.log ?? (() => undefined);
-  let current: { record: JobRecord; cancelled: boolean; done: Promise<void> } | null = null;
+  let current: { record: JobRecord; cancelled: boolean; delivering?: boolean; done: Promise<void> } | null = null;
   let flushing: Promise<void> | null = null;
 
   const pending = async () => (await deps.session.get<Record<string, FleetResultPost>>(PENDING_RESULTS_KEY)) ?? {};
@@ -146,8 +147,9 @@ export function createJobRunner(deps: JobRunnerDeps): JobRunner {
 
   function flushPending(): Promise<void> {
     flushing ??= (async () => {
+      const activeAtRead = current?.record.job_id;
       for (const result of Object.values(await pending())) {
-        if (current?.record.job_id === result.job_id) continue;
+        if (activeAtRead === result.job_id || current?.record.job_id === result.job_id) continue;
         await offer(result);
       }
     })().finally(() => {
@@ -156,11 +158,12 @@ export function createJobRunner(deps: JobRunnerDeps): JobRunner {
     return flushing;
   }
 
-  async function execute(job: FleetJobAssignment, state: { cancelled: boolean; record: JobRecord }) {
+  async function execute(job: FleetJobAssignment, state: { cancelled: boolean; record: JobRecord; delivering?: boolean }) {
     const record = state.record;
     const runId = `fleet-${job.job_id}`;
     const timer = deps.keepalive ? setInterval(() => void deps.keepalive?.(), KEEPALIVE_MS) : undefined;
     let result: RunResultLike;
+    let digests: {workflow_hash: string; result_hash: string} | undefined;
     const holder = serverHolder(job.job_id);
     const deadlineSecs = job.execution_deadline_seconds && job.execution_deadline_seconds > 0 ? job.execution_deadline_seconds : DEFAULT_JOB_DEADLINE_SECS;
     const deadlineAt = record.started_at_ms + deadlineSecs * 1000;
@@ -174,21 +177,27 @@ export function createJobRunner(deps: JobRunnerDeps): JobRunner {
             : new WaitedOut();
         }
       }
-      let manifest: unknown;
-      try {
-        manifest = await deps.loadManifest(job.workflow_id, job.workflow_hash);
-      } catch (error) {
-        throw new EarlyFailure(`workflow cache/fetch failed: ${messageOf(error)}`);
-      }
-      try {
-        result = await deps.run(manifest, paramsObject(job.params), {
-          runId,
-          workflowHash: job.workflow_hash,
-          deadlineMs: Math.max(1, deadlineAt - now()),
-          isCancelled: () => state.cancelled,
-        });
-      } catch (error) {
-        throw new EarlyFailure(`workflow load failed: ${messageOf(error)}`);
+      if (deps.wholeJob) {
+        const terminal = await deps.wholeJob(job, Math.max(1, deadlineAt - now()), () => state.cancelled);
+        result = terminal.run_result;
+        digests = {workflow_hash: terminal.workflow_hash, result_hash: terminal.result_hash};
+      } else {
+        let manifest: unknown;
+        try {
+          manifest = await deps.loadManifest(job.workflow_id, job.workflow_hash);
+        } catch (error) {
+          throw new EarlyFailure(`workflow cache/fetch failed: ${messageOf(error)}`);
+        }
+        try {
+          result = await deps.run(manifest, paramsObject(job.params), {
+            runId,
+            workflowHash: job.workflow_hash,
+            deadlineMs: Math.max(1, deadlineAt - now()),
+            isCancelled: () => state.cancelled,
+          });
+        } catch (error) {
+          throw new EarlyFailure(`workflow load failed: ${messageOf(error)}`);
+        }
       }
     } catch (error) {
       result =
@@ -210,6 +219,7 @@ export function createJobRunner(deps: JobRunnerDeps): JobRunner {
       log(`result hook failed: ${messageOf(error)}`);
     }
     const finished: FleetResultPost = {
+      ...digests,
       job_id: job.job_id,
       status,
       run_result: result,
@@ -219,10 +229,12 @@ export function createJobRunner(deps: JobRunnerDeps): JobRunner {
       lease_expires_at_ms: record.lease_expires_at_ms,
     };
     // Held before the record is cleared, so a restart between the two never loses the result.
+    state.delivering = true;
     await hold(finished);
     await deps.session.set(JOB_RECORD_KEY, null);
-    current = null;
+    // A check-in must not retry this held result while its first POST is in flight.
     await offer(finished);
+    current = null;
   }
 
   return {
@@ -266,7 +278,8 @@ export function createJobRunner(deps: JobRunnerDeps): JobRunner {
       await flushing;
     },
     async interrupt() {
-      if (current) await offer(await interruptedPost(current.record, now()));
+      if (current?.delivering) await current.done;
+      else if (current) await offer(await interruptedPost(current.record, now()));
     },
   };
 }
