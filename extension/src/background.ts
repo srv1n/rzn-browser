@@ -24,8 +24,10 @@ import { buildScriptEvalBody } from './scriptingEvalBody';
 import { tabNavigationChanged, type TabNavigationState } from './tabNavigation';
 import { RZN_BUILD_SIGNATURE, RZN_EXTENSION_TARGET, RZN_PAGE_TEST_BRIDGE_ENABLED } from './buildInfo';
 import { createWholeJobConsumer } from './runner/wholeJob';
+declare const __RZN_OFFLINE_FIXTURE__: boolean;
 declare const __RZN_WHOLE_JOB_DEMO__: boolean;
 const wholeJobDemo = typeof __RZN_WHOLE_JOB_DEMO__ !== 'undefined' && __RZN_WHOLE_JOB_DEMO__;
+const isolatedFixture = wholeJobDemo || (typeof __RZN_OFFLINE_FIXTURE__ !== 'undefined' && __RZN_OFFLINE_FIXTURE__);
 import { installRunnerSpike } from './runner'; // BFL-T-0033 extension-runner spike
 import { installFleet, UPDATE_BADGE } from './fleet/boot';
 import { installSelfReload } from './fleet/self_reload'; // BFL-T-0049 reloads itself when the version on disk changes
@@ -427,7 +429,7 @@ async function recomputeCircuitBreakers() {
 setInterval(recomputeCircuitBreakers, 60_000);
 
 // Single canonical native host name (keep in sync with rznapp + setup.sh).
-const BROKER_HOST_CANDIDATES = [wholeJobDemo ? 'com.rzn.browser.whole_job_demo' : 'com.rzn.browser.broker'] as const;
+const BROKER_HOST_CANDIDATES = [isolatedFixture ? 'com.rzn.browser.whole_job_demo' : 'com.rzn.browser.broker'] as const;
 let brokerHostIndex = 0;
 let brokerHostInUse: string | null = null;
 
@@ -7200,7 +7202,7 @@ const fleet = installFleet({
   },
 });
 const selfReload = installSelfReload(fleet);
-const updater = wholeJobDemo ? null : installUpdater({ selfReload, updateNeeded: () => fleet.updateNotice().updateNeeded, testOverrides: RZN_PAGE_TEST_BRIDGE_ENABLED });
+const updater = isolatedFixture ? null : installUpdater({ selfReload, updateNeeded: () => fleet.updateNotice().updateNeeded, testOverrides: RZN_PAGE_TEST_BRIDGE_ENABLED });
 
 // BFL-T-0033 extension-runner spike, dev builds only: the WASM runner's steps go through the
 // broker dispatcher above (no native host); see src/runner/index.ts.

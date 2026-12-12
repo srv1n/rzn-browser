@@ -16,6 +16,7 @@ import { fileURLToPath } from 'url';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const extensionPath = path.resolve(__dirname, '../dist/chrome');
+let userDataDir: string;
 let context: BrowserContext;
 let worker: Worker;
 let extensionId: string;
@@ -76,17 +77,19 @@ const checkIn = (w: Worker) => w.evaluate((name) => (globalThis as any).__rznFle
 test.describe.configure({ mode: 'serial' });
 
 test.beforeAll(async () => {
-  const userDataDir = fs.mkdtempSync(path.join(os.tmpdir(), 'rzn-fleet-job-'));
+  userDataDir = fs.mkdtempSync(path.join(os.tmpdir(), 'rzn-fleet-job-'));
   fleet = new FakeFleet();
   serverUrl = await fleet.listen();
   const port = await startRedditFixture(userDataDir);
   context = await chromium.launchPersistentContext(userDataDir, {
+    env: { HOME: userDataDir, CFFIXED_USER_HOME: userDataDir, USERPROFILE: userDataDir,
+      XDG_CONFIG_HOME: path.join(userDataDir, '.config'), PATH: process.env.PATH || '' },
     headless: process.env.RZN_PW_HEADFUL !== '1',
     channel: (process.env.RZN_PW_CHANNEL || (process.env.RZN_PW_HEADFUL === '1' ? undefined : 'chromium')) as any,
     args: [
       `--disable-extensions-except=${extensionPath}`,
       `--load-extension=${extensionPath}`,
-      `--host-resolver-rules=MAP old.reddit.com 127.0.0.1:${port}`,
+      `--host-resolver-rules=MAP old.reddit.com 127.0.0.1:${port}, EXCLUDE 127.0.0.1, MAP * ~NOTFOUND`, '--no-proxy-server', '--disable-background-networking', '--disable-component-update',
       '--ignore-certificate-errors',
     ],
   });
@@ -111,6 +114,7 @@ test.beforeAll(async () => {
 
 test.afterAll(async () => {
   await context?.close();
+  if (userDataDir) fs.rmSync(userDataDir, {recursive: true, force: true, maxRetries: 3});
   fleet?.server.close();
   fixture?.close();
 });

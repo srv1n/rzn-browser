@@ -40,6 +40,7 @@ const LISTING_HTML = `<!doctype html><html><head><title>NewParents</title></head
 
 test.describe.configure({ mode: 'serial' });
 
+let userDataDir: string;
 let context: BrowserContext;
 let worker: Worker;
 let extensionId: string;
@@ -60,13 +61,15 @@ async function startListingServer(dir: string): Promise<number> {
 }
 
 test.beforeAll(async () => {
-  const userDataDir = fs.mkdtempSync(path.join(os.tmpdir(), 'rzn-runner-spike-'));
+  userDataDir = fs.mkdtempSync(path.join(os.tmpdir(), 'rzn-runner-spike-'));
   const args = [`--disable-extensions-except=${extensionPath}`, `--load-extension=${extensionPath}`];
   if (!live) {
     const port = await startListingServer(userDataDir);
-    args.push(`--host-resolver-rules=MAP old.reddit.com 127.0.0.1:${port}`, '--ignore-certificate-errors');
+    args.push(`--host-resolver-rules=MAP old.reddit.com 127.0.0.1:${port}, EXCLUDE 127.0.0.1, MAP * ~NOTFOUND`, '--no-proxy-server', '--disable-background-networking', '--disable-component-update', '--ignore-certificate-errors');
   }
   context = await chromium.launchPersistentContext(userDataDir, {
+    env: { HOME: userDataDir, CFFIXED_USER_HOME: userDataDir, USERPROFILE: userDataDir,
+      XDG_CONFIG_HOME: path.join(userDataDir, '.config'), PATH: process.env.PATH || '' },
     headless: process.env.RZN_PW_HEADFUL !== '1',
     channel: (process.env.RZN_PW_CHANNEL || (process.env.RZN_PW_HEADFUL === '1' ? undefined : 'chromium')) as any,
     args,
@@ -80,6 +83,7 @@ test.beforeAll(async () => {
 
 test.afterAll(async () => {
   await context?.close();
+  if (userDataDir) fs.rmSync(userDataDir, {recursive: true, force: true, maxRetries: 3});
   fixtureServer?.close();
 });
 
