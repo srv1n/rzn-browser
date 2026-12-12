@@ -47,9 +47,14 @@ describe('activity', () => {
     expect(JSON.stringify(await kv.get(ACTIVITY_KEY))).not.toContain('unrelated-page-sentinel');
     scope = 'different-account';
     expect(await activity.list()).toEqual([]);
+    await activity.record({...row, id: 'another'});
+    expect(await activity.clearFor('paired-account')).toBe(false);
+    expect(await activity.clearFor('different-account')).toBe(true);
+    expect(await activity.list()).toEqual([]);
     scope = undefined;
     expect(await activity.list()).toEqual([]);
     scope = 'paired-account';
+    expect(await activity.list()).toEqual([row]);
     now += ACTIVITY_TTL_MS;
     expect(await activity.list()).toEqual([]);
     expect(await kv.get(ACTIVITY_KEY)).toEqual([]);

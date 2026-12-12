@@ -19,6 +19,7 @@ export interface ActivityEntry {
   kind: ActivityKind;
   workflow_id: string;
   status: string;
+  delivery?: string;
   started_at_ms: number;
   finished_at_ms: number;
   error_class: string | null;
@@ -66,6 +67,7 @@ function scrub(entry: ActivityEntry): ActivityEntry {
     id: identifier(entry.id),
     kind: entry.kind === 'check' || entry.kind === 'test' ? entry.kind : 'job',
     workflow_id: identifier(entry.workflow_id),
+    ...(entry.delivery && statuses.has(entry.delivery) && entry.delivery.startsWith('deliver') ? {delivery: entry.delivery} : {}),
     status: statuses.has(entry.status) ? entry.status : 'failed',
     started_at_ms: natural(entry.started_at_ms) ?? 0,
     finished_at_ms: natural(entry.finished_at_ms) ?? 0,
@@ -100,6 +102,14 @@ export function createActivity(kv: KeyValueStore, now = Date.now, currentScope?:
       if (JSON.stringify(entries) !== JSON.stringify(source)) await kv.set(ACTIVITY_KEY, entries);
       const scope = await currentScope?.();
       return entries.filter(entry => entry.scope === scope && (!currentScope || scope)).map(scrub);
+    }),
+    // Delete local summaries only. Never discard the result delivery journal.
+    clearFor: (expected: string) => serial(async () => {
+      if (!expected || !currentScope || await currentScope() !== expected) return false;
+      const rows = trim(await stored());
+      if (await currentScope() !== expected) return false;
+      await kv.set(ACTIVITY_KEY, rows.filter(row => row.scope !== expected));
+      return true;
     }),
     /** Upsert the latest delivery state for a job and scope without exposing its binding. */
     record(entry: ActivityEntry, boundScope?: string): Promise<void> {

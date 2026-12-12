@@ -153,6 +153,8 @@ export function createFleetBoot(deps: FleetBootDeps): FleetBoot {
     const to = await getFixtureRecipient();
     return to ? fixtureRecipientBinding(to.origin, to.token) : undefined;
   });
+  const expiryAlarm = 'rzn-whole-job-expiry';
+  let activityView: {scope: string; nonce: string} | undefined;
   const activity = deps.activity ?? createActivity(deps.kv, deps.now, fixtureScope);
   const jobs = deps.runJob
     ? createJobRunner({
@@ -174,9 +176,10 @@ export function createFleetBoot(deps: FleetBootDeps): FleetBoot {
         },
         onDelivery: async (post, status) => {
           if (!post.recipient) return;
-          const finished = deps.now?.() ?? Date.now();
-          await activity.record(activityEntry('job', post.job_id, post.run_result.workflow_id, status,
-            post.started_at_ms ?? finished, finished, post.run_result), post.recipient);
+          const finished = post.finished_at_ms ?? deps.now?.() ?? Date.now();
+          const entry = activityEntry('job', post.job_id, post.run_result.workflow_id, post.status,
+            post.started_at_ms ?? finished, finished, post.run_result);
+          await activity.record({...entry, delivery: status}, post.recipient);
         },
         fetch: deps.fetch,
         now: deps.now,
@@ -375,6 +378,10 @@ export function createFleetBoot(deps: FleetBootDeps): FleetBoot {
     brokerFound: () => clearBrokerMissing(session),
     async start() {
       // A job on record from a worker that died is reported before this worker asks for another.
+      if (deps.wholeJob && jobs) {
+        const alarms = deps.alarms ?? globalThis.chrome?.alarms;
+        if (alarms && !await alarms.get(expiryAlarm)) await alarms.create(expiryAlarm, {periodInMinutes: 1});
+      }
       await jobs?.recover();
       notice = (await deps.kv.get<UpdateNotice>(UPDATE_NOTICE_KEY)) ?? NO_NOTICE;
       if (notice.updateNeeded) {
@@ -385,6 +392,10 @@ export function createFleetBoot(deps: FleetBootDeps): FleetBoot {
       await settle(await client.getState());
     },
     async handleAlarm(alarm) {
+      if (deps.wholeJob && jobs && alarm.name === expiryAlarm) {
+        await jobs.expirePending();
+        return true;
+      }
       if (alarm.name !== CHECK_IN_ALARM) return false;
       await settle(await client.checkIn());
       await jobs?.flushPending();
@@ -408,11 +419,31 @@ export function createFleetBoot(deps: FleetBootDeps): FleetBoot {
         try { return { success: true, result: message.method === 'account.set_pool' ? await pool.setJoined(message.params?.join === true) : await pool.view() }; }
         catch (cause) { return { success: false, error: cause instanceof Error ? cause.message : 'Something went wrong.' }; }
       }
-      if (message?.method === 'account.activity' || message?.method === 'account.test_run' || message?.method === 'account.helper') {
+      if (message?.method === 'account.activity' || message?.method === 'account.clear_activity' || message?.method === 'account.test_run' || message?.method === 'account.helper') {
         const allowed = await deps.account.handleMessage({ method: 'account.status' }, sender);
         if (!allowed.success) return allowed;
         const helper = deps.helperConnected?.() ?? false;
         if (message.method === 'account.helper') return { success: true, result: { connected: helper } };
+        if (message.method === 'account.clear_activity') {
+          const view = activityView;
+          if (!view || message.params?.nonce !== view.nonce || !await activity.clearFor(view.scope)) {
+            return {success: false, error: 'Refresh Activity before clearing local history.'};
+          }
+          activityView = undefined;
+          return {success: true, result: {cleared: true}};
+        }
+        if (message.method === 'account.activity' && fixtureScope) {
+          const scope = await fixtureScope();
+          const entries = await activity.list();
+          if (!scope || scope !== await fixtureScope()) {
+            activityView = undefined;
+            const revoked = (await client.getState()).status === 'stopped_revoked';
+            return {success: true, result: {entries: [], workflows: [], running: false, helper, scoped: true, revoked}};
+          }
+          if (activityView?.scope !== scope) activityView = {scope, nonce: crypto.randomUUID()};
+          return {success: true, result: {entries, workflows: [], running: jobs?.isRunning() ?? false,
+            helper, scoped: true, clearNonce: activityView.nonce}};
+        }
         if (message.method === 'account.activity') {
           return { success: true, result: { entries: await activity.list(), workflows: jobs ? await testableWorkflows() : [], running: jobs?.isRunning() ?? false, helper } };
         }

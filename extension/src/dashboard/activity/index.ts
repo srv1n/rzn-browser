@@ -6,11 +6,19 @@ import { standaloneCall } from '../account/standalone';
 import type { ActivityEntry, TestableWorkflow } from '../../fleet/activity';
 import { dot, duration, esc, relativeTime, RpcClient } from '../shared';
 
-type ActivityView = { entries: ActivityEntry[]; workflows: TestableWorkflow[]; running: boolean; helper: boolean };
+type ActivityView = { scoped?: boolean; revoked?: boolean; clearNonce?: string; entries: ActivityEntry[]; workflows: TestableWorkflow[]; running: boolean; helper: boolean };
 
 const KIND_LABEL: Record<string, string> = { job: 'Job', test: 'Test run', check: 'Account check' };
 
 export function detail(entry: ActivityEntry): string {
+  switch (entry.delivery) {
+    case 'delivery_quota': return 'No space to keep this result for delivery.';
+    case 'delivery_expired': return 'Delivery expired. The saved result was removed.';
+    case 'delivery_refused': return 'Delivery was refused. The saved result was removed.';
+    case 'delivery_revoked': return 'Device access changed. The saved result was removed.';
+    case 'delivery_pending': return 'Waiting to deliver this result to the requesting device.';
+    case 'delivered': return 'Result delivered to the requester.';
+  }
   if (entry.status === 'succeeded') return entry.items === null ? '' : `${entry.items} item${entry.items === 1 ? '' : 's'}`;
   const parts = [entry.error_class, entry.failing_step === null ? '' : `step ${entry.failing_step}`].filter(Boolean).join(' · ');
   return [parts, entry.message].filter(Boolean).join(': ');
@@ -55,22 +63,53 @@ export async function mountActivity(root: HTMLElement, call: RpcClient = standal
     return () => undefined;
   }
   let selected = view.workflows[0]?.workflow_id ?? '';
-  root.innerHTML = `<section><header class="page-head"><h1>Activity</h1><p class="lede">What RZN ran in this browser, newest first. The last 200 are kept, in this browser only.</p></header>
-${testCard(view, selected)}
+  root.innerHTML = `<section><header class="page-head"><h1>Activity</h1><p class="lede">What RZN ran in this browser, newest first. This browser keeps up to 200 summaries for seven days.</p></header>
+${view.scoped ? '<button data-clear-history>Clear local history</button> <span role="status" data-clear-result></span><p class="muted small">Only summaries for this account will be cleared. Pending deliveries are unaffected.</p>' : testCard(view, selected)}
 <div class="section-heading"><h2>Recent</h2><span class="section-count" data-activity-count>${view.entries.length}</span></div>
 <div data-activity-list>${activityTable(view.entries)}</div></section>`;
 
   const list = root.querySelector<HTMLElement>('[data-activity-list]');
   const count = root.querySelector<HTMLElement>('[data-activity-count]');
   let shown = list?.innerHTML ?? '';
+  const clear = root.querySelector<HTMLButtonElement>('[data-clear-history]');
+  const feedback = root.querySelector<HTMLElement>('[data-clear-result]');
+  const syncAccount = (next: ActivityView) => {
+    if (clear) clear.disabled = !next.clearNonce || !next.entries.length;
+    if (feedback && next.revoked) feedback.textContent = 'Device access was revoked. Pending results were removed.';
+    else if (feedback && feedback.textContent?.startsWith('Device access')) feedback.textContent = '';
+  };
+  syncAccount(view);
+  let revision = 0;
   const refresh = async () => {
+    const request = ++revision;
     try {
       const next = await call<ActivityView>('account.activity', {});
+      if (request !== revision) return;
+      view.clearNonce = next.clearNonce;
+      syncAccount(next);
       const html = activityTable(next.entries);
       if (list && html !== shown) { shown = html; list.innerHTML = html; }
       if (count) count.textContent = String(next.entries.length);
-    } catch { /* the next refresh tries again */ }
+    } catch {
+      if (request !== revision || !clear) return;
+      clear.disabled = true;
+      view.clearNonce = undefined;
+      if (list) list.innerHTML = shown = '';
+      if (count) count.textContent = '0';
+    }
   };
+
+  clear?.addEventListener('click', async () => {
+    if (!view.clearNonce || !feedback) return;
+    clear.disabled = true;
+    try {
+      await call('account.clear_activity', {nonce: view.clearNonce});
+      feedback.textContent = 'Local history cleared.';
+    } catch {
+      feedback.textContent = 'History was not cleared. Check the current account and retry.';
+    }
+    await refresh();
+  });
 
   const picker = root.querySelector<HTMLSelectElement>('[data-test-workflow]');
   const params = root.querySelector<HTMLElement>('[data-test-params]');

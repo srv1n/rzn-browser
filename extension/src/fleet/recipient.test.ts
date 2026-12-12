@@ -18,7 +18,7 @@ const result = {workflow_hash: 'h', result_hash: 'r', run_result: {
 const origin = 'https://fleet.example.test';
 const own = {id: 'ext', url: 'chrome-extension://ext/dashboard.html'};
 
-function setup(fetch: typeof globalThis.fetch, run: FleetBootDeps['wholeJob'] = async () => result) {
+function setup(fetch: typeof globalThis.fetch, run: FleetBootDeps['wholeJob'] = async () => result, now = () => 1_000) {
   const kv = new MemoryKeyValueStore(), session = new MemoryKeyValueStore();
   const account = {
     device: {server_url: origin, device_token: 'first', device_id: 'd', poll_interval_seconds: 30},
@@ -28,7 +28,7 @@ function setup(fetch: typeof globalThis.fetch, run: FleetBootDeps['wholeJob'] = 
   };
   const wholeJob = vi.fn(run);
   const boot = createFleetBoot({
-    kv, session, account, now: () => 1_000, fetch, wholeJob,
+    kv, session, account, now, fetch, wholeJob,
     catalog: new MemoryCatalogStorage(), extensionVersion: 'test',
     alarms: {create: vi.fn(), clear: vi.fn(), get: async () => undefined},
     runJob: async () => { throw new Error('unexpected legacy run'); },
@@ -134,5 +134,46 @@ it('only authorized sign-out cancels a run and erases held results before remote
   revoked.resolve();
   await Promise.all([signingOut, jobs.idle()]);
   expect(await session.get(PENDING_RESULTS_KEY)).toEqual({});
+  expect(fetch).toHaveBeenCalledOnce();
+});
+
+it('a stale dashboard, another site or a repeated click cannot clear another account history', async () => {
+  const {boot, jobs, account, session} = setup(async () => new Response(null, {status: 503}));
+  await jobs.onAssignments([assignment]);
+  await jobs.idle();
+  const view = async () => (await boot.handleMessage({method: 'account.activity'}, own)).result;
+  const initial = await view();
+  expect(initial.entries).toHaveLength(1);
+  const clear = {method: 'account.clear_activity', params: {nonce: initial.clearNonce}};
+  expect((await boot.handleMessage(clear, {id: 'forged'})).success).toBe(false);
+  account.device.device_token = 'different';
+  expect((await boot.handleMessage(clear, own)).success).toBe(false);
+  expect((await view()).entries).toEqual([]);
+  account.device.device_token = 'first';
+  const restored = await view();
+  expect(restored.entries).toEqual(initial.entries);
+  expect((await boot.handleMessage(clear, own)).success).toBe(false);
+  clear.params.nonce = restored.clearNonce;
+  expect((await boot.handleMessage(clear, own)).success).toBe(true);
+  expect((await boot.handleMessage(clear, own)).success).toBe(false);
+  expect((await view()).entries).toEqual([]);
+  expect(JSON.stringify(await session.get(PENDING_RESULTS_KEY))).toContain('private-pending-output');
+});
+
+it('expires a held result without polling and preserves the original failure and duration', async () => {
+  let now = 1000;
+  const fetch = vi.fn(async () => new Response(null, {status: 503}));
+  const {boot, jobs, session} = setup(fetch, async () => {
+    now = 1250;
+    return {...result, run_result: {...result.run_result, status: 'failed', error: {code: 'invalid_job'}}};
+  }, () => now);
+  const view = async () => (await boot.handleMessage({method: 'account.activity'}, own)).result.entries;
+  await jobs.onAssignments([assignment]);
+  await jobs.idle();
+  expect(await view()).toMatchObject([{status: 'failed', delivery: 'delivery_pending', finished_at_ms: 1250}]);
+  now = assignment.lease_expires_at_ms;
+  expect(await boot.handleAlarm({name: 'rzn-whole-job-expiry'})).toBe(true);
+  expect(await session.get(PENDING_RESULTS_KEY)).toEqual({});
+  expect(await view()).toMatchObject([{status: 'failed', delivery: 'delivery_expired', finished_at_ms: 1250}]);
   expect(fetch).toHaveBeenCalledOnce();
 });

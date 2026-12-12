@@ -101,6 +101,7 @@ export interface JobRunner {
   recover(): Promise<void>;
   /** Post every held result (after each check-in). */
   flushPending(): Promise<void>;
+  expirePending(): Promise<void>;
   /** Resolves when the running job (if any) has finished and its result has been offered. */
   idle(): Promise<void>;
   /** Before a reload that cuts the running job short (self_reload.ts): offer it as interrupted now, since the reload clears session storage. */
@@ -170,13 +171,16 @@ export function createJobRunner(deps: JobRunnerDeps): JobRunner {
       return 'delivery_revoked';
     }
     if (signal.aborted) return 'delivery_revoked';
+    if (deps.wholeJob && expired(result)) return 'delivery_expired';
     const body = {...result};
     delete body.recipient;
     let response: Response;
     try {
       response = await doFetch(`${origin}/v1/fleet/jobs/${encodeURIComponent(result.job_id)}/result`, {
         method: 'POST',
-        signal,
+        signal: deps.wholeJob ? AbortSignal.any([signal, AbortSignal.timeout(Math.max(1,
+          Math.min(10_000, (result.lease_expires_at_ms ?? Infinity) - now(),
+            (result.finished_at_ms ?? 0) + MAX_PENDING_RESULT_MS - now())))]) : signal,
         headers: { authorization: `Bearer ${token}`, 'content-type': 'application/json' },
         body: JSON.stringify(body),
       });
@@ -200,6 +204,7 @@ export function createJobRunner(deps: JobRunnerDeps): JobRunner {
     if (signal.aborted) return;
     const outcome = expired(result) ? 'delivery_expired' : await post(result, signal);
     if (signal.aborted) return;
+    if (outcome === 'delivery_pending' && expired(result)) return;
     if (outcome !== 'delivery_pending') await serialized(held => {
       if (!signal.aborted) delete held[key];
     });
@@ -416,6 +421,18 @@ export function createJobRunner(deps: JobRunnerDeps): JobRunner {
       await flushPending();
     },
     flushPending,
+    async expirePending() {
+      const removed = await serialized(held => {
+        const expiredPosts: HeldResult[] = [];
+        for (const [key, post] of Object.entries(held)) {
+          if (!expired(post)) continue;
+          expiredPosts.push(post);
+          delete held[key];
+        }
+        return expiredPosts;
+      });
+      for (const post of removed) await delivery(post, 'delivery_expired');
+    },
     async idle() {
       await current?.done;
       await flushing;

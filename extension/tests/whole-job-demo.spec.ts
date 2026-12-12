@@ -288,10 +288,15 @@ test('whole-job demo compares actual CLI and helper-free fleet against golden Re
       await expect.poll(() => status('queue-expire')).toMatchObject({status: 'queued'});
       expect(await expired).toMatchObject({job_id: 'queue-expire', status: 'expired'});
       await expect.poll(() => status('queue-expire')).toMatchObject({status: 'expired'});
-      await local.worker.evaluate(() => (globalThis as any).__rznTestResetNativeConnection());
-      await expect.poll(targets).toEqual([]);
+      const [oldBridge] = await targets();
+      await local.worker.evaluate(() => (globalThis as any).__rznTestResetNativeConnection(true));
+      await expect.poll(async () => (await targets()).map((t: any) =>
+        t.bridge_id === oldBridge.bridge_id ? 'previous bridge' : 'replacement bridge')).toEqual([]);
       await local.worker.evaluate(() => (globalThis as any).reconnectNative());
       await waitForLocal(local.worker);
+      const [newBridge] = await targets();
+      expect(newBridge.bridge_id).not.toEqual(oldBridge.bridge_id);
+      expect(newBridge.browser_instance_id).toEqual(oldBridge.browser_instance_id);
       expect(await status('queue-second')).toEqual({job_id: 'queue-second', status: 'queued'});
       expect(await status('queue-cancel')).toMatchObject({status: 'cancelled'});
       expect(await invocations(local.worker)).toEqual([localJob.job_id, 'queue-first']);
@@ -363,6 +368,15 @@ test('whole-job demo compares actual CLI and helper-free fleet against golden Re
 
     expect(await targets()).toEqual([]);
     expect(await nativeSteps(fleet.worker)).toEqual([]);
+    const history = await fleet.context.newPage();
+    await history.goto(origin + 'dashboard.html#activity');
+    await expect(history.locator('[data-activity="fleet-demo"]')).toContainText('Result delivered to the requester.');
+    await expect(history.locator('[data-activity-list]')).not.toContainText('aaa111');
+    await history.getByRole('button', {name: 'Clear local history'}).click();
+    await expect(history.getByText('Local history cleared.')).toBeVisible();
+    await history.reload();
+    await expect(history.getByText('Nothing has run in this browser yet.')).toBeVisible();
+    await history.close();
     fleet.context.on('page', page => opened.push(page.url()));
     const denials = [
       {id: 'fleet-digest', extra: {workflow_hash: 'sha256:' + '0'.repeat(64)}, code: 'workflow_digest_mismatch'},

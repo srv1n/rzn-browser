@@ -715,6 +715,7 @@ async function callNativeHostControl(
 let reconnectTimer: number | null = null;
 let reconnectAttempts = 0;
 let nativeConnectInFlight = false;
+let fixturePortHeldOffline = false;
 let nativeConnectStartedAtMs = 0;
 let nativeReconnectSlowMode = false;
 const RECONNECT_BASE_DELAY_MS = 1000;
@@ -4310,7 +4311,7 @@ function handleNativePortDisconnect(
 
 // Connect to native messaging host
 function connectToNative(): void {
-  if (RZN_STANDALONE_FIXTURE) return;
+  if (RZN_STANDALONE_FIXTURE || (wholeJobDemo && fixturePortHeldOffline)) return;
   initializeBrowserInstanceId();
   const connectNative = chrome.runtime?.connectNative;
   if (typeof connectNative !== 'function') {
@@ -7028,9 +7029,14 @@ connectToNative();
 if (RZN_PAGE_TEST_BRIDGE_ENABLED && !RZN_STANDALONE_FIXTURE) {
   // Expose test functions only in explicit dev/test extension builds.
   (globalThis as any).sendTestPing = sendTestPing;
-  (globalThis as any).reconnectNative = connectToNative;
+  (globalThis as any).reconnectNative = () => {
+    fixturePortHeldOffline = false;
+    connectToNative();
+  };
   (globalThis as any).__rznTestCallNativeHostControl = callNativeHostControl;
-  (globalThis as any).__rznTestResetNativeConnection = () => {
+  (globalThis as any).__rznTestResetNativeConnection = (hold = false) => {
+    // Hold an explicit disconnect across alarms until the test requests reconnect.
+    fixturePortHeldOffline = wholeJobDemo && hold;
     disconnectNativePort('native reconnect regression setup');
     nativeReconnectSlowMode = false;
     reconnectAttempts = 0;

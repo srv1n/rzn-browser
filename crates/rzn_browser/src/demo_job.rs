@@ -272,6 +272,10 @@ mod tests {
 
     #[test]
     fn cancel_queued_and_reconnect() {
+        let closed = anyhow::anyhow!("extension transport failed: native messaging stdin closed by browser");
+        assert!(crate::supervisor::demo_bridge_disconnected(&closed));
+        let changed = anyhow::anyhow!("demo job queue owner changed");
+        assert!(!crate::supervisor::demo_bridge_disconnected(&changed));
         let args = json!({"job_id":"local-1"});
         let (_, submit) = prepare(
             METHOD,

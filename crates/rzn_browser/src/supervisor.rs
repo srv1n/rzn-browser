@@ -7706,6 +7706,8 @@ pub(super) fn demo_bridge_disconnected(error: &anyhow::Error) -> bool {
         || message.contains("BROWSER_INSTANCE_NOT_CONNECTED")
         || message.contains("BRIDGE_NOT_FOUND")
         || message.contains("demo job requires a connected native host")
+        // The browser may close stdio while the supervisor awaits a status frame.
+        || message.contains("native messaging stdin closed by browser")
 }
 
 fn is_native_bridge_transient_dispatch_error(message: &str) -> bool {
