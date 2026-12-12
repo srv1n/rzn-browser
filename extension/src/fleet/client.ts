@@ -19,6 +19,7 @@ import {
   type FleetJobAssignment,
   type FleetPollRequest,
   type FleetPollResponse,
+  type FleetSitePause,
   type FleetWorkflowFetchResponse,
 } from './contract';
 
@@ -110,6 +111,7 @@ export interface FleetClientDeps {
   claimJobs?: boolean;
   onAssignments?: (jobs: FleetJobAssignment[]) => void | Promise<void>;
   onCancellations?: (jobIds: string[]) => void | Promise<void>;
+  onSitePauses?: (pauses: FleetSitePause[]) => void;
   cliVersion?: string;
   alarms?: AlarmsApi;
   fetch?: typeof fetch;
@@ -207,8 +209,10 @@ export function createFleetClient(deps: FleetClientDeps): FleetClient {
     if (now() < state.nextAttemptMs) return state;
 
     const activeIds = (await deps.getActiveJobIds?.()) ?? [];
-    const busy = (await deps.isBusy?.()) ?? false;
     const cleared = (await deps.kv.get<string[]>(SITES_CLEARED_KEY)) ?? [];
+    const accounts = (await deps.accounts?.list()) ?? [];
+    const catalogHash = await heldCatalogHash(deps.catalog);
+    const busy = (await deps.isBusy?.()) ?? false;
     const request: FleetPollRequest = {
       health: {
         browser_running: true,
@@ -218,11 +222,11 @@ export function createFleetClient(deps: FleetClientDeps): FleetClient {
         extension_version: deps.extensionVersion,
         uptime_seconds: Math.max(0, Math.floor((now() - startedAt) / 1000)),
         running_job_ids: activeIds,
-        accounts: (await deps.accounts?.list()) ?? [],
+        accounts,
       },
       active_job_ids: activeIds,
       max_jobs: deps.claimJobs && !busy && activeIds.length === 0 ? 1 : 0,
-      catalog_hash: await heldCatalogHash(deps.catalog),
+      catalog_hash: catalogHash,
       sites_cleared: cleared,
     };
 
@@ -253,6 +257,7 @@ export function createFleetClient(deps: FleetClientDeps): FleetClient {
       await deps.kv.set(SITES_CLEARED_KEY, pending.filter((s) => !cleared.includes(s)));
     }
     if (response.catalog_changed) await syncCatalogNow(token);
+    deps.onSitePauses?.(response.sites_paused ?? []);
     await saveSitePauses(deps.kv, response.sites_paused ?? []);
     if (response.cancellations?.length) await deps.onCancellations?.(response.cancellations);
     if (deps.claimJobs && response.jobs?.length) await deps.onAssignments?.(response.jobs);

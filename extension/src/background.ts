@@ -23,7 +23,7 @@ import { RZN_EVAL_ERROR_KEY, evalErrorFromScriptingResult } from './scriptingEva
 import { buildScriptEvalBody } from './scriptingEvalBody';
 import { tabNavigationChanged, type TabNavigationState } from './tabNavigation';
 import { RZN_BUILD_SIGNATURE, RZN_EXTENSION_TARGET, RZN_PAGE_TEST_BRIDGE_ENABLED } from './buildInfo';
-import { createWholeJobConsumer } from './runner/wholeJob';
+import { createWholeJobConsumer, validateWholeJob } from './runner/wholeJob';
 declare const __RZN_OFFLINE_FIXTURE__: boolean;
 declare const __RZN_WHOLE_JOB_DEMO__: boolean;
 const wholeJobDemo = typeof __RZN_WHOLE_JOB_DEMO__ !== 'undefined' && __RZN_WHOLE_JOB_DEMO__;
@@ -4362,27 +4362,39 @@ function connectToNative(): void {
         if (maybeResolveNativeControlCallback(message)) {
           return;
         }
-        if (wholeJobDemo && message.cmd === 'demo_job_submit') {
-          const job = message.payload?.job;
-          const frame = {jobId: job?.job_id, requestId: String(message.req_id), portEpoch, replied: false};
-          demoFrames.push(frame);
-          void (async () => {
-            await fleet.gate.ready;
-            const holder = 'local:' + crypto.randomUUID();
-            if (!fleet.gate.acquire(holder, Date.now() + 95_000).ok) {
-              if (nativePort === port) port.postMessage({cmd: 'demo_job_submit_response', req_id: message.req_id, success: false, error_msg: 'Browser busy'});
-              return;
-            }
-            try {
-              const result = await consumeWholeJob!(job, 'local');
-              if (nativePort === port && portEpoch === nativePortEpoch) {
-                port.postMessage({cmd: 'demo_job_submit_response', req_id: message.req_id, success: true, result});
-                frame.replied = true;
-              }
-            } finally {
-              fleet.gate.release(holder);
-            }
-          })().catch(error => console.warn('[whole job] native connection ended', String(error)));
+        if (wholeJobDemo && message.cmd?.startsWith('demo_job_')) {
+          // Keep the native bridge free for cancellation and status during a run.
+          // The supervisor derives the requester from the pairing, never the job.
+          const {job, requester, deadline_ms, job_id} = message.payload ?? {};
+          const submit = message.cmd === 'demo_job_submit';
+          const jobId = submit ? job?.job_id : job_id;
+          const response = {cmd: message.cmd + '_response', req_id: message.req_id};
+          if (typeof requester !== 'string' || !/^desktop:[a-f0-9]{64}$/.test(requester)
+              || (submit && typeof job?.workflow_id !== 'string')
+              || typeof jobId !== 'string' || !jobId.trim() || jobId.length > 256) {
+            port.postMessage({...response, success: false, error_msg: 'Invalid paired request'});
+            return;
+          }
+          const frame = {jobId, requestId: String(message.req_id), portEpoch, replied: false};
+          if (submit) {
+            if (demoFrames.length >= 128) demoFrames.shift();
+            demoFrames.push(frame);
+          }
+          const queue = fleet.queue;
+          if (!queue) {
+            port.postMessage({...response, success: false, error_msg: 'Queue unavailable'});
+            return;
+          }
+          const entry = submit
+            ? queue.submit(
+              {requester, jobId, site: job.workflow_id.split('/')[0], account: 'guest', payload: job, deadlineMs: deadline_ms},
+              (remaining, cancelled) => consumeWholeJob!(job, 'local', remaining, cancelled, requester),
+            )
+            : message.cmd === 'demo_job_status' ? queue.status(requester, jobId)
+            : message.cmd === 'demo_job_cancel' ? queue.cancel(requester, jobId) : null;
+          const result = entry?.result ?? entry ?? {job_id: jobId, status: 'not_found'};
+          port.postMessage({...response, success: true, result});
+          frame.replied = true;
           return;
         }
         if (wholeJobDemo && !isBrokerControlPlaneMessage(message)) {
@@ -7167,7 +7179,7 @@ installExternalVersionReply(chrome.runtime?.onMessageExternal, () => chrome.runt
 const invocationIds: string[] = [];
 const nativeStepAttempts: string[] = [];
 const demoFrames: {jobId: string; requestId: string; portEpoch: number; replied: boolean}[] = [];
-const consumeWholeJob = wholeJobDemo ? createWholeJobConsumer(dispatchBrokerMessageInWorker, id => invocationIds.push(id)) : null;
+const consumeWholeJob = wholeJobDemo ? createWholeJobConsumer(dispatchBrokerMessageInWorker, id => { if (invocationIds.length >= 128) invocationIds.shift(); invocationIds.push(id); }) : null;
 if (wholeJobDemo) {
   (globalThis as any).__rznWholeJobFrames = demoFrames;
   (globalThis as any).__rznWholeJobInvocations = invocationIds;
@@ -7180,6 +7192,14 @@ const fleet = installFleet({
   ...(consumeWholeJob ? {
     runJob: async () => { throw new Error('Demo accepts only complete pinned jobs'); },
     wholeJob: (job, deadline, cancelled) => consumeWholeJob(job, 'fleet', deadline, cancelled),
+    canGiveBack: async job => {
+      try {
+        await validateWholeJob(job, 'fleet');
+        return true;
+      } catch {
+        return false;
+      }
+    },
     fetch: (input: RequestInfo | URL, init?: RequestInit) => {
       const url = new URL(input instanceof Request ? input.url : String(input));
       if (url.hostname !== '127.0.0.1' && url.hostname !== 'localhost') throw new Error('Demo fleet requires loopback');
@@ -7210,7 +7230,8 @@ if (RZN_PAGE_TEST_BRIDGE_ENABLED) {
   (globalThis as any).__rznFleet = fleet; // dev builds: tests trigger a check-in without waiting 30 s
   (globalThis as any).__rznUpdater = updater; // dev builds: tests run an update check
   (globalThis as any).__rznNativeHostConfirmed = nativeHostConfirmed;
-  if (!wholeJobDemo) installRunnerSpike((message, sessionId) => (globalThis as any).__rznTestHandleBrokerMessageWithWatchdog(message, sessionId));
+  // A standalone WASM step must survive unrelated native reconnects.
+  if (!wholeJobDemo) installRunnerSpike(dispatchBrokerMessageInWorker);
 }
 
 // Add workflow execution handler
@@ -8726,7 +8747,7 @@ if (guardListener(chrome.webNavigation?.onHistoryStateUpdated, 'chrome.webNaviga
 // Handle native input messages from content script
 if (guardListener(chrome.runtime?.onMessage, 'chrome.runtime.onMessage')) {
   chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
-  if (wholeJobDemo && message?.cmd === 'demo_job_submit') {
+  if (wholeJobDemo && typeof message?.cmd === 'string' && message.cmd.startsWith('demo_job_')) {
     sendResponse({ success: false, error_code: 'native_port_required' });
     return false;
   }

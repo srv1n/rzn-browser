@@ -106,7 +106,7 @@ struct Cli {
 
 #[derive(Subcommand, Debug)]
 enum Commands {
-    /// Submit one pinned reddit/listing job to the connected demo extension
+    /// Submit a pinned reddit/listing job, check its status or cancel it
     #[cfg(feature = "whole-job-demo")]
     DemoJob(demo_job::Args),
 

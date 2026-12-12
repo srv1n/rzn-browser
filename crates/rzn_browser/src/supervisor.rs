@@ -2283,15 +2283,16 @@ impl SupervisorState {
     pub(crate) async fn dispatch(&self, method: &str, params: Value) -> Result<Value> {
         match method {
             #[cfg(feature = "whole-job-demo")]
-            crate::demo_job::METHOD => {
-                let job = crate::demo_job::Job::parse(params)?;
-                if self.control.paused() {
+            crate::demo_job::METHOD | crate::demo_job::STATUS | crate::demo_job::CANCEL => {
+                if method == crate::demo_job::METHOD && self.control.paused() {
                     bail!(AUTOMATION_PAUSED_MESSAGE);
                 }
+                let token = self.token.get().context("no authenticated desktop pairing")?;
+                let (cmd, payload) = crate::demo_job::prepare(method, params, token, now_ms())?;
                 let reply = self
                     .try_call_native_bridge_raw_inner(
-                        "demo_job_submit",
-                        json!({ "job": &job }),
+                        cmd,
+                        payload.clone(),
                         None,
                         Some(crate::demo_job::TIMEOUT_MS),
                         None,
@@ -2300,7 +2301,7 @@ impl SupervisorState {
                     )
                     .await?
                     .context("demo job requires a connected native host")?;
-                job.terminal(reply)
+                crate::demo_job::response(&payload, reply)
             }
             "runtime.hello" | "runtime.status" => Ok(self.runtime_status().await),
             "browser.targets" => Ok(self.browser_targets().await),
@@ -3961,6 +3962,11 @@ impl SupervisorState {
         };
 
         if let Some(error) = response.get("error") {
+            #[cfg(feature = "whole-job-demo")]
+            if cmd.starts_with("demo_job_") && error["code"] == -32006 {
+                // The native host refused this frame before forwarding it.
+                return Ok(Some(bridge_queue_full_response(cmd, &active_bridge_id)));
+            }
             let error_message = native_host_bridge_error_message(error);
             if let Some(cause) = native_host_bridge_transport_error_cause(error) {
                 let step_timeout = cmd != "ping" && cause == READINESS_CAUSE_ZOMBIE_NATIVE_HOST;
@@ -5572,7 +5578,7 @@ fn sorted_strings(values: HashSet<String>) -> Vec<String> {
     values
 }
 
-fn now_ms() -> u64 {
+pub(super) fn now_ms() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|duration| duration.as_millis() as u64)
@@ -7696,6 +7702,14 @@ fn native_host_bridge_error_cause(error: &Value) -> &'static str {
         .unwrap_or(READINESS_CAUSE_SERVICE_WORKER_UNRESPONSIVE)
 }
 
+#[cfg(feature = "whole-job-demo")]
+pub(super) fn demo_bridge_disconnected(error: &anyhow::Error) -> bool {
+    let message = error.to_string();
+    is_native_bridge_transient_dispatch_error(&message)
+        || message.contains("NO_BROWSER_BRIDGE_CONNECTED")
+        || message.contains("demo job requires a connected native host")
+}
+
 fn is_native_bridge_transient_dispatch_error(message: &str) -> bool {
     let message = message.to_ascii_lowercase();
     message.contains("native-host bridge response channel closed")
@@ -7761,7 +7775,10 @@ fn supervisor_request_timeout_ms(method: &str, params: &Value) -> u64 {
             })
         });
     #[cfg(feature = "whole-job-demo")]
-    if method == crate::demo_job::METHOD {
+    if matches!(
+        method,
+        crate::demo_job::METHOD | crate::demo_job::STATUS | crate::demo_job::CANCEL
+    ) {
         return crate::demo_job::TIMEOUT_MS + REQUEST_TIMEOUT_GRACE_MS;
     }
     let default_timeout_ms = if method == "runtime.heal" {

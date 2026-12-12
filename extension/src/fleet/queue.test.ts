@@ -1,0 +1,209 @@
+import { afterEach, beforeEach, expect, it, vi } from 'vitest';
+import { createFleetBoot } from './boot';
+import { MemoryCatalogStorage, MemoryKeyValueStore, saveSitePauses } from './catalog';
+import type { FleetJobAssignment, FleetResultPost } from './contract';
+import { createJobGate, localHolder } from './gate';
+import { JOB_RECORD_KEY } from './jobs';
+import { CHALLENGE_COOLDOWN_MS, createSiteQueue, QUEUE_LIMIT } from './queue';
+
+beforeEach(() => { vi.useFakeTimers(); vi.setSystemTime(1_000_000); });
+afterEach(() => { vi.useRealTimers(); });
+
+function request(jobId: string, site = 'example', wait = 60_000) {
+  return {jobId, site, account: 'guest', payload: {job_id: jobId, params: {limit: 2}},
+    deadlineMs: Date.now() + wait, requester: 'paired'};
+}
+
+function deferred() {
+  let resolve!: () => void;
+  const promise = new Promise<void>(done => { resolve = done; });
+  return {promise, resolve};
+}
+
+it('queued_local_waits_no_busy: FIFO per site, fair rotation, a paused site skips its turn', async () => {
+  const kv = new MemoryKeyValueStore();
+  await saveSitePauses(kv, [{system: 'Paused', reason: 'site_challenge', until_ms: Date.now() + 500}]);
+  const queue = createSiteQueue(createJobGate(kv), kv);
+  const timeline: string[] = [];
+  const first = deferred();
+  const submit = (id: string, site: string) => queue.submit(request(id, site), async remaining => {
+    timeline.push(id + ':' + remaining);
+    if (id === 'a1') await first.promise;
+    return id;
+  });
+  // Enqueue before the stored pause has been read.
+  expect(submit('p1', 'paused').status).toBe('queued');
+  await queue.ready;
+  expect(submit('a1', 'a').status).toBe('running');
+  for (const id of ['a2', 'a3', 'b1', 'b2', 'c1']) expect(submit(id, id[0]).status).toBe('queued');
+  await vi.advanceTimersByTimeAsync(100);
+  expect(timeline).toEqual(['a1:60000']);
+  first.resolve();
+  await vi.advanceTimersByTimeAsync(0);
+  expect(timeline).toEqual(['a1:60000', 'b1:59900', 'c1:59900', 'a2:59900', 'b2:59900', 'a3:59900']);
+  await vi.advanceTimersByTimeAsync(400);
+  expect(timeline[timeline.length - 1]).toBe('p1:59500');
+});
+
+it('cancel_queued_and_reconnect: only the paired caller can recover, deduplicate or cancel', async () => {
+  const kv = new MemoryKeyValueStore();
+  const gate = createJobGate(kv);
+  const queue = createSiteQueue(gate, kv);
+  await queue.ready;
+  const held = gate.reserve('server:poll', Date.now() + 500)!;
+  const run = vi.fn(async () => 'private result');
+  const job = request('same');
+  expect(queue.submit(job, run).status).toBe('queued');
+  expect(queue.status('other', 'same')).toBeNull();
+  expect(queue.cancel('other', 'same')).toBeNull();
+  expect(queue.submit({...job, payload: {params: {limit: 2}, job_id: 'same'}}, run).status).toBe('queued');
+  expect(queue.submit({...job, payload: {params: {limit: 3}}}, run).error_code).toBe('job_conflict');
+  expect(queue.submit({...job, account: 'other'}, run).error_code).toBe('job_conflict');
+  queue.submit(request('withdraw'), run);
+  expect(queue.cancel('paired', 'withdraw')?.status).toBe('cancelled');
+  queue.submit(request('late', 'example', 50), run);
+  await vi.advanceTimersByTimeAsync(50);
+  expect(queue.status('paired', 'late')?.status).toBe('expired');
+  expect(run).not.toHaveBeenCalled();
+  held.release();
+  await vi.advanceTimersByTimeAsync(250);
+  expect(queue.status('paired', 'same')).toEqual({job_id: 'same', status: 'succeeded', result: 'private result'});
+  expect(queue.submit(job, run).result).toBe('private result');
+  expect(queue.submit(request('withdraw'), run).status).toBe('cancelled');
+  expect(queue.status('other', 'same')).toBeNull();
+  expect(run).toHaveBeenCalledOnce();
+});
+
+it('reserves admission for another site while startup pauses are unknown', () => {
+  const kv = new MemoryKeyValueStore();
+  const queue = createSiteQueue(createJobGate(kv), kv);
+  const run = vi.fn(async () => null);
+  for (let i = 0; i < QUEUE_LIMIT - 1; ++i) expect(queue.submit(request(String(i)), run).status).toBe('queued');
+  expect(queue.submit(request('extra'), run).status).toBe('backpressure');
+  expect(queue.submit(request('different', 'other'), run).status).toBe('queued');
+});
+
+it('applies backpressure without accepting more work or evicting a live job', async () => {
+  const kv = new MemoryKeyValueStore();
+  const queue = createSiteQueue(createJobGate(kv), kv);
+  await queue.ready;
+  queue.updatePauses([{system: 'example', reason: 'auth_wall', until_ms: null}]);
+  const run = vi.fn(async () => null);
+  for (let i = 0; i < QUEUE_LIMIT - 1; ++i) expect(queue.submit(request(String(i)), run).status).toBe('queued');
+  expect(queue.submit(request('extra'), run).status).toBe('backpressure');
+  expect(queue.status('paired', 'extra')).toBeNull();
+  expect(queue.submit(request('0'), run).status).toBe('queued');
+  queue.cancel('paired', '0');
+  expect(queue.submit(request('extra'), run).status).toBe('queued');
+  expect(queue.submit(request('runnable', 'other'), run).status).toBe('running');
+  expect(queue.submit(request('overflow', 'other'), run).status).toBe('backpressure');
+  expect(run).not.toHaveBeenCalled();
+  await vi.advanceTimersByTimeAsync(0);
+  expect(run).toHaveBeenCalledOnce();
+});
+
+it('a stale callback cannot release the next reservation or overwrite its own expiry', async () => {
+  const kv = new MemoryKeyValueStore();
+  const gate = createJobGate(kv);
+  const queue = createSiteQueue(gate, kv);
+  await queue.ready;
+  const old = deferred(), next = deferred();
+  let fenced!: () => boolean;
+  queue.submit(request('old', 'site', 50), async (_, cancelled) => {
+    fenced = cancelled;
+    await old.promise;
+  });
+  queue.submit(request('next'), () => next.promise);
+  await vi.advanceTimersByTimeAsync(50);
+  expect(fenced()).toBe(true);
+  expect(queue.status('paired', 'next')?.status).toBe('running');
+  gate.release(localHolder('queue'));
+  expect(gate.acquire(localHolder('queue'), Date.now() + 1).ok).toBe(false);
+  old.resolve();
+  await vi.advanceTimersByTimeAsync(0);
+  expect(gate.current()?.holder).toBe(localHolder('queue'));
+  expect(queue.status('paired', 'old')?.status).toBe('expired');
+  next.resolve();
+  await vi.advanceTimersByTimeAsync(0);
+  expect(gate.current()).toBeNull();
+});
+
+it('keeps a challenge cooldown across restart and never shortens it to meet a caller deadline', async () => {
+  const kv = new MemoryKeyValueStore();
+  const first = createSiteQueue(createJobGate(kv), kv);
+  await first.ready;
+  first.submit(request('challenge'), async () => ({run_result: {error: {code: 'site_challenge'}}}));
+  await vi.advanceTimersByTimeAsync(0);
+  const next = createSiteQueue(createJobGate(kv), kv);
+  await next.ready;
+  next.updatePauses([]);
+  const run = vi.fn(async () => null);
+  next.submit(request('expires'), run);
+  await vi.advanceTimersByTimeAsync(CHALLENGE_COOLDOWN_MS - 1);
+  expect(run).not.toHaveBeenCalled();
+  expect(next.submit(request('allowed'), run).status).toBe('queued');
+  await vi.advanceTimersByTimeAsync(1);
+  expect(run).toHaveBeenCalledOnce();
+});
+
+it('site_queue_and_poll_race: a lost slot gives back a safe read; concurrent offers reserve once before storage', async () => {
+  const session = new MemoryKeyValueStore();
+  const polling = deferred(), reply = deferred(), local = deferred(), remote = deferred();
+  const capacities: number[] = [];
+  const posts: FleetResultPost[] = [];
+  const job = (job_id: string): FleetJobAssignment => ({job_id, workflow_id: 'fixture/list', workflow_hash: 'h',
+    lane: 'mine', params: {}, lease_expires_at_ms: Date.now() + 30_000});
+  const runs: string[] = [];
+  const boot = createFleetBoot({
+    session, kv: new MemoryKeyValueStore(), catalog: new MemoryCatalogStorage(), extensionVersion: 'test',
+    account: {
+      getDeviceToken: async () => ({server_url: 'https://fleet.example.test', device_id: 'd', device_token: 'fld', poll_interval_seconds: 45}),
+      forgetDevice: async () => undefined,
+      handleMessage: async () => ({success: true}),
+    },
+    runJob: async () => { throw new Error('unexpected fallback'); },
+    wholeJob: async assignment => {
+      runs.push(assignment.job_id);
+      await remote.promise;
+      return {workflow_hash: 'h', result_hash: 'r', run_result: {
+        version: 'rzn.run_result', run_id: assignment.job_id, workflow_id: assignment.workflow_id, status: 'succeeded',
+      }};
+    },
+    canGiveBack: async assignment => assignment.workflow_id === 'fixture/list' && !assignment.single_delivery,
+    fetch: (async (url: string, init: RequestInit) => {
+      const body = JSON.parse(String(init.body));
+      if (url.endsWith('/poll')) {
+        capacities.push(body.max_jobs);
+        polling.resolve();
+        await reply.promise;
+        return Response.json({device_status: 'active', jobs: capacities.length === 1 ? [job('lost')] : []});
+      }
+      posts.push(body);
+      return Response.json({});
+    }) as typeof fetch,
+  });
+  const poll = boot.client.checkIn();
+  await polling.promise;
+  expect(boot.queue!.submit(request('cli'), () => local.promise).status).toBe('running');
+  reply.resolve();
+  await poll;
+  expect(posts[0]).toMatchObject({job_id: 'lost', status: 'aborted',
+    run_result: {failure_summary: {error_class: 'browser_unavailable'}}});
+  expect(boot.gate.current()?.holder).toBe(localHolder('queue'));
+  await boot.client.checkIn();
+  expect(capacities).toEqual([1, 0]);
+  expect(await session.get(JOB_RECORD_KEY)).toBeUndefined();
+  local.resolve();
+  await vi.advanceTimersByTimeAsync(0);
+  await boot.jobs!.onAssignments([{...job('write'), single_delivery: true}]);
+  expect(await session.get(JOB_RECORD_KEY)).toBeUndefined();
+  expect(runs).toEqual([]);
+  await Promise.all([boot.jobs!.onAssignments([job('one')]), boot.jobs!.onAssignments([job('two')])]);
+  expect(boot.gate.current()?.holder).toBe('server:one');
+  expect(await session.get(JOB_RECORD_KEY)).toMatchObject({job_id: 'one'});
+  expect(runs).toEqual(['one']);
+  remote.resolve();
+  await boot.jobs!.idle();
+  expect(posts.map(post => [post.job_id, post.status])).toEqual([['lost', 'aborted'], ['two', 'aborted'], ['one', 'succeeded']]);
+  expect(boot.gate.current()).toBeNull();
+});

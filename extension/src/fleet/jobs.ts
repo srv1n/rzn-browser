@@ -14,7 +14,8 @@
 
 import type { CatalogStorage, KeyValueStore, ManifestFetcher } from './catalog';
 import { manifestContentHash } from './catalog';
-import { SERVER_HOLD_FALLBACK_MS, serverHolder, waitForGate, type JobGate } from './gate';
+import { SERVER_HOLD_FALLBACK_MS, serverHolder, waitForGate, type JobGate, type Reservation } from './gate';
+import type { SiteQueue } from './queue';
 import {
   BROWSER_UNAVAILABLE,
   parseFleetError,
@@ -73,6 +74,9 @@ export interface JobRunnerDeps {
   onResult?: (workflowId: string, status: FleetJobTerminalStatus, detail: JobOutcome) => unknown;
   /** One job at a time with local runs (gate.ts): a job waits for a local run inside its deadline. */
   gate?: JobGate;
+  queue?: SiteQueue;
+  /** Only a known packaged read may be returned unspent after a poll race. */
+  canGiveBack?: (job: FleetJobAssignment) => Promise<boolean>;
   fetch?: typeof fetch;
   now?: () => number;
   log?: (message: string) => void;
@@ -158,7 +162,7 @@ export function createJobRunner(deps: JobRunnerDeps): JobRunner {
     return flushing;
   }
 
-  async function execute(job: FleetJobAssignment, state: { cancelled: boolean; record: JobRecord; delivering?: boolean }) {
+  async function execute(job: FleetJobAssignment, state: { cancelled: boolean; record: JobRecord; delivering?: boolean }, reservation?: Reservation) {
     const record = state.record;
     const runId = `fleet-${job.job_id}`;
     const timer = deps.keepalive ? setInterval(() => void deps.keepalive?.(), KEEPALIVE_MS) : undefined;
@@ -166,9 +170,13 @@ export function createJobRunner(deps: JobRunnerDeps): JobRunner {
     let digests: {workflow_hash: string; result_hash: string} | undefined;
     const holder = serverHolder(job.job_id);
     const deadlineSecs = job.execution_deadline_seconds && job.execution_deadline_seconds > 0 ? job.execution_deadline_seconds : DEFAULT_JOB_DEADLINE_SECS;
-    const deadlineAt = record.started_at_ms + deadlineSecs * 1000;
+    const executionEnd = record.started_at_ms + deadlineSecs * 1000;
+    const deadlineAt = deps.wholeJob ? Math.min(executionEnd, record.lease_expires_at_ms ?? Infinity) : executionEnd;
+    const site = deps.wholeJob ? job.workflow_id.split('/')[0] : '';
+    const cancelled = () => state.cancelled || now() >= deadlineAt || (!!reservation && !reservation.current())
+      || !!deps.queue?.paused(site);
     try {
-      if (deps.gate) {
+      if (deps.gate && !reservation) {
         const holdUntil = record.lease_expires_at_ms ?? record.started_at_ms + SERVER_HOLD_FALLBACK_MS;
         // A local run holding the browser makes the job wait inside its deadline, as the helper does.
         if (!(await waitForGate(deps.gate, holder, holdUntil, deadlineAt, () => state.cancelled, now))) {
@@ -178,8 +186,13 @@ export function createJobRunner(deps: JobRunnerDeps): JobRunner {
         }
       }
       if (deps.wholeJob) {
-        const terminal = await deps.wholeJob(job, Math.max(1, deadlineAt - now()), () => state.cancelled);
+        if (deps.queue?.paused(site)) throw new EarlyFailure('site paused before execution');
+        if (cancelled()) throw new WaitedOut();
+        const terminal = await deps.wholeJob(job, Math.max(1, deadlineAt - now()), cancelled);
         result = terminal.run_result;
+        if (!state.cancelled && deps.queue?.paused(site)) throw new EarlyFailure('site paused during execution');
+        if (cancelled() && !state.cancelled) throw new WaitedOut();
+        if (!state.cancelled) deps.queue?.observe(site, result);
         digests = {workflow_hash: terminal.workflow_hash, result_hash: terminal.result_hash};
       } else {
         let manifest: unknown;
@@ -206,7 +219,8 @@ export function createJobRunner(deps: JobRunnerDeps): JobRunner {
           : failedResult(runId, job.workflow_id, 'fleet_execution_error', error instanceof EarlyFailure ? error.message : messageOf(error));
     } finally {
       if (timer !== undefined) clearInterval(timer);
-      deps.gate?.release(holder);
+      if (reservation) reservation.release();
+      else deps.gate?.release(holder);
     }
     if (result.status !== 'succeeded' && !result.failure_summary) {
       const error = result.error as { code?: string; message?: string } | undefined;
@@ -240,7 +254,13 @@ export function createJobRunner(deps: JobRunnerDeps): JobRunner {
   return {
     async onAssignments(jobs) {
       const job = jobs[0];
-      if (!job || current) return;
+      if (!job) return;
+      if (deps.wholeJob && deps.gate) {
+        await deps.gate.ready;
+        await deps.queue?.ready;
+      }
+      if (current?.record.job_id === job.job_id) return;
+      if (current && !deps.wholeJob) return;
       const record: JobRecord = {
         job_id: job.job_id,
         workflow_id: job.workflow_id,
@@ -248,11 +268,36 @@ export function createJobRunner(deps: JobRunnerDeps): JobRunner {
         lease_expires_at_ms: job.lease_expires_at_ms && job.lease_expires_at_ms > 0 ? job.lease_expires_at_ms : null,
         started_at_ms: now(),
       };
-      // On record before any work, so a worker restart from here on is reported.
-      await deps.session.set(JOB_RECORD_KEY, record);
+      let reservation: Reservation | undefined;
+      if (deps.wholeJob) {
+        // The whole-job fixture cannot take a single-delivery assignment. Never
+        // convert one into a generic browser_unavailable (retryable) result.
+        if (job.single_delivery || record.lease_expires_at_ms === null || !Number.isSafeInteger(record.lease_expires_at_ms) || record.lease_expires_at_ms <= now()
+          || typeof job.workflow_id !== 'string' || !job.job_id) return;
+        const site = job.workflow_id.split('/')[0];
+        if (!current && (!deps.queue || deps.queue.available(site))) {
+          reservation = deps.gate?.reserve(serverHolder(job.job_id), record.lease_expires_at_ms) ?? undefined;
+        }
+        if (current || (deps.gate && !reservation)) {
+          if (await deps.canGiveBack?.(job)) {
+            const reply = await interruptedPost(record, now(), 'reservation_unavailable');
+            if (!expired(reply)) await post(reply);
+          }
+          return;
+        }
+      }
+      // Claim synchronously before awaiting storage, otherwise two concurrent
+      // offers can both observe an empty slot and overwrite one another.
       const slot = { record, cancelled: false, done: Promise.resolve() };
       current = slot;
-      slot.done = execute(job, slot).catch((error) => {
+      try {
+        await deps.session.set(JOB_RECORD_KEY, record);
+      } catch (error) {
+        reservation?.release();
+        current = null;
+        throw error;
+      }
+      slot.done = execute(job, slot, reservation).catch((error) => {
         log(`fleet job ${job.job_id} ended without a result: ${messageOf(error)}`);
         current = null;
       });
@@ -304,8 +349,8 @@ export async function loadJobManifest(
 }
 
 /** The helper's `aborted_post` after a restart: aborted, `browser_unavailable`, given back unspent. */
-export async function interruptedPost(record: JobRecord, at: number): Promise<FleetResultPost> {
-  const message = 'extension restarted mid-run';
+export async function interruptedPost(record: JobRecord, at: number, code: 'extension_restarted' | 'reservation_unavailable' = 'extension_restarted'): Promise<FleetResultPost> {
+  const message = code === 'extension_restarted' ? 'extension restarted mid-run' : 'browser reservation unavailable before start';
   return {
     job_id: record.job_id,
     status: 'aborted',
@@ -314,7 +359,7 @@ export async function interruptedPost(record: JobRecord, at: number): Promise<Fl
       run_id: `fleet-abort-${record.job_id}`,
       workflow_id: record.workflow_id,
       status: 'failed',
-      error: { code: 'extension_restarted', message },
+      error: { code, message },
       failure_summary: {
         error_class: BROWSER_UNAVAILABLE,
         failing_step_index: null,

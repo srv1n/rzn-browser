@@ -14,12 +14,12 @@ import { BusyError, createAccountsList, NoWhoamiError, TOP_SITES } from './accou
 import { CHECK_IN_ALARM, createFleetClient, type AlarmsApi, type FleetClient, type FleetClientDeps, type FleetClientState } from './client';
 import { NO_NOTICE, updateNoticeFor, type UpdateNotice } from './version';
 import { createJobRunner, loadJobManifest, type JobRunner, type JobRunnerDeps } from './jobs';
+import { createSiteQueue, type SiteQueue } from './queue';
 import {
   brokerRetryDue,
   clearBrokerMissing,
   createJobGate,
   gateLocalStep,
-  isLocalHold,
   localHolder,
   noteBrokerMissing,
   serverHolder,
@@ -78,6 +78,7 @@ export interface FleetBootDeps {
   /** Runs a server job's manifest. Present means this browser claims jobs (it has a device token only when signed in via the extension). */
   runJob?: JobRunnerDeps['run'];
   wholeJob?: JobRunnerDeps['wholeJob'];
+  canGiveBack?: JobRunnerDeps['canGiveBack'];
   /** `chrome.storage.session` in the extension: the running job and the results not yet taken. */
   session?: KeyValueStore;
   keepalive?: () => unknown;
@@ -105,6 +106,8 @@ export interface FleetBoot {
   jobs: JobRunner | null;
   /** One job at a time across server jobs and local runs. */
   gate: JobGate;
+  /** Available for the isolated whole-job consumer only. */
+  queue?: SiteQueue;
   /** For the bridge hello: this extension is signed in and enrolled itself, so it claims for its browser. */
   claimsFleetJobs(): boolean;
   /** Resolves once `claimsFleetJobs()` reflects the stored device (read at worker start). */
@@ -135,6 +138,7 @@ export function createFleetBoot(deps: FleetBootDeps): FleetBoot {
 
   const session = deps.session ?? deps.kv;
   const gate = createJobGate(session, deps.now);
+  const queue = deps.wholeJob ? createSiteQueue(gate, deps.kv, deps.now) : undefined;
   let enrolled = false;
   const serverUrl = async () => (await deps.account.getDeviceToken())?.server_url ?? '';
   const emailAlerts = deps.emailAlerts ?? createEmailAlerts({ getDeviceToken: () => deps.account.getDeviceToken(), fetch: deps.fetch });
@@ -150,6 +154,8 @@ export function createFleetBoot(deps: FleetBootDeps): FleetBoot {
         loadManifest: (id, hash) => loadJobManifest(deps.catalog, client.fetchManifest, id, hash),
         run: deps.runJob,
         wholeJob: deps.wholeJob,
+        queue,
+        canGiveBack: deps.canGiveBack,
         keepalive: deps.keepalive,
         onResult: async (workflowId, status, done) => {
           await activity.record(activityEntry('job', done.job_id, workflowId, status, done.started_at_ms, done.finished_at_ms, done.result));
@@ -242,8 +248,10 @@ export function createFleetBoot(deps: FleetBootDeps): FleetBoot {
     // A local run holding the browser: claim nothing and report busy.
     isBusy: async () => {
       await gate.ready;
-      return (jobs?.isRunning() ?? false) || isLocalHold(gate.current());
+      if (queue) await queue.ready;
+      return (jobs?.isRunning() ?? false) || !!gate.current() || (!!queue && !queue.available());
     },
+    onSitePauses: queue?.updatePauses,
     getActiveJobIds: () => jobs?.activeJobIds() ?? [],
     onAssignments: jobs ? (assigned) => jobs.onAssignments(assigned) : undefined,
     onCancellations: jobs ? (ids) => jobs.onCancellations(ids) : undefined,
@@ -333,6 +341,7 @@ export function createFleetBoot(deps: FleetBootDeps): FleetBoot {
     client,
     jobs,
     gate,
+    queue,
     claimsFleetJobs: () => enrolled,
     ready,
     gateLocalMessage(cmd, sessionId, stepBudgetMs) {
@@ -481,7 +490,7 @@ function findStringField(value: unknown, key: string): string | null {
  */
 export function extensionJobRun(dispatch: BrokerDispatch, brokerConnected: () => boolean): JobRunnerDeps['run'] {
   return async (manifest, params, options) => {
-    const step = brokerStepFunction(dispatch);
+    const step = brokerStepFunction(dispatch, options.isCancelled);
     const base = { ...options, source: 'fleet' };
     if (brokerConnected()) return await runWithStep(manifest, params, { ...base, screenshots: false }, step);
     const sink = createStandaloneSink(createFileStore(), options.runId);

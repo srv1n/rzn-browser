@@ -35,11 +35,18 @@ export const localHolder = (sessionId: string) => `local:${sessionId}`;
 export const isServerHold = (hold: GateHold | null) => !!hold?.holder.startsWith('server:');
 export const isLocalHold = (hold: GateHold | null) => !!hold?.holder.startsWith('local:');
 
+/** Whole jobs use a capability, not a reusable job ID, to release and check their lease. */
+export interface Reservation {
+  current(): boolean;
+  release(): void;
+}
+
 export interface JobGate {
   /** Resolves once the hold on record (if any) has been read. */
   ready: Promise<void>;
   /** The live hold, or null. An expired hold is dropped here. */
   current(): GateHold | null;
+  reserve(holder: string, untilMs: number): Reservation | null;
   /** Take or renew the gate for `holder` until `untilMs`; refused while someone else holds it. */
   acquire(holder: string, untilMs: number): AcquireResult;
   /** Free the gate if `holder` holds it. */
@@ -48,6 +55,7 @@ export interface JobGate {
 
 export function createJobGate(kv: KeyValueStore, now: () => number = Date.now): JobGate {
   let hold: GateHold | null = null;
+  let reserved: GateHold | null = null;
   // A write issued before the record is read must not be overwritten by it.
   let touched = false;
   const persist = () => {
@@ -64,6 +72,7 @@ export function createJobGate(kv: KeyValueStore, now: () => number = Date.now): 
   function current(): GateHold | null {
     if (hold && hold.until_ms <= now()) {
       hold = null;
+      reserved = null;
       persist();
     }
     return hold;
@@ -72,9 +81,23 @@ export function createJobGate(kv: KeyValueStore, now: () => number = Date.now): 
   return {
     ready,
     current,
+    reserve(holder, untilMs) {
+      if (current() || !Number.isSafeInteger(untilMs) || untilMs <= now()) return null;
+      const token = { holder, until_ms: untilMs };
+      reserved = hold = token;
+      persist();
+      return {
+        current: () => current() === token,
+        release() {
+          if (current() !== token) return;
+          reserved = hold = null;
+          persist();
+        },
+      };
+    },
     acquire(holder, untilMs) {
       const live = current();
-      if (live && live.holder !== holder) {
+      if (live && (reserved || live.holder !== holder)) {
         return { ok: false, held_by: live.holder, remaining_ms: Math.max(0, live.until_ms - now()) };
       }
       hold = { holder, until_ms: untilMs };
@@ -82,7 +105,7 @@ export function createJobGate(kv: KeyValueStore, now: () => number = Date.now): 
       return { ok: true };
     },
     release(holder) {
-      if (current()?.holder !== holder) return;
+      if (current()?.holder !== holder || reserved) return;
       hold = null;
       persist();
     },
@@ -123,9 +146,9 @@ export async function waitForGate(
 ): Promise<boolean> {
   await gate.ready;
   for (;;) {
+    if (isCancelled() || now() >= Math.min(deadlineMs, untilMs)) return false;
     if (gate.acquire(holder, untilMs).ok) return true;
-    if (isCancelled() || now() >= deadlineMs) return false;
-    await new Promise((resolve) => setTimeout(resolve, pollMs));
+    await new Promise((resolve) => setTimeout(resolve, Math.min(pollMs, deadlineMs - now(), untilMs - now())));
   }
 }
 

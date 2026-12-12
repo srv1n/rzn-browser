@@ -71,14 +71,16 @@ test('whole-job demo compares actual CLI and helper-free fleet against golden Re
   let supervisor: ReturnType<typeof spawn> | undefined;
   let fixture: https.Server | undefined;
   const command = async (args: string[]) => JSON.parse((await exec(cli, args, { env, cwd: root, timeout: 45_000 })).stdout);
-  async function submit(input: ReturnType<typeof job>) {
+  async function demo(...args: string[]) {
     try {
-      return await command(['demo-job', '--app-base', env.RZN_APP_BASE_DIR, '--job', JSON.stringify(input)]);
+      return await command(['demo-job', '--app-base', env.RZN_APP_BASE_DIR, ...args]);
     } catch (error: any) {
       if (error.stdout?.trim()) return JSON.parse(error.stdout);
       throw error;
     }
   }
+  const submit = (input: ReturnType<typeof job>, ...args: string[]) => demo('--job', JSON.stringify(input), ...args);
+  const status = (id: string) => demo('--status', id);
   try {
     const serverUrl = await fake.listen();
     const cert = path.join(tmp, 'cert.pem');
@@ -86,10 +88,13 @@ test('whole-job demo compares actual CLI and helper-free fleet against golden Re
     await exec('openssl', ['req', '-x509', '-newkey', 'rsa:2048', '-nodes', '-keyout', key, '-out', cert, '-days', '1', '-subj', '/CN=old.reddit.com']);
     let releasePage!: () => void;
     const pendingPage = new Promise<void>(resolve => { releasePage = resolve; });
+    let releaseQueue!: () => void;
+    const queuePage = new Promise<void>(resolve => { releaseQueue = resolve; });
     fixture = https.createServer({ key: await fs.readFile(key), cert: await fs.readFile(cert) }, async (req, res) => {
       if (req.url?.startsWith('/r/NewParents/')) {
         requests.push(req.url);
-        if (requests.length === 2) await pendingPage;
+        if (req.url.endsWith('&after=first')) await queuePage;
+        if (requests.length === 4) await pendingPage;
         res.writeHead(200, { 'content-type': 'text/html', 'cache-control': 'no-store' }).end(LISTING_HTML);
       } else res.writeHead(404).end();
     });
@@ -205,6 +210,10 @@ test('whole-job demo compares actual CLI and helper-free fleet against golden Re
     await sender.goto(origin + 'manifest.json');
     expect(await sender.evaluate(job => chrome.runtime.sendMessage({cmd: 'demo_job_submit', payload: {job}}),
       job('forged-sender'))).toEqual({success: false, error_code: 'native_port_required'});
+    for (const cmd of ['demo_job_status', 'demo_job_cancel']) {
+      expect(await sender.evaluate(cmd => chrome.runtime.sendMessage({cmd, payload: {job_id: 'local-demo'}}), cmd))
+        .toEqual({success: false, error_code: 'native_port_required'});
+    }
     await sender.close();
     expect(await invocations(local.worker)).toEqual([]);
     const received = await submit(localJob);
@@ -214,7 +223,8 @@ test('whole-job demo compares actual CLI and helper-free fleet against golden Re
     expect(requests).toHaveLength(1);
     expect(fake.results).toHaveLength(0);
     const opened: string[] = [];
-    local.context.on('page', page => opened.push(page.url()));
+    const onOpen = (page: import('@playwright/test').Page) => opened.push(page.url());
+    local.context.on('page', onOpen);
     const bad = await submit({ ...job('bad-digest'), workflow_hash: 'sha256:' + '0'.repeat(64) });
     expect(bad).toMatchObject({job_id: 'bad-digest', status: 'failed', run_result: {error: {code: 'workflow_digest_mismatch'}}});
     expect(await nativeSteps(local.worker)).toEqual([]);
@@ -227,13 +237,56 @@ test('whole-job demo compares actual CLI and helper-free fleet against golden Re
     })));
     expect(trace[0].requestId).not.toBe(trace[1].requestId);
     console.log('Paired frames', JSON.stringify(trace));
+    local.context.off('page', onOpen);
+
+    // queued_local_waits_no_busy / cancel_queued_and_reconnect: each operation
+    // uses a new CLI process. Hold the first HTTPS response through a real port
+    // disconnect so queued work cannot start before status and cancellation.
+    const queueJob = (after: string) => ({...job('queue-' + after), params: {...params, after}});
+    const first = submit(queueJob('first'));
+    await expect.poll(() => requests.at(-1), {timeout: 10_000}).toContain('&after=first');
+    const second = submit(queueJob('second'));
+    try {
+      await expect.poll(() => status('queue-second')).toMatchObject({status: 'queued'});
+      expect(await status('queue-first')).toEqual({job_id: 'queue-first', status: 'running'});
+      const conflict = await submit({...queueJob('second'), params: {...params, limit: 5}});
+      expect(conflict).toMatchObject({status: 'failed', error_code: 'job_conflict'});
+      const cancelled = submit(queueJob('cancel'));
+      await expect.poll(() => status('queue-cancel')).toMatchObject({status: 'queued'});
+      expect(await demo('--cancel', 'queue-cancel')).toMatchObject({status: 'cancelled'});
+      expect(await cancelled).toMatchObject({job_id: 'queue-cancel', status: 'cancelled'});
+      const expired = submit(queueJob('expire'), '--timeout-ms', '1500');
+      await expect.poll(() => status('queue-expire')).toMatchObject({status: 'queued'});
+      expect(await expired).toMatchObject({job_id: 'queue-expire', status: 'expired'});
+      await expect.poll(() => status('queue-expire')).toMatchObject({status: 'expired'});
+      await local.worker.evaluate(() => (globalThis as any).__rznTestResetNativeConnection());
+      await expect.poll(targets).toEqual([]);
+      await local.worker.evaluate(() => (globalThis as any).reconnectNative());
+      await waitForLocal(local.worker);
+      expect(await status('queue-second')).toEqual({job_id: 'queue-second', status: 'queued'});
+      expect(await status('queue-cancel')).toMatchObject({status: 'cancelled'});
+      expect(await invocations(local.worker)).toEqual([localJob.job_id, 'queue-first']);
+      expect(requests).toHaveLength(2);
+    } finally {
+      releaseQueue();
+    }
+    const [firstResult, secondResult] = await Promise.all([first, second]);
+    expect(firstResult).toMatchObject({job_id: 'queue-first', status: 'succeeded', result_hash: resultHash});
+    expect(secondResult).toMatchObject({job_id: 'queue-second', status: 'succeeded', result_hash: resultHash});
+    expect(await submit(queueJob('second'))).toEqual(secondResult);
+    expect(await invocations(local.worker)).toEqual([localJob.job_id, 'queue-first', 'queue-second']);
+    expect(await nativeSteps(local.worker)).toEqual([]);
+    const queueTrace = (await frames(local.worker)).slice(trace.length);
+    expect(queueTrace.at(-1).portEpoch).toBeGreaterThan(queueTrace[0].portEpoch);
+    console.log('Paired queue', JSON.stringify({queueTrace, requests, firstResult: firstResult.status,
+      secondResult: secondResult.status, cancelled: await status('queue-cancel'), expired: await status('queue-expire')}));
     await local.context.close();
     await expect.poll(targets).toEqual([]);
 
     const fleetJob = job('fleet-demo');
     fake.queue.push({ ...fleetJob, lane: 'mine', lease_expires_at_ms: Date.now() + 120_000, execution_deadline_seconds: 60 });
     try {
-      await expect.poll(async () => { await checkIn(fleet.worker); return requests.length; }, {timeout: 15_000}).toBe(2);
+      await expect.poll(async () => { await checkIn(fleet.worker); return requests.length; }, {timeout: 15_000}).toBe(4);
       await checkIn(fleet.worker);
       expect(fake.polls.at(-1)).toMatchObject({active_job_ids: [fleetJob.job_id], max_jobs: 0});
       expect(fake.results).toEqual([]);
@@ -247,7 +300,7 @@ test('whole-job demo compares actual CLI and helper-free fleet against golden Re
         run_result: { run_id: fleetJob.job_id, workflow_id: fleetJob.workflow_id, status: 'succeeded' } } });
     expect(post.body.run_result.output).toEqual(expected);
     expect(post.body.run_result.output).toEqual(received.run_result.output);
-    expect(requests).toEqual(Array(2).fill('/r/NewParents/top/?t=all&limit=25&after='));
+    expect(requests).toEqual(['', 'first', 'second', ''].map(after => '/r/NewParents/top/?t=all&limit=25&after=' + after));
     expect(await invocations(fleet.worker)).toEqual([fleetJob.job_id]);
     expect(await fleet.worker.evaluate(() => (globalThis as any).__rznNativeHostConfirmed())).toBe(false);
     expect(fake.requests.filter(p => p.includes('/catalog') || p.includes('/workflows/'))).toEqual([]);
@@ -280,7 +333,7 @@ test('whole-job demo compares actual CLI and helper-free fleet against golden Re
     expect(await nativeSteps(missing.worker)).toEqual([]);
     expect(await invocations(missing.worker)).toEqual([]);
     expect(opened).toEqual([]);
-    expect(requests).toHaveLength(2);
+    expect(requests).toHaveLength(4);
     const resultIds = [fleetJob.job_id, ...denials.map(d => d.id)];
     expect(fake.results.map(post => post.body.job_id)).toEqual(resultIds);
     await missing.context.close();
@@ -316,7 +369,7 @@ test('whole-job demo compares actual CLI and helper-free fleet against golden Re
       expect([...udp].filter(address => address !== '[2001:4860:4860::8888]:443')).toEqual([]);
       expect([...blocked.keys()].filter(id => !failed.has(id))).toEqual([]);
       expect(sockets.every(address => ['127.0.0.1:' + port, new URL(serverUrl).host].includes(address))).toBe(true);
-      expect(urls.filter(u => u === 'site/r/NewParents/top/')).toHaveLength(i === 2 ? 0 : 1);
+      expect(urls.filter(u => u === 'site/r/NewParents/top/')).toHaveLength([3, 1, 0][i]);
       const results = i === 1 ? resultIds.map(id => 'fleet/v1/fleet/jobs/' + id + '/result') : [];
       expect(urls.filter(u => u.startsWith('fleet/') && u !== 'fleet/v1/fleet/poll')).toEqual(results);
       expect(urls.includes('fleet/v1/fleet/poll')).toBe(i === 1);
@@ -326,7 +379,7 @@ test('whole-job demo compares actual CLI and helper-free fleet against golden Re
     }
     console.log(JSON.stringify({ fixture: 'loopback HTTPS old.reddit.com', workflowHash, wasmHash, resultHash,
       output: received.run_result.output, requests, recipients: [localJob.job_id, post.path],
-      invocations: [localJob.job_id, fleetJob.job_id], nativeStepAttempts: 0, fleetDenials: denials.map(d => [d.id, d.code]), rejected: [bad, failure].map(r => r.run_result?.error?.code) }));
+      invocations: [localJob.job_id, 'queue-first', 'queue-second', fleetJob.job_id], nativeStepAttempts: 0, fleetDenials: denials.map(d => [d.id, d.code]), rejected: [bad, failure].map(r => r.run_result?.error?.code) }));
   } finally {
     for (const context of contexts.reverse()) await context.close();
     supervisor?.kill();
