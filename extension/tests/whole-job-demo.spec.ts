@@ -381,6 +381,22 @@ test('whole-job demo compares actual CLI and helper-free fleet against golden Re
     expect(audit.storedRunFiles).toBe(false);
     expect(audit.summary).not.toContain('fld_test');
     console.log('Activity proof: delivery shown, no listing text, no run files');
+    // No account storage access from the listing's isolated content world.
+    const access = await fleet.worker.evaluate(async () => {
+      const [tab] = await chrome.tabs.query({url: 'https://old.reddit.com/*'});
+      const [probe] = await chrome.scripting.executeScript({
+        target: {tabId: tab.id!},
+        func: async () => {
+          const readable = async (area: 'local' | 'session') => {
+            try { return !!(await chrome.storage[area].get('rzn_fleet_account')).rzn_fleet_account; }
+            catch { return false; }
+          };
+          return [await readable('local'), await readable('session')];
+        },
+      });
+      return probe.result;
+    });
+    expect(access).toEqual([false, false]);
     await history.getByRole('button', {name: 'Clear local history'}).click();
     await expect(history.getByText('Local history cleared.')).toBeVisible();
     await history.reload();

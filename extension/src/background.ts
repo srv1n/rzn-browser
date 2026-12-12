@@ -33,6 +33,7 @@ import { captureOwnedFetch, waitInOwnedDocument } from './runner/documentCapture
 const isolatedFixture = wholeJobDemo || (typeof __RZN_OFFLINE_FIXTURE__ !== 'undefined' && __RZN_OFFLINE_FIXTURE__);
 import { installOwnedWorkflowTabs } from './runner/ownedTabBrowser';
 import { installRunnerSpike, loadRunner, type ManagedTabGuard } from './runner'; // BFL-T-0033 extension-runner spike
+import { openGrantedFiles } from './fleet/files';
 import { createPublicCatalog, idbCatalogStorage } from './fleet/catalog';
 import { installFleet, UPDATE_BADGE } from './fleet/boot';
 import { installSelfReload } from './fleet/self_reload'; // BFL-T-0049 reloads itself when the version on disk changes
@@ -7278,6 +7279,7 @@ if (documentCaptureDemo && ownedWorkflowTabs) {
 const consumeWholeJob = wholeJobDemo ? createWholeJobConsumer(dispatchBrokerMessageInWorker, id => { if (invocationIds.length >= 128) invocationIds.shift(); invocationIds.push(id); }, ownedWorkflowTabs) : null;
 if (wholeJobDemo) {
   // Test worker only. Never a page message, personal poll, or claim-time fetch.
+  (globalThis as any).__rznFixtureOpenFiles = openGrantedFiles;
   (globalThis as any).__rznFixtureCatalog = async (port: number, spki: number[]) => {
     if (!Number.isInteger(port) || port < 1 || port > 65535) throw new Error('Invalid fixture port');
     const verificationKey = await crypto.subtle.importKey('spki', new Uint8Array(spki), 'Ed25519', false, ['verify']);

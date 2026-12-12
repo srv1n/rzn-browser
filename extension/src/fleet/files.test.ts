@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { createFileStore, fileRef, parseFileRef } from './files';
+import { openGrantedFiles, type LocalFileGrant, createFileStore, fileRef, parseFileRef } from './files';
 import { memoryRoot } from './files_testkit';
 
 const bytes = (n: number) => new Uint8Array(n).fill(7);
@@ -49,4 +49,35 @@ describe('file store', () => {
     expect(parseFileRef('opfs:r/a.png')).toEqual({ runId: 'r', name: 'a.png' });
     expect(parseFileRef('opfs:r/../a')).toBeNull();
   });
+});
+
+it('keeps identical filenames separate across accounts, runs and screenshot grants', async () => {
+  const first: LocalFileGrant = {recipient: 'account-a', grantId: 'one', runId: 'same', kind: 'export', expiresAt: 200};
+  const {root} = memoryRoot();
+  let now = 100;
+  let live: LocalFileGrant | null = first;
+  const open = (g: LocalFileGrant) => openGrantedFiles(g, async () => live, {root, now: () => now, capBytes: 32});
+  const owner = await open(first);
+  expect(await owner.save('private.txt', bytes(7))).toBe(true);
+  expect(await owner.save('../private.txt', bytes(7))).toBe(false);
+  for (const change of [{recipient: 'account-b'}, {grantId: 'two'}, {runId: 'other'}, {kind: 'screenshot' as const}]) {
+    live = {...first, ...change};
+    expect(await owner.read('private.txt')).toBeNull();
+    expect(await owner.erase()).toBe(false);
+    const another = await open(live);
+    expect(await another.read('private.txt')).toBeNull();
+    expect(await another.save('private.txt', bytes(50))).toBe(false);
+    expect(await another.save('private.txt', bytes(9))).toBe(true);
+    expect(await another.erase()).toBe(true);
+  }
+  live = null;
+  expect(await owner.read('private.txt')).toBeNull();
+  live = first;
+  expect((await (await open(first)).read('private.txt'))?.size).toBe(7);
+  expect(await owner.erase()).toBe(true);
+  expect(await owner.read('private.txt')).toBeNull();
+  expect(await owner.save('private.txt', bytes(7))).toBe(true);
+  now = first.expiresAt;
+  expect(await owner.read('private.txt')).toBeNull();
+  expect(await owner.save('private.txt', bytes(3))).toBe(false);
 });
