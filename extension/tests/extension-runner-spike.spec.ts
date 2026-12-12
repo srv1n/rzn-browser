@@ -1,3 +1,4 @@
+import { wakeBackground } from './fixtures/wake-background';
 // BFL-T-0033: the shared Rust runner, built as WebAssembly, runs a workflow inside the
 // extension with no helper process. Needs a dev build with the runner module:
 //   src/runner/build-wasm.sh && bun run build:dev
@@ -74,7 +75,7 @@ test.beforeAll(async () => {
     channel: (process.env.RZN_PW_CHANNEL || (process.env.RZN_PW_HEADFUL === '1' ? undefined : 'chromium')) as any,
     args,
   });
-  worker = context.serviceWorkers().find((w) => w.url().includes('background')) || (await context.waitForEvent('serviceworker'));
+  worker = await wakeBackground(context);
   extensionId = new URL(worker.url()).host;
   await expect
     .poll(() => worker.evaluate(() => typeof (globalThis as any).__rznRunner?.run === 'function'), { timeout: 10_000 })

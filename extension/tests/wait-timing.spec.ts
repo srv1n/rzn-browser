@@ -1,3 +1,4 @@
+import { wakeBackground } from './fixtures/wake-background';
 import { chromium, expect, test, type BrowserContext, type Worker } from '@playwright/test';
 import { execFileSync } from 'node:child_process';
 import fs from 'node:fs';
@@ -85,8 +86,15 @@ async function inBrowser<T>(fixture: Fixture, drive: (worker: Worker) => Promise
         '--no-proxy-server', '--disable-background-networking', '--disable-component-update', '--ignore-certificate-errors',
       ],
     });
-    const worker = context.serviceWorkers().find(w => w.url().includes('background')) || await context.waitForEvent('serviceworker', w => w.url().endsWith('/background.js'));
-    await expect.poll(() => worker.evaluate(() => typeof (globalThis as any).__rznRunner?.run)).toBe('function');
+    const worker = await wakeBackground(context);
+    try {
+      await expect.poll(() => worker.evaluate(() => typeof (globalThis as any).__rznRunner?.run)).toBe('function');
+    } catch (error) {
+      console.log('Fixture startup failed', await worker.evaluate(() => ({
+        url: location.pathname, extension: !!chrome.runtime?.id, globals: Object.keys(globalThis).filter(k => k.startsWith('__rzn')),
+      })), context.serviceWorkers().map(w => new URL(w.url()).pathname));
+      throw error;
+    }
     await worker.evaluate(() => {
       const global = globalThis as any;
       global.waitBenchmarkDebuggerAttempts = 0;

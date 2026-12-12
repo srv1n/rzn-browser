@@ -1,3 +1,4 @@
+import { wakeBackground } from './fixtures/wake-background';
 // Why the LinkedIn workflows set use_cdp_eval (BFL-T-0038; docs/features/extension_runner/README.md,
 // "LinkedIn and the debugger"). A fixture page at www.linkedin.com carries the Content-Security-Policy
 // LinkedIn sends its signed-in pages (copied from the /feed/ response on 3 Dec 2026: script-src lists
@@ -79,7 +80,7 @@ test.describe('legacy workflow comparison', () => {
         body: '<!doctype html><html><head><title>Feed | LinkedIn</title></head><body><main><h1>Fixture</h1></main></body></html>',
       }),
     );
-    worker = context.serviceWorkers().find((w) => w.url().includes('background')) || (await context.waitForEvent('serviceworker'));
+    worker = await wakeBackground(context);
     await expect.poll(() => worker.evaluate(() => typeof (globalThis as any).__rznTestHandleBrokerMessage), { timeout: 10_000 }).toBe('function');
   });
 

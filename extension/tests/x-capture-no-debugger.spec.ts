@@ -1,3 +1,4 @@
+import { wakeBackground } from './fixtures/wake-background';
 // X read workflows with capture_responses on the page backend: chrome.debugger is never attached,
 // so Chrome never shows "started debugging this browser" (BFL-T-0038, backend
 // docs/plans/browser-fleet/extension-runner.md section 3.6). Headless Chromium with the dev build
@@ -167,7 +168,7 @@ test.describe('legacy workflow comparison', () => {
         '--host-resolver-rules=MAP * ~NOTFOUND', `--disable-extensions-except=${extensionPath}`, `--load-extension=${extensionPath}`],
     });
     await routeX(context);
-    worker = context.serviceWorkers().find((w) => w.url().includes('background')) || (await context.waitForEvent('serviceworker'));
+    worker = await wakeBackground(context);
     await expect.poll(() => worker.evaluate(() => typeof (globalThis as any).__rznTestHandleBrokerMessage), { timeout: 10_000 }).toBe('function');
     // Every chrome.debugger attach the extension makes is recorded (and still made).
     await worker.evaluate(() => {
