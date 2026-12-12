@@ -52,12 +52,15 @@ export function installOwnedWorkflowTabs(wait: (tabId: number, timeoutMs: number
     create: createOwnedInactiveTab,
     check: async (tabId, windowId, url, policy) => {
       if (!available(await chrome.tabs.get(tabId), windowId, url)) return null;
+      const before = await chrome.webNavigation.getFrame({ tabId, frameId: 0 });
+      if (!before?.documentId || before.errorOccurred || before.documentLifecycle !== 'active' || before.url !== url) return null;
       const [main] = await chrome.scripting.executeScript({
-        target: { tabId, frameIds: [0] },
+        target: { tabId, documentIds: [before.documentId] },
         func: inspectWorkPage,
         args: [policy],
       }) as Array<chrome.scripting.InjectionResult<ReturnType<typeof inspectWorkPage>> & { documentId?: string }>;
-      if (!main?.documentId || !main.result || !available(await chrome.tabs.get(tabId), windowId, url)) return null;
+      if (main?.frameId !== 0 || main.documentId !== before.documentId || !main.result ||
+          !available(await chrome.tabs.get(tabId), windowId, url)) return null;
       const frame = await chrome.webNavigation.getFrame({ tabId, frameId: 0 });
       if (!frame || frame.errorOccurred || frame.documentLifecycle !== 'active' || frame.documentId !== main.documentId || frame.url !== url) return null;
       return { ...main.result, documentId: main.documentId };

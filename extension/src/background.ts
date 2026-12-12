@@ -26,7 +26,10 @@ import { RZN_BUILD_SIGNATURE, RZN_EXTENSION_TARGET, RZN_PAGE_TEST_BRIDGE_ENABLED
 import { createWholeJobConsumer, validateWholeJob } from './runner/wholeJob';
 declare const __RZN_OFFLINE_FIXTURE__: boolean;
 declare const __RZN_WHOLE_JOB_DEMO__: boolean;
+declare const __RZN_DOCUMENT_CAPTURE__: boolean;
 const wholeJobDemo = typeof __RZN_WHOLE_JOB_DEMO__ !== 'undefined' && __RZN_WHOLE_JOB_DEMO__;
+const documentCaptureDemo = wholeJobDemo && typeof __RZN_DOCUMENT_CAPTURE__ !== 'undefined' && __RZN_DOCUMENT_CAPTURE__;
+import { captureOwnedFetch, waitInOwnedDocument } from './runner/documentCapture';
 const isolatedFixture = wholeJobDemo || (typeof __RZN_OFFLINE_FIXTURE__ !== 'undefined' && __RZN_OFFLINE_FIXTURE__);
 import { installOwnedWorkflowTabs } from './runner/ownedTabBrowser';
 import { installRunnerSpike, type ManagedTabGuard } from './runner'; // BFL-T-0033 extension-runner spike
@@ -2609,6 +2612,7 @@ function withContentScriptCommand(message: any): any {
 
 // Ensure content script is ready with handshake
 async function ensureContentReady(tabId: number, injectPath = 'contentScript.js', timeoutMs = 5000): Promise<void> {
+  if (documentCaptureDemo) throw new Error('The isolated document experiment does not install a content bridge.');
   // 1) Ensure URL is http(s)
   const tab = await chrome.tabs.get(tabId);
   const url = tab.url || tab.pendingUrl || '';
@@ -2842,6 +2846,7 @@ function messageTimeoutForStep(step: any): number {
 }
 
 async function ensureEvalBridgeReady(tabId: number, timeoutMs = 8000): Promise<void> {
+  if (documentCaptureDemo) throw new Error('The isolated document experiment does not install an eval bridge.');
   let url = '';
   try {
     const tab = await chrome.tabs.get(tabId);
@@ -5016,6 +5021,30 @@ async function handleBrokerMessage(
       let tabId: number | undefined;
       const step = message.payload?.step;
       const stepType = typeof step?.type === 'string' ? step.type : '';
+      if (documentCaptureDemo) {
+        const ids = { req_id: isOrchestratorFormat ? undefined : requestId, task_id: isOrchestratorFormat ? requestId : undefined };
+        if (stepType === 'capture_responses' || step?.captured_responses === true) {
+          sendResponseToBroker({ ...ids, success: false, error_code: 'CAPTURE_INCOMPLETE',
+            error_msg: 'Early responses are unavailable before document approval. Only an approved post-grant fetch can be observed.' });
+          return;
+        }
+        // Navigation is handled by the owned-tab registry before dispatch.
+        // No legacy tab selection, content-script fallback or debugger path.
+        if (!managedTab || requestedTabId === undefined ||
+            !['wait_for_element', 'execute_javascript'].includes(stepType) || step.use_cdp_eval) {
+          sendResponseToBroker({ ...ids, success: false, error_code: 'OWNED_DOCUMENT_REQUIRED',
+            error_msg: 'Only reviewed reads on the current owned document are supported.' });
+          return;
+        }
+        if (stepType === 'wait_for_element') {
+          const reply = await guardedBrokerSideEffect(brokerLease, 'wait for approved document selector',
+            () => waitInOwnedDocument(requestedTabId, managedTab, step))
+            .then(() => ({ success: true, result: true }),
+              (e: Error) => ({ success: false, error_code: 'DOCUMENT_WAIT_FAILED', error_msg: e.message }));
+          sendResponseToBroker({ ...ids, ...reply });
+          return;
+        }
+      }
       const requiresExistingTab =
         stepType !== 'open_new_tab' &&
         stepType !== 'navigate_to_url' &&
@@ -6824,6 +6853,7 @@ if (chrome.runtime?.onInstalled?.addListener) {
     try {
       // A registration outlives a self-update, and its old v/<version>/ path goes away: register afresh.
       await chrome.scripting.unregisterContentScripts({ ids: ['rzn_main'] }).catch(() => undefined);
+      if (documentCaptureDemo) return;
       await chrome.scripting.registerContentScripts([{
         id: 'rzn_main',
         js: [assetPath('contentScript.js')],
@@ -7223,6 +7253,11 @@ const invocationIds: string[] = [];
 const nativeStepAttempts: string[] = [];
 const demoFrames: {jobId: string; requestId: string; portEpoch: number; replied: boolean}[] = [];
 const ownedWorkflowTabs = wholeJobDemo ? installOwnedWorkflowTabs(waitForTabComplete) : undefined;
+// Worker-only fixture seam. No content listener, page message or fleet input
+// can supply a grant, register a site or request a new capture operation.
+if (documentCaptureDemo && ownedWorkflowTabs) {
+  (globalThis as any).__rznDocumentScope = { tabs: ownedWorkflowTabs, capture: captureOwnedFetch.bind(null, ownedWorkflowTabs) };
+}
 const consumeWholeJob = wholeJobDemo ? createWholeJobConsumer(dispatchBrokerMessageInWorker, id => { if (invocationIds.length >= 128) invocationIds.shift(); invocationIds.push(id); }, ownedWorkflowTabs) : null;
 if (wholeJobDemo) {
   (globalThis as any).__rznWholeJobFrames = demoFrames;
@@ -8748,6 +8783,7 @@ function isWorkflowSessionTab(tabId: number): boolean {
 // Where each tab's current navigation started, so a redirect to another site is seen.
 const captureNavigationStart = new Map<number, string>();
 async function capturePageLoad(details: { tabId: number; frameId: number; url: string }, from?: string, rendered?: boolean): Promise<void> {
+  if (documentCaptureDemo) return;
   if (details.frameId !== 0 || !/^https?:/.test(details.url)) return;
   await captureSites.refresh();
   await onPageLoaded({ tabId: details.tabId, frameId: 0, url: details.url, from, rendered }, {

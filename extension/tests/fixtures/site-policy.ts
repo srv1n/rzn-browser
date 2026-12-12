@@ -1,3 +1,4 @@
+import { wakeBackground } from './wake-background';
 // Only use this runner with the unpublished whole-job build. The browser cannot resolve
 // external hosts, has its own home/profile, and may connect only to the fixture server.
 import { chromium, expect, type BrowserContext, type Worker } from '@playwright/test';
@@ -77,7 +78,7 @@ export async function withSitePolicyFixture(
       ],
     });
     await context.route('**/*', route => new URL(route.request().url()).origin === origin ? route.continue() : route.abort());
-    const worker = context.serviceWorkers()[0] ?? await context.waitForEvent('serviceworker', { timeout: 10_000 });
+    const worker = await wakeBackground(context);
     await expect.poll(async () => worker.evaluate(() => ({
       bridge: typeof (globalThis as any).__rznTestHandleBrokerMessage,
       demo: Array.isArray((globalThis as any).__rznWholeJobInvocations),

@@ -117,6 +117,13 @@ export async function buildFor(browser: ExtensionBuildTarget, options: BuildOpti
   const distDir = path.join(distRootDir, browser);
   const buildSignatureValue = options.buildSignature ?? buildSignature();
   const merged = await buildManifestForTarget(browser, rootDir);
+  // A separate, unpublished experiment. Never change the reference build or
+  // the original whole-job capability measurement based on this flag alone.
+  if (process.env.RZN_WHOLE_JOB_DEMO === '1' && process.env.RZN_PAGE_TEST_BRIDGE_ENABLED === '1' &&
+      process.env.RZN_DOCUMENT_CAPTURE === '1') {
+    delete merged.content_scripts;
+    delete merged.externally_connectable;
+  }
   const cachebusterVersion = (CHROMIUM_EXTENSION_TARGETS as readonly string[]).includes(browser)
     ? chromeManifestVersionForBuildSignature(buildSignatureValue)
     : undefined;

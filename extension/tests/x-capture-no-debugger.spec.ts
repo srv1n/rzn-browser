@@ -275,6 +275,7 @@ ${frame ? '<iframe src="/capture/frame" title="Same origin frame"></iframe>' : '
 
 test('two_tab_capture_scope', async () => {
   test.skip(process.env.RZN_WHOLE_JOB_DEMO !== '1', 'requires the unpublished demo build');
+  test.skip(process.env.RZN_DOCUMENT_CAPTURE === '1', 'the original A2 observation uses the unmodified demo; scoped proof follows');
   test.setTimeout(90_000);
   const requests: string[] = [];
   const docs = new Map([
@@ -377,6 +378,152 @@ test('two_tab_capture_scope', async () => {
     console.log('A2 capture scope: DEFER', JSON.stringify({
       approved, afterRedirect, unrelatedClones, frameClones: [], postCancelNewDocumentClones,
       sameDocumentDisarmed: true,
+    }));
+  });
+});
+
+test('only_owned_document_instrumented: no_capture_before_grant and hooks_removed_on_stop', async () => {
+  test.skip(process.env.RZN_WHOLE_JOB_DEMO !== '1' || process.env.RZN_DOCUMENT_CAPTURE !== '1',
+    'requires the unpublished document capture build');
+  test.setTimeout(90_000);
+  const fixture = (id: string, frame = false) => scopeDocument(id, ['/responses/' + id], frame)
+    .replace('</body>', '<main data-guest></main><script>window.fixtureFetch = fetch;</script></body>');
+  const documents = new Map([
+    ['/capture/approved', fixture('early', true)],
+    ['/capture/unrelated', fixture('personal')],
+    ['/capture/frame', fixture('frame')],
+    ['/capture/outside', fixture('redirect')],
+  ]);
+  const responses = new Set(['early', 'personal', 'frame', 'redirect', 'approved', 'other', 'after-cancel']);
+  await withSitePolicyFixture((req, res) => {
+    const path = req.url ?? '';
+    if (path === '/escape') return res.writeHead(302, { location: '/capture/outside' }).end();
+    if (path === '/responses/bounce') return res.writeHead(302, { location: '/responses/approved' }).end();
+    const body = documents.get(path);
+    if (body) return res.writeHead(200, { 'content-type': 'text/html', 'cache-control': 'no-store' }).end(body);
+    const id = path.slice('/responses/'.length);
+    if (path.startsWith('/responses/') && responses.has(id)) {
+      return res.writeHead(200, { 'content-type': 'application/json', 'cache-control': 'no-store' }).end(JSON.stringify({ id }));
+    }
+    res.writeHead(404).end();
+  }, async ({ context, worker, origin }) => {
+    const sessionId = 'pw-owned-document';
+    const config = await worker.evaluate(async () => {
+      const g = globalThis as any;
+      g.injections = [];
+      const execute = chrome.scripting.executeScript.bind(chrome.scripting);
+      (chrome.scripting as any).executeScript = (request: any, ...rest: any[]) => {
+        g.injections.push({ ...request.target, world: request.world ?? 'ISOLATED' });
+        return execute(request, ...rest);
+      };
+      return {
+        manifest: chrome.runtime.getManifest().content_scripts ?? [],
+        dynamic: await chrome.scripting.getRegisteredContentScripts(),
+        policy: typeof g.__rznDocumentScope?.capture,
+      };
+    });
+    expect(config).toEqual({ manifest: [], dynamic: [], policy: 'function' });
+    expect(await broker(worker, 'execute_step', sessionId, {
+      step: { type: 'capture_responses', backend: 'page', url_pattern: '/responses/' },
+    })).toMatchObject({ success: false, error_code: 'CAPTURE_INCOMPLETE' });
+
+    const other = await context.newPage();
+    await other.goto(origin + '/capture/unrelated');
+    // Fulfilled in memory. No second fixture socket, real host or DNS resolution.
+    await context.route('http://unrelated.invalid/**', route => {
+      const doc = new URL(route.request().url()).pathname === '/';
+      return route.fulfill({ status: 200, contentType: doc ? 'text/html' : 'application/json',
+        body: doc ? fixture('outside') : JSON.stringify({ id: 'outside' }) });
+    });
+    const outside = await context.newPage();
+    await outside.goto('http://unrelated.invalid/');
+
+    // Only the extension registry creates and checks the work tab. Test
+    // approval comes from the worker, never from an event sent by the page.
+    const grant = await worker.evaluate(async ({ origin, sessionId }) => {
+      const { tabs } = (globalThis as any).__rznDocumentScope;
+      tabs.open(sessionId, { source: 'local', account: 'guest', workflowHash: 'fixture',
+        policy: { site: origin, startPath: '^/capture/approved$', readySelector: 'main',
+          guestSelector: '[data-guest]', accountSelector: '[data-user]', accountPath: '^/user/([^/]+)$', challengeSelector: '[data-challenge]', blockedSelector: '[data-blocked]' },
+      }, () => false);
+      const page = origin + '/capture/approved';
+      await tabs.navigate(sessionId, page, 15_000);
+      const { tabId, documentId } = await tabs.current(sessionId);
+      return { sessionId, tabId, documentId, page, response: origin + '/responses/approved' };
+    }, { origin, sessionId });
+    const owned = context.pages().find(p => p.url() === grant.page)!;
+    expect(owned).toBeDefined();
+    const frame = owned.frame({ url: origin + '/capture/frame' })!;
+    expect(frame).not.toBeNull();
+
+    const pristine = async (doc: Page | Frame, id: string) => {
+      await expect(doc.locator('html')).toHaveAttribute('data-responses', JSON.stringify([{ id }]));
+      expect(await doc.evaluate(() => ({
+        early: document.documentElement.dataset.captureHook,
+        clones: document.documentElement.dataset.clones ?? '[]',
+        original: fetch === (window as any).fixtureFetch,
+        bridge: !!(window as any).__rznPageBridgeInstalled,
+        shadow: !!(window as any).__rznShadowRoots,
+      }))).toEqual({ early: 'false', clones: '[]', original: true, bridge: false, shadow: false });
+    };
+    const request = (doc: Page | Frame, id: string) =>
+      doc.evaluate(id => fetch('/responses/' + id).then(r => r.json()), id);
+    const armed = () => owned.evaluate(() => fetch !== (window as any).fixtureFetch);
+    const start = async () => {
+      await worker.evaluate(grant => {
+        const g = globalThis as any;
+        g.controller = new AbortController();
+        g.reading = g.__rznDocumentScope.capture(grant, g.controller.signal);
+      }, grant);
+      await expect.poll(armed).toBe(true);
+    };
+    const result = () => worker.evaluate(() => (globalThis as any).reading);
+    await pristine(owned, 'early');
+    await pristine(other, 'personal');
+    await pristine(frame, 'frame');
+    await pristine(outside, 'outside');
+    expect(await worker.evaluate(grant => (globalThis as any).__rznDocumentScope.capture(
+      { ...grant, documentId: 'stale' }, new AbortController().signal), grant)).toEqual({ status: 'incomplete' });
+    expect(await armed()).toBe(false);
+    await start();
+    for (const doc of [frame, other, outside]) {
+      await doc.evaluate(grant => window.postMessage({ cmd: 'capture_responses', ...grant }, '*'), grant);
+      await request(doc, 'approved');
+    }
+    await pristine(other, 'personal');
+    await pristine(frame, 'frame');
+    await pristine(outside, 'outside');
+    expect(await request(owned, 'other')).toEqual({ id: 'other' });
+    expect(await request(owned, 'bounce')).toEqual({ id: 'approved' });
+    await expect(owned.locator('html')).not.toHaveAttribute('data-clones', /./);
+    expect(await request(owned, 'approved')).toEqual({ id: 'approved' });
+    expect(await result()).toEqual({ status: 'observed', json: { id: 'approved' } });
+    expect(await armed()).toBe(false);
+    await expect(owned.locator('html')).toHaveAttribute('data-clones', '["/responses/approved"]');
+
+    await start();
+    await worker.evaluate(() => (globalThis as any).controller.abort());
+    expect(await result()).toEqual({ status: 'incomplete' });
+    expect(await armed()).toBe(false);
+    expect(await request(owned, 'approved')).toEqual({ id: 'approved' });
+    await expect(owned.locator('html')).toHaveAttribute('data-clones', '["/responses/approved"]');
+
+    await start();
+    await owned.goto(origin + '/escape');
+    expect(await result()).toEqual({ status: 'incomplete' });
+    await pristine(owned, 'redirect');
+    expect(await worker.evaluate(grant => (globalThis as any).__rznDocumentScope.capture(
+      grant, new AbortController().signal), grant)).toEqual({ status: 'incomplete' });
+    await request(owned, 'approved');
+    await pristine(owned, 'redirect');
+    const injections = await worker.evaluate(() => (globalThis as any).injections as any[]);
+    expect(injections.some(i => i.world === 'MAIN')).toBe(true);
+    for (const injection of injections) {
+      expect(injection).toEqual({ tabId: grant.tabId, documentIds: [grant.documentId], world: expect.any(String) });
+    }
+    console.log('Document capture: post-approval fetch only', JSON.stringify({
+      origin, tab: grant.tabId, document: grant.documentId, injections: injections.length,
+      personal: 0, frame: 0, unrelatedOrigin: 0, redirect: 0,
     }));
   });
 });
