@@ -60,7 +60,8 @@ it.skipIf(process.env.RZN_WHOLE_JOB_DEMO !== '1')('real CLI and native host deli
             receivedJobs.push(message.payload.job);
             result = await consume(message.payload.job, 'local');
           } else if (message.cmd === 'ping') {
-            result = {browser: 'chromium', extension_target: 'chromium'};
+            result = {pong: true, browser: 'chromium', extension_target: 'chromium',
+              browser_instance_id: 'framed-port-profile', extension_worker_boot_id: 'framed-port-worker'};
           } else {
             throw Error('Unexpected command on real native host: ' + message.cmd);
           }
