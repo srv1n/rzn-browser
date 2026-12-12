@@ -1,3 +1,4 @@
+import { wakeBackground } from './fixtures/wake-background';
 import { chromium, expect, test, type BrowserContext, type Worker } from '@playwright/test';
 import { execFile, spawn } from 'node:child_process';
 import { createHash } from 'node:crypto';
@@ -96,7 +97,7 @@ test('whole-job demo compares actual CLI and helper-free fleet against golden Re
       } else if (req.url?.startsWith('/r/NewParents/')) {
         requests.push(req.url);
         if (req.url.endsWith('&after=first')) await queuePage;
-        if (requests.length === 4) await pendingPage;
+        if (requests.length === 6) await pendingPage;
         res.writeHead(200, { 'content-type': 'text/html', 'cache-control': 'no-store' }).end(LISTING_HTML);
       } else res.writeHead(404).end();
     });
@@ -115,7 +116,7 @@ test('whole-job demo compares actual CLI and helper-free fleet against golden Re
           '--disable-features=AutofillServerCommunication', '--no-proxy-server', '--disable-background-networking', '--disable-component-update', '--ignore-certificate-errors'],
       });
       contexts.push(context);
-      const worker = context.serviceWorkers()[0] || await context.waitForEvent('serviceworker');
+      const worker = await wakeBackground(context);
       expect(new URL(worker.url()).host, 'service worker origin must match native manifest').toBe(extensionId);
       await expect.poll(() => worker.evaluate(() => ({
         native: typeof chrome.runtime?.connectNative,
@@ -221,6 +222,15 @@ test('whole-job demo compares actual CLI and helper-free fleet against golden Re
     const personal = await local.context.newPage();
     await personal.goto('https://old.reddit.com/r/Personal/top/');
     await personal.locator('#draft').fill('unsaved personal draft');
+    const foreground = await local.context.newPage();
+    await foreground.bringToFront();
+    await local.worker.evaluate(() => {
+      const events = (globalThis as any).__tabEvents = {created: [] as number[], focused: [] as number[], closed: [] as number[]};
+      chrome.tabs.onCreated.addListener(t => events.created.push(t.id!));
+      chrome.tabs.onActivated.addListener(t => events.focused.push(t.tabId));
+      chrome.tabs.onRemoved.addListener(id => events.closed.push(id));
+    });
+    const events = () => local.worker.evaluate(() => (globalThis as any).__tabEvents);
     const snapshot = () => local.worker.evaluate(async () => {
       const tabs = await chrome.tabs.query({});
       return {
@@ -231,7 +241,8 @@ test('whole-job demo compares actual CLI and helper-free fleet against golden Re
     });
     const before = await snapshot();
     expect(before.personal).toBeDefined();
-    expect(before.active).toContain(before.personal);
+    expect(before.active).toHaveLength(1);
+    expect(before.active).not.toContain(before.personal);
     const received = await submit(localJob);
     expect(received).toMatchObject({job_id: localJob.job_id, workflow_hash: workflowHash, result_hash: resultHash,
       status: 'succeeded', run_result: { workflow_id: localJob.workflow_id, run_id: localJob.job_id, status: 'succeeded' }});
@@ -301,13 +312,37 @@ test('whole-job demo compares actual CLI and helper-free fleet against golden Re
     expect(queueTrace.at(-1).portEpoch).toBeGreaterThan(queueTrace[0].portEpoch);
     console.log('Paired queue', JSON.stringify({queueTrace, requests, firstResult: firstResult.status,
       secondResult: secondResult.status, cancelled: await status('queue-cancel'), expired: await status('queue-expire')}));
+    const [taken] = retained.owned;
+    expect(await events()).toEqual({created: [taken.id], focused: [], closed: []});
+    // A user selects the previously parked tab. Never reclaim or close it.
+    await local.worker.evaluate(async id => { await chrome.tabs.update(id!, {active: true}); }, taken.id);
+    await expect.poll(async () => (await events()).focused).toEqual([taken.id]);
+    expect(await submit(queueJob('takeover'))).toMatchObject({status: 'succeeded', result_hash: resultHash});
+    const afterTakeover = await snapshot();
+    expect(afterTakeover.active).toEqual([taken.id]);
+    expect(afterTakeover.owned).toHaveLength(2);
+    const replacement = afterTakeover.owned.find(t => !t.active)!;
+    await local.worker.evaluate(id => chrome.tabs.remove(id!), replacement.id);
+    await expect.poll(async () => (await events()).closed).toEqual([replacement.id]);
+    expect(await submit(queueJob('reopen'))).toMatchObject({status: 'succeeded', result_hash: resultHash});
+    const last = await snapshot();
+    expect(last.active).toEqual([taken.id]);
+    expect(last.owned).toHaveLength(2);
+    expect(last.personal).toBe(before.personal);
+    const reopened = last.owned.find(t => !t.active)!;
+    expect(new Set([taken.id, replacement.id, reopened.id]).size).toBe(3);
+    await expect(personal.locator('#draft')).toHaveText('unsaved personal draft');
+    expect(await events()).toEqual({created: [taken.id, replacement.id, reopened.id], focused: [taken.id], closed: [replacement.id]});
+    expect(await invocations(local.worker)).toEqual([localJob.job_id, 'queue-first', 'queue-second', 'queue-takeover', 'queue-reopen']);
+    expect(await nativeSteps(local.worker)).toEqual([]);
+    console.log('Owned tab timeline', JSON.stringify(await events()));
     await local.context.close();
     await expect.poll(targets).toEqual([]);
 
     const fleetJob = job('fleet-demo');
     fake.queue.push({ ...fleetJob, lane: 'mine', lease_expires_at_ms: Date.now() + 120_000, execution_deadline_seconds: 60 });
     try {
-      await expect.poll(async () => { await checkIn(fleet.worker); return requests.length; }, {timeout: 15_000}).toBe(4);
+      await expect.poll(async () => { await checkIn(fleet.worker); return requests.length; }, {timeout: 15_000}).toBe(6);
       await checkIn(fleet.worker);
       expect(fake.polls.at(-1)).toMatchObject({active_job_ids: [fleetJob.job_id], max_jobs: 0});
       expect(fake.results).toEqual([]);
@@ -321,7 +356,7 @@ test('whole-job demo compares actual CLI and helper-free fleet against golden Re
         run_result: { run_id: fleetJob.job_id, workflow_id: fleetJob.workflow_id, status: 'succeeded' } } });
     expect(post.body.run_result.output).toEqual(expected);
     expect(post.body.run_result.output).toEqual(received.run_result.output);
-    expect(requests).toEqual(['', 'first', 'second', ''].map(after => '/r/NewParents/top/?t=all&limit=25&after=' + after));
+    expect(requests).toEqual(['', 'first', 'second', 'takeover', 'reopen', ''].map(after => '/r/NewParents/top/?t=all&limit=25&after=' + after));
     expect(await invocations(fleet.worker)).toEqual([fleetJob.job_id]);
     expect(await fleet.worker.evaluate(() => (globalThis as any).__rznNativeHostConfirmed())).toBe(false);
     expect(fake.requests.filter(p => p.includes('/catalog') || p.includes('/workflows/'))).toEqual([]);
@@ -354,7 +389,7 @@ test('whole-job demo compares actual CLI and helper-free fleet against golden Re
     expect(await nativeSteps(missing.worker)).toEqual([]);
     expect(await invocations(missing.worker)).toEqual([]);
     expect(opened).toEqual([]);
-    expect(requests).toHaveLength(4);
+    expect(requests).toHaveLength(6);
     const resultIds = [fleetJob.job_id, ...denials.map(d => d.id)];
     expect(fake.results.map(post => post.body.job_id)).toEqual(resultIds);
     await missing.context.close();
@@ -390,7 +425,7 @@ test('whole-job demo compares actual CLI and helper-free fleet against golden Re
       expect([...udp].filter(address => address !== '[2001:4860:4860::8888]:443')).toEqual([]);
       expect([...blocked.keys()].filter(id => !failed.has(id))).toEqual([]);
       expect(sockets.every(address => ['127.0.0.1:' + port, new URL(serverUrl).host].includes(address))).toBe(true);
-      expect(urls.filter(u => u === 'site/r/NewParents/top/')).toHaveLength([3, 1, 0][i]);
+      expect(urls.filter(u => u === 'site/r/NewParents/top/')).toHaveLength([5, 1, 0][i]);
       expect(urls.filter(u => u === 'site/r/Personal/top/')).toHaveLength(i === 0 ? 1 : 0);
       const results = i === 1 ? resultIds.map(id => 'fleet/v1/fleet/jobs/' + id + '/result') : [];
       expect(urls.filter(u => u.startsWith('fleet/') && u !== 'fleet/v1/fleet/poll')).toEqual(results);
@@ -401,7 +436,7 @@ test('whole-job demo compares actual CLI and helper-free fleet against golden Re
     }
     console.log(JSON.stringify({ fixture: 'loopback HTTPS old.reddit.com', workflowHash, wasmHash, resultHash,
       output: received.run_result.output, requests, recipients: [localJob.job_id, post.path],
-      invocations: [localJob.job_id, 'queue-first', 'queue-second', fleetJob.job_id], nativeStepAttempts: 0, fleetDenials: denials.map(d => [d.id, d.code]), rejected: [bad, failure].map(r => r.run_result?.error?.code) }));
+      invocations: [localJob.job_id, 'queue-first', 'queue-second', 'queue-takeover', 'queue-reopen', fleetJob.job_id], nativeStepAttempts: 0, fleetDenials: denials.map(d => [d.id, d.code]), rejected: [bad, failure].map(r => r.run_result?.error?.code) }));
   } finally {
     for (const context of contexts.reverse()) await context.close();
     supervisor?.kill();
