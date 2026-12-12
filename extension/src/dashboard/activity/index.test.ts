@@ -30,3 +30,15 @@ describe('activity page', () => {
     expect(paramFields({ workflow_id: 'x/open', params: [] })).toContain('takes no inputs');
   });
 });
+
+it('explains missing results separately from run status', () => {
+  for (const [delivery, message] of [
+    ['delivery_pending', 'Waiting to deliver'], ['delivery_expired', 'Delivery expired'],
+    ['delivery_revoked', 'Device access changed'], ['delivery_quota', 'No space'],
+    ['delivered', 'Result delivered'],
+  ]) {
+    const html = activityTable([entry({delivery, status: 'failed'})]);
+    expect(html).toContain('failed');
+    expect(html).toContain(message);
+  }
+});

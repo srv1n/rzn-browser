@@ -372,6 +372,15 @@ test('whole-job demo compares actual CLI and helper-free fleet against golden Re
     await history.goto(origin + 'dashboard.html#activity');
     await expect(history.locator('[data-activity="fleet-demo"]')).toContainText('Result delivered to the requester.');
     await expect(history.locator('[data-activity-list]')).not.toContainText('aaa111');
+    const audit = await history.evaluate(async () => {
+      const dir = await navigator.storage.getDirectory();
+      const names: string[] = [];
+      for await (const key of (dir as any).keys()) names.push(key);
+      return {storedRunFiles: names.includes('rzn-run-files'), summary: document.querySelector('[data-activity-list]')?.textContent};
+    });
+    expect(audit.storedRunFiles).toBe(false);
+    expect(audit.summary).not.toContain('fld_test');
+    console.log('Activity proof: delivery shown, no listing text, no run files');
     await history.getByRole('button', {name: 'Clear local history'}).click();
     await expect(history.getByText('Local history cleared.')).toBeVisible();
     await history.reload();

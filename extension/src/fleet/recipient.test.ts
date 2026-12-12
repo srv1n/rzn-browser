@@ -177,3 +177,17 @@ it('expires a held result without polling and preserves the original failure and
   expect(await view()).toMatchObject([{status: 'failed', delivery: 'delivery_expired', finished_at_ms: 1250}]);
   expect(fetch).toHaveBeenCalledOnce();
 });
+
+it('reports a full pending queue without evicting earlier results or posting the ninth', async () => {
+  const fetch = vi.fn(async () => new Response(null, {status: 503}));
+  const {boot, jobs, session} = setup(fetch);
+  for (let i = 1; i <= 9; i++) {
+    await jobs.onAssignments([{...assignment, job_id: 'job_' + i}]);
+    await jobs.idle();
+  }
+  const held = Object.values(await session.get<Record<string, any>>(PENDING_RESULTS_KEY) ?? {});
+  expect(held.map(p => p.job_id)).toEqual(Array.from({length: 8}, (_, i) => 'job_' + (i + 1)));
+  expect(fetch).toHaveBeenCalledTimes(8);
+  const view = (await boot.handleMessage({method: 'account.activity'}, own)).result;
+  expect(view.entries[0]).toMatchObject({id: 'job_9', status: 'succeeded', delivery: 'delivery_quota'});
+});
