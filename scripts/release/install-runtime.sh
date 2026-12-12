@@ -164,35 +164,192 @@ stop_previous_supervisor() {
   PREVIOUS_SUPERVISOR_CLI=""
 }
 
-install_extension_release() {
+install_extension_release() (
   ext_dir=${RZN_EXTENSION_DIR:-"$HOME/Downloads/rzn-extension"}
   ext_url=${RZN_EXTENSION_RELEASE_URL:-"https://files.rzn.ai/extension/rzn-extension.zip"}
   if [ -f "$ext_dir/manifest.json" ]; then
     echo "[INFO] Extension already at $ext_dir; it updates itself every hour, leaving it untouched."
-    return 0
+    exit 0
   fi
-  mkdir -p "$(dirname "$ext_dir")"
-  ext_tmp=$(mktemp -d)
-  ext_staged=$(mktemp -d "$(dirname "$ext_dir")/.rzn-extension.new.XXXXXX")
+  if ! command -v python3 >/dev/null 2>&1; then
+    echo "[ERROR] Python 3 is required to validate and install the extension release." >&2
+    exit 1
+  fi
+
+  ext_tmp=$(mktemp -d "${TMPDIR:-/tmp}/rzn-extension.XXXXXX")
+  trap 'rm -rf "$ext_tmp"' EXIT
+  trap 'exit 1' HUP INT TERM
   echo "[INFO] Downloading $ext_url"
-  if ! curl -fsSL "$ext_url" -o "$ext_tmp/rzn-extension.zip" \
-    || ! unzip -q "$ext_tmp/rzn-extension.zip" -d "$ext_staged"; then
-    rm -rf "$ext_tmp" "$ext_staged"
+  if ! curl -q -fsSL "$ext_url" -o "$ext_tmp/rzn-extension.zip"; then
     echo "[ERROR] Could not download the RZN extension from $ext_url" >&2
-    return 1
+    exit 1
   fi
-  for required in manifest.json background.js dashboard.html; do
-    if [ ! -f "$ext_staged/$required" ]; then
-      rm -rf "$ext_tmp" "$ext_staged"
-      echo "[ERROR] Downloaded extension is incomplete; missing $required" >&2
-      return 1
-    fi
-  done
-  rm -rf "$ext_dir"
-  mv "$ext_staged" "$ext_dir"
-  rm -rf "$ext_tmp"
-  echo "[OK] Extension installed: $ext_dir"
-}
+
+  # The runtime bundle ships this script as its install.sh. Keep the archive
+  # checks here so both entry points run the same validation.
+  python3 -I - "$ext_tmp/rzn-extension.zip" "$ext_dir" <<'PYTHON'
+import json
+import os
+import re
+import shutil
+import stat
+import sys
+import tempfile
+from pathlib import Path
+from zipfile import BadZipFile, ZipFile
+
+
+def path_parts(name):
+    if not isinstance(name, str) or any(c in name for c in "\\:%?#"):
+        raise ValueError(f"invalid extension path: {name!r}")
+    parts = name.split("/")
+    if any(p in ("", ".", "..") for p in parts) or any(ord(c) < 32 for c in name):
+        raise ValueError(f"invalid extension path: {name!r}")
+    return parts
+
+
+def validate_release(archive):
+    manifest = json.loads(archive.read("manifest.json"))
+    if not isinstance(manifest, dict) or manifest.get("manifest_version") != 3:
+        raise ValueError("manifest.json must describe a Manifest V3 extension")
+    version = manifest.get("version")
+    if not isinstance(version, str) or not re.fullmatch(r"[0-9]+(?:\.[0-9]+){0,3}", version):
+        raise ValueError(f"invalid extension version: {version!r}")
+    root = f"v/{version}"
+    prefix = root + "/"
+    files, names = {}, set()
+    for entry in archive.infolist():
+        name = entry.orig_filename
+        directory = entry.is_dir()
+        name = name[:-1] if directory else name
+        path_parts(name)
+        mode = stat.S_IFMT(entry.external_attr >> 16)
+        if mode not in (0, stat.S_IFDIR if directory else stat.S_IFREG):
+            raise ValueError(f"unsupported archive entry: {name}")
+        if not (name.startswith(prefix) or (directory and name in ("v", root))
+                or (not directory and name == "manifest.json")):
+            raise ValueError(f"archive entry outside the versioned layout: {name}")
+        if name in names:
+            raise ValueError(f"duplicate archive entry: {name}")
+        names.add(name)
+        if not directory:
+            files[name] = entry
+
+    def target(name, pattern=False):
+        parts = path_parts(name)
+        if not name.startswith(prefix) or len(parts) < 3:
+            raise ValueError(f"manifest target is outside {prefix}: {name}")
+        if pattern and "*" in name:
+            expression = re.escape(name).replace(r"\*", ".*")
+            if any(re.fullmatch(expression, file) and files[file].file_size for file in files):
+                return
+        elif name in files and files[name].file_size:
+            return
+        raise ValueError(f"missing or empty release asset: {name}")
+
+    worker = manifest["background"]["service_worker"]
+    target(worker)
+    if worker.rsplit("/", 1)[0] != root or not worker.endswith((".js", ".mjs")):
+        raise ValueError(f"background.service_worker must be a script directly inside {prefix}")
+
+    popup = manifest["action"]["default_popup"]
+    target(popup)
+    for asset in ("dashboard.html", "contentScript.js", "pageBridge.js",
+                  "shadow-dom-instrumentation.js", "runner/rzn_runner_bg.wasm"):
+        target(prefix + asset)
+    with archive.open(files[prefix + "runner/rzn_runner_bg.wasm"]) as wasm:
+        if wasm.read(8) != b"\x00asm\x01\x00\x00\x00":
+            raise ValueError("invalid WebAssembly module header")
+
+    # Check the same path-bearing fields that the publisher rewrites.
+    def targets(value, array=False, pattern=False):
+        if array and not isinstance(value, list):
+            raise ValueError(f"expected a list of manifest targets: {value!r}")
+        for name in value if array else value.values() if isinstance(value, dict) else [value]:
+            target(name, pattern)
+
+    for script in manifest.get("content_scripts", []):
+        for key in ("js", "css"):
+            if key in script:
+                targets(script[key], array=True)
+    for key in ("icons", "chrome_url_overrides"):
+        if key in manifest:
+            targets(manifest[key])
+    for key in ("action", "browser_action"):
+        action = manifest.get(key, {})
+        if "default_icon" in action:
+            targets(action["default_icon"])
+        if "default_popup" in action:
+            target(action["default_popup"])
+    for key in ("options_page", "devtools_page"):
+        if key in manifest:
+            target(manifest[key])
+    for key, path_key in (("options_ui", "page"), ("side_panel", "default_path")):
+        if key in manifest:
+            target(manifest[key][path_key])
+    if "sandbox" in manifest:
+        targets(manifest["sandbox"]["pages"], array=True)
+    for resource in manifest.get("web_accessible_resources", []):
+        targets(resource["resources"], array=True, pattern=True)
+    for rule in manifest.get("declarative_net_request", {}).get("rule_resources", []):
+        target(rule["path"])
+    return files
+
+
+def install(archive_path, destination):
+    with ZipFile(archive_path) as archive:
+        files = validate_release(archive)
+        if not destination.name or destination.is_symlink():
+            raise ValueError(f"unsafe extension destination: {destination}")
+        destination.parent.mkdir(parents=True, exist_ok=True)
+        scratch = Path(tempfile.mkdtemp(prefix=".rzn-extension.new.", dir=destination.parent))
+        staged, backup = scratch / "staged", scratch / "previous"
+        keep_backup = False
+        try:
+            for name, entry in files.items():
+                path = staged / name
+                path.parent.mkdir(parents=True, exist_ok=True)
+                with archive.open(entry) as src, path.open("xb") as dst:
+                    shutil.copyfileobj(src, dst)
+            if (destination / "manifest.json").is_file():
+                print(f"[INFO] Extension already at {destination}; leaving it untouched.")
+                return
+            if destination.is_symlink() or (destination.exists() and not destination.is_dir()):
+                raise ValueError(f"unsafe extension destination: {destination}")
+            if destination.exists():
+                if any(child.name != "v" for child in destination.iterdir()) or (destination / "v").is_symlink():
+                    raise ValueError(f"refusing to replace nonempty directory without a manifest: {destination}")
+                destination.rename(backup)
+            try:
+                staged.rename(destination)
+            except OSError:
+                if backup.exists():
+                    try:
+                        backup.rename(destination)
+                    except OSError:
+                        keep_backup = True
+                        print(f"[ERROR] Previous extension preserved at {backup}", file=sys.stderr)
+                raise
+            if backup.exists() and any(backup.iterdir()):
+                keep_backup = True
+                print(f"[INFO] Previous incomplete extension preserved at {backup}")
+        finally:
+            if not keep_backup:
+                shutil.rmtree(scratch)
+    print(f"[OK] Extension installed: {destination}")
+
+
+try:
+    install(sys.argv[1], Path(os.path.abspath(sys.argv[2])))
+except (BadZipFile, IndexError, KeyError, OSError, RuntimeError, TypeError, ValueError) as error:
+    sys.exit(f"[ERROR] Could not install the versioned extension release: {error}")
+PYTHON
+)
+
+if [ "${1:-}" = "--extension-only" ]; then
+  install_extension_release
+  exit
+fi
 
 case "$(uname -s)" in
   Darwin)
@@ -224,16 +381,14 @@ do
   fi
 done
 
-mkdir -p "$BIN_DIR" "$CHROME_HOST_DIR" "$GLOBAL_BIN_DIR"
-
 prepare_supervisor_upgrade
+install_extension_release
 
+mkdir -p "$BIN_DIR" "$CHROME_HOST_DIR" "$GLOBAL_BIN_DIR"
 echo "[INFO] Installing binaries into: $BIN_DIR"
 install_file_atomic "$SCRIPT_DIR/bin/rzn-browser" "$BIN_DIR/rzn-browser"
 install_file_atomic "$SCRIPT_DIR/bin/rzn-native-host" "$BIN_DIR/rzn-native-host"
 stop_previous_supervisor
-
-install_extension_release
 
 if [ -d "$SCRIPT_DIR/skills" ]; then
   echo "[INFO] Installing bundled skills into: $INSTALL_ROOT/skills/builtin"
