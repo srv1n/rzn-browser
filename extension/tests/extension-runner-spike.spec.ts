@@ -190,3 +190,116 @@ test('cancellation mid-step ends the run as cancelled and closes the session', a
   expect(result.result.error.code).toBe('run_cancelled');
   expect(result.methods).toEqual(['browser.session_open', 'browser.execute_step', 'browser.session_close']);
 });
+
+// Exercise the real service worker, WASM and content-script probe against a
+// deliberately inactive local fixture. The test-only transport changes the
+// fixture between observations; no clock or readiness signal comes from it.
+async function waitFixture(source: 'local' | 'fleet', scenario: string) {
+  const readiness = {
+    context_selector: '#results', context_attribute: 'data-query', context_value: 'new',
+    result_selector: '.row', empty_selector: '.empty', blocked_selector: '.blocked',
+    partial_selector: '.partial', loading_selector: '.loading',
+  };
+  const interval = scenario === 'cancel' ? 20_000 : 125;
+  const options = {
+    readiness,
+    ...(['dwell', 'cancel'].includes(scenario) ? {
+      dwell: { min_ms: interval, typical_ms: interval, max_ms: interval },
+      observation_ms: 50, cooldown_ms: 75,
+    } : {}),
+  };
+  const manifest = {
+    ...ONE_STEP, id: 'demo/wait',
+    result: { output_selector: {step_id: 'view'} },
+    steps: [{ id: 'view', timeout_ms: scenario === 'stale' ? 450 : 2500,
+      action: {kind: 'wait', options, side_effects: ['read_only']} }],
+  };
+  return worker.evaluate(async ({ manifest, source, scenario }) => {
+    const [active] = await chrome.tabs.query({active: true, currentWindow: true});
+    const tab = await chrome.tabs.create({active: false, url: 'https://old.reddit.com/fixture-timing'});
+    const tabId = tab.id!;
+    const target = {tabId};
+    try {
+      for (let n = 0; n < 100 && (await chrome.tabs.get(tabId)).status !== 'complete'; n++) {
+        await new Promise(resolve => setTimeout(resolve, 50));
+      }
+      const observations: string[] = [];
+      let cancelled = false;
+      let lostFocus = false;
+      const step = async (method: string, params: any) => {
+        if (method === 'browser.session_open') return {session_id: 'fixture'};
+        if (method === 'browser.session_close') return {ok: true};
+        if (method !== 'browser.execute_step' || params.step.type !== 'probe_readiness') {
+          throw new Error('unexpected non-probe operation');
+        }
+        if ((await chrome.tabs.get(tabId)).active) lostFocus = true;
+        await chrome.scripting.executeScript({
+          target, args: [scenario, observations.length],
+          func: (scenario: string, n: number) => {
+            // No spinner. Unrelated mutations must not turn old rows into fresh ones.
+            if (!n) {
+              const stale = ['stale', 'late', 'empty'].includes(scenario);
+              document.body.innerHTML = '<aside></aside><main id="results" data-query="' +
+                (stale ? 'old' : 'new') + '"><p class="row">item</p></main>';
+              if (['partial', 'blocked'].includes(scenario)) {
+                document.querySelector('main')!.innerHTML += '<div class="' + scenario + '">stop</div>';
+              }
+            }
+            if (n === 2 && ['late', 'empty'].includes(scenario)) {
+              document.querySelector('main')!.outerHTML = '<main id="results" data-query="new">' +
+                (scenario === 'empty' ? '<p class="empty">none</p>' : '<p class="row">fresh</p>') + '</main>';
+            }
+            document.querySelector('aside')!.textContent = String(n);
+          },
+        });
+        const reply = await chrome.tabs.sendMessage(tabId,
+          {cmd: 'rzn_execute_step', req_id: crypto.randomUUID(), payload: params}, {frameId: 0});
+        observations.push(reply.result?.state);
+        if (scenario === 'cancel') setTimeout(() => { cancelled = true; }, 100);
+        return reply;
+      };
+      const result = await (globalThis as any).__rznRunner.runWithStep(
+        manifest, {}, {source, deadlineMs: 5000, isCancelled: () => cancelled}, step,
+      );
+      return {result, observations, inactive: !lostFocus && !(await chrome.tabs.get(tabId)).active &&
+        (await chrome.tabs.get(active.id!)).active};
+    } finally {
+      await chrome.tabs.remove(tabId);
+    }
+  }, {manifest, source, scenario});
+}
+
+test('stale_to_fresh_or_empty: result identity is required even with no spinner', async () => {
+  test.skip(live, 'fixture only');
+  for (const scenario of ['late', 'empty', 'stale', 'blocked', 'partial']) {
+    const {result, observations, inactive} = await waitFixture('local', scenario);
+    expect(inactive).toBe(true);
+    if (scenario === 'late' || scenario === 'empty') {
+      const state = scenario === 'late' ? 'ready' : 'empty';
+      expect(observations).toEqual(['pending', 'pending', state]);
+      expect(result.output).toMatchObject({readiness: state, dwell_ms: 0});
+    } else if (scenario === 'stale') {
+      expect(observations.length).toBeGreaterThan(1);
+      expect(new Set(observations)).toEqual(new Set(['pending']));
+      expect(result.error.code).toBe('readiness_timeout');
+    } else {
+      expect(result.error.code).toBe('readiness_' + scenario);
+    }
+  }
+});
+
+test('worker_dwell_inactive_tab: local and fleet include each declared interval', async () => {
+  test.skip(live, 'fixture only');
+  for (const source of ['local', 'fleet'] as const) {
+    const {result, observations, inactive} = await waitFixture(source, 'dwell');
+    expect(inactive).toBe(true);
+    expect(observations).toEqual(['ready', 'ready', 'ready', 'ready']);
+    expect(result.output).toMatchObject({readiness: 'ready', selected_dwell_ms: 125});
+    expect(result.output.dwell_ms).toBeGreaterThanOrEqual(125);
+    expect(result.output.observation_ms).toBeGreaterThanOrEqual(50);
+    expect(result.output.cooldown_ms).toBeGreaterThanOrEqual(75);
+  }
+  const cancelled = await waitFixture('fleet', 'cancel');
+  expect(cancelled.result.status).toBe('cancelled');
+  expect(cancelled.observations).toEqual(['ready']);
+});

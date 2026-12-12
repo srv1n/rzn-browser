@@ -184,7 +184,11 @@ test-ext-e2e: build-ext test-ext-e2e-install test-ext-e2e-run
 
 # One controlled extraction over both transports. Build before Playwright install
 # so the installer uses the repository's pinned browser revision even on a clean clone.
-.PHONY: test-whole-job-core test-whole-job-demo
+.PHONY: build-runner-wasm test-whole-job-core test-whole-job-demo
+build-runner-wasm:
+	@$(MAKE) rust ARGS='build -p rzn_runner --target wasm32-unknown-unknown --release'
+	wasm-bindgen --target web --omit-default-module-path --out-dir extension/src/runner/pkg target/wasm32-unknown-unknown/release/rzn_runner.wasm
+
 test-whole-job-core test-whole-job-demo: export RZN_WHOLE_JOB_DEMO := 1
 test-whole-job-core test-whole-job-demo: export RZN_PAGE_TEST_BRIDGE_ENABLED := 1
 test-whole-job-core: build-ext

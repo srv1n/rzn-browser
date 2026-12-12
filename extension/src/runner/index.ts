@@ -9,6 +9,7 @@
 // check-in and claiming are not wired here.
 
 import initRunner, { runWorkflow } from './pkg/rzn_runner.js';
+import { runScroll } from './scroll';
 import { assetURL } from '../assetPath';
 
 export const RUNNER_WASM_PATH = 'runner/rzn_runner_bg.wasm';
@@ -90,15 +91,21 @@ export async function runWithStep(
  * The step function the extension gives the runner: the same broker commands the native
  * supervisor sends over the native host, handed straight to the background's dispatcher.
  */
-export function brokerStepFunction(dispatch: BrokerDispatch): StepFunction {
-  return async (method, params, _timeoutMs) => {
+export function brokerStepFunction(dispatch: BrokerDispatch, isCancelled = () => false): StepFunction {
+  return async (method, params, timeoutMs) => {
     const sessionId = typeof params?.session_id === 'string' ? params.session_id : '';
     switch (method) {
       case 'browser.session_open':
         // The supervisor only mints an id here; the extension opens the tab on the first step.
         return { ok: true, session_id: `ext-run-${crypto.randomUUID()}` };
-      case 'browser.execute_step':
-        return await dispatch({ cmd: 'execute_step', req_id: `ext-step-${crypto.randomUUID()}`, payload: params }, sessionId);
+      case 'browser.execute_step': {
+        const execute = (payload: any) =>
+          dispatch({ cmd: 'execute_step', req_id: `ext-step-${crypto.randomUUID()}`, payload }, sessionId);
+        if (params?.step?.type === 'infinite_scroll' && params.step.progress) {
+          return await runScroll(params, timeoutMs, execute, isCancelled);
+        }
+        return await execute(params);
+      }
       case 'browser.session_close':
         return await dispatch({ cmd: 'session_close', req_id: `ext-close-${crypto.randomUUID()}`, payload: params }, sessionId);
       default:

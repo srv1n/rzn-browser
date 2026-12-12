@@ -123,8 +123,10 @@ impl StepTransport for JsTransport {
     fn cancelled(&self) -> bool {
         self.is_cancelled
             .as_ref()
-            .and_then(|check| check.call0(&JsValue::NULL).ok())
-            .is_some_and(|value| value.is_truthy())
+            .is_some_and(|check| match check.call0(&JsValue::NULL) {
+                Ok(value) => value.as_bool() != Some(false),
+                Err(_) => true,
+            })
     }
 
     async fn call(

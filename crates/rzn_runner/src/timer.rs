@@ -1,7 +1,7 @@
 //! The runner's only clock: a monotonic millisecond reading and a sleep.
 //!
 //! Natively it is tokio's timer (so `tokio::time::pause` still drives tests); in the
-//! browser it is `Date.now()` and `setTimeout`. Every wait in the run loop (step watchdog,
+//! browser it is `performance.now()` and `setTimeout`. Every wait in the run loop (step watchdog,
 //! transient retry, run deadline, cancellation polling, session-close bound) goes through
 //! it, so a step that outlives its budget is cut the same way on both targets.
 
@@ -18,6 +18,11 @@ pub trait Timer: Send + Sync {
     /// Monotonic milliseconds since an arbitrary origin.
     fn now_ms(&self) -> u64;
     fn sleep(&self, duration: Duration) -> SleepFuture;
+
+    /// A unit variate for one declared dwell. Deterministic clocks default to typical.
+    fn dwell_sample(&self) -> f64 {
+        0.5
+    }
 }
 
 /// Races `fut` against `duration`; `None` when the time ran out first. The future is
@@ -71,6 +76,8 @@ mod js {
     #[wasm_bindgen]
     extern "C" {
         // Global in both windows and service workers.
+        #[wasm_bindgen(js_namespace = performance, js_name = now)]
+        fn elapsed_ms() -> f64;
         #[wasm_bindgen(js_name = setTimeout)]
         fn set_timeout(callback: &js_sys::Function, ms: i32) -> JsValue;
     }
@@ -80,7 +87,11 @@ mod js {
 
     impl Timer for JsTimer {
         fn now_ms(&self) -> u64 {
-            js_sys::Date::now() as u64
+            elapsed_ms() as u64
+        }
+
+        fn dwell_sample(&self) -> f64 {
+            js_sys::Math::random()
         }
 
         fn sleep(&self, duration: Duration) -> SleepFuture {

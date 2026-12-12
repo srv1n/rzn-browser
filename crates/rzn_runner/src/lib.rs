@@ -18,6 +18,7 @@ pub mod timer;
 
 mod base64;
 mod expect_account;
+mod timing;
 #[cfg(target_arch = "wasm32")]
 mod wasm;
 
@@ -215,7 +216,11 @@ pub async fn execute_workflow(
         Ok(Some(value)) => run_result_from_output_value(value, &opts.run_id, &workflow_id),
         Ok(None) => run_result_shell(RunStatus::Succeeded, None, &opts.run_id, &workflow_id, None),
         Err(err) => {
-            let timed_out = err.is::<RunDeadlineExceeded>();
+            let wait_code = err
+                .downcast_ref::<timing::WaitFailure>()
+                .map(|error| error.0);
+            let timed_out =
+                err.is::<RunDeadlineExceeded>() || wait_code == Some("readiness_timeout");
             let cancelled = transport.cancelled();
             let mut result = run_result_shell(
                 if timed_out {
@@ -232,6 +237,7 @@ pub async fn execute_workflow(
                     code: err
                         .downcast_ref::<WorkflowRunFailure>()
                         .and_then(|failure| failure.error_code.clone())
+                        .or_else(|| wait_code.map(str::to_owned))
                         .unwrap_or_else(|| {
                             if timed_out {
                                 "execution_deadline_exceeded".to_string()
@@ -325,11 +331,19 @@ pub async fn run_workflow(
     let mut final_payload: Option<Value> = None;
     let mut step_outputs: HashMap<String, Value> = HashMap::new();
     let mut screenshots: Vec<Value> = Vec::new();
+    let run_deadline = opts.deadline.map(|limit| {
+        timer
+            .now_ms()
+            .saturating_add(limit.as_millis().min(u64::MAX as u128) as u64)
+    });
+    let guard = timing::Guard {
+        timer,
+        transport,
+        run_deadline,
+    };
 
     let run = async {
-        if transport.cancelled() {
-            return Err(anyhow!("run cancelled"));
-        }
+        guard.check()?;
         let session_resp = transport
             .call("browser.session_open", session_open_payload(opts), 0)
             .await
@@ -338,9 +352,7 @@ pub async fn run_workflow(
         sink.on_session_open(session_id.as_deref());
 
         for (idx, step) in workflow.steps.iter().enumerate() {
-            if transport.cancelled() {
-                return Err(anyhow!("run cancelled"));
-            }
+            guard.check()?;
             let step_id = step.id();
             let step_type = step.step_type();
             let executor_step = step.executor_step();
@@ -352,19 +364,7 @@ pub async fn run_workflow(
             let rpc_timeout_ms = timeout_ms.saturating_add(rpc_grace_ms).max(timeout_ms);
 
             if should_handle_step_locally(&step_type) {
-                let deadline = timer.now_ms().saturating_add(timeout_ms);
-                loop {
-                    let now = timer.now_ms();
-                    if now >= deadline {
-                        break;
-                    }
-                    if transport.cancelled() {
-                        return Err(anyhow!("run cancelled during {}", step_type));
-                    }
-                    timer
-                        .sleep(Duration::from_millis(50.min(deadline - now)))
-                        .await;
-                }
+                guard.pause(timeout_ms).await?;
                 let response = json!({ "ok": true, "success": true, "waited_ms": timeout_ms });
                 sink.on_step_response(step_id, &step_type, &response);
                 continue;
@@ -379,6 +379,31 @@ pub async fn run_workflow(
             );
             let payload = with_browser_target(payload, opts.session.browser_target.as_ref());
             let payload = with_tab_ref(payload, opts.session.tab_ref.as_deref());
+            if step_type == "wait" {
+                let RuntimeStep::Manifest { step, .. } = step;
+                let spec = timing::Wait::parse(step)?;
+                let response = guard.wait(spec, payload, timeout_ms).await;
+                match response {
+                    Ok(timing) => {
+                        sink.on_step_response(
+                            step_id,
+                            &step_type,
+                            &json!({"success":true,"result":timing}),
+                        );
+                        // Only an explicit output selector should choose timing metadata.
+                        step_outputs.insert(step_id.to_owned(), timing);
+                    }
+                    Err(err) => {
+                        sink.on_step_response(
+                            step_id,
+                            &step_type,
+                            &json!({"success":false,"error_msg":err.to_string()}),
+                        );
+                        return Err(err);
+                    }
+                }
+                continue;
+            }
             // A step that performs an external write may have already applied its
             // side effect (e.g. posted a comment) even when the transport times out
             // before the response comes back. Retrying such a step risks a duplicate
@@ -392,6 +417,7 @@ pub async fn run_workflow(
             let mut transient_retries = 0usize;
             let stop_reason: Option<String>;
             loop {
+                guard.check()?;
                 let response = match transport
                     .call(
                         "browser.execute_step",
@@ -460,6 +486,7 @@ pub async fn run_workflow(
                         }));
                     }
                 };
+                guard.check()?;
                 let success = response_success(&response);
 
                 if success {
@@ -556,6 +583,7 @@ pub async fn run_workflow(
             }
         }
 
+        guard.check()?;
         let output = selected_or_fallback_output(
             workflow.runtime_context.as_ref(),
             &step_outputs,
@@ -903,6 +931,12 @@ fn load_manifest_workflow_for_run(
             issues
         )
     })?;
+    // Reject invalid duration and readiness data before *any* earlier step can act.
+    for step in &executable_manifest.steps {
+        if step.action.kind == rzn_contracts::workflow::WorkflowActionKind::Wait {
+            timing::Wait::parse(step).with_context(|| format!("invalid wait step {}", step.id))?;
+        }
+    }
     let mut steps = executable_manifest
         .steps
         .iter()

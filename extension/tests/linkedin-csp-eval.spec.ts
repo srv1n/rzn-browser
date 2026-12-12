@@ -56,18 +56,21 @@ function linkedinScriptSteps() {
 test.describe('legacy workflow comparison', () => {
   test.skip(process.env.RZN_WHOLE_JOB_DEMO === '1', 'legacy CDP comparisons are excluded from the isolated policy experiment');
 
+  let userDataDir: string;
   let context: BrowserContext;
   let worker: Worker;
 
   test.beforeAll(async () => {
     expect(fs.existsSync(path.join(extensionPath, 'pageBridge.js')), 'build the extension first: bun run build:dev').toBe(true);
-    const userDataDir = path.resolve(__dirname, '../.pw-user-data-linkedin-csp');
-    fs.rmSync(userDataDir, { recursive: true, force: true });
+    userDataDir = fs.mkdtempSync(path.join(os.tmpdir(), 'rzn-policy-reference-'));
     context = await chromium.launchPersistentContext(userDataDir, {
+      env: {HOME: userDataDir, CFFIXED_USER_HOME: userDataDir, USERPROFILE: userDataDir,
+        XDG_CONFIG_HOME: path.join(userDataDir, '.config'), PATH: process.env.PATH || ''},
       headless: process.env.RZN_PW_HEADFUL !== '1',
       channel: (process.env.RZN_PW_CHANNEL || (process.env.RZN_PW_HEADFUL === '1' ? undefined : 'chromium')) as any,
       executablePath: chromiumExecutable(),
-      args: [`--disable-extensions-except=${extensionPath}`, `--load-extension=${extensionPath}`],
+      args: ['--no-proxy-server', '--disable-background-networking', '--disable-component-update',
+        '--host-resolver-rules=MAP * ~NOTFOUND', `--disable-extensions-except=${extensionPath}`, `--load-extension=${extensionPath}`],
     });
     await context.route('https://www.linkedin.com/**', (route) =>
       route.fulfill({
@@ -82,6 +85,7 @@ test.describe('legacy workflow comparison', () => {
 
   test.afterAll(async () => {
     await context?.close();
+    if (userDataDir) fs.rmSync(userDataDir, {recursive: true, force: true, maxRetries: 3});
   });
 
   const send = (step: any) =>
