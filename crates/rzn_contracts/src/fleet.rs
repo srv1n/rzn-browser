@@ -257,6 +257,169 @@ pub struct FleetWorkflowFetchResponse {
 }
 
 // ---------------------------------------------------------------------------
+// Proposed write reconciliation. Independent of live poll/result dispatch.
+// ---------------------------------------------------------------------------
+
+/// A delivery constraint, never authorization to run. Derive independently on
+/// both peers from the pinned revision, never from a submitter's effect flag.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FleetDelivery {
+    ReadOnly,
+    IntentRequired,
+    Blocked,
+}
+
+impl FleetDelivery {
+    /// Conservative structural screen. Unclassified operations (including
+    /// arbitrary scripts) stay blocked even if the manifest claims read_only.
+    pub fn for_manifest(manifest: &crate::workflow::WorkflowManifest) -> Self {
+        use crate::workflow::{
+            IdempotencyPolicy, SideEffectClass as Effect, WorkflowActionKind as Op,
+        };
+
+        if manifest.steps.is_empty()
+            || manifest.runtime.workflow_ref.is_some()
+            || manifest.runtime.workflow_path.is_some()
+            || manifest.validate().is_err()
+        {
+            return Self::Blocked;
+        }
+        let mut delivery = Self::ReadOnly;
+        for effect in &manifest.side_effects {
+            match effect.class {
+                Effect::ReadOnly | Effect::ExternalRead => {}
+                Effect::ExternalWrite | Effect::FileWrite => delivery = Self::IntentRequired,
+                _ => return Self::Blocked,
+            }
+            if effect.idempotency != IdempotencyPolicy::SafeRetry {
+                delivery = Self::IntentRequired;
+            }
+        }
+        for step in &manifest.steps {
+            match step.action.kind {
+                Op::Wait
+                | Op::WaitForTimeout
+                | Op::GetCurrentUrl
+                | Op::GetElementText
+                | Op::GetElementValue
+                | Op::GetElementAttribute
+                | Op::GetElementCount => {}
+                // Typing may autosave before a submit step ever runs.
+                Op::TypeText
+                | Op::FillInputField
+                | Op::SelectOption
+                | Op::FillAndSubmit
+                | Op::SubmitInput
+                | Op::UploadFile => delivery = Self::IntentRequired,
+                _ => return Self::Blocked,
+            }
+        }
+        delivery
+    }
+
+    pub fn single_delivery(self, requested: bool) -> bool {
+        requested || self != Self::ReadOnly
+    }
+
+    /// A true answer checks only the delivery flag. Writes still require
+    /// separate authorization, a reservation, a journal and an intent ack.
+    pub fn accepts_assignment(self, assignment: &FleetJobAssignment) -> bool {
+        self != Self::Blocked && (self == Self::ReadOnly || assignment.single_delivery)
+    }
+}
+
+/// Immutable server-issued binding. The operation identifies the exact approved
+/// workflow revision, account, action, target and payload. A lease is not an ID.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct FleetWriteIntent {
+    pub tenant_id: String,
+    pub requester_id: String,
+    pub device_id: String,
+    pub job_id: String,
+    pub attempt_id: String,
+    pub operation_id: String,
+}
+
+/// Persist before acknowledging. An exact retry gets the same receipt ID,
+/// never a new permission to act.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct FleetWriteIntentAck {
+    pub intent: FleetWriteIntent,
+    pub receipt_id: String,
+    pub accepted: bool,
+}
+
+/// Identity and digest of the separately verified result. No raw output here.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct FleetWriteReceipt {
+    pub intent: FleetWriteIntent,
+    pub receipt_id: String,
+    pub status: FleetJobTerminalStatus,
+    pub result_hash: String,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FleetReceiptDecision {
+    RecordSuccess,
+    Duplicate,
+    Conflict,
+}
+
+impl FleetWriteIntentAck {
+    pub fn matches(&self, expected: &FleetWriteIntent) -> bool {
+        self.accepted
+            && &self.intent == expected
+            && [
+                &expected.tenant_id,
+                &expected.requester_id,
+                &expected.device_id,
+                &expected.job_id,
+                &expected.attempt_id,
+                &expected.operation_id,
+                &self.receipt_id,
+            ]
+            .iter()
+            .all(|id| !id.trim().is_empty())
+    }
+
+    /// Compare against the current durable binding, including after a sweep.
+    /// Caller must authenticate the device and requester, verify the result
+    /// against the operation, and atomically guard the write by current attempt.
+    /// An abort or failure cannot prove that the site did nothing.
+    pub fn check_receipt(
+        &self,
+        incoming: &FleetWriteReceipt,
+        recorded: Option<&FleetWriteReceipt>,
+    ) -> FleetReceiptDecision {
+        use FleetReceiptDecision::*;
+        let valid_hash = incoming
+            .result_hash
+            .strip_prefix("sha256:")
+            .is_some_and(|hex| {
+                hex.len() == 64
+                    && hex
+                        .bytes()
+                        .all(|b| b.is_ascii_digit() || matches!(b, b'a'..=b'f'))
+            });
+        if !self.matches(&incoming.intent)
+            || self.receipt_id != incoming.receipt_id
+            || incoming.status != FleetJobTerminalStatus::Succeeded
+            || !valid_hash
+        {
+            return Conflict;
+        }
+        match recorded {
+            None => RecordSuccess,
+            Some(prior) if prior == incoming => Duplicate,
+            Some(_) => Conflict,
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
 // Result post
 // ---------------------------------------------------------------------------
 
@@ -486,6 +649,93 @@ mod tests {
             error: None,
             failure_summary: None,
         }
+    }
+
+    #[test]
+    fn write_requires_single_delivery() {
+        use FleetDelivery::*;
+        let mut job: FleetJobAssignment = serde_json::from_value(json!({
+            "job_id": "j", "workflow_id": "w", "workflow_hash": "h", "params": {}
+        }))
+        .unwrap();
+        for (effect, action, expected) in [
+            ("external_write", "get_current_url", IntentRequired),
+            ("file_write", "get_current_url", IntentRequired),
+            ("read_only", "type_text", IntentRequired),
+            ("read_only", "fill_input_field", IntentRequired),
+            ("read_only", "execute_javascript", Blocked),
+            ("external_write", "eval_main_world", Blocked),
+            ("destructive", "get_current_url", Blocked),
+            ("read_only", "get_element_text", ReadOnly),
+        ] {
+            let manifest = serde_json::from_value(json!({
+                "schema_version": "rzn.workflow_manifest", "id": "w", "name": "fixture",
+                "version": "1", "system": "fixture", "capability": "fixture.action",
+                "side_effects": [{"class": effect}],
+                "steps": [{"id": "s", "action": {"kind": action}}]
+            }))
+            .unwrap();
+            let policy = FleetDelivery::for_manifest(&manifest);
+            assert_eq!(policy, expected, "{effect}: {action}");
+            assert_eq!(policy.single_delivery(false), expected != ReadOnly);
+            assert!(policy.single_delivery(true));
+            job.single_delivery = false;
+            assert_eq!(policy.accepts_assignment(&job), expected == ReadOnly);
+            job.single_delivery = true;
+            assert_eq!(policy.accepts_assignment(&job), expected != Blocked);
+        }
+    }
+
+    #[test]
+    fn reconcile_original_attempt_only() {
+        use FleetReceiptDecision::*;
+        let intent = json!({
+            "tenant_id": "t", "requester_id": "u", "device_id": "d",
+            "job_id": "j", "attempt_id": "a", "operation_id": "o"
+        });
+        let mut ack: FleetWriteIntentAck = serde_json::from_value(json!({
+            "intent": intent, "receipt_id": "r", "accepted": true
+        }))
+        .unwrap();
+        let wire = json!({
+            "intent": intent, "receipt_id": "r", "status": "succeeded",
+            "result_hash": format!("sha256:{}", "a".repeat(64))
+        });
+        let receipt: FleetWriteReceipt = serde_json::from_value(wire.clone()).unwrap();
+        round_trip(&ack);
+        assert_snapshot(&receipt, wire.clone());
+        assert!(ack.matches(&receipt.intent));
+        assert_eq!(ack.check_receipt(&receipt, None), RecordSuccess);
+        assert_eq!(ack.check_receipt(&receipt, Some(&receipt)), Duplicate);
+
+        for key in intent.as_object().unwrap().keys() {
+            let mut changed = wire.clone();
+            changed["intent"][key.as_str()] = json!("other");
+            let other: FleetWriteReceipt = serde_json::from_value(changed).unwrap();
+            assert!(!ack.matches(&other.intent));
+            assert_eq!(ack.check_receipt(&other, None), Conflict, "{key}");
+            assert_eq!(ack.check_receipt(&other, Some(&receipt)), Conflict);
+        }
+        let mut other = receipt.clone();
+        other.result_hash = format!("sha256:{}", "b".repeat(64));
+        assert_eq!(ack.check_receipt(&other, Some(&receipt)), Conflict);
+        for (key, bad) in [
+            ("receipt_id", "other"),
+            ("result_hash", "sha256:bad"),
+            ("status", "aborted"),
+            ("status", "timed_out"),
+            ("status", "cancelled"),
+            ("status", "failed"),
+        ] {
+            let mut changed = wire.clone();
+            changed[key] = json!(bad);
+            let other = serde_json::from_value(changed).unwrap();
+            assert_eq!(ack.check_receipt(&other, None), Conflict);
+        }
+        ack.accepted = false;
+        assert!(!ack.matches(&receipt.intent));
+        assert_eq!(ack.check_receipt(&receipt, None), Conflict);
+        assert!(serde_json::from_value::<FleetWriteIntentAck>(json!({"ok": true})).is_err());
     }
 
     #[test]
