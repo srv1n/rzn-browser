@@ -33,6 +33,7 @@ import { captureOwnedFetch, waitInOwnedDocument } from './runner/documentCapture
 const isolatedFixture = wholeJobDemo || (typeof __RZN_OFFLINE_FIXTURE__ !== 'undefined' && __RZN_OFFLINE_FIXTURE__);
 import { installOwnedWorkflowTabs } from './runner/ownedTabBrowser';
 import { installRunnerSpike, loadRunner, type ManagedTabGuard } from './runner'; // BFL-T-0033 extension-runner spike
+import { createPublicCatalog, idbCatalogStorage } from './fleet/catalog';
 import { installFleet, UPDATE_BADGE } from './fleet/boot';
 import { installSelfReload } from './fleet/self_reload'; // BFL-T-0049 reloads itself when the version on disk changes
 import { installUpdater } from './fleet/updater'; // BFL-T-0052 writes newer releases into its own folder
@@ -7270,6 +7271,20 @@ if (documentCaptureDemo && ownedWorkflowTabs) {
 }
 const consumeWholeJob = wholeJobDemo ? createWholeJobConsumer(dispatchBrokerMessageInWorker, id => { if (invocationIds.length >= 128) invocationIds.shift(); invocationIds.push(id); }, ownedWorkflowTabs) : null;
 if (wholeJobDemo) {
+  // Test worker only. Never a page message, personal poll, or claim-time fetch.
+  (globalThis as any).__rznFixtureCatalog = async (port: number, spki: number[]) => {
+    if (!Number.isInteger(port) || port < 1 || port > 65535) throw new Error('Invalid fixture port');
+    const verificationKey = await crypto.subtle.importKey('spki', new Uint8Array(spki), 'Ed25519', false, ['verify']);
+    return createPublicCatalog({
+      storage: idbCatalogStorage(), verificationKey, extensionVersion: chrome.runtime.getManifest().version,
+      now: Date.now,
+      approved: new Map([
+        ['title', {operation: 'read_title', variants: ['original', 'repair']}],
+        ['count', {operation: 'read_count', variants: ['original']}],
+      ]),
+      request: (path, init) => fetch('http://127.0.0.1:' + port + path, init),
+    });
+  };
   (globalThis as any).__rznWholeJobFrames = demoFrames;
   (globalThis as any).__rznWholeJobInvocations = invocationIds;
   (globalThis as any).__rznWholeJobNativeStepAttempts = nativeStepAttempts;
