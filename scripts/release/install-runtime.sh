@@ -254,9 +254,26 @@ def validate_release(archive):
 
     popup = manifest["action"]["default_popup"]
     target(popup)
-    for asset in ("dashboard.html", "contentScript.js", "pageBridge.js",
-                  "shadow-dom-instrumentation.js", "runner/rzn_runner_bg.wasm"):
+    for asset in ("dashboard.html", "runner/rzn_runner_bg.wasm"):
         target(prefix + asset)
+    # Only the isolated offline package has no content-script runtime at all.
+    # All other layouts still require every page asset, including dynamically
+    # registered scripts absent from the manifest's content_scripts array.
+    page_assets = ("contentScript.js", "pageBridge.js", "shadow-dom-instrumentation.js")
+    offline = (
+        manifest.get("permissions") == ["storage", "alarms"]
+        and not any(key in manifest for key in (
+            "content_scripts", "host_permissions", "optional_permissions",
+            "optional_host_permissions", "externally_connectable", "web_accessible_resources"
+        ))
+        and manifest.get("content_security_policy") == {
+            "extension_pages": "script-src 'self' 'wasm-unsafe-eval'; object-src 'self'; connect-src 'self'"
+        }
+        and not any(prefix + name in files for name in page_assets)
+    )
+    if not offline:
+        for asset in page_assets:
+            target(prefix + asset)
     with archive.open(files[prefix + "runner/rzn_runner_bg.wasm"]) as wasm:
         if wasm.read(8) != b"\x00asm\x01\x00\x00\x00":
             raise ValueError("invalid WebAssembly module header")

@@ -4,11 +4,14 @@ import type { AddressInfo } from 'node:net';
 import fs from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
-import { fileURLToPath } from 'node:url';
+import { fileURLToPath, pathToFileURL } from 'node:url';
+import { execFileSync } from 'node:child_process';
+import { layoutRelease } from '../scripts/release';
 
 const bundle = fileURLToPath(new URL('../.build/standalone-fixture/dist/chrome/', import.meta.url));
 
-for (const missing of [false, true]) test(missing ? 'standalone reports missing WASM instead of readiness' : 'standalone_ready_without_helper', async () => {
+for (const mode of ['flat', 'missing', 'installed']) test('standalone_ready_without_helper: ' + mode, async () => {
+  const missing = mode === 'missing';
   test.skip(process.env.RZN_STANDALONE_FIXTURE !== '1', 'requires the offline standalone fixture build');
 
   const manifest = JSON.parse(await fs.readFile(path.join(bundle, 'manifest.json'), 'utf8'));
@@ -42,7 +45,19 @@ for (const missing of [false, true]) test(missing ? 'standalone reports missing 
     });
     const endpoint = `127.0.0.1:${(server.address() as AddressInfo).port}`;
     const extension = path.join(tmp, 'bundle');
-    await fs.cp(bundle, extension, {recursive: true});
+    if (mode === 'installed') {
+      const layout = path.join(tmp, 'layout');
+      layoutRelease(bundle, layout, manifest.version);
+      const zip = path.join(tmp, 'test-only.zip');
+      execFileSync('zip', ['-q', '-X', '-r', zip, '.'], {cwd: layout});
+      execFileSync('/bin/bash', [fileURLToPath(new URL('../../scripts/install_extension_release.sh', import.meta.url))], {
+        env: {HOME: tmp, TMPDIR: tmp, PATH: '/usr/bin:/bin:/usr/sbin:/sbin:/opt/homebrew/bin',
+          RZN_EXTENSION_DIR: extension, RZN_EXTENSION_RELEASE_URL: pathToFileURL(zip).href},
+      });
+      expect((await fs.readdir(extension)).sort()).toEqual(['manifest.json', 'v']);
+      const installed = JSON.parse(await fs.readFile(path.join(extension, 'manifest.json'), 'utf8'));
+      expect(installed.background.service_worker).toBe('v/' + manifest.version + '/background.js');
+    } else await fs.cp(bundle, extension, {recursive: true});
     if (missing) await fs.unlink(path.join(extension, 'runner/rzn_runner_bg.wasm'));
     context = await chromium.launchPersistentContext(path.join(tmp, 'profile'), {
       env: { HOME: tmp, CFFIXED_USER_HOME: tmp, USERPROFILE: tmp, XDG_CONFIG_HOME: path.join(tmp, '.config'), PATH: process.env.PATH || '' },
@@ -59,7 +74,9 @@ for (const missing of [false, true]) test(missing ? 'standalone reports missing 
     const worker = browserContext.serviceWorkers()[0] ?? await browserContext.waitForEvent('serviceworker');
     const workerUrl = new URL(worker.url());
     expect(workerUrl.protocol).toBe('chrome-extension:');
-    expect(workerUrl.pathname).toBe('/' + manifest.background.service_worker);
+    expect(workerUrl.pathname).toBe('/' + (mode === 'installed' ? 'v/' + manifest.version + '/' : '') + manifest.background.service_worker);
+    console.log('Standalone profile', JSON.stringify({browser: browserContext.browser()?.version(), os: process.platform,
+      mode, id: workerUrl.host, worker: workerUrl.pathname, version: manifest.version}));
 
     const dashboardUrl = new URL('dashboard.html#account', workerUrl).href;
     const installedDashboard = () => browserContext.pages().find(page => page.url() === dashboardUrl);

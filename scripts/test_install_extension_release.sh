@@ -55,6 +55,7 @@ def write(name, changed_manifest=manifest, omit=None, extra=None):
 
 
 write("rzn-extension.zip")
+write("missing-bridge.zip", omit=prefix + "pageBridge.js")
 write("missing-worker.zip", omit=worker)
 write("missing-wasm.zip", omit=wasm)
 write("wrong-version-target.zip", {
@@ -138,6 +139,7 @@ RZN_EXTENSION_DIR="$tmp/previous-extension"
 mkdir -p "$RZN_EXTENSION_DIR/$version_dir"
 printf 'previous\n' > "$RZN_EXTENSION_DIR/$version_dir/release-worker.js"
 for scenario in \
+  "missing-bridge|missing or empty release asset: $version_dir/pageBridge.js" \
   "missing-worker|missing or empty release asset: $version_dir/release-worker.js" \
   "missing-wasm|missing or empty release asset: $version_dir/runner/rzn_runner_bg.wasm" \
   "wrong-version-target|manifest target is outside $version_dir/" \
