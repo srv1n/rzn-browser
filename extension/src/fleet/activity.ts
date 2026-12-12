@@ -2,11 +2,12 @@
 // jobs, test runs started from the Activity page and the account checks (whoami). Service-worker
 // module; the page reads it through `account.activity`.
 //
-// - The newest 200 entries are kept in `chrome.storage.local`; older ones drop off.
-// - Each entry is the outcome only: workflow, times, status, the failure class, step and message,
+// - The newest 200 entries under seven days old are kept in `chrome.storage.local`; older ones drop off.
+// - Each entry is the outcome only: workflow, times, status, the failure class, and step,
 //   and how many items the run returned. No page content is stored.
 import type { KeyValueStore } from './catalog';
 import type { RunResultLike } from './contract';
+import { ACTIVITY_TTL_MS, safeFailureClass } from './resultPrivacy';
 
 export const ACTIVITY_KEY = 'fleet.activity';
 export const ACTIVITY_LIMIT = 200;
@@ -30,7 +31,6 @@ export interface ActivityEntry {
 /** The entry for one finished run. */
 export function activityEntry(kind: ActivityKind, id: string, workflowId: string, status: string, startedAt: number, finishedAt: number, result: RunResultLike): ActivityEntry {
   const summary = result.failure_summary as { error_class?: string; failing_step_index?: number | null; message?: string } | undefined;
-  const error = result.error as { message?: string } | undefined;
   const failed = status !== 'succeeded';
   return {
     id,
@@ -39,9 +39,9 @@ export function activityEntry(kind: ActivityKind, id: string, workflowId: string
     status,
     started_at_ms: startedAt,
     finished_at_ms: finishedAt,
-    error_class: failed ? summary?.error_class ?? null : null,
+    error_class: failed ? safeFailureClass(summary?.error_class) : null,
     failing_step: failed && typeof summary?.failing_step_index === 'number' ? summary.failing_step_index : null,
-    message: failed ? [...(summary?.message || error?.message || '')].slice(0, 500).join('') || null : null,
+    message: null,
     items: itemCount(result.output),
   };
 }
@@ -55,18 +55,63 @@ export function itemCount(output: unknown): number | null {
   return null;
 }
 
-export function createActivity(kv: KeyValueStore) {
-  let writing: Promise<void> = Promise.resolve();
-  const list = async () => (await kv.get<ActivityEntry[]>(ACTIVITY_KEY)) ?? [];
+const statuses = new Set(['running', 'succeeded', 'failed', 'timed_out', 'cancelled', 'aborted',
+  'policy_blocked', 'delivered', 'delivery_pending', 'delivery_expired', 'delivery_revoked', 'delivery_refused', 'delivery_quota']);
+const identifier = (value: unknown) =>
+  typeof value === 'string' && /^[A-Za-z0-9_./:-]{1,128}$/.test(value) ? value : '';
+const natural = (value: unknown) => typeof value === 'number' && Number.isSafeInteger(value) && value >= 0 ? value : null;
+
+function scrub(entry: ActivityEntry): ActivityEntry {
   return {
-    /** Newest first. */
-    list,
-    /** Writes one at a time, so two runs finishing together both land. */
-    record(entry: ActivityEntry): Promise<void> {
-      writing = writing.then(async () => {
-        await kv.set(ACTIVITY_KEY, [entry, ...(await list())].slice(0, ACTIVITY_LIMIT));
-      }).catch((error) => console.warn('[fleet] activity not saved:', error));
-      return writing;
+    id: identifier(entry.id),
+    kind: entry.kind === 'check' || entry.kind === 'test' ? entry.kind : 'job',
+    workflow_id: identifier(entry.workflow_id),
+    status: statuses.has(entry.status) ? entry.status : 'failed',
+    started_at_ms: natural(entry.started_at_ms) ?? 0,
+    finished_at_ms: natural(entry.finished_at_ms) ?? 0,
+    error_class: safeFailureClass(entry.error_class),
+    failing_step: natural(entry.failing_step),
+    message: null,
+    items: natural(entry.items),
+  };
+}
+
+interface StoredActivity extends ActivityEntry { scope?: string }
+
+export function createActivity(kv: KeyValueStore, now = Date.now, currentScope?: () => Promise<string | undefined>) {
+  let writing: Promise<unknown> = Promise.resolve();
+  const serial = <T>(fn: () => Promise<T>) => {
+    const next = writing.then(fn);
+    writing = next.catch(() => console.warn('[fleet] activity unavailable'));
+    return next;
+  };
+  const stored = async () => (await kv.get<StoredActivity[]>(ACTIVITY_KEY)) ?? [];
+  const trim = (entries: StoredActivity[]) => {
+    const at = now();
+    return entries.filter(entry => entry && Number.isSafeInteger(entry.finished_at_ms)
+      && entry.finished_at_ms > at - ACTIVITY_TTL_MS && entry.finished_at_ms <= at).slice(0, ACTIVITY_LIMIT)
+      .map(entry => ({...scrub(entry), ...(entry.scope ? {scope: entry.scope} : {})}));
+  };
+  return {
+    /** Newest first. Purge old and legacy private fields on read, too. */
+    list: () => serial(async () => {
+      const source = await stored();
+      const entries = trim(source);
+      if (JSON.stringify(entries) !== JSON.stringify(source)) await kv.set(ACTIVITY_KEY, entries);
+      const scope = await currentScope?.();
+      return entries.filter(entry => entry.scope === scope && (!currentScope || scope)).map(scrub);
+    }),
+    /** Upsert the latest delivery state for a job and scope without exposing its binding. */
+    record(entry: ActivityEntry, boundScope?: string): Promise<void> {
+      return serial(async () => {
+        const scope = boundScope ?? await currentScope?.();
+        if (currentScope && !scope) return;
+        const next = {...scrub(entry), ...(scope ? {scope} : {})};
+        const entries = await stored();
+        const prior = entries.filter(item => item && !(next.id && next.id === item.id && next.kind === item.kind && next.scope === item.scope));
+        const rows = trim([next, ...prior]);
+        await kv.set(ACTIVITY_KEY, rows);
+      }).catch(() => {});
     },
   };
 }

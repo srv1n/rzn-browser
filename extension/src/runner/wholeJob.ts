@@ -1,6 +1,7 @@
 import listing from '../../../workflows/reddit/reddit-listing.json';
 import { manifestContentHash } from '../fleet/catalog';
 import type { FleetJobAssignment, RunResultLike } from '../fleet/contract';
+import { projectWholeJobResult } from '../fleet/resultPrivacy';
 import {
   demoPersonalRead, permitsPersonalRead, requireJob, REVIEWED_DIGEST, verifiedRevision, type PersonalReadGrant,
 } from '../fleet/scriptAuthority';
@@ -76,6 +77,7 @@ export function createWholeJobConsumer(
     } catch (error: any) {
       result = {version: 'rzn.run_result', run_id: job?.job_id ?? '', workflow_id: job?.workflow_id ?? '', status: 'failed', error: {code: error?.code || 'runner_failed', message: error?.message || String(error)}};
     }
+    result = projectWholeJobResult(result, job?.job_id ?? '');
     return {job_id: result.run_id, workflow_hash: job?.workflow_hash ?? '', status: result.status, result_hash: await resultHash(result), run_result: result};
   };
 }

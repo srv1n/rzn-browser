@@ -9,7 +9,7 @@ export const fixtureOutput = {
   items: [{key: 'reddit:thread:aaa111', title: 'Post aaa111'}],
 };
 
-export function fixtureConsumer(steps: string[] = [], invocations: string[] = []) {
+export function fixtureConsumer(steps: string[] = [], invocations: string[] = [], output: unknown = fixtureOutput) {
   const bytes = readFileSync(new URL('./pkg/rzn_runner_bg.wasm', import.meta.url));
   vi.stubGlobal('chrome', {runtime: {getManifest: () => ({}), getURL: (s: string) => s}});
   vi.stubGlobal('fetch', async (name: string) => {
@@ -22,6 +22,6 @@ export function fixtureConsumer(steps: string[] = [], invocations: string[] = []
     const step = message.payload.step;
     const kind = step.type ?? step.kind;
     steps.push(kind);
-    return {ok: true, success: true, result: kind === 'execute_javascript' ? fixtureOutput : true};
+    return {ok: true, success: true, result: kind === 'execute_javascript' ? output : true};
   }, id => invocations.push(id));
 }

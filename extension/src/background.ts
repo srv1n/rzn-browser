@@ -8808,6 +8808,11 @@ if (guardListener(chrome.runtime?.onMessage, 'chrome.runtime.onMessage')) {
   }
   // Forward content logs into native logger and console
   if (message && message.type === 'CONTENT_LOG') {
+    // Page-controlled diagnostic values are outside the demo result grant.
+    if (wholeJobDemo) {
+      sendResponse({ok: true});
+      return true;
+    }
     try {
       const lvl = message.level || 'info';
       const msg = message.message || '';

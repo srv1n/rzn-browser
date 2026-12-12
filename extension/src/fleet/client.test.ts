@@ -4,6 +4,7 @@ import { MemoryCatalogStorage, MemoryKeyValueStore, activeSitePauses, manifestCo
 import {
   CHECK_IN_ALARM,
   CHECK_IN_PERIOD_MINUTES,
+  STATE_KEY,
   backoffMs,
   canonicalHandle,
   createFleetClient,
@@ -301,7 +302,7 @@ describe('A4: revoked and dormant stop check-ins', () => {
     const server = fakeServer({ poll: [{ status: 403, body: { error: { code, message: `reason for ${code}` } } }] });
     const { client, alarms, clock } = setup(server);
     await client.start();
-    expect(await client.getState()).toMatchObject({ status, reason: `reason for ${code}` });
+    expect(await client.getState()).toMatchObject({ status, reason: code.replace('_', ' ') });
     expect(alarms.alarms.has(CHECK_IN_ALARM)).toBe(false);
     clock.t += 10 * 60_000;
     await client.handleAlarm({ name: CHECK_IN_ALARM });
@@ -312,7 +313,19 @@ describe('A4: revoked and dormant stop check-ins', () => {
     const bare = fakeServer({ poll: [{ status: 403, body: { code: 'device_revoked', message: 'gone' } }] });
     expect((await setup(bare).client.checkIn()).status).toBe('stopped_revoked');
     const other = fakeServer({ poll: [{ status: 403, body: { error: { code: 'forbidden', message: 'x' } } }] });
-    expect((await setup(other).client.checkIn()).status).toBe('backoff');
+    expect(await setup(other).client.checkIn()).toMatchObject({status: 'backoff', reason: 'check-in failed'});
+  });
+
+  it('scrubs reflected poll errors on disk and on restart, including a persisted stop', async () => {
+    const secret = 'private-form-value-1198';
+    const {client, kv} = setup(fakeServer({poll: [{status: 403, body: {error: {code: 'forbidden', message: secret}}}]}));
+    expect(await client.checkIn()).toMatchObject({reason: 'check-in failed'});
+    expect(JSON.stringify(await kv.get(STATE_KEY))).not.toContain(secret);
+    for (const status of ['backoff', 'stopped_dormant', 'stopped_revoked']) {
+      await kv.set(STATE_KEY, {status, reason: secret});
+      expect(JSON.stringify(await client.getState())).not.toContain(secret);
+      expect(JSON.stringify(await kv.get(STATE_KEY))).not.toContain(secret);
+    }
   });
 
   it('a 200 reply with device_status revoked or dormant stops as well', async () => {

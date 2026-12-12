@@ -519,10 +519,8 @@ async fn run_status(args: FleetStatusArgs) -> Result<()> {
     let token = config.any_device().map_or("", |d| d.1);
     let self_result = fetch_device_self(&client, &config.server_url, token).await;
     let server_reachable = self_result.is_ok();
-    if let Err(err) = &self_result {
-        if !args.json {
-            eprintln!("warning: could not reach fleet server: {err:#}");
-        }
+    if !server_reachable && !args.json {
+        eprintln!("warning: could not reach fleet server");
     }
     let device_self = self_result.ok();
 
@@ -580,7 +578,7 @@ fn build_status_report(
         server_reachable,
         device_status: device_self.map(|view| device_status_str(&view.status).to_string()),
         last_seen_at_ms: device_self.and_then(|view| view.last_seen_at_ms),
-        loop_state,
+        loop_state: crate::supervisor_control::fleet_status_view(&loop_state),
     }
 }
 

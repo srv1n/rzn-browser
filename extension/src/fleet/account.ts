@@ -18,6 +18,7 @@
 // to worker code.
 import { ensureBrowserInstanceId } from '../browserInstanceId';
 import { normalizeCloudServerUrl } from '../cloudTransport';
+import { isOwnExtensionPageSender, type RuntimeSenderIdentity } from '../runtimeSender';
 
 export const STORAGE_KEY = 'rzn_fleet_account';
 export const CLIENT_ID = 'rzn-browser';
@@ -92,7 +93,7 @@ export type AccountDeps = {
   capabilities: string[];
 };
 
-/** A refusal or failure whose message is safe to show: the server's own words, never a token. */
+/** A refusal with a local message safe to show in an extension page. */
 export class AccountError extends Error {
   constructor(message: string, readonly status?: number) {
     super(message);
@@ -125,6 +126,13 @@ const chromeStorage = (): Storage => ({
   remove: key => (globalThis as any).chrome.storage.local.remove(key),
 });
 
+export async function restrictFixtureStorage(): Promise<void> {
+  await Promise.all([
+    chrome.storage.local.setAccessLevel({accessLevel: 'TRUSTED_CONTEXTS'}),
+    chrome.storage.session.setAccessLevel({accessLevel: 'TRUSTED_CONTEXTS'}),
+  ]);
+}
+
 const defaultDeps = (): AccountDeps => ({
   fetch: (input, init) => globalThis.fetch(input, init),
   storage: chromeStorage(),
@@ -136,16 +144,9 @@ const defaultDeps = (): AccountDeps => ({
   capabilities: ['fleet_poll', 'extension_actor'],
 });
 
-/** The server's own words for a refusal: fleet `{code,message}`, `{error:{..}}`, or OAuth `{error_description}`. */
-function describe(status: number, body: string): string {
-  try {
-    const json = JSON.parse(body);
-    const nested = json?.error && typeof json.error === 'object' ? json.error : json;
-    const message = nested?.message || nested?.error_description || (typeof json?.error === 'string' ? json.error : '');
-    if (message) return nested?.code ? `${message} (${nested.code})` : String(message);
-  } catch { /* not JSON */ }
-  const text = body.trim().slice(0, 200);
-  return text ? `server returned HTTP ${status}: ${text}` : `server returned HTTP ${status}`;
+/** The server can reflect submitted credentials in any field of its error body. */
+function describe(status: number): string {
+  return `server returned HTTP ${status}`;
 }
 
 export function createFleetAccount(overrides: Partial<AccountDeps> = {}) {
@@ -176,7 +177,7 @@ export function createFleetAccount(overrides: Partial<AccountDeps> = {}) {
   type Granted = { access_token: string; refresh_token: string; expires_in: number };
   async function tokenRequest(server: string, form: Record<string, string>): Promise<Granted> {
     const res = await request('POST', `${server}/oauth/token`, { form });
-    if (!res.ok) throw new AccountError(`sign-in refused: ${describe(res.status, res.body)}`, res.status);
+    if (!res.ok) throw new AccountError(`sign-in refused: ${describe(res.status)}`, res.status);
     let json: any;
     try { json = JSON.parse(res.body); } catch { throw new AccountError('sign-in answer could not be read'); }
     if (typeof json?.access_token !== 'string' || typeof json?.refresh_token !== 'string') throw new AccountError('sign-in answer had no tokens');
@@ -236,7 +237,7 @@ export function createFleetAccount(overrides: Partial<AccountDeps> = {}) {
   async function enrollNow(browserInstanceId?: string): Promise<Device> {
     const { server_url, token } = await userAccessToken();
     const minted = await request('POST', `${server_url}/v1/fleet/enrollment-codes`, { bearer: token, json: {} });
-    if (!minted.ok) throw new AccountError(`could not register this browser: ${describe(minted.status, minted.body)}`, minted.status);
+    if (!minted.ok) throw new AccountError(`could not register this browser: ${describe(minted.status)}`, minted.status);
     let code: unknown;
     try { code = JSON.parse(minted.body)?.code; } catch { /* below */ }
     if (typeof code !== 'string' || !code) throw new AccountError('the server minted no enrollment code');
@@ -246,7 +247,7 @@ export function createFleetAccount(overrides: Partial<AccountDeps> = {}) {
       browser_instance_id: browserInstanceId || await d.browserInstanceId(),
     };
     const res = await request('POST', `${server_url}/v1/fleet/enroll`, { json: body });
-    if (!res.ok) throw new AccountError(`enrollment failed: ${describe(res.status, res.body)}`, res.status);
+    if (!res.ok) throw new AccountError(`enrollment failed: ${describe(res.status)}`, res.status);
     let enrolled: FleetEnrollResponse;
     try { enrolled = JSON.parse(res.body); } catch { throw new AccountError('enrollment answer could not be read'); }
     if (!enrolled?.device_id || !enrolled.device_token) throw new AccountError('enrollment answer had no device');
@@ -329,8 +330,8 @@ export function createFleetAccount(overrides: Partial<AccountDeps> = {}) {
    * The `account.*` calls of the Account page when no helper answers, as `{success, result|error}`.
    * Only the extension's own pages may ask: a content script or another extension gets nothing.
    */
-  async function handleMessage(message: any, sender: { id?: string; url?: string }, runtimeId = (globalThis as any).chrome?.runtime?.id, origin = (globalThis as any).chrome?.runtime?.getURL?.('')): Promise<{ success: boolean; result?: unknown; error?: string }> {
-    if (!runtimeId || sender?.id !== runtimeId || !origin || !sender.url?.startsWith(origin)) return { success: false, error: 'not allowed' };
+  async function handleMessage(message: any, sender: RuntimeSenderIdentity, runtimeId = (globalThis as any).chrome?.runtime?.id, origin = (globalThis as any).chrome?.runtime?.getURL?.('')): Promise<{ success: boolean; result?: unknown; error?: string }> {
+    if (!runtimeId || !origin || !sender || !isOwnExtensionPageSender(sender, runtimeId, origin)) return { success: false, error: 'not allowed' };
     const params = message?.params || {};
     try {
       switch (message?.method) {
@@ -346,10 +347,10 @@ export function createFleetAccount(overrides: Partial<AccountDeps> = {}) {
         }
         case 'account.add_browser': await enroll(params.browser_instance_id); return { success: true, result: { ok: true } };
         case 'account.sign_out': return { success: true, result: await signOut() };
-        default: return { success: false, error: `unknown method: ${String(message?.method)}` };
+        default: return { success: false, error: 'unknown account method' };
       }
     } catch (error) {
-      return { success: false, error: error instanceof Error ? error.message : 'account call failed' };
+      return { success: false, error: error instanceof AccountError ? error.message : 'account call failed' };
     }
   }
 
@@ -366,4 +367,4 @@ export const signOut = () => shared().signOut();
 export const getDeviceToken = () => shared().getDeviceToken();
 export const forgetDevice = () => shared().forgetDevice();
 export const state = () => shared().state();
-export const handleFleetAccountMessage = (message: any, sender: { id?: string; url?: string }) => shared().handleMessage(message, sender);
+export const handleFleetAccountMessage = (message: any, sender: RuntimeSenderIdentity) => shared().handleMessage(message, sender);

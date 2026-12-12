@@ -1,11 +1,11 @@
 use crate::log_buffer::LogBuffer;
-use crate::run_store::{RunListFilter, RunStore};
+use crate::run_store::{RunListFilter, RunRecord, RunStore};
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::collections::BTreeMap;
 use std::fs;
-use std::io::{Read, Write};
+use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Mutex;
@@ -278,14 +278,122 @@ fn run_snapshot(r: &RunningRun) -> Value {
         "elapsed_ms":r.started.elapsed().as_millis() as u64
     })
 }
+fn diagnostic_id(value: &str) -> Option<&str> {
+    (!value.is_empty()
+        && value.len() <= 128
+        && value
+            .bytes()
+            .all(|c| c.is_ascii_alphanumeric() || b"-_./:".contains(&c)))
+    .then_some(value)
+}
+
+fn allowed_status<'a>(value: &'a Value, allowed: &[&str]) -> Option<&'a str> {
+    value.as_str().filter(|s| allowed.contains(s))
+}
+
+/// Project each browser and each journal row explicitly. The underlying RPC may
+/// carry errors or newer fields derived from a connection, so do not forward them.
+pub(crate) fn fleet_status_view(value: &Value) -> Value {
+    if !value.is_object() {
+        return Value::Null;
+    }
+    let mut out = fleet_loop_view(value);
+    if let Some(browsers) = value["browsers"].as_object() {
+        let safe = browsers
+            .iter()
+            .take(50)
+            .filter(|(id, status)| diagnostic_id(id).is_some() && status.is_object())
+            .map(|(id, status)| (id.clone(), fleet_loop_view(status)))
+            .collect::<serde_json::Map<_, _>>();
+        out["browsers"] = Value::Object(safe);
+    }
+    out
+}
+
+fn fleet_loop_view(value: &Value) -> Value {
+    let mut out = json!({});
+    if let Some(state) = allowed_status(
+        &value["state"],
+        &[
+            "polling",
+            "stopped_revoked",
+            "stopped_dormant",
+            "disabled",
+            "crashed",
+            "browser_closed",
+            "extension_claims",
+        ],
+    ) {
+        out["state"] = json!(state);
+    }
+    if let Some(available) = value["available"].as_bool() {
+        out["available"] = json!(available);
+    }
+    if let Some(reason) = allowed_status(
+        &value["reason"],
+        &[
+            "fleet not enrolled",
+            "supervisor did not respond",
+            "loop state unavailable (supervisor lacks fleet mode)",
+            "loop state unavailable (supervisor not running)",
+        ],
+    ) {
+        out["reason"] = json!(reason);
+    }
+    if let Some(ms) = value["last_poll_ms"].as_i64() {
+        out["last_poll_ms"] = json!(ms);
+    }
+    if let Some(id) = value["active_job_id"].as_str().and_then(diagnostic_id) {
+        out["active_job_id"] = json!(id);
+    }
+    if let Some(walls) = value["login_walls"].as_array() {
+        out["login_walls"] = json!(walls
+            .iter()
+            .take(50)
+            .filter_map(|v| v.as_str().and_then(diagnostic_id))
+            .collect::<Vec<_>>());
+    }
+    if let Some(entries) = value["journal_tail"].as_array() {
+        out["journal_tail"] = json!(entries
+            .iter()
+            .take(50)
+            .filter_map(|entry| {
+                let state = allowed_status(
+                    &entry["state"],
+                    &["accepted", "running", "finished", "posted"],
+                )?;
+                let job_id = entry["job_id"].as_str().and_then(diagnostic_id)?;
+                let ts_ms = entry["ts_ms"].as_i64()?;
+                Some(json!({"job_id":job_id,"state":state,"ts_ms":ts_ms}))
+            })
+            .collect::<Vec<_>>());
+    }
+    out
+}
+
+fn run_status_view(row: &RunRecord) -> Value {
+    json!({
+        "run_id": diagnostic_id(&row.run_id).unwrap_or(""),
+        "workflow_id": diagnostic_id(&row.workflow_id).unwrap_or(""),
+        "origin": diagnostic_id(&row.origin).unwrap_or(""),
+        "status": row.status,
+        "started_at": row.started_at,
+        "ended_at": row.ended_at,
+        "step_count": row.step_count,
+        "failing_step_index": row.failing_step_index
+    })
+}
+
 pub fn status_snapshot(
-    store: &RunStore,
+    _store: &RunStore,
     control: &SupervisorControl,
     native: bool,
     extension: bool,
     fleet: Value,
 ) -> Result<Value> {
     let (recent, flagged) = control.snapshot_cache.lock().unwrap().clone();
+    let recent: Vec<_> = recent.iter().map(run_status_view).collect();
+    let fleet = fleet_status_view(&fleet);
     Ok(
         json!({"supervisor_version":env!("CARGO_PKG_VERSION"),"native_host_connected":native,"extension_connected":extension,"paused":control.paused(),"now_running":control.now_running(),"active_runs":control.active_runs(),"fleet":fleet,"recent_runs":recent,"flagged_workflows":flagged}),
     )
@@ -322,34 +430,36 @@ pub fn export_diagnostics(base: &Path, store: &RunStore, logs: &LogBuffer) -> Re
         limit: 20,
         ..Default::default()
     })?;
+    let rows: Vec<_> = runs
+        .iter()
+        .map(|row| {
+            json!({
+                "status": row.status, "started_at": row.started_at, "ended_at": row.ended_at,
+                "step_count": row.step_count, "failing_step_index": row.failing_step_index
+            })
+        })
+        .collect();
     zip.start_file("runs/index.json", opt)?;
-    zip.write_all(&serde_json::to_vec(&runs)?)?;
-    for row in &runs {
-        if let Some((_, result)) = store.get(&row.run_id)? {
-            zip.start_file(format!("runs/{}", row.result_ref), opt)?;
-            zip.write_all(&serde_json::to_vec(&result)?)?;
-        }
-    }
+    zip.write_all(&serde_json::to_vec(&rows)?)?;
+    let entries: Vec<_> = logs
+        .tail(500, None, None, None)
+        .iter()
+        .map(|entry| {
+            json!({
+                "ts": entry.ts,
+                "level": match entry.level.as_str() {
+                    "error" | "warn" | "info" | "debug" | "trace" => entry.level.as_str(),
+                    _ => "unknown",
+                }
+            })
+        })
+        .collect();
     zip.start_file("logs.json", opt)?;
-    zip.write_all(&serde_json::to_vec(&logs.tail(500, None, None, None))?)?;
+    zip.write_all(&serde_json::to_vec(&entries)?)?;
     zip.start_file("versions.json", opt)?;
     zip.write_all(
         serde_json::to_string(&json!({"rzn_browser":env!("CARGO_PKG_VERSION")}))?.as_bytes(),
     )?;
-    let config = std::env::var("RZN_FLEET_CONFIG_PATH")
-        .map(PathBuf::from)
-        .unwrap_or_else(|_| base.join("fleet_config.json"));
-    if let Ok(bytes) = fs::read(config) {
-        if let Ok(mut value) = serde_json::from_slice::<Value>(&bytes) {
-            if let Some(o) = value.as_object_mut() {
-                if o.contains_key("device_token") {
-                    o.insert("device_token".into(), Value::String("REDACTED".into()));
-                }
-            }
-            zip.start_file("fleet_config.json", opt)?;
-            zip.write_all(&serde_json::to_vec(&value)?)?;
-        }
-    }
     zip.finish()?;
     Ok(json!({"path":path}))
 }
@@ -357,6 +467,7 @@ pub fn export_diagnostics(base: &Path, store: &RunStore, logs: &LogBuffer) -> Re
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::io::Read;
     use uuid::Uuid;
 
     fn temp() -> PathBuf {
@@ -595,33 +706,86 @@ mod tests {
     }
 
     #[test]
-    fn supervisor_control_diagnostics_excludes_token_and_params_members() {
+    fn nested_credentials_redacted_in_status_and_uncompressed_support_members() {
+        use crate::log_buffer::LogEntry;
+        use crate::run_store::AppendRun;
+        use rzn_contracts::workflow::{RunError, RunResult, RunStatus, RUN_RESULT_CONTRACT};
+
         let base = temp();
-        fs::create_dir_all(base.join("runs")).unwrap();
-        fs::write(
-            base.join("runs/secret.params.json"),
-            br#"{"password":"raw"}"#,
-        )
-        .unwrap();
+        let store = RunStore::open(&base).unwrap();
         fs::write(
             base.join("fleet_config.json"),
-            br#"{"device_token":"token-that-must-not-leak","device_id":"d1"}"#,
+            br#"{"browsers":{"fixture-browser":{"device_token":"candidate-device-token"}}}"#,
         )
         .unwrap();
-        let store = RunStore::open(&base).unwrap();
-        let output = export_diagnostics(&base, &store, &LogBuffer::new(10)).unwrap();
-        let bytes = fs::read(output["path"].as_str().unwrap()).unwrap();
-        let text = String::from_utf8_lossy(&bytes);
-        assert!(!text.contains("token-that-must-not-leak"));
-        assert!(!text.contains(".params.json"));
+        let result = RunResult {
+            version: RUN_RESULT_CONTRACT.into(),
+            run_id: "fixture-run".into(),
+            workflow_id: "reddit/listing".into(),
+            status: RunStatus::Failed,
+            output: Some(json!({"raw":"candidate-unrelated-page"})),
+            artifacts: vec![],
+            warnings: vec![],
+            steps: vec![],
+            debug: None,
+            error: Some(RunError {
+                code: "engine_error".into(),
+                message: "candidate-form-value".into(),
+                step_id: None,
+                retry_hint: None,
+            }),
+            failure_summary: None,
+        };
+        let now = chrono::Utc::now().timestamp_millis();
+        store
+            .append(AppendRun {
+                origin: "local_cli",
+                workflow_hash: None,
+                started_at: now - 10,
+                ended_at: now,
+                params: &json!({"password": "candidate-form-value"}),
+                result: &result,
+            })
+            .unwrap();
+        let control = SupervisorControl::open(&base);
+        control.refresh_snapshot_cache(&store).unwrap();
+        let status = status_snapshot(&store, &control, true, true, json!({
+            "state": "polling",
+            "browsers": {"fixture-browser": {"state": "crashed", "reason": "candidate-device-token",
+                "device_token": "candidate-device-token", "raw": "candidate-unrelated-page",
+                "journal_tail": [{"job_id":"fixture-job", "state":"posted", "ts_ms":3, "token":"candidate-device-token"}]
+            }}
+        })).unwrap();
+        assert_eq!(
+            status["fleet"]["browsers"]["fixture-browser"]["state"],
+            "crashed"
+        );
+        assert_eq!(status["recent_runs"][0]["status"], "failed");
+        control.logs.push(LogEntry {
+            ts: 1,
+            level: "warn".into(),
+            component: "runtime".into(),
+            run_id: Some("fixture-run".into()),
+            message: "candidate-device-token candidate-form-value".into(),
+        });
+        let output = export_diagnostics(&base, &store, &control.logs).unwrap();
         let file = fs::File::open(output["path"].as_str().unwrap()).unwrap();
         let mut archive = zip::ZipArchive::new(file).unwrap();
+        let mut names = Vec::new();
+        let mut text = status.to_string();
         for i in 0..archive.len() {
-            assert!(!archive
-                .by_index(i)
-                .unwrap()
-                .name()
-                .ends_with(".params.json"));
+            let mut entry = archive.by_index(i).unwrap();
+            names.push(entry.name().to_owned());
+            entry.read_to_string(&mut text).unwrap();
+        }
+        assert_eq!(names, ["runs/index.json", "logs.json", "versions.json"]);
+        assert!(text.contains("warn"));
+        for sensitive in [
+            "candidate-device-token",
+            "candidate-form-value",
+            "candidate-unrelated-page",
+        ] {
+            assert!(!text.contains(sensitive));
         }
     }
 
