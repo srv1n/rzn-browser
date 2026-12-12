@@ -1,5 +1,5 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest';
-import { FleetWindowRegistry } from './fleetWindow';
+import { createOwnedInactiveTab, FleetWindowRegistry } from './fleetWindow';
 
 const tabsCreate = vi.fn();
 const windowsCreate = vi.fn();
@@ -87,5 +87,22 @@ describe('fleet window isolation', () => {
     windowsRemove.mockRejectedValue(new Error('No window with id: 75'));
     await windows.createTab('session-5', { url: 'https://gone.example', active: true });
     await expect(windows.closeSession('session-5', false)).resolves.toEqual({ handled: true, closed: false });
+  });
+});
+
+describe('owned whole-job tabs', () => {
+  it('creates an inactive tab and leaves existing windows alone', async () => {
+    tabsCreate.mockResolvedValue({ id: 9, windowId: 2 });
+    await expect(createOwnedInactiveTab('https://old.reddit.com/r/test/top/')).resolves.toEqual({ id: 9, windowId: 2 });
+    expect(tabsCreate).toHaveBeenCalledTimes(1);
+    expect(tabsCreate).toHaveBeenCalledWith({ url: 'https://old.reddit.com/r/test/top/', active: false });
+    expect(windowsCreate).not.toHaveBeenCalled();
+    expect(windowsRemove).not.toHaveBeenCalled();
+  });
+
+  it('stops when there is no browser window to host an inactive tab', async () => {
+    tabsCreate.mockRejectedValue(new Error('No current window'));
+    await expect(createOwnedInactiveTab('https://old.reddit.com/r/test/top/')).rejects.toThrow('No current window');
+    expect(windowsCreate).not.toHaveBeenCalled();
   });
 });

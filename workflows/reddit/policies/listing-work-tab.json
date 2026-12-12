@@ -1,0 +1,10 @@
+{
+  "site": "https://old.reddit.com",
+  "startPath": "^/r/[a-zA-Z0-9_]+/(top|hot)/$",
+  "readySelector": "#siteTable",
+  "accountSelector": "#header-bottom-right .user a[href*='/user/']",
+  "guestSelector": "#header-bottom-right .user a[href*='/login'], [data-rzn-fixture-guest]",
+  "blockedSelector": "form[action*='/login'] input[type='password']",
+  "accountPath": "^/user/([^/]+)/?$",
+  "challengeSelector": "#challenge-form, #captcha"
+}

@@ -15,7 +15,7 @@ const row = (id: string) => `
        data-url="/r/NewParents/comments/${id}/post_${id}/">
     <a class="title" href="/r/NewParents/comments/${id}/post_${id}/">Post ${id}</a>
   </div>`;
-export const LISTING_HTML = `<!doctype html><html><body><div id="siteTable">${row('aaa111')}${row('bbb222')}</div></body></html>`;
+export const LISTING_HTML = `<!doctype html><html><body data-rzn-fixture-guest><div id="siteTable">${row('aaa111')}${row('bbb222')}</div></body></html>`;
 
 /** `manifest_content_hash`: sha256 of the JSON with object keys sorted. */
 export function canonical(value: unknown): unknown {

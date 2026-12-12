@@ -91,7 +91,9 @@ test('whole-job demo compares actual CLI and helper-free fleet against golden Re
     let releaseQueue!: () => void;
     const queuePage = new Promise<void>(resolve => { releaseQueue = resolve; });
     fixture = https.createServer({ key: await fs.readFile(key), cert: await fs.readFile(cert) }, async (req, res) => {
-      if (req.url?.startsWith('/r/NewParents/')) {
+      if (req.url === '/r/Personal/top/') {
+        res.writeHead(200, {'content-type': 'text/html'}).end(LISTING_HTML + '<div contenteditable="true" id="draft"></div>');
+      } else if (req.url?.startsWith('/r/NewParents/')) {
         requests.push(req.url);
         if (req.url.endsWith('&after=first')) await queuePage;
         if (requests.length === 4) await pendingPage;
@@ -110,7 +112,7 @@ test('whole-job demo compares actual CLI and helper-free fleet against golden Re
         ignoreDefaultArgs: ['--disable-extensions'],
         args: [`--log-net-log=${netlog}`, `--disable-extensions-except=${extension}`, `--load-extension=${extension}`,
           `--host-resolver-rules=MAP old.reddit.com 127.0.0.1:${port}, EXCLUDE 127.0.0.1, MAP * ~NOTFOUND`,
-          '--no-proxy-server', '--disable-background-networking', '--disable-component-update', '--ignore-certificate-errors'],
+          '--disable-features=AutofillServerCommunication', '--no-proxy-server', '--disable-background-networking', '--disable-component-update', '--ignore-certificate-errors'],
       });
       contexts.push(context);
       const worker = context.serviceWorkers()[0] || await context.waitForEvent('serviceworker');
@@ -216,10 +218,26 @@ test('whole-job demo compares actual CLI and helper-free fleet against golden Re
     }
     await sender.close();
     expect(await invocations(local.worker)).toEqual([]);
+    const personal = await local.context.newPage();
+    await personal.goto('https://old.reddit.com/r/Personal/top/');
+    await personal.locator('#draft').fill('unsaved personal draft');
+    const snapshot = () => local.worker.evaluate(async () => {
+      const tabs = await chrome.tabs.query({});
+      return {
+        active: tabs.filter(t => t.active).map(t => t.id),
+        personal: tabs.find(t => t.url?.includes('/r/Personal/'))?.id,
+        owned: tabs.filter(t => t.url?.includes('/r/NewParents/')).map(t => ({id: t.id, active: t.active})),
+      };
+    });
+    const before = await snapshot();
+    expect(before.personal).toBeDefined();
+    expect(before.active).toContain(before.personal);
     const received = await submit(localJob);
     expect(received).toMatchObject({job_id: localJob.job_id, workflow_hash: workflowHash, result_hash: resultHash,
       status: 'succeeded', run_result: { workflow_id: localJob.workflow_id, run_id: localJob.job_id, status: 'succeeded' }});
     expect(received.run_result.output).toEqual(expected);
+    const retained = await snapshot();
+    expect(retained).toEqual({...before, owned: [{id: expect.any(Number), active: false}]});
     expect(requests).toHaveLength(1);
     expect(fake.results).toHaveLength(0);
     const opened: string[] = [];
@@ -276,6 +294,9 @@ test('whole-job demo compares actual CLI and helper-free fleet against golden Re
     expect(await submit(queueJob('second'))).toEqual(secondResult);
     expect(await invocations(local.worker)).toEqual([localJob.job_id, 'queue-first', 'queue-second']);
     expect(await nativeSteps(local.worker)).toEqual([]);
+    expect(await snapshot()).toEqual(retained);
+    await expect(personal.locator('#draft')).toHaveText('unsaved personal draft');
+    console.log('Work tab reused across three jobs; personal tab, focus and draft preserved');
     const queueTrace = (await frames(local.worker)).slice(trace.length);
     expect(queueTrace.at(-1).portEpoch).toBeGreaterThan(queueTrace[0].portEpoch);
     console.log('Paired queue', JSON.stringify({queueTrace, requests, firstResult: firstResult.status,
@@ -370,10 +391,11 @@ test('whole-job demo compares actual CLI and helper-free fleet against golden Re
       expect([...blocked.keys()].filter(id => !failed.has(id))).toEqual([]);
       expect(sockets.every(address => ['127.0.0.1:' + port, new URL(serverUrl).host].includes(address))).toBe(true);
       expect(urls.filter(u => u === 'site/r/NewParents/top/')).toHaveLength([3, 1, 0][i]);
+      expect(urls.filter(u => u === 'site/r/Personal/top/')).toHaveLength(i === 0 ? 1 : 0);
       const results = i === 1 ? resultIds.map(id => 'fleet/v1/fleet/jobs/' + id + '/result') : [];
       expect(urls.filter(u => u.startsWith('fleet/') && u !== 'fleet/v1/fleet/poll')).toEqual(results);
       expect(urls.includes('fleet/v1/fleet/poll')).toBe(i === 1);
-      expect(urls.filter(u => !['site/r/NewParents/top/', 'site/favicon.ico', 'fleet/v1/fleet/poll', ...results].includes(u))).toEqual([]);
+      expect(urls.filter(u => !['site/r/NewParents/top/', 'site/r/Personal/top/', 'site/favicon.ico', 'fleet/v1/fleet/poll', ...results].includes(u))).toEqual([]);
       if (i !== 2) expect(sockets).toContain('127.0.0.1:' + port);
       if (i === 1) expect(sockets).toContain(new URL(serverUrl).host);
     }

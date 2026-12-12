@@ -28,7 +28,8 @@ declare const __RZN_OFFLINE_FIXTURE__: boolean;
 declare const __RZN_WHOLE_JOB_DEMO__: boolean;
 const wholeJobDemo = typeof __RZN_WHOLE_JOB_DEMO__ !== 'undefined' && __RZN_WHOLE_JOB_DEMO__;
 const isolatedFixture = wholeJobDemo || (typeof __RZN_OFFLINE_FIXTURE__ !== 'undefined' && __RZN_OFFLINE_FIXTURE__);
-import { installRunnerSpike } from './runner'; // BFL-T-0033 extension-runner spike
+import { installOwnedWorkflowTabs } from './runner/ownedTabBrowser';
+import { installRunnerSpike, type ManagedTabGuard } from './runner'; // BFL-T-0033 extension-runner spike
 import { installFleet, UPDATE_BADGE } from './fleet/boot';
 import { installSelfReload } from './fleet/self_reload'; // BFL-T-0049 reloads itself when the version on disk changes
 import { installUpdater } from './fleet/updater'; // BFL-T-0052 writes newer releases into its own folder
@@ -1519,8 +1520,11 @@ function brokerLeaseIsCurrent(lease: BrokerRequestLease | null): boolean {
   return lease.workflowSessionEpoch === getWorkflowSessionState(lease.workflowSessionId).brokerEpoch;
 }
 
+const managedBrokerTabGuards = new WeakMap<BrokerRequestLease, ManagedTabGuard>();
+
 function assertBrokerLeaseCurrent(lease: BrokerRequestLease | null, where: string): void {
   if (brokerLeaseIsCurrent(lease)) {
+    if (lease) managedBrokerTabGuards.get(lease)?.assertCurrent();
     return;
   }
   const reason = lease?.cancelReason || 'broker request lease is stale';
@@ -3410,6 +3414,7 @@ async function injectedRznScriptingEval(
 async function runScriptingEval(
   sender: chrome.runtime.MessageSender | undefined,
   message: any,
+  managed?: ManagedTabGuard,
 ): Promise<{
   success: true;
   execution_backend: string;
@@ -3443,8 +3448,9 @@ async function runScriptingEval(
   const beforeNavigation = await readTabNavigationState(tabId);
 
   try {
+    managed?.assertCurrent();
     const scriptEvalPromise: Promise<ScriptEvalSettled> = chrome.scripting.executeScript({
-        target: { tabId },
+        target: managed ? { tabId, documentIds: [managed.documentId] } : { tabId },
         world,
         func: injectedRznScriptingEval,
         args: [script, args, params, wantsReturn, RZN_EVAL_ERROR_KEY],
@@ -4615,7 +4621,12 @@ async function handleBrokerMessage(
   rememberFleetSession(message, workflowSessionId);
   let workflowTabId = getWorkflowTabId(workflowSessionId);
   const requestedTabId = resolveRequestedTabId(message);
-  if (requestedTabId !== undefined) {
+  const managedTab = brokerLease ? managedBrokerTabGuards.get(brokerLease) : undefined;
+  if (managedTab) {
+    // The managed registry owns these tab IDs. Never persist them as a legacy
+    // session binding or reattach to one after the registry loses authority.
+    workflowTabId = requestedTabId;
+  } else if (requestedTabId !== undefined) {
     commitWorkflowTabIdForLease(
       brokerLease,
       (tabId) => {
@@ -5046,6 +5057,12 @@ async function handleBrokerMessage(
         }
       }
 
+      // A managed job must never recover from missing ownership by selecting
+      // an active tab or creating a provisional tab for a non-navigation step.
+      if (workflowTabId === undefined && requiresExistingTab && managedTab) {
+        throw createMissingWorkflowTabError(workflowSessionId, 'managed execute_step');
+      }
+
       // If no workflow tab, either bind to the visible active tab or create a dedicated one.
       if (workflowTabId === undefined && requiresExistingTab) {
         if (mayUseCurrentTab) {
@@ -5349,7 +5366,10 @@ async function handleBrokerMessage(
       ) {
         try {
           const wantsCdpEval = shouldUseCdpEvalForStep(step);
-          const evalRunner = wantsCdpEval ? runCdpEval : runScriptingEval;
+          if (managedTab && wantsCdpEval) throw new Error('A managed read cannot attach the debugger.');
+          const evalRunner = (options: any) => wantsCdpEval
+            ? runCdpEval(undefined, options)
+            : runScriptingEval(undefined, options, managedTab);
           // `captured_responses: true` hands the script what capture_responses kept.
           const params = step.captured_responses === true
             ? { ...(step.params ?? {}), captured_responses: await networkCapture.read(workflowSessionId) }
@@ -5357,7 +5377,7 @@ async function handleBrokerMessage(
           const evalResponse = await guardedBrokerSideEffect(
             brokerLease,
             `execute ${wantsCdpEval ? 'CDP' : 'scripting'} eval`,
-            () => evalRunner(undefined, {
+            () => evalRunner({
               script: step.script,
               args: step.args,
               params,
@@ -5817,21 +5837,28 @@ async function handleBrokerMessage(
         }
       }
 
-      // Ensure content script is ready before sending message
+      // Managed steps target the verified document, including after a tab reload.
       try {
-        await guardedBrokerSideEffect(
-          brokerLease,
-          'ensureContentReady content-script dispatch',
-          () => ensureContentReady(tabId, 'contentScript.js', 8000)
-        );
+        if (!managedTab) {
+          await guardedBrokerSideEffect(
+            brokerLease,
+            'ensureContentReady content-script dispatch',
+            () => ensureContentReady(tabId, 'contentScript.js', 8000)
+          );
+        }
+        const stepMessage = attachBrokerLeaseToMessage(message, brokerLease);
         const response = await guardedBrokerSideEffect(
           brokerLease,
           'sendMessageTopFrameWithRetry content-script dispatch',
-          () => sendMessageTopFrameWithRetry(tabId, attachBrokerLeaseToMessage(message, brokerLease), {
-            attempts: 3,
-            timeoutMs: messageTimeoutForStep(step),
-            signal: brokerLease?.abortController.signal,
-          })
+          () => managedTab
+            ? withMessageTimeout(chrome.tabs.sendMessage(tabId, withContentScriptCommand(stepMessage), {
+                frameId: 0, documentId: managedTab.documentId,
+              }), messageTimeoutForStep(step), 'managed content script message')
+            : sendMessageTopFrameWithRetry(tabId, stepMessage, {
+                attempts: 3,
+                timeoutMs: messageTimeoutForStep(step),
+                signal: brokerLease?.abortController.signal,
+              }),
         );
         sendResponseToBroker(response, { lease: brokerLease });
       } catch (error: any) {
@@ -7157,7 +7184,7 @@ if (RZN_PAGE_TEST_BRIDGE_ENABLED) {
 
 // One broker message handled in this worker with no native host, answered through the same
 // response waiters the test bridge uses: the step function of the extension runner (fleet jobs).
-async function dispatchBrokerMessageInWorker(message: any, sessionId?: string): Promise<any> {
+async function dispatchBrokerMessageInWorker(message: any, sessionId?: string, managed?: ManagedTabGuard): Promise<any> {
   await loadWorkflowSessionsFromStorage();
   const { normalizedMessage, correlationId } = normalizeTestBrokerMessage(message);
   if (sessionId && !extractSessionIdCandidate(normalizedMessage as BrokerMessage)) {
@@ -7167,7 +7194,23 @@ async function dispatchBrokerMessageInWorker(message: any, sessionId?: string): 
     correlationId,
     Math.max(20000, brokerMessageWatchdogMs(normalizedMessage as BrokerMessage) + 5000),
   );
-  void dispatchBrokerMessageWithWatchdog(normalizedMessage as BrokerMessage, IN_WORKER_PORT_EPOCH).catch((err) => {
+  void dispatchBrokerMessageWithWatchdog(
+    normalizedMessage as BrokerMessage,
+    IN_WORKER_PORT_EPOCH,
+    managed ? async (request, session, lease) => {
+      if (lease) managedBrokerTabGuards.set(lease, managed);
+      try {
+        await handleBrokerMessage(request, session, lease);
+      } catch (error: any) {
+        sendResponseToBrokerRaw({
+          req_id: request.req_id,
+          success: false,
+          error_code: error?.code || 'WORK_TAB_UNAVAILABLE',
+          error_msg: error?.message || String(error),
+        }, { lease });
+      }
+    } : undefined,
+  ).catch((err) => {
     console.error('[RZN] in-worker broker message failed:', err);
   });
   return await response;
@@ -7179,7 +7222,8 @@ installExternalVersionReply(chrome.runtime?.onMessageExternal, () => chrome.runt
 const invocationIds: string[] = [];
 const nativeStepAttempts: string[] = [];
 const demoFrames: {jobId: string; requestId: string; portEpoch: number; replied: boolean}[] = [];
-const consumeWholeJob = wholeJobDemo ? createWholeJobConsumer(dispatchBrokerMessageInWorker, id => { if (invocationIds.length >= 128) invocationIds.shift(); invocationIds.push(id); }) : null;
+const ownedWorkflowTabs = wholeJobDemo ? installOwnedWorkflowTabs(waitForTabComplete) : undefined;
+const consumeWholeJob = wholeJobDemo ? createWholeJobConsumer(dispatchBrokerMessageInWorker, id => { if (invocationIds.length >= 128) invocationIds.shift(); invocationIds.push(id); }, ownedWorkflowTabs) : null;
 if (wholeJobDemo) {
   (globalThis as any).__rznWholeJobFrames = demoFrames;
   (globalThis as any).__rznWholeJobInvocations = invocationIds;
@@ -7191,7 +7235,7 @@ let demoRecipient: { origin: string; authorization: string } | undefined;
 const fleet = installFleet({
   ...(consumeWholeJob ? {
     runJob: async () => { throw new Error('Demo accepts only complete pinned jobs'); },
-    wholeJob: (job, deadline, cancelled) => consumeWholeJob(job, 'fleet', deadline, cancelled),
+    wholeJob: (job, deadline, cancelled) => consumeWholeJob(job, 'fleet', deadline, cancelled, 'fixture-fleet'),
     canGiveBack: async job => {
       try {
         await validateWholeJob(job, 'fleet');

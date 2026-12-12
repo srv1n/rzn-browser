@@ -46,6 +46,12 @@ pub async fn run_workflow(
         .ok()
         .and_then(|value| value.dyn_into::<js_sys::Function>().ok());
 
+    let session = &options_json["session"];
+    let session_string = |field: &str| session.get(field).and_then(Value::as_str).map(str::to_string);
+    let session_metadata = json!({
+        "account": session_string("account"),
+        "site": session_string("site"),
+    });
     let opts = RunOptions {
         run_id: options_json
             .get("runId")
@@ -61,7 +67,12 @@ pub async fn run_workflow(
             .get("deadlineMs")
             .and_then(Value::as_u64)
             .map(Duration::from_millis),
-        session: SessionSpec::default(),
+        session: SessionSpec {
+            origin: session_string("origin"),
+            job_id: session_string("jobId"),
+            retain_tab_on_close: session["retainTabOnClose"].as_bool().unwrap_or(false),
+            ..SessionSpec::default()
+        },
         snapshot_mode: match options_json.get("snapshotMode").and_then(Value::as_str) {
             Some("after_step") => SnapshotMode::AfterStep,
             Some("on_error") => SnapshotMode::OnError,
@@ -78,7 +89,11 @@ pub async fn run_workflow(
             .unwrap_or(DEFAULT_STEP_RPC_GRACE_MS),
         step_overrides: StepOverrides::default(),
     };
-    let transport = JsTransport { step, is_cancelled };
+    let transport = JsTransport {
+        step,
+        is_cancelled,
+        session_metadata,
+    };
     let sink = JsSink { on_event };
     let result = execute_workflow(&transport, &sink, &JsTimer, workflow, opts).await;
     let text = serde_json::to_string(&result).map_err(|err| js_error(anyhow!(err)))?;
@@ -88,6 +103,7 @@ pub async fn run_workflow(
 struct JsTransport {
     step: js_sys::Function,
     is_cancelled: Option<js_sys::Function>,
+    session_metadata: Value,
 }
 
 // wasm32-unknown-unknown runs on one thread: the JS handles never cross threads.
@@ -101,7 +117,15 @@ impl JsTransport {
         params: &Value,
         timeout_ms: u64,
     ) -> Result<Value, String> {
-        let params = js_sys::JSON::parse(&params.to_string()).map_err(js_message)?;
+        let mut payload = params.clone();
+        if method == "browser.session_open" {
+            for key in ["account", "site"] {
+                if let Some(value) = self.session_metadata[key].as_str() {
+                    payload[key] = Value::String(value.to_string());
+                }
+            }
+        }
+        let params = js_sys::JSON::parse(&payload.to_string()).map_err(js_message)?;
         let returned = self
             .step
             .call3(

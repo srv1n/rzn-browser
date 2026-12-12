@@ -11,13 +11,15 @@
 import initRunner, { runWorkflow } from './pkg/rzn_runner.js';
 import { runScroll } from './scroll';
 import { assetURL } from '../assetPath';
+import { type OwnedWorkflowTabs, type OwnedWorkTabScope, WorkTabError } from '../workflowTabLifecycle';
 
 export const RUNNER_WASM_PATH = 'runner/rzn_runner_bg.wasm';
 export const RUNNER_SPIKE_MESSAGE = 'rzn_runner_spike_run';
 export const RUNNER_LOAD_FAILED = 'RUNNER_WASM_LOAD_FAILED';
 
 /** The background's broker dispatcher: handles one broker message and resolves with its response. */
-export type BrokerDispatch = (message: any, sessionId: string) => Promise<any>;
+export type ManagedTabGuard = { documentId: string; assertCurrent: () => void };
+export type BrokerDispatch = (message: any, sessionId: string, managed?: ManagedTabGuard) => Promise<any>;
 export type StepFunction = (method: string, params: any, timeoutMs: number) => Promise<any>;
 export type RunnerEvent = { type: string; [key: string]: unknown };
 
@@ -31,6 +33,13 @@ export interface RunOptions {
   screenshots?: boolean;
   source?: string;
   isCancelled?: () => boolean;
+  session?: {
+    origin: string;
+    jobId: string;
+    account: string;
+    site: string;
+    retainTabOnClose: boolean;
+  };
 }
 
 export class RunnerLoadError extends Error {
@@ -91,23 +100,69 @@ export async function runWithStep(
  * The step function the extension gives the runner: the same broker commands the native
  * supervisor sends over the native host, handed straight to the background's dispatcher.
  */
-export function brokerStepFunction(dispatch: BrokerDispatch, isCancelled = () => false): StepFunction {
+export function brokerStepFunction(
+  dispatch: BrokerDispatch,
+  isCancelled = () => false,
+  managed?: { tabs: OwnedWorkflowTabs; scope: OwnedWorkTabScope },
+): StepFunction {
+  let failed = false;
+  const runEnded = () => new WorkTabError('WORK_TAB_RUN_ENDED', 'The browser job no longer owns its slot.');
+
   return async (method, params, timeoutMs) => {
     const sessionId = typeof params?.session_id === 'string' ? params.session_id : '';
     switch (method) {
-      case 'browser.session_open':
-        // The supervisor only mints an id here; the extension opens the tab on the first step.
-        return { ok: true, session_id: `ext-run-${crypto.randomUUID()}` };
-      case 'browser.execute_step': {
-        const execute = (payload: any) =>
-          dispatch({ cmd: 'execute_step', req_id: `ext-step-${crypto.randomUUID()}`, payload }, sessionId);
-        if (params?.step?.type === 'infinite_scroll' && params.step.progress) {
-          return await runScroll(params, timeoutMs, execute, isCancelled);
+      case 'browser.session_open': {
+        if (isCancelled()) throw runEnded();
+        const newId = `ext-run-${crypto.randomUUID()}`;
+        if (managed) {
+          const { scope, tabs } = managed;
+          if (params?.origin !== scope.source || params?.account !== scope.account || params?.site !== scope.policy.site) {
+            throw new WorkTabError('WORK_TAB_SCOPE_MISMATCH', 'The browser runner did not receive its approved tab scope.');
+          }
+          tabs.open(newId, scope, isCancelled);
         }
-        return await execute(params);
+        return { ok: true, session_id: newId };
       }
-      case 'browser.session_close':
-        return await dispatch({ cmd: 'session_close', req_id: `ext-close-${crypto.randomUUID()}`, payload: params }, sessionId);
+      case 'browser.execute_step': {
+        const execute = async (payload: any) => {
+          if (isCancelled()) throw runEnded();
+          const message = { cmd: 'execute_step', req_id: `ext-step-${crypto.randomUUID()}`, payload };
+          if (!managed) return dispatch(message, sessionId);
+
+          const step = payload?.step;
+          if (payload?.use_current_tab || payload?.tab_ref || step?.use_current_tab ||
+              ['open_new_tab', 'close_current_tab', 'switch_to_tab'].includes(step?.type)) {
+            throw new WorkTabError('WORK_TAB_TARGET_NOT_APPROVED', 'The job may only use its managed work tab.');
+          }
+          if (step?.type === 'navigate_to_url') {
+            const nav = await managed.tabs.navigate(sessionId, step.url, timeoutMs);
+            return { success: true, result: nav.skipped ? { skipped: true, reason: 'verified_owned_document', url: nav.url } : true, current_url: nav.url, current_tab_id: nav.tabId };
+          }
+          const guard = await managed.tabs.current(sessionId);
+          message.payload = { ...payload, current_tab_id: guard.tabId, tab_ref_target: true };
+          return await dispatch(message, sessionId, guard);
+        };
+        try {
+          const result = params?.step?.type === 'infinite_scroll' && params.step.progress
+            ? await runScroll(params, timeoutMs, execute, isCancelled)
+            : await execute(params);
+          if (result?.success === false || result?.ok === false) failed = true;
+          return result;
+        } catch (error) {
+          failed = true;
+          if (error instanceof WorkTabError) return { success: false, error_code: error.code, error_msg: error.message };
+          throw error;
+        }
+      }
+      case 'browser.session_close': {
+        const finish = managed?.tabs.finish(sessionId, params?.keep_tab === true && params?.outcome !== 'failed' && !failed);
+        try {
+          const payload = managed ? { session_id: sessionId, keep_tab: true } : params;
+          return await dispatch({ cmd: 'session_close', req_id: `ext-close-${crypto.randomUUID()}`, payload }, sessionId);
+        } finally {
+          await finish;
+        }
+      }
       default:
         // browser.snapshot is best-effort in the runner; the spike runs with snapshots off.
         throw new Error(`${method} is not available in the extension runner`);

@@ -31,6 +31,11 @@ export async function createTabOrWindow(
   }
 }
 
+/** Whole jobs never select the personal tab or open a new window to get a target. */
+export function createOwnedInactiveTab(url: string): Promise<chrome.tabs.Tab> {
+  return chrome.tabs.create({ url, active: false });
+}
+
 /**
  * Keeps fleet windows tied to the run that owns them. Local sessions are never
  * recorded here, so their tab creation path stays exactly as it was.
