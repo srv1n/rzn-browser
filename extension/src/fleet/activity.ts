@@ -30,6 +30,12 @@ export interface ActivityEntry {
 }
 
 /** The entry for one finished run. */
+function failureMessage(value: unknown): string {
+  const reason = safeFailureClass(value);
+  if (reason === 'selector_not_found') return 'Page element not found';
+  return reason ? reason.replaceAll('_', ' ') : 'Run failed';
+}
+
 export function activityEntry(kind: ActivityKind, id: string, workflowId: string, status: string, startedAt: number, finishedAt: number, result: RunResultLike): ActivityEntry {
   const summary = result.failure_summary as { error_class?: string; failing_step_index?: number | null; message?: string } | undefined;
   const failed = status !== 'succeeded';
@@ -42,7 +48,7 @@ export function activityEntry(kind: ActivityKind, id: string, workflowId: string
     finished_at_ms: finishedAt,
     error_class: failed ? safeFailureClass(summary?.error_class) : null,
     failing_step: failed && typeof summary?.failing_step_index === 'number' ? summary.failing_step_index : null,
-    message: null,
+    message: failed ? failureMessage(summary?.error_class) : null,
     items: itemCount(result.output),
   };
 }
@@ -73,7 +79,7 @@ function scrub(entry: ActivityEntry): ActivityEntry {
     finished_at_ms: natural(entry.finished_at_ms) ?? 0,
     error_class: safeFailureClass(entry.error_class),
     failing_step: natural(entry.failing_step),
-    message: null,
+    message: entry.status === 'succeeded' ? null : failureMessage(entry.error_class),
     items: natural(entry.items),
   };
 }
@@ -95,11 +101,11 @@ export function createActivity(kv: KeyValueStore, now = Date.now, currentScope?:
       .map(entry => ({...scrub(entry), ...(entry.scope ? {scope: entry.scope} : {})}));
   };
   return {
-    /** Newest first. Purge old and legacy private fields on read, too. */
+    /** Newest first. Project legacy fields for display without rewriting unexpired history. */
     list: () => serial(async () => {
       const source = await stored();
       const entries = trim(source);
-      if (JSON.stringify(entries) !== JSON.stringify(source)) await kv.set(ACTIVITY_KEY, entries);
+      if (entries.length !== source.length) await kv.set(ACTIVITY_KEY, entries);
       const scope = await currentScope?.();
       return entries.filter(entry => entry.scope === scope && (!currentScope || scope)).map(scrub);
     }),
