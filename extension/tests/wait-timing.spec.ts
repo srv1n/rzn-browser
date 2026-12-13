@@ -28,6 +28,8 @@ function arxivHtml(query: string) {
 function storeHtml(id: string, mode: string | null) {
   const review = '<article data-review-key="a"><h3>First review</h3><p>Fixture text A</p></article>';
   const next = '<article data-review-key="b"><h3>Second review</h3><p>Fixture text B</p></article>';
+  if (mode === 'virtual') return '<!doctype html><section id="allProductReviews">' + review +
+    '</section><div style="height:1900px"></div><script>addEventListener("scroll", () => {document.querySelector("article").dataset.reviewKey="b"})</script>';
   if (mode === 'target') return '<!doctype html><section id="allProductReviews">' + review + next + '</section>';
   if (mode === 'end') return '<!doctype html><section id="allProductReviews">' + review + '<p data-feed-end>End of list</p></section>';
   if (mode === 'stopped') return '<!doctype html><section id="allProductReviews">' + review + '</section><div style="height:1900px"></div>';
@@ -143,6 +145,7 @@ test('bounded_scroll_progress stops on an item target, visible end marker, repea
     inputs.scroll_delay = 200;
     for (const expected of [
       { mode: 'target', stop_reason: 'target', items_found: 2, scrolls_performed: 0, target: 2 },
+      { mode: 'virtual', stop_reason: 'target', items_found: 1, distinct_items_seen: 2, target: 2 },
       { mode: 'end', stop_reason: 'end', items_found: 1, scrolls_performed: 0, target: 20 },
       { mode: 'stopped', stop_reason: 'no_progress', items_found: 1, scrolls_performed: 2, target: 20 },
       { mode: 'stopped', stop_reason: 'deadline', target: 20 },

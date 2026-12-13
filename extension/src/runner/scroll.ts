@@ -64,7 +64,7 @@ export async function runScroll(
     distinct_items_seen: seen.size, final_height: sample?.height ?? 0,
   } });
   const stop = (page: Probe): StopReason | undefined => {
-    if (page.keys.length >= target_count) return 'target';
+    if (seen.size >= target_count) return 'target';
     if (page.end) return 'end';
     return undefined;
   };
@@ -91,8 +91,8 @@ export async function runScroll(
       }
       const beforeScroll = await probe('down');
       if (!beforeScroll) return result('deadline');
-      const immediate = stop(beforeScroll);
       advanced = collect(beforeScroll) || advanced;
+      const immediate = stop(beforeScroll);
       if (immediate) return result(immediate);
       rounds++;
 
