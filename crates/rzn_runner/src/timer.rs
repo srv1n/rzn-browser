@@ -1,7 +1,7 @@
 //! The runner's only clock: a monotonic millisecond reading and a sleep.
 //!
 //! Natively it is tokio's timer (so `tokio::time::pause` still drives tests); in the
-//! browser it is `performance.now()` and `setTimeout`. Every wait in the run loop (step watchdog,
+//! browser it is a suspend-aware clock and `setTimeout`. Every wait in the run loop (step watchdog,
 //! transient retry, run deadline, cancellation polling, session-close bound) goes through
 //! it, so a step that outlives its budget is cut the same way on both targets.
 
@@ -67,6 +67,30 @@ impl Timer for TokioTimer {
 #[cfg(target_arch = "wasm32")]
 pub use js::JsTimer;
 
+// Keep monotonic progress even if wall time rolls back. A forward wall jump
+// (including sleep on platforms that pause performance.now) can only shorten a lease.
+#[cfg(any(target_arch = "wasm32", test))]
+#[derive(Default)]
+struct LeaseClock {
+    offset: f64,
+}
+
+#[cfg(any(target_arch = "wasm32", test))]
+impl LeaseClock {
+    fn sample(&mut self, monotonic: f64, wall: f64) -> u64 {
+        self.offset = self.offset.max(wall - monotonic);
+        (monotonic + self.offset) as u64
+    }
+}
+
+#[test]
+fn suspended_clock_expires_lease_and_rollback_does_not_extend_it() {
+    let mut clock = LeaseClock::default();
+    let deadline = clock.sample(50.0, 1000.0) + 500;
+    assert!(clock.sample(50.0, 2000.0) >= deadline);
+    assert_eq!(clock.sample(100.0, 500.0), 2050);
+}
+
 #[cfg(target_arch = "wasm32")]
 mod js {
     use super::{SleepFuture, Timer};
@@ -87,7 +111,10 @@ mod js {
 
     impl Timer for JsTimer {
         fn now_ms(&self) -> u64 {
-            elapsed_ms() as u64
+            thread_local! {
+                static CLOCK: std::cell::RefCell<super::LeaseClock> = Default::default();
+            }
+            CLOCK.with(|clock| clock.borrow_mut().sample(elapsed_ms(), js_sys::Date::now()))
         }
 
         fn dwell_sample(&self) -> f64 {

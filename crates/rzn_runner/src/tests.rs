@@ -1759,6 +1759,29 @@ async fn worker_dwell_inactive_tab() {
 }
 
 #[tokio::test]
+async fn excessive_dwell_wake_fails_before_another_probe() {
+    let timer = DwellClock::new(0.5, 251);
+    let transport = MockTransport::new(Some("s"), vec![probe_response("ready", "one")]);
+    let guard = timing::Guard {
+        timer: &timer,
+        transport: &transport,
+        run_deadline: None,
+    };
+    let manifest = wait_manifest(
+        json!({"dwell":{"min_ms":100,"typical_ms":100,"max_ms":100}}),
+        1000,
+    );
+    let step: WorkflowStep = serde_json::from_value(manifest["steps"][0].clone()).unwrap();
+    let err = guard.wait(
+        timing::Wait::parse(&step).unwrap(),
+        json!({"step":manifest_step_to_executor_step(&step)}),
+        1000,
+    ).await.unwrap_err();
+    assert!(err.to_string().contains("dwell_overshoot"));
+    assert_eq!(transport.execute_count(), 1);
+}
+
+#[tokio::test]
 async fn worker_loss_ends_attempt() {
     // Drop during dwell, as on worker termination. There is no checkpoint:
     // a new authorized invocation must begin with its own first probe.
@@ -1827,7 +1850,7 @@ impl Timer for ManualTimer {
 
 #[tokio::test]
 async fn delayed_wake_keeps_full_cooldown_and_does_not_reissue_a_write() {
-    for budget in [500, 2000] {
+    for (budget, wake) in [(500, 600), (2000, 350), (2000, 600)] {
         let clock = ManualTimer::default();
         let mut opts = test_opts(SnapshotMode::None);
         opts.deadline = Some(Duration::from_millis(budget));
@@ -1866,7 +1889,7 @@ async fn delayed_wake_keeps_full_cooldown_and_does_not_reissue_a_write() {
         ));
         assert!(futures_util::poll!(run.as_mut()).is_pending());
         assert_eq!(transport.execute_count(), 2);
-        clock.0.store(600, Ordering::SeqCst);
+        clock.0.store(wake, Ordering::SeqCst);
         if budget == 500 {
             let std::task::Poll::Ready(result) = futures_util::poll!(run.as_mut()) else {
                 panic!("late deadline did not end run")
@@ -1875,13 +1898,19 @@ async fn delayed_wake_keeps_full_cooldown_and_does_not_reissue_a_write() {
             assert_eq!(transport.execute_count(), 2);
         } else {
             assert!(futures_util::poll!(run.as_mut()).is_pending());
-            clock.0.store(799, Ordering::SeqCst);
+            clock.0.store(wake + 199, Ordering::SeqCst);
             assert!(futures_util::poll!(run.as_mut()).is_pending());
-            assert_eq!(transport.execute_count(), 3);
-            clock.0.store(800, Ordering::SeqCst);
+            let expected = if wake == 600 { 2 } else { 3 };
+            assert_eq!(transport.execute_count(), expected);
+            clock.0.store(wake + 200, Ordering::SeqCst);
             let std::task::Poll::Ready(result) = futures_util::poll!(run.as_mut()) else {
                 panic!("cooldown did not finish")
             };
+            if wake == 600 {
+                assert_eq!(result.status, RunStatus::Failed);
+                assert_eq!(transport.execute_count(), 2);
+                continue;
+            }
             assert_eq!(result.status, RunStatus::Succeeded);
             let calls = transport.all_call_params("browser.execute_step");
             let actions = calls

@@ -193,7 +193,7 @@ impl Guard<'_> {
 
     pub async fn wait(&self, spec: Wait, mut payload: Value, timeout_ms: u64) -> Result<Value> {
         let start = self.timer.now_ms();
-        let deadline = start.saturating_add(timeout_ms);
+        let mut deadline = start.saturating_add(timeout_ms);
         let step = &mut payload["step"];
         step["type"] = json!("probe_readiness");
         let mut observed = self.probe(&payload, deadline).await?;
@@ -219,10 +219,17 @@ impl Guard<'_> {
             ("observation_ms", u64::from(spec.observation_ms)),
             ("cooldown_ms", u64::from(spec.cooldown_ms)),
         ] {
-            trace[key] = json!(self.pause(duration).await?);
+            let elapsed = self.pause(duration).await?;
+            trace[key] = json!(elapsed);
             if duration != 0 {
-                let check_by = self.timer.now_ms().saturating_add(timeout_ms);
-                let current = self.probe(&payload, check_by).await?;
+                // A late wake cannot be undone. Reject it before another page operation.
+                if key == "dwell_ms" && elapsed > duration.saturating_add(250) {
+                    self.pause(u64::from(spec.cooldown_ms)).await?;
+                    return Err(anyhow!(WaitFailure("dwell_overshoot")));
+                }
+                // Only the declared pauses suspend the shared readiness/probe budget.
+                deadline = deadline.saturating_add(elapsed);
+                let current = self.probe(&payload, deadline).await?;
                 if current.document_token != observed.document_token
                     || current.href != observed.href
                     || current.state != observed.state
