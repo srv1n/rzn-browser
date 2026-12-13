@@ -88,6 +88,7 @@ describe('content-script navigation and cancellation', () => {
     const error = vi.fn();
     const sendResponse = vi.fn();
     const { handleBrokerMessage } = loadHelpers(['handleBrokerMessage'], {
+      managedBrokerTabGuards: new WeakMap(),
       console: { log: vi.fn(), warn: vi.fn(), error },
       brokerDispatchCommandName: (message: any) => message.cmd,
       assertBrokerLeaseCurrent: vi.fn(),
