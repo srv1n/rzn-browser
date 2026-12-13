@@ -1,6 +1,6 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { createFleetBoot, installFleet, OLD_HELPER_MESSAGE, UPDATE_BADGE, UPDATE_NOTICE_KEY, whoamiOutcome, type AccountApi, type FleetBootDeps } from './boot';
-import { gateLocalStep, serverHolder } from './gate';
+import { GATE_KEY, gateLocalStep, serverHolder } from './gate';
 import { MemoryCatalogStorage, MemoryKeyValueStore } from './catalog';
 import { CHECK_IN_ALARM, CHECK_IN_PERIOD_MINUTES, SITES_CLEARED_KEY, type AlarmsApi } from './client';
 import type { FleetPollResponse } from './contract';
@@ -206,6 +206,18 @@ async function jobBoot(extra: Partial<FleetBootDeps> = {}, runJob: FleetBootDeps
   });
   return { boot, bodies, kv, catalog };
 }
+
+it('a restored server hold alone does not stall default polls, but a local run blocks claims', async () => {
+  const session = new MemoryKeyValueStore();
+  await session.set(GATE_KEY, {holder: serverHolder('interrupted'), until_ms: Date.now() + 600_000});
+  const {boot, bodies} = await jobBoot({session});
+  await boot.client.checkIn();
+  expect(boot.gate.current()?.holder).toBe(serverHolder('interrupted'));
+  boot.gate.release(serverHolder('interrupted'));
+  gateLocalStep(boot.gate, 'cli', Date.now());
+  await boot.client.checkIn();
+  expect(bodies.map(body => body.max_jobs)).toEqual([1, 0]);
+});
 
 describe('added accounts', () => {
   const okResult = (manifest: any, account: string) => ({ version: 'rzn.run_result', run_id: 'r', workflow_id: manifest.id, status: 'succeeded' as const, output: { account } });

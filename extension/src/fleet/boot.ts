@@ -20,6 +20,7 @@ import {
   clearBrokerMissing,
   createJobGate,
   gateLocalStep,
+  isLocalHold,
   localHolder,
   noteBrokerMissing,
   serverHolder,
@@ -269,7 +270,7 @@ export function createFleetBoot(deps: FleetBootDeps): FleetBoot {
     isBusy: async () => {
       await gate.ready;
       if (queue) await queue.ready;
-      return (jobs?.isRunning() ?? false) || !!gate.current() || (!!queue && !queue.available());
+      return (jobs?.isRunning() ?? false) || (queue ? !queue.available() : isLocalHold(gate.current()));
     },
     onSitePauses: queue?.updatePauses,
     getActiveJobIds: recipient => jobs?.activeJobIds(recipient) ?? [],
