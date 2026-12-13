@@ -119,16 +119,15 @@ export function createSiteQueue(gate: JobGate, kv: KeyValueStore, now = Date.now
   function pump() {
     clearTimeout(timer);
     const at = now();
-    // An unresponsive consumer cannot extend its lease. Its eventual finally
-    // block checks object identity before touching the next reservation.
-    if (active && active.deadline <= at) active = undefined;
+    // Expiry fences further operations, but an already dispatched operation
+    // may still be draining. Only run's finally can free the execution slot.
     let wake = Infinity;
     for (const [id, entry] of records) {
       if (entry.deadline <= at) finish(entry, {status: 'expired'});
       if (unavailable) finish(entry, {status: 'failed', error_code: 'queue_unavailable'});
       if (entry.forgetAt !== undefined && entry.forgetAt <= at && active !== entry) records.delete(id);
-      else if (active === entry || entry.forgetAt === undefined) wake = Math.min(wake, entry.deadline);
-      else wake = Math.min(wake, entry.forgetAt);
+      else if (entry.forgetAt === undefined) wake = Math.min(wake, entry.deadline);
+      else if (active !== entry) wake = Math.min(wake, entry.forgetAt);
     }
 
     for (const [site, line] of waiting) {

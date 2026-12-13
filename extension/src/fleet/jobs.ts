@@ -119,6 +119,9 @@ export function createJobRunner(deps: JobRunnerDeps): JobRunner {
   let current: Slot | null = null;
   let device = new AbortController();
   let flushing: Promise<void> | null = null;
+  // Concurrent credential hashes can settle out of order. Keep offer checks
+  // in arrival order without holding a lock during execution or result POST.
+  let offerChecks: Promise<unknown> = Promise.resolve();
 
   const pending = async () => (await deps.session.get<Record<string, HeldResult>>(PENDING_RESULTS_KEY)) ?? {};
   let changes: Promise<unknown> = Promise.resolve();
@@ -351,7 +354,9 @@ export function createJobRunner(deps: JobRunnerDeps): JobRunner {
         // convert one into a generic browser_unavailable (retryable) result.
         if (job.single_delivery || record.lease_expires_at_ms === null || !Number.isSafeInteger(record.lease_expires_at_ms) || record.lease_expires_at_ms <= now()
           || typeof job.workflow_id !== 'string' || !job.job_id) return;
-        const live = await recipient();
+        const check = offerChecks.then(recipient);
+        offerChecks = check.catch(() => undefined);
+        const live = await check;
         if (!live || (pollRecipient !== undefined && pollRecipient !== live)) return;
         record.recipient = pollRecipient ?? live;
         // The held reply owns this job until delivery completes. Only the
