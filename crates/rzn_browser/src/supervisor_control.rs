@@ -332,12 +332,17 @@ fn fleet_loop_view(value: &Value) -> Value {
     if let Some(reason) = allowed_status(
         &value["reason"],
         &[
+            "device revoked",
+            "fleet loop crashed",
             "fleet not enrolled",
             "supervisor did not respond",
             "loop state unavailable (supervisor lacks fleet mode)",
             "loop state unavailable (supervisor not running)",
         ],
     ) {
+        out["reason"] = json!(reason);
+    }
+    if let Some(reason) = value["reason"].as_str().and_then(fleet_event) {
         out["reason"] = json!(reason);
     }
     if let Some(ms) = value["last_poll_ms"].as_i64() {
@@ -418,6 +423,28 @@ pub fn failure_context(base: &Path, run_id: &str) -> Result<Value> {
         Err(e) => Err(e.into()),
     }
 }
+fn fleet_event(message: &str) -> Option<&'static str> {
+    match message {
+        "device revoked" => Some("device revoked"),
+        "fleet loop crashed" => Some("fleet loop crashed"),
+        s if s.starts_with("fleet loop crashed:") => Some("fleet loop crashed"),
+        _ => None,
+    }
+}
+
+pub(crate) fn diagnostic_logs(entries: Vec<crate::log_buffer::LogEntry>) -> Vec<Value> {
+    entries.into_iter().map(|entry| {
+        json!({
+            "ts": entry.ts,
+            "level": match entry.level.as_str() {
+                "error" | "warn" | "info" | "debug" | "trace" => entry.level.as_str(),
+                _ => "unknown",
+            },
+            "message": fleet_event(&entry.message).unwrap_or("details withheld"),
+        })
+    }).collect()
+}
+
 pub fn export_diagnostics(base: &Path, store: &RunStore, logs: &LogBuffer) -> Result<Value> {
     let dir = base.join("diagnostics");
     fs::create_dir_all(&dir)?;
@@ -441,19 +468,7 @@ pub fn export_diagnostics(base: &Path, store: &RunStore, logs: &LogBuffer) -> Re
         .collect();
     zip.start_file("runs/index.json", opt)?;
     zip.write_all(&serde_json::to_vec(&rows)?)?;
-    let entries: Vec<_> = logs
-        .tail(500, None, None, None)
-        .iter()
-        .map(|entry| {
-            json!({
-                "ts": entry.ts,
-                "level": match entry.level.as_str() {
-                    "error" | "warn" | "info" | "debug" | "trace" => entry.level.as_str(),
-                    _ => "unknown",
-                }
-            })
-        })
-        .collect();
+    let entries = diagnostic_logs(logs.tail(500, None, None, None));
     zip.start_file("logs.json", opt)?;
     zip.write_all(&serde_json::to_vec(&entries)?)?;
     zip.start_file("versions.json", opt)?;
@@ -768,6 +783,20 @@ mod tests {
             run_id: Some("fixture-run".into()),
             message: "candidate-device-token candidate-form-value".into(),
         });
+        for reason in ["device revoked", "fleet loop crashed: candidate-device-token"] {
+            let projected = fleet_status_view(&json!({"reason": reason}));
+            assert_eq!(projected["reason"], reason.split(':').next().unwrap());
+            control.logs.push(LogEntry {
+                ts: 2,
+                level: "error".into(),
+                component: "fleet".into(),
+                run_id: None,
+                message: reason.into(),
+            });
+        }
+        let tail = json!(diagnostic_logs(control.logs.tail(10, None, None, None))).to_string();
+        assert!(tail.contains("device revoked") && tail.contains("fleet loop crashed"));
+        assert!(!tail.contains("candidate-"));
         let output = export_diagnostics(&base, &store, &control.logs).unwrap();
         let file = fs::File::open(output["path"].as_str().unwrap()).unwrap();
         let mut archive = zip::ZipArchive::new(file).unwrap();

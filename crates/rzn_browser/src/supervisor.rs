@@ -2485,7 +2485,7 @@ impl SupervisorState {
                 Ok(json!({"ok": true}))
             }
             "logs.tail" => Ok(
-                json!({"entries":self.control.logs.tail(params.get("limit").and_then(Value::as_u64).unwrap_or(100) as usize,params.get("level").and_then(Value::as_str),params.get("component").and_then(Value::as_str),params.get("run_id").and_then(Value::as_str))}),
+                json!({"entries":crate::supervisor_control::diagnostic_logs(self.control.logs.tail(params.get("limit").and_then(Value::as_u64).unwrap_or(100) as usize,params.get("level").and_then(Value::as_str),params.get("component").and_then(Value::as_str),params.get("run_id").and_then(Value::as_str)))}),
             ),
             "diagnostics.export" => crate::supervisor_control::export_diagnostics(
                 &self.paths.app_base,
