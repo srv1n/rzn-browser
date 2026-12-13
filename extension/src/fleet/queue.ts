@@ -88,7 +88,7 @@ export function createSiteQueue(gate: JobGate, kv: KeyValueStore, now = Date.now
     if (entry.forgetAt !== undefined) return;
     entry.reply = {job_id: entry.reply.job_id, ...outcome};
     entry.run = undefined;
-    entry.forgetAt = Math.max(entry.deadline, now() + RECONNECT_MS);
+    entry.forgetAt = Math.max(entry.deadline, now()) + RECONNECT_MS;
   }
 
   async function run(entry: Entry, lease: Reservation) {

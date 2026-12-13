@@ -7932,7 +7932,11 @@ mod tests {
             state
                 .record_native_bridge_ping_success("fresh", &ping["result"], 1)
                 .await;
-            assert!(state.dispatch(METHOD, submit()).await.is_err());
+            for (method, params) in [(STATUS, control.clone()), (METHOD, submit()), (CANCEL, control)] {
+                let result = state.dispatch(method, params).await.unwrap();
+                assert_eq!(result, json!({"job_id":"local","status":"failed",
+                    "error_code":"worker_interrupted","outcome":"unknown"}));
+            }
             assert!(fresh.try_recv().is_err());
         }
 

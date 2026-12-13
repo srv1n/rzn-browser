@@ -39,7 +39,7 @@ struct Route {
 }
 
 impl SupervisorState {
-    async fn demo_bridge(&self, route: Option<&Route>) -> Result<NativeHostBridge> {
+    async fn demo_bridge(&self, route: Option<&Route>) -> Result<Option<NativeHostBridge>> {
         // Hello carries only the launch origin. Probe newly connected hosts now
         // instead of waiting for the supervisor's periodic identity ping.
         let unknown: Vec<_> = {
@@ -60,11 +60,11 @@ impl SupervisorState {
         }))
         .await;
         let Some(route) = route else {
-            return Ok(self
+            return Ok(Some(self
                 .resolve_native_bridge_target(&BridgeTarget::Default, false)
                 .await?
                 .context("demo job requires a connected native host")?
-                .bridge);
+                .bridge));
         };
         let target = BridgeTarget::BrowserInstanceId(route.owner.instance.clone());
         let bridge = self
@@ -72,10 +72,11 @@ impl SupervisorState {
             .await?
             .context("demo job requires a connected native host")?
             .bridge;
-        if Owner::from_bridge(&bridge).as_ref() != Some(&route.owner) {
-            bail!("demo job queue owner changed");
+        let owner = Owner::from_bridge(&bridge).context("missing browser identity")?;
+        if owner.instance != route.owner.instance || owner.origin != route.owner.origin {
+            bail!("demo job browser identity mismatch");
         }
-        Ok(bridge)
+        Ok((owner.worker == route.owner.worker).then_some(bridge))
     }
 
     pub(super) async fn dispatch_demo_job(&self, cmd: &str, payload: Value) -> Result<Value> {
@@ -115,7 +116,12 @@ impl SupervisorState {
         if route.is_none() && !submit {
             return Ok(missing());
         }
-        let bridge = self.demo_bridge(route.as_ref()).await?;
+        let Some(bridge) = self.demo_bridge(route.as_ref()).await? else {
+            // The replacement worker cannot attest to the previous outcome.
+            // Preserve the pin and never forward a retry, status or cancel to it.
+            return Ok(json!({"job_id": id, "status": "failed",
+                "error_code": "worker_interrupted", "outcome": "unknown"}));
+        };
         let first = route.is_none();
         if first {
             if bridge.metadata.identity_match == Some(false) {

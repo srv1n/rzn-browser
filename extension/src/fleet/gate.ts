@@ -60,7 +60,11 @@ export function createJobGate(kv: KeyValueStore, now: () => number = Date.now): 
   let touched = false;
   const persist = () => {
     touched = true;
-    void kv.set(GATE_KEY, hold).catch(() => undefined);
+    // The local whole-job reservation is a worker-only capability. Unlike a
+    // broker session it cannot reconnect after worker death. Server holds
+    // remain recoverable via the interrupted assignment record.
+    const transient = reserved !== null && reserved.holder === localHolder('queue');
+    void kv.set(GATE_KEY, transient ? null : hold).catch(() => undefined);
   };
   const ready = kv
     .get<GateHold | null>(GATE_KEY)

@@ -173,7 +173,12 @@ pub(super) async fn run(args: &Args) -> Result<bool> {
     if let Some(id) = args.status.as_ref().or(args.cancel.as_ref()) {
         let method = if args.status.is_some() { STATUS } else { CANCEL };
         let status = crate::supervisor::call(config, method, json!({"job_id":id})).await?;
-        println!("{}", json!({"job_id":id,"status":status["status"]}));
+        let mut view = json!({"job_id":id,"status":status["status"]});
+        if status["error_code"] == "worker_interrupted" {
+            view["error_code"] = json!("worker_interrupted");
+            view["outcome"] = json!("unknown");
+        }
+        println!("{view}");
         return Ok(status["status"] != "not_found" && status["status"] != "backpressure");
     }
     let input = args.job.as_ref().context("--job required")?;

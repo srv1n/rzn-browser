@@ -146,6 +146,21 @@ describe('A4: a dropped broker or a restarted worker never holds the gate past t
     expect(gate.acquire(serverHolder('job_1'), c.t + 1000)).toEqual({ ok: true });
   });
 
+  it('drops only the dead queue capability, not a broker session with the same name', async () => {
+    const session = new MemoryKeyValueStore();
+    const first = createJobGate(session);
+    await first.ready;
+    const lease = first.reserve('local:queue', Date.now() + 600_000);
+    expect(lease?.current()).toBe(true);
+    const second = createJobGate(session);
+    await second.ready;
+    expect(second.current()).toBeNull();
+    gateLocalStep(second, 'queue', Date.now());
+    const third = createJobGate(session);
+    await third.ready;
+    expect(third.current()?.holder).toBe('local:queue');
+  });
+
   it('a restarted worker reads the local hold from session storage and keeps it until the lease ends', async () => {
     const c = clock();
     const session = new MemoryKeyValueStore();
