@@ -126,6 +126,20 @@ export async function buildFor(browser: ExtensionBuildTarget, options: BuildOpti
     delete merged.content_scripts;
     delete merged.externally_connectable;
   }
+  const demo = process.env.RZN_WHOLE_JOB_DEMO === '1';
+  const isolated = !options.standaloneFixture && (demo || process.env.RZN_OFFLINE_FIXTURE === '1');
+  if (isolated) {
+    const variant = demo ? 'whole-job-demo' : 'offline-fixture';
+    if (path.resolve(distRootDir) !== path.resolve(rootDir, 'extension/.build', variant, 'dist')) {
+      throw new Error('Refusing to write a fixture outside its private build directory');
+    }
+    merged.name = 'RZN (' + variant + ')';
+    delete merged.update_url;
+    // Stable public keys for private test profiles only; no signing keys are retained.
+    merged.key = demo
+      ? 'MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEA4mvIzsVmnq1K255sPTf9guw1a/3/Pp4BmO6m7rElfvhpfPSL9ZKxTD/8Cd9nwUlA0vYYaZYKg7lLBzmOlzgFHwzJqf3qWjuBmQT2fxQUIyRPyhDDk5BTu7GMdnaBnGHzQ6uN3R2L82PAC8OVSy0jnaR6qNR+ILd71Mk1rp47cO0IboYnGWkj3028VHdDIAHXNiYz010TD3eOQ51TC8V2X744pc6scviF4D3jWc88DU0XIYdSXnrk6U3d1ktMu2AKe4nXZxZmEPgxEU6taSWipNkMLZVxOqxAiceFyOFW+Lfea0ZTClM9mvcA3XmC1MlS7OsCOegXl6uFLDIrD3pxnQIDAQAB'
+      : 'MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEAooPpT16L+XnZ6aRRPm+v59DpicgbGNDBb2iAY/YCf3GlP+yBqYQqMudJSWaLMK4qTXqCx3lH+QSBGbSpWM5yGy2n3jfOrzzPDHD2hd1dOJHNjDHPcY6PpXlBMLlieqdVFb1MVGHAC8A0w0Cd0cSpYGJsJ0OBamJlgwfX1vgZJbziPa7CMEoyCooKam3X4wNO6FEYVLNVpG1AvjntlKhV+yGMeftNGj5QURhQotAT4//8aGhFqYdktx9t0aYDEYSJMqYo41M93MnmgM/QkZT9UDV28GreY6EVJi2FNWNft9kxkCp2gYMlyGab+C5ZipUL/PBGQVSxNhTv/OoH/8jpEwIDAQAB';
+  }
   if (options.standaloneFixture) {
     merged.name = 'RZN (Standalone Fixture)';
     merged.description = 'An offline fixture for checking a clean standalone install.';
@@ -148,7 +162,7 @@ export async function buildFor(browser: ExtensionBuildTarget, options: BuildOpti
     await copyBuiltFiles(browser, options);
   }
   // The fixture has no production key or native host. Do not emit production install metadata.
-  if (!options.standaloneFixture) {
+  if (!options.standaloneFixture && !isolated) {
     await fs.writeFile(
       path.join(distDir, 'rzn-build.json'),
       JSON.stringify(buildMetadataForTarget(browser, buildSignatureValue), null, 2)

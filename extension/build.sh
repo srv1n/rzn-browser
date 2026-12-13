@@ -30,6 +30,20 @@ if [ "${RZN_STANDALONE_FIXTURE:-}" = "1" ]; then
     BUILD_ROOT="${BUILD_ROOT}/standalone-fixture"
     DIST_ROOT="${BUILD_ROOT}/dist"
     MANIFEST_ARGS=(--standalone-fixture)
+elif [ "${RZN_WHOLE_JOB_DEMO:-}" = "1" ] || [ "${RZN_OFFLINE_FIXTURE:-}" = "1" ]; then
+    if [ "${RZN_PAGE_TEST_BRIDGE_ENABLED:-}" != "1" ]; then
+        echo "Offline builds require the test bridge" >&2
+        exit 2
+    fi
+    case "${RZN_BUILD_SIGNATURE:-}" in
+        v*) echo "Release signatures cannot label an offline build" >&2; exit 2 ;;
+    esac
+    if [ "${RZN_WHOLE_JOB_DEMO:-}" = "1" ]; then
+        BUILD_ROOT="$BUILD_ROOT/whole-job-demo"
+    else
+        BUILD_ROOT="$BUILD_ROOT/offline-fixture"
+    fi
+    DIST_ROOT="$BUILD_ROOT/dist"
 fi
 
 if [ -z "${RZN_BUILD_SIGNATURE:-}" ]; then

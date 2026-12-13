@@ -1,3 +1,4 @@
+import { browserBundle } from './browserBundle';
 import { wakeBackground } from './wake-background';
 // Only use this runner with the unpublished whole-job build. The browser cannot resolve
 // external hosts, has its own home/profile, and may connect only to the fixture server.
@@ -7,9 +8,8 @@ import http, { type RequestListener } from 'node:http';
 import type { AddressInfo } from 'node:net';
 import os from 'node:os';
 import path from 'node:path';
-import { fileURLToPath } from 'node:url';
 
-const bundle = fileURLToPath(new URL('../../dist/chrome', import.meta.url));
+const bundle = browserBundle;
 const scopedHome = (dir: string) => ({
   ...Object.fromEntries(Object.entries(process.env).filter(([k, v]) => v !== undefined && !k.startsWith('RZN_'))) as Record<string, string>,
   HOME: dir,

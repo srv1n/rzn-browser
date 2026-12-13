@@ -1,3 +1,4 @@
+import { browserBundle } from './fixtures/browserBundle';
 import { wakeBackground } from './fixtures/wake-background';
 // BFL-T-0033: the shared Rust runner, built as WebAssembly, runs a workflow inside the
 // extension with no helper process. Needs a dev build with the runner module:
@@ -17,7 +18,7 @@ import path from 'path';
 import { fileURLToPath } from 'url';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
-const extensionPath = path.resolve(__dirname, '../dist/chrome');
+const extensionPath = browserBundle;
 const manifestPath = path.resolve(__dirname, '../../workflows/reddit/reddit-listing.json');
 const live = process.env.RZN_SPIKE_LIVE_REDDIT === '1';
 

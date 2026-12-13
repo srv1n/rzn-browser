@@ -1,3 +1,4 @@
+import { browserBundle } from './fixtures/browserBundle';
 // BFL-T-0036: the extension claims a server job, runs it with the in-extension runner and posts
 // the result, with no helper. Needs a dev build: `bun run build:dev`.
 //
@@ -15,7 +16,7 @@ import path from 'path';
 import { fileURLToPath } from 'url';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
-const extensionPath = path.resolve(__dirname, '../dist/chrome');
+const extensionPath = browserBundle;
 let userDataDir: string;
 let context: BrowserContext;
 let worker: Worker;

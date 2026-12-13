@@ -1,3 +1,4 @@
+import { browserBundle } from './fixtures/browserBundle';
 import { wakeBackground } from './fixtures/wake-background';
 import { chromium, expect, test, type BrowserContext, type Worker } from '@playwright/test';
 import { execFile, spawn } from 'node:child_process';
@@ -12,7 +13,7 @@ import { canonical, CHECK_IN_ALARM, FakeFleet, LISTING_HASH, LISTING_HTML } from
 
 const exec = promisify(execFile);
 const root = fileURLToPath(new URL('../../', import.meta.url));
-const bundle = path.join(root, 'extension/dist/chrome');
+const bundle = browserBundle;
 const cli = process.env.RZN_BROWSER_BIN || path.join(root, 'target/debug/rzn-browser');
 const host = process.env.RZN_NATIVE_HOST_BIN || path.join(root, 'target/debug/rzn-native-host');
 const wasmPath = 'runner/rzn_runner_bg.wasm';

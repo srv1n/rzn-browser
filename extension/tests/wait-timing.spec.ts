@@ -1,3 +1,4 @@
+import { browserBundle } from './fixtures/browserBundle';
 import { wakeBackground } from './fixtures/wake-background';
 import { chromium, expect, test, type BrowserContext, type Worker } from '@playwright/test';
 import { execFileSync } from 'node:child_process';
@@ -8,7 +9,7 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../..');
-const bundle = path.join(root, 'extension/dist/chrome');
+const bundle = browserBundle;
 const base = '0d2fb520f23e98c1b5375c20c837e8af5d9f46c9';
 const arxiv = 'workflows/arxiv/arxiv-search.json';
 const store = 'workflows/appstore/app-details.json';

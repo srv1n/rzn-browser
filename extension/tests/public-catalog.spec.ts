@@ -1,10 +1,10 @@
+import { browserBundle } from './fixtures/browserBundle';
 import { chromium, expect, test, type BrowserContext } from '@playwright/test';
 import { createHash, generateKeyPairSync, sign } from 'node:crypto';
 import { createServer } from 'node:http';
 import { mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
-import { fileURLToPath } from 'node:url';
 import { wakeBackground } from './fixtures/wake-background';
 
 test('anonymous_delta_only: signed data survives offline restart without replacing a running pin', async () => {
@@ -37,7 +37,7 @@ test('anonymous_delta_only: signed data survives offline restart without replaci
     res.writeHead(status, {'Content-Type': 'application/json'}).end(body);
   });
   const tmp = await mkdtemp(path.join(tmpdir(), 'rzn-public-'));
-  const bundle = fileURLToPath(new URL('../dist/chrome/', import.meta.url));
+  const bundle = browserBundle;
   let browser: BrowserContext | undefined;
   try {
     await new Promise<void>(resolve => server.listen(0, '127.0.0.1', resolve));

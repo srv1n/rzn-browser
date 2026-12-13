@@ -1,3 +1,4 @@
+import { browserBundle } from './fixtures/browserBundle';
 import { wakeBackground } from './fixtures/wake-background';
 // Why the LinkedIn workflows set use_cdp_eval (BFL-T-0038; docs/features/extension_runner/README.md,
 // "LinkedIn and the debugger"). A fixture page at www.linkedin.com carries the Content-Security-Policy
@@ -16,7 +17,7 @@ import { broker, withSitePolicyFixture } from './fixtures/site-policy';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const repoRoot = path.resolve(__dirname, '../..');
-const extensionPath = path.resolve(__dirname, '../dist/chrome');
+const extensionPath = browserBundle;
 
 // The script-src of LinkedIn's signed-in pages, as served on 3 Dec 2026 (hosts abridged; no
 // 'unsafe-eval', no 'nonce-…' and no 'unsafe-inline' were dropped).

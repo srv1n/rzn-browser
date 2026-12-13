@@ -1,3 +1,4 @@
+import { browserBundle } from './fixtures/browserBundle';
 import { wakeBackground } from './fixtures/wake-background';
 // X read workflows with capture_responses on the page backend: chrome.debugger is never attached,
 // so Chrome never shows "started debugging this browser" (BFL-T-0038, backend
@@ -21,7 +22,7 @@ import { cards, listTimeline, postPage, searchTimeline, userTweets } from '../..
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const repoRoot = path.resolve(__dirname, '../..');
-const extensionPath = path.resolve(__dirname, '../dist/chrome');
+const extensionPath = browserBundle;
 const workflow = (name: string) => JSON.parse(fs.readFileSync(path.join(repoRoot, 'workflows/x', `${name}.json`), 'utf8'));
 const sampleOutput = (name: string) =>
   JSON.parse(fs.readFileSync(path.join(repoRoot, 'workflows/x/samples', `${name}.sample.json`), 'utf8')).output;
