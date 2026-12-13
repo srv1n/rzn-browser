@@ -2,7 +2,7 @@ import { promises as fs } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { describe, expect, it } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import {
   buildFor,
   buildMetadataForTarget,
@@ -23,6 +23,28 @@ async function readJson(filePath: string) {
 }
 
 describe('manifest generation', () => {
+  beforeEach(() => {
+    // Production manifest expectations must not inherit the parent demo test run.
+    vi.stubEnv('RZN_WHOLE_JOB_DEMO', '0');
+    vi.stubEnv('RZN_OFFLINE_FIXTURE', '0');
+  });
+  afterEach(() => vi.unstubAllEnvs());
+
+  it.each(['RZN_WHOLE_JOB_DEMO', 'RZN_OFFLINE_FIXTURE'])('protects existing output under %s', async flag => {
+    vi.stubEnv(flag, '1');
+    const distRootDir = await fs.mkdtemp(path.join(os.tmpdir(), 'rzn-guard-'));
+    const sentinel = path.join(distRootDir, 'chrome', 'manifest.json');
+    try {
+      await fs.mkdir(path.dirname(sentinel));
+      await fs.writeFile(sentinel, 'preserved');
+      await expect(buildFor('chrome', {rootDir: repoRoot, distRootDir, copyFiles: false}))
+        .rejects.toThrow('outside its private build directory');
+      expect(await fs.readFile(sentinel, 'utf8')).toBe('preserved');
+    } finally {
+      await fs.rm(distRootDir, {recursive: true, force: true});
+    }
+  });
+
   it('generates Chrome, Edge, and Chromium MV3 manifests from base plus overlays', async () => {
     for (const target of CHROMIUM_EXTENSION_TARGETS) {
       const manifest = await buildManifestForTarget(target, repoRoot);
