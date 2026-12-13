@@ -155,6 +155,7 @@ export { default as listingWorkTabPolicy } from '../../workflows/reddit/policies
 /** Owns only tabs created by this registry, for this running worker. A restart
  * discards authority: a new worker never attaches to or closes an old tab ID. */
 export class OwnedWorkflowTabs {
+  private readonly creating = new Set<Set<number>>();
   private readonly runs = new Map<string, ManagedRun>();
   private readonly tabs = new Map<number, OwnedTab>();
   /** Scope includes source, authenticated requester, site account, site and reviewed bytes. */
@@ -175,6 +176,8 @@ export class OwnedWorkflowTabs {
   }
 
   relinquish(tabId: number): void {
+    // Chrome can report activation before tabs.create resolves with the new ID.
+    for (const events of this.creating) events.add(tabId);
     const tab = this.tabs.get(tabId);
     if (!tab) return;
     this.tabs.delete(tabId);
@@ -293,7 +296,15 @@ export class OwnedWorkflowTabs {
         await this.transition(run, tab, target, timeoutMs);
       } else {
         this.assertRun(run);
-        const fresh = await this.browser.create(target);
+        const events = new Set<number>();
+        this.creating.add(events);
+        let fresh;
+        try {
+          fresh = await this.browser.create(target);
+        } finally {
+          this.creating.delete(events);
+        }
+        if (typeof fresh.id === 'number' && events.has(fresh.id)) throw tabUnavailable();
         this.assertRun(run);
         if (typeof fresh.id !== 'number' || typeof fresh.windowId !== 'number') throw tabUnavailable();
         tab = { id: fresh.id, windowId: fresh.windowId, expectedUrl: target, transitioning: true, owner: run, policy: run.scope.policy };

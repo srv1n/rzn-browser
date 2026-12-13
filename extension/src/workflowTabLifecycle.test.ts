@@ -65,7 +65,7 @@ const defaultScope: OwnedWorkTabScope = {
   workflowHash: 'reviewed-digest', policy: listingWorkTabPolicy,
 };
 
-function setup() {
+function setup(takeOverDuringCreation = false) {
   let now = 0;
   let tabId = 10;
   let documentId = 0;
@@ -84,6 +84,7 @@ function setup() {
       const id = tabId++;
       pages.set(id, cleanPage(url));
       created.push(id);
+      if (takeOverDuringCreation) tabs.relinquish(id);
       return { id, windowId: 1 };
     },
     check: async (id, _window, url) => {
@@ -115,6 +116,13 @@ function setup() {
 }
 
 describe('owned whole-job tab lifecycle', () => {
+  it('never adopts a tab selected before creation returns', async () => {
+    const f = setup(true);
+    await expect(f.visit('selected')).rejects.toMatchObject({code: 'WORK_TAB_UNAVAILABLE'});
+    expect(f.inspected).toEqual([]);
+    expect(f.closed).toEqual([]);
+  });
+
   it('owned_warm_reuse_only: reuses a verified owned document, ignoring exact matching personal tabs', async () => {
     const f = setup();
     await expect(f.visit('cold')).resolves.toMatchObject({ tabId: 10, reused: false });
