@@ -144,7 +144,10 @@ export function createJobRunner(deps: JobRunnerDeps): JobRunner {
       if (signal.aborted) return false;
       if (deps.wholeJob && !Object.prototype.hasOwnProperty.call(held, heldKey(post))
         && Object.keys(held).length >= MAX_HELD_RESULTS) return false;
-      if (deps.wholeJob && new TextEncoder().encode(JSON.stringify(post)).byteLength > MAX_RESULT_BYTES) return false;
+      if (deps.wholeJob) {
+        const candidate = {...held, [heldKey(post)]: post};
+        if (new TextEncoder().encode(JSON.stringify(candidate)).byteLength > MAX_RESULT_BYTES) return false;
+      }
       Object.defineProperty(held, heldKey(post), {value: post, enumerable: true, configurable: true, writable: true});
       return true;
     });

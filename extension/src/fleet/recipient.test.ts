@@ -178,6 +178,22 @@ it('expires a held result without polling and preserves the original failure and
   expect(fetch).toHaveBeenCalledOnce();
 });
 
+it('bounds pending results by total UTF-8 bytes without evicting the first reply', async () => {
+  const fetch = vi.fn(async () => new Response(null, {status: 503}));
+  const {boot, jobs, session} = setup(fetch, async () => ({
+    ...result, run_result: {...result.run_result, output: {items: ['é'.repeat(140_000)]}},
+  }));
+  for (const job_id of ['first', 'second']) {
+    await jobs.onAssignments([{...assignment, job_id}]);
+    await jobs.idle();
+  }
+  const held = await session.get<Record<string, {job_id: string}>>(PENDING_RESULTS_KEY);
+  expect(Object.values(held ?? {}).map(entry => entry.job_id)).toEqual(['first']);
+  expect(fetch).toHaveBeenCalledOnce();
+  const view = (await boot.handleMessage({method: 'account.activity'}, own)).result;
+  expect(view.entries[0]).toMatchObject({id: 'second', delivery: 'delivery_quota'});
+});
+
 it('reports a full pending queue without evicting earlier results or posting the ninth', async () => {
   const fetch = vi.fn(async () => new Response(null, {status: 503}));
   const {boot, jobs, session} = setup(fetch);
