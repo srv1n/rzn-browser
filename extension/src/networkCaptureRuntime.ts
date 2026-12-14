@@ -15,15 +15,19 @@ const cdpCapture = new NetworkCapture({
 });
 
 const pageCapture = new PageCapture({
-  exec: async (tabId, func, args) => {
+  exec: async (tabId, func, args, documentId, current) => {
+    if (current) {
+      const frame = await chrome.webNavigation.getFrame({ tabId, frameId: 0 });
+      if (!current() || !documentId || frame?.documentId !== documentId || frame.documentLifecycle !== 'active') return undefined;
+    }
     const [first] = await chrome.scripting.executeScript({
-      target: { tabId, frameIds: [0] },
+      target: documentId ? { tabId, documentIds: [documentId] } : { tabId, frameIds: [0] },
       world: 'MAIN',
       injectImmediately: true,
       func: func as any,
       args: args as any[],
     });
-    return first?.result as any;
+    return first?.frameId === 0 && (!documentId || first.documentId === documentId) ? first.result as any : undefined;
   },
 });
 
@@ -36,6 +40,6 @@ if (typeof chrome !== 'undefined' && chrome.debugger?.onEvent?.addListener) {
 
 if (typeof chrome !== 'undefined' && chrome.webNavigation?.onCommitted?.addListener) {
   chrome.webNavigation.onBeforeNavigate.addListener((d) => pageCapture.onBeforeNavigate(d.tabId, d.frameId));
-  chrome.webNavigation.onCommitted.addListener((d) => pageCapture.onDocument(d.tabId, d.frameId));
-  chrome.webNavigation.onDOMContentLoaded.addListener((d) => pageCapture.onDocument(d.tabId, d.frameId));
+  chrome.webNavigation.onCommitted.addListener((d) => pageCapture.onDocument(d.tabId, d.frameId, d.url, d.documentId));
+  chrome.webNavigation.onDOMContentLoaded.addListener((d) => pageCapture.onDocument(d.tabId, d.frameId, d.url, d.documentId));
 }

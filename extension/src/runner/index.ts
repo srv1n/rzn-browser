@@ -14,6 +14,7 @@ import { assetURL } from '../assetPath';
 import { ensureBrowserInstanceId } from '../browserInstanceId';
 import { createFileStore } from '../fleet/files';
 import { createStandaloneSink } from '../fleet/files_sink';
+import { parseCaptureSpec, type CaptureFence, type CaptureSpec } from '../networkCapture';
 import { defaultWorkTabPolicy, type OwnedWorkflowTabs, type OwnedWorkTabScope, WorkTabError } from '../workflowTabLifecycle';
 
 export const RUNNER_WASM_PATH = 'runner/rzn_runner_bg.wasm';
@@ -21,7 +22,7 @@ export const RUNNER_SPIKE_MESSAGE = 'rzn_runner_spike_run';
 export const RUNNER_LOAD_FAILED = 'RUNNER_WASM_LOAD_FAILED';
 
 /** The background's broker dispatcher: handles one broker message and resolves with its response. */
-export type ManagedTabGuard = { localWorkflow?: boolean; tabId: number; documentId: string; assertCurrent: () => void };
+export type ManagedTabGuard = { localWorkflow?: boolean; tabId: number; documentId: string; assertCurrent: () => void; capture?: CaptureFence };
 export interface BrokerSessionLifetime {
   readonly id: string;
   current(): boolean;
@@ -160,6 +161,27 @@ async function withExactTab(params: any) {
   return { ...rest, current_tab_id: tabId, tab_id: tabId, tab_ref_target: true };
 }
 
+const pageNavigationSteps = new Set([
+  'execute_javascript', 'eval_main_world', 'eval_isolated_world',
+  'click_element', 'dbl_click_element', 'submit_input', 'press_key', 'press_special_key',
+]);
+
+function matchesNavigationUrl(url: string, pattern: string): boolean {
+  if (!pattern.includes('*')) return url.includes(pattern);
+  const pieces = pattern.split(/\*+/);
+  const first = pieces.shift()!;
+  const last = pieces.pop()!;
+  if (!url.startsWith(first) || !url.endsWith(last)) return false;
+  const end = url.length - last.length;
+  let offset = first.length;
+  for (const piece of pieces) {
+    const found = url.indexOf(piece, offset);
+    if (found < 0) return false;
+    offset = found + piece.length;
+  }
+  return offset <= end;
+}
+
 /**
  * The step function the extension gives the runner: the same broker commands the native
  * supervisor sends over the native host, handed straight to the background's dispatcher.
@@ -178,6 +200,8 @@ export function brokerStepFunction(
   let unownedOperation = false;
   let aborting: Promise<boolean> | undefined;
   let opening = false;
+  let ownedSessionId: string | undefined;
+  let deferredCapture: (CaptureSpec & {type: 'capture_responses'}) | undefined;
   const controlledId = abortSession && 'ext-run-' + crypto.randomUUID();
   const runEnded = () => new WorkTabError('WORK_TAB_RUN_ENDED', 'The browser job no longer owns its slot.');
   const unapprovedTab = () => new WorkTabError('WORK_TAB_TARGET_NOT_APPROVED', 'The job may only use its managed work tab.');
@@ -193,7 +217,8 @@ export function brokerStepFunction(
 
   const step: AbortableStepFunction = async (method, params, timeoutMs) => {
     const sessionId = typeof params?.session_id === 'string' ? params.session_id : '';
-    if (revoked || (controlledId && method !== 'browser.session_open' && sessionId !== controlledId)) throw runEnded();
+    if (revoked || (method !== 'browser.session_open' &&
+        ((controlledId && sessionId !== controlledId) || (owned && sessionId !== ownedSessionId)))) throw runEnded();
     switch (method) {
       case 'browser.session_open': {
         if (isCancelled()) throw runEnded();
@@ -221,6 +246,7 @@ export function brokerStepFunction(
           throw runEnded();
         }
         managed?.tabs.open(newId, managed.scope, isCancelled);
+        if (owned) ownedSessionId = newId;
         return { success: true, session_id: newId };
       }
       case 'browser.execute_step': {
@@ -228,9 +254,32 @@ export function brokerStepFunction(
           if (isCancelled()) throw runEnded();
           const step = payload?.step;
           if (owned && !managed) {
+            if (payload?.use_current_tab || payload?.tab_ref != null || payload?.current_tab_id != null ||
+                payload?.tab_id != null || payload?.tab_ref_target || step?.use_current_tab) throw unapprovedTab();
+            if (step?.type === 'capture_responses') {
+              if (step.stop === true) {
+                const stopped = deferredCapture !== undefined;
+                deferredCapture = undefined;
+                return { success: true, result: { stopped, session_id: sessionId } };
+              }
+              const backend = step.backend == null || step.backend === '' ? 'page' : step.backend;
+              if (backend !== 'page' && backend !== 'cdp') {
+                throw new WorkTabError('CAPTURE_SPEC_INVALID', 'backend must be "page" (default) or "cdp"');
+              }
+              let urlPattern: string;
+              try { urlPattern = parseCaptureSpec(step).urlPattern; }
+              catch (error) { throw new WorkTabError('CAPTURE_SPEC_INVALID', String(error instanceof Error ? error.message : error)); }
+              deferredCapture = { type: 'capture_responses', url_pattern: urlPattern, backend,
+                resource_types: step.resource_types, methods: step.methods, max_responses: step.max_responses,
+                max_body_bytes: step.max_body_bytes, max_total_bytes: step.max_total_bytes };
+              return { success: true, result: { capturing: false, pending: true, tab_id: null, url_pattern: urlPattern,
+                ...(backend === 'page' && { backend }) } };
+            }
             // Bind only to the first resolved navigation, never the active user tab.
-            if (!['navigate_to_url', 'open_new_tab'].includes(step?.type) || !step.url) throw unapprovedTab();
-            const policy = defaultWorkTabPolicy(new URL(step.url).origin);
+            if (!['navigate_to_url', 'open_new_tab'].includes(step?.type) || typeof step.url !== 'string') throw unapprovedTab();
+            let origin: string;
+            try { origin = new URL(step.url).origin; } catch { throw unapprovedTab(); }
+            const policy = defaultWorkTabPolicy(origin);
             managed = {tabs: owned.tabs, scope: {
               system: owned.site, source: owned.source, requesterId: owned.requester,
               account: owned.account || 'profile', workflowHash: owned.workflowHash, policy,
@@ -247,6 +296,26 @@ export function brokerStepFunction(
           if ((!owned && payload?.use_current_tab) || payload?.tab_ref || step?.use_current_tab ||
               (!owned && ['open_new_tab', 'close_current_tab', 'switch_to_tab', 'take_screenshot'].includes(step?.type))) {
             throw unapprovedTab();
+          }
+          const dispatchOwned = (body: any, guard: ManagedTabGuard) => {
+            const capture = body?.step?.type === 'capture_responses'
+              ? managed!.tabs.captureFence(sessionId, guard.tabId, guard.documentId) : undefined;
+            return call('execute_step', { ...body, use_current_tab: false, current_tab_id: guard.tabId, tab_ref_target: true },
+              sessionId, { ...guard, localWorkflow: owned?.source === 'local', capture });
+          };
+          const capture = deferredCapture;
+          if (owned && capture && ['navigate_to_url', 'open_new_tab'].includes(step?.type)) {
+            const nav = await managed.tabs.navigate(sessionId, step.url, timeoutMs, async guard => {
+              const result = await dispatchOwned({ session_id: sessionId, step: capture }, guard);
+              if (result?.success !== true || result?.result?.capturing !== true || result.result.tab_id !== guard.tabId) {
+                throw new WorkTabError(result?.error_code || 'CAPTURE_ATTACH_FAILED',
+                  result?.error_msg || 'Response capture could not be attached to the approved work tab.');
+              }
+            });
+            deferredCapture = undefined;
+            return step.type === 'open_new_tab'
+              ? { success: true, result: nav, current_tab_id: nav.tabId }
+              : { success: true, result: true, current_url: nav.url, current_tab_id: nav.tabId };
           }
           if (owned && ['open_new_tab', 'close_current_tab', 'switch_to_tab'].includes(step?.type)) {
             const identifier = step.tab_identifier ?? step.tab_id;
@@ -268,12 +337,32 @@ export function brokerStepFunction(
             const nav = await managed.tabs.navigate(sessionId, step.url, timeoutMs);
             return { success: true, result: nav.skipped ? { skipped: true, reason: 'verified_owned_document', url: nav.url } : true, current_url: nav.url, current_tab_id: nav.tabId };
           }
-          const executeOwned = (guard: ManagedTabGuard) => call('execute_step', { ...payload, use_current_tab: false, current_tab_id: guard.tabId, tab_ref_target: true }, sessionId, { ...guard, localWorkflow: owned?.source === 'local' });
+          if (owned && step?.type === 'wait_for_navigation') {
+            const pattern = typeof step.url_pattern === 'string' ? step.url_pattern.trim() : '';
+            const page = await managed.tabs.forWorkflowStep(sessionId, timeoutMs, {
+              matchesUrl: pattern ? url => matchesNavigationUrl(url, pattern) : undefined,
+            });
+            return { success: true, result: { url: page.url, url_pattern: pattern || null } };
+          }
+          const executeOwned = (guard: ManagedTabGuard) => dispatchOwned(payload, guard);
+          if (capture && step?.type === 'capture_responses') {
+            const reply = await executeOwned(await managed.tabs.current(sessionId));
+            if (reply?.success === true) deferredCapture = undefined;
+            return reply;
+          }
           if (owned && step.type === 'request_user_intervention' && ['ask','prompt','ask_user'].includes(step.approval_mode ?? 'ask_user')) {
             payload = {...payload, step: {...step, timeout_ms: Math.min(timeoutMs, step.timeout_ms ?? timeoutMs)}};
+            await managed.tabs.forWorkflowStep(sessionId, timeoutMs);
             return managed.tabs.withUserIntervention(sessionId, executeOwned);
           }
-          return executeOwned(await managed.tabs.current(sessionId));
+          const mayNavigate = pageNavigationSteps.has(step?.type) && Array.isArray(step.side_effects) &&
+            step.side_effects.some((effect: unknown) => effect === 'browser_state' || effect === 'external_write');
+          const guard = owned ? await managed.tabs.forWorkflowStep(sessionId, timeoutMs, { mayNavigate })
+            : await managed.tabs.current(sessionId);
+          if (owned && step.use_cdp === true && ['type_text', 'click_element'].includes(step.type)) {
+            return managed.tabs.withAutomatedInput(sessionId, () => executeOwned(guard));
+          }
+          return executeOwned(guard);
         };
         try {
           const result = params?.step?.type === 'infinite_scroll' && params.step.progress
@@ -303,7 +392,7 @@ export function brokerStepFunction(
           return await call('get_dom_snapshot', payload, sessionId);
         }
         if (params?.tab_ref != null || params?.current_tab_id != null || params?.use_current_tab) throw unapprovedTab();
-        const guard = await managed.tabs.current(sessionId);
+        const guard = owned ? await managed.tabs.forWorkflowStep(sessionId, timeoutMs) : await managed.tabs.current(sessionId);
         return await call('get_dom_snapshot', { ...request, current_tab_id: guard.tabId, tab_ref_target: true }, sessionId, guard);
       }
       case 'browser.session_close': {

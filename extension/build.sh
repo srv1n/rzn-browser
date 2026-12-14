@@ -44,11 +44,10 @@ fi
 
 OUTPUT_ROOT="${2:-}"
 if [ -n "$OUTPUT_ROOT" ]; then
-    # The production bundle test supplies a fresh private directory.
+    # Proof builds use a fresh private directory, never the path of a running suite.
     if [[ "$TARGET" != "chrome" || "$OUTPUT_ROOT" != /* || ! -d "$OUTPUT_ROOT" || -L "$OUTPUT_ROOT" ||
-        -n "$(ls -A "$OUTPUT_ROOT")" || -n "$VARIANT" ||
-        "${RZN_PAGE_TEST_BRIDGE_ENABLED:-}" == "1" ]]; then
-        echo "An alternate output root must be an empty absolute directory for a production Chrome build" >&2
+        -n "$(ls -A "$OUTPUT_ROOT")" || -n "$VARIANT" ]]; then
+        echo "An alternate output root must be an empty absolute directory for a Chrome proof build" >&2
         exit 2
     fi
     BUILD_ROOT="$OUTPUT_ROOT/.build"

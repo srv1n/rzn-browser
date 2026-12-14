@@ -16,6 +16,15 @@ export interface CaptureSpec {
   backend?: unknown;
 }
 
+/** Authority held by the workflow's owned-tab registry, not the capture session. */
+export interface CaptureFence {
+  current(): boolean;
+  documentId: string;
+  permitsUrl(url: string): boolean;
+  allowsDocument(url: string, documentId: string): boolean;
+  onRevoke(handler: () => void): () => void;
+}
+
 export interface CapturedResponse {
   seq: number;
   url: string;
@@ -88,6 +97,8 @@ interface Capture {
   bodyReads: Set<Promise<void>>;
   seq: number;
   detached: string | null;
+  fence?: CaptureFence;
+  unsubscribe?: () => void;
 }
 
 function positiveInt(value: unknown, fallback: number): number {
@@ -238,13 +249,14 @@ export class NetworkCapture {
     return !!capture && capture.tabId === undefined;
   }
 
-  async start(sessionId: string, tabId: number | undefined, spec: CaptureSpec): Promise<Record<string, unknown>> {
+  async start(sessionId: string, tabId: number | undefined, spec: CaptureSpec, fence?: CaptureFence): Promise<Record<string, unknown>> {
     if (spec.stop === true) {
       const stopped = await this.stop(sessionId);
       return { stopped, session_id: sessionId };
     }
     const config = parseCaptureSpec(spec);
     await this.stop(sessionId);
+    if (fence && (tabId === undefined || !fence.current())) throw captureError('CAPTURE_TARGET_LOST', 'The work tab is no longer owned.');
     const capture: Capture = {
       config,
       ownsAttachment: false,
@@ -254,10 +266,15 @@ export class NetworkCapture {
       bodyReads: new Set(),
       seq: 0,
       detached: null,
+      fence,
     };
     this.captures.set(sessionId, capture);
     if (tabId !== undefined) {
       await this.attachCapture(sessionId, capture, tabId);
+    }
+    if (fence) {
+      capture.unsubscribe = fence.onRevoke(() => { void this.stop(sessionId).catch(() => {}); });
+      if (!fence.current()) throw captureError('CAPTURE_TARGET_LOST', 'The work tab is no longer owned.');
     }
     return {
       capturing: tabId !== undefined,
@@ -285,10 +302,12 @@ export class NetworkCapture {
         // This extension already holds the tab (frame router, type_text); share it.
         if (!isAnotherDebugger(error)) throw error;
       }
+      if (capture.fence && !capture.fence.current()) throw new Error('The work tab is no longer owned');
       await this.deps.send(tabId, 'Network.enable', {
         maxTotalBufferSize: capture.config.maxTotalBytes * 2,
         maxResourceBufferSize: capture.config.maxBodyBytes,
       });
+      if (capture.fence && !capture.fence.current()) throw new Error('The work tab is no longer owned');
     } catch (error: any) {
       this.captures.delete(sessionId);
       await this.releaseAttachment(capture);
@@ -316,6 +335,7 @@ export class NetworkCapture {
     const capture = this.captures.get(sessionId);
     if (!capture) return false;
     this.captures.delete(sessionId);
+    capture.unsubscribe?.();
     const tabId = capture.tabId;
     if (tabId !== undefined && capture.detached === null) {
       await this.deps.send(tabId, 'Network.disable', {}).catch(() => {});
@@ -327,7 +347,7 @@ export class NetworkCapture {
   /** The kept bodies, in the order the responses arrived. */
   async read(sessionId: string): Promise<CaptureRead> {
     const capture = this.captures.get(sessionId);
-    if (!capture) {
+    if (!capture || (capture.fence && !capture.fence.current())) {
       throw captureError(
         'CAPTURE_NOT_STARTED',
         'no response capture is running for this session; add a capture_responses step before the page opens',
@@ -336,6 +356,7 @@ export class NetworkCapture {
     while (capture.bodyReads.size) {
       await Promise.all([...capture.bodyReads]);
     }
+    if (capture.fence && !capture.fence.current()) throw captureError('CAPTURE_TARGET_LOST', 'The work tab is no longer owned.');
     return {
       url_pattern: capture.config.urlPattern,
       responses: capture.keeper.responses(),
@@ -366,7 +387,7 @@ export class NetworkCapture {
   onEvent(source: { tabId?: number; sessionId?: string }, method: string, params: any): void {
     if (source?.tabId === undefined || source.sessionId) return;
     const capture = this.captureForTab(source.tabId);
-    if (!capture || !params?.requestId) return;
+    if (!capture || (capture.fence && !capture.fence.current()) || !params?.requestId) return;
     const { config, requests } = capture;
     switch (method) {
       case 'Network.requestWillBeSent': {
@@ -374,6 +395,7 @@ export class NetworkCapture {
         const method = String(params.request?.method || 'GET').toUpperCase();
         const resourceType = String(params.type || '');
         const wanted =
+          (!capture.fence || capture.fence.permitsUrl(String(params.documentURL || ''))) &&
           config.pattern.test(url) &&
           (!config.resourceTypes || config.resourceTypes.has(resourceType.toUpperCase())) &&
           (!config.methods || config.methods.has(method));
@@ -419,6 +441,7 @@ export class NetworkCapture {
       keeper.dropped.body_unavailable++;
       return;
     }
+    if (capture.fence && !capture.fence.current()) return;
     keeper.add({
       seq: request.seq ?? ++capture.seq,
       url: request.url,

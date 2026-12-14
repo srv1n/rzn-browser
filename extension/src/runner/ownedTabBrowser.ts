@@ -97,6 +97,8 @@ export function installOwnedWorkflowTabs(
       return { ...main.result, documentId: main.documentId };
     },
     ...(production && {
+      setAutomatedInput: async (id, page, token, active) =>
+        tokenMatches(id, page.documentId, page.url, token, active ? 'pause-input' : 'resume-input'),
       mark: async (tabId, windowId, page, token, assertOwned) => {
         if (!await availableNow(tabId, windowId, page.url) || (await frameAt(tabId, page.url))?.documentId !== page.documentId) return false;
         assertOwned();
@@ -203,10 +205,10 @@ export function installOwnedWorkflowTabs(
     if (d.frameId === 0) tabs.documentCommitted(d.tabId, d.url, d.documentId);
   });
   chrome.webNavigation.onHistoryStateUpdated.addListener(d => {
-    if (d.frameId === 0) tabs.addressChanged(d.tabId, d.url);
+    if (d.frameId === 0) tabs.documentCommitted(d.tabId, d.url, d.documentId);
   });
   chrome.webNavigation.onReferenceFragmentUpdated.addListener(d => {
-    if (d.frameId === 0) tabs.addressChanged(d.tabId, d.url);
+    if (d.frameId === 0) tabs.documentCommitted(d.tabId, d.url, d.documentId);
   });
   chrome.alarms.onAlarm.addListener((alarm) => {
     if (alarm.name === SWEEP_ALARM) void tabs.sweep().catch(() => {});

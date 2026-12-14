@@ -124,6 +124,10 @@ build-rust-release:
 	RZN_LOG_ENABLED=1 cargo build --release -p rzn-browser -p rzn-native-host
 
 # Build the Chrome extension for local development.
+.PHONY: build-ext-browser-proof
+build-ext-browser-proof:
+	cd extension && RZN_PAGE_TEST_BRIDGE_ENABLED=1 RZN_OFFLINE_FIXTURE=0 RZN_STANDALONE_FIXTURE=0 RZN_DOCUMENT_CAPTURE=0 bash build.sh chrome "$${RZN_EXTENSION_PROOF_ROOT:?}"
+
 .PHONY: build-ext-production-proof
 build-ext-production-proof:
 	cd extension && RZN_PAGE_TEST_BRIDGE_ENABLED=0 RZN_OFFLINE_FIXTURE=0 RZN_STANDALONE_FIXTURE=0 RZN_DOCUMENT_CAPTURE=0 RZN_BUILD_SIGNATURE=20261214T010203Z bash build.sh chrome "$${RZN_EXTENSION_PROOF_ROOT:?}"
@@ -208,9 +212,13 @@ test-whole-job-demo: test-whole-job-core
 # Compare independent stacks against loopback. Never substitute the current
 # binary for the baseline, even if the base build is missing.
 .PHONY: test-parity
+PARITY_WORKERS ?= 1
 test-parity:
 	@test -x "$(RZN_BASE_BROWSER_BIN)" || { echo "Set RZN_BASE_BROWSER_BIN to the 0d2fb52 CLI with its matching host and extension"; exit 1; }
-	@RZN_E2E_PARITY=1 $(MAKE) test-ext-e2e ARGS='tests/whole-job-daily.spec.ts tests/whole-job-cli.spec.ts --workers=1'
+	@$(MAKE) build-rust
+	@proof=$$(mktemp -d "$${TMPDIR:-/tmp}/rzn-parity.XXXXXX") || exit 1; \
+	 RZN_EXTENSION_PROOF_ROOT="$$proof" $(MAKE) build-ext-browser-proof || exit 1; \
+	 RZN_TEST_BUNDLE="$$proof/dist/chrome" RZN_E2E_NATIVE_JOBS=1 RZN_E2E_PARITY=1 $(MAKE) test-ext-e2e-run ARGS='tests/whole-job-daily.spec.ts tests/write-once.spec.ts tests/whole-job-cli.spec.ts tests/action-coverage.spec.ts tests/whole-job-native.spec.ts tests/whole-job-home.spec.ts --workers=$(PARITY_WORKERS)'
 
 # Verify generated action types match schema
 schema-check:

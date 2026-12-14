@@ -104,6 +104,7 @@ export interface OwnedTabBrowser {
   check(tabId: number, windowId: number, url: string, policy: WorkTabPolicy, token?: string): Promise<WorkTabPage | null>;
   clickHome?(tabId: number, windowId: number, page: WorkTabPage, policy: WorkTabPolicy, assertOwned: () => void): Promise<(WorkTabPage & { homeClicked: boolean }) | null>;
   mark?(tabId: number, windowId: number, page: WorkTabPage, token: string, assertOwned: () => void): Promise<boolean>;
+  setAutomatedInput?(id: number, page: WorkTabPage, token: string, active: boolean): Promise<boolean>;
   surface?(tabId: number, windowId: number, page: WorkTabPage, token: string, assertOwned: () => void): Promise<() => Promise<void>>;
   loadParked?(): Promise<unknown>;
   saveParked?(tabs: readonly ParkedWorkTab[]): Promise<void>;
@@ -140,6 +141,8 @@ type OwnedTab = {
   token?: string;
   policy: WorkTabPolicy;
   closing?: Promise<CloseWorkflowTabResult>;
+  captureRevoked?: Set<() => void>;
+  pageNavigation?: { expiresAt: number; observed: boolean; committed?: { url: string; documentId: string } };
 };
 type ManagedRun = {
   key?: string;
@@ -242,6 +245,7 @@ export class OwnedWorkflowTabs {
     if (!tab) return;
     this.tabs.delete(tabId);
     tab.owner?.members.delete(tab);
+    this.revokeCapture(tab);
     for (const [key, parked] of this.parked) {
       if (parked !== tab) continue;
       this.parked.delete(key);
@@ -263,21 +267,40 @@ export class OwnedWorkflowTabs {
   addressChanged(tabId: number, url: string): void {
     const tab = this.tabs.get(tabId);
     if (!tab) this.restoring?.tabs.add(tabId);
-    if (tab && tab.expectedUrl !== url) this.relinquish(tabId);
+    if (!tab || tab.expectedUrl === url) return;
+    const navigation = this.pageNavigation(tab, url);
+    if (navigation) navigation.observed = true;
+    else this.relinquish(tabId);
   }
 
   navigationStarted(tabId: number, url: string): void {
     const tab = this.tabs.get(tabId);
     if (!tab) this.restoring?.tabs.add(tabId);
-    if (tab && (!tab.transitioning || tab.expectedUrl !== url)) this.relinquish(tabId);
+    if (!tab || (tab.transitioning && tab.expectedUrl === url)) return;
+    const navigation = this.pageNavigation(tab, url);
+    if (navigation) {
+      navigation.observed = true;
+      navigation.committed = undefined;
+    } else this.relinquish(tabId);
   }
 
   documentCommitted(tabId: number, url: string, documentId: string | undefined): void {
     const tab = this.tabs.get(tabId);
     if (!tab) this.restoring?.tabs.add(tabId);
-    if (tab && (tab.expectedUrl !== url || (!tab.transitioning && tab.page?.documentId !== documentId))) {
-      this.relinquish(tabId);
-    }
+    if (!tab || (tab.expectedUrl === url && (tab.transitioning || tab.page?.documentId === documentId))) return;
+    const navigation = this.pageNavigation(tab, url);
+    if (navigation && documentId) {
+      navigation.observed = true;
+      navigation.committed = { url, documentId };
+    } else this.relinquish(tabId);
+  }
+
+  private pageNavigation(tab: OwnedTab, url: string): OwnedTab['pageNavigation'] {
+    const navigation = tab.pageNavigation;
+    const run = tab.owner;
+    if (!navigation || !run || run.tab !== tab || run.closed || run.isCancelled() || tab.transitioning ||
+        navigation.expiresAt <= this.now() || !canonicalUrl(url, tab.policy.site)) return;
+    return navigation;
   }
 
   private assertRun(run: ManagedRun): void {
@@ -289,6 +312,43 @@ export class OwnedWorkflowTabs {
   private assertOwns(run: ManagedRun, tab: OwnedTab): void {
     this.assertRun(run);
     if (this.tabs.get(tab.id) !== tab || tab.owner !== run) throw tabUnavailable();
+  }
+
+  private revokeCapture(tab: OwnedTab): void {
+    const handlers = tab.captureRevoked;
+    tab.captureRevoked = undefined;
+    for (const revoke of handlers ?? []) revoke();
+  }
+
+  /** Capture outlives a step's document guard, but may never outlive its tab ownership. */
+  captureFence(sessionId: string, tabId: number, documentId: string) {
+    const run = this.runs.get(sessionId);
+    const tab = this.tabs.get(tabId);
+    if (!run || !tab || tab.owner !== run || tab.page?.documentId !== documentId) throw tabUnavailable();
+    this.assertOwns(run, tab);
+    const origin = tab.policy.site;
+    const current = () => this.tabs.get(tabId) === tab && tab.owner === run &&
+      !run.closed && !run.isCancelled() && tab.policy.site === origin;
+    return {
+      current,
+      documentId,
+      permitsUrl: (url: string) => !!canonicalUrl(url, origin),
+      allowsDocument: (url: string, newDocumentId: string) => current() &&
+        !!canonicalUrl(url, origin) && (
+          (tab.page?.documentId === newDocumentId && tab.page.url === url) ||
+          (tab.transitioning && tab.expectedUrl === url) ||
+          !!(tab.pageNavigation?.observed && this.pageNavigation(tab, url) &&
+            (!tab.pageNavigation.committed || tab.pageNavigation.committed.documentId === newDocumentId))),
+      onRevoke: (handler: () => void) => {
+        if (!current()) {
+          handler();
+          return () => {};
+        }
+        const handlers = tab.captureRevoked ??= new Set();
+        handlers.add(handler);
+        return () => { handlers.delete(handler); };
+      },
+    };
   }
 
   private async check(tab: OwnedTab): Promise<WorkTabPage | null> {
@@ -383,10 +443,29 @@ export class OwnedWorkflowTabs {
     return tab;
   }
 
-  async navigate(sessionId: string, rawUrl: string, timeoutMs: number) {
+  async navigate(sessionId: string, rawUrl: string, timeoutMs: number,
+    beforeFirstNavigation?: (guard: Awaited<ReturnType<OwnedWorkflowTabs['current']>>) => Promise<void>) {
     const run = this.runs.get(sessionId);
     if (!run) throw tabUnavailable();
     const target = approvedWorkStart(rawUrl, run.scope.policy);
+    if (beforeFirstNavigation) {
+      const deadline = this.now() + timeoutMs;
+      // Request capture must be attached before the site's first document.
+      // A parked document may already have made those requests.
+      if (!run.tab && !run.started) await this.openNewTab(sessionId, undefined, timeoutMs);
+      if (run.tab?.expectedUrl !== 'about:blank') throw tabUnavailable();
+      const guard = await this.current(sessionId);
+      await beforeFirstNavigation(guard);
+      guard.assertCurrent();
+      timeoutMs = deadline - this.now();
+      if (timeoutMs <= 0) throw tabUnavailable();
+    }
+    if (run.tab?.pageNavigation?.observed) {
+      const deadline = this.now() + timeoutMs;
+      await this.forWorkflowStep(sessionId, timeoutMs);
+      timeoutMs = deadline - this.now();
+      if (timeoutMs <= 0) throw tabUnavailable();
+    }
     this.assertRun(run);
     let tab = run.tab;
     const reusable = !run.started;
@@ -442,6 +521,7 @@ export class OwnedWorkflowTabs {
     if (policy.site === run.scope.policy.site) return this.navigate(sessionId, target, timeoutMs);
     const guard = await this.verifyCurrent(run, tab, false);
     guard.assertCurrent();
+    this.revokeCapture(tab);
     tab.policy = policy;
     run.scope = { ...run.scope, system: undefined, policy };
     try {
@@ -580,6 +660,7 @@ export class OwnedWorkflowTabs {
 
   private async transition(run: ManagedRun, tab: OwnedTab, url: string, timeoutMs: number): Promise<WorkTabPage> {
     this.assertOwns(run, tab);
+    tab.pageNavigation = undefined;
     tab.expectedUrl = url;
     tab.transitioning = true;
     await this.browser.navigate(tab.id, url);
@@ -598,8 +679,12 @@ export class OwnedWorkflowTabs {
     return page;
   }
 
-  private async commitPage(run: ManagedRun, tab: OwnedTab, page: WorkTabPage): Promise<void> {
-    const assertOwned = () => this.assertOwns(run, tab);
+  private async commitPage(run: ManagedRun, tab: OwnedTab, page: WorkTabPage, remainsCurrent = () => true): Promise<void> {
+    const assertOwned = () => {
+      this.assertOwns(run, tab);
+      if (!remainsCurrent()) throw tabUnavailable();
+    };
+    assertOwned();
     if (this.browser.mark && page.url !== 'about:blank') {
       const token = crypto.randomUUID();
       if (!await this.browser.mark(tab.id, tab.windowId, page, token, assertOwned)) throw tabUnavailable();
@@ -608,6 +693,94 @@ export class OwnedWorkflowTabs {
     }
     tab.page = page;
     tab.transitioning = false;
+  }
+
+  /** Rebind a browser-driven navigation only after a main-frame commit and
+   * fresh proof in the same tab, window and origin. The old token must have
+   * survived; a URL change alone never grants access to a new document. */
+  async forWorkflowStep(sessionId: string, timeoutMs: number, options: {
+    mayNavigate?: boolean;
+    matchesUrl?: (url: string) => boolean;
+  } = {}): Promise<{ tabId: number; documentId: string; url: string; assertCurrent: () => void }> {
+    const run = this.runs.get(sessionId);
+    const tab = run?.tab;
+    if (!run || !tab) throw tabUnavailable();
+    const deadline = this.now() + timeoutMs;
+    try {
+      while (this.now() < deadline) {
+        this.assertOwns(run, tab);
+        const navigation = tab.pageNavigation;
+        if (navigation && (navigation.observed || options.matchesUrl) && navigation.expiresAt > this.now()) {
+          navigation.expiresAt = Math.max(navigation.expiresAt, deadline);
+        }
+        if (navigation?.observed) {
+          if (navigation.expiresAt <= this.now()) throw tabUnavailable();
+          const committed = navigation.committed;
+          if (committed) {
+            await this.browser.wait(tab.id, Math.max(1, deadline - this.now()));
+            this.assertOwns(run, tab);
+            const markIsCurrent = () => tab.pageNavigation === navigation && navigation.committed === committed && this.now() < deadline;
+            if (!markIsCurrent()) continue;
+            // Unlike extension-initiated cross-document navigation, this
+            // same-origin handoff must see the prior sessionStorage token.
+            const page = await this.browser.check(tab.id, tab.windowId, committed.url, tab.policy, tab.token).catch(() => null);
+            this.assertOwns(run, tab);
+            if (!markIsCurrent()) continue;
+            if (!page || page.url !== committed.url || page.documentId !== committed.documentId) throw tabUnavailable();
+            // The same in-flight form remains editable after history.pushState.
+            // Never carry that allowance across a document boundary.
+            this.verifyPage(page, run, !!tab.token && tab.page?.documentId === page.documentId);
+            if (tab.page?.documentId === page.documentId) tab.page = page;
+            else await this.commitPage(run, tab, page, markIsCurrent);
+            tab.expectedUrl = page.url;
+            tab.pageNavigation = undefined;
+            continue;
+          }
+        } else {
+          const page = await this.check(tab);
+          this.assertOwns(run, tab);
+          if (tab.pageNavigation?.observed) continue;
+          if (!page || page.documentId !== tab.page?.documentId) throw tabUnavailable();
+          this.verifyPage(page, run, !!tab.token);
+          if (!options.matchesUrl || options.matchesUrl(page.url)) {
+            if (options.mayNavigate && tab.token) tab.pageNavigation = { observed: false, expiresAt: deadline };
+            const pinned = tab.page;
+            const assertCurrent = () => {
+              this.assertOwns(run, tab);
+              if (run.tab !== tab || tab.page !== pinned) throw tabUnavailable();
+            };
+            return { tabId: tab.id, documentId: page.documentId, url: page.url, assertCurrent };
+          }
+        }
+        await new Promise(resolve => setTimeout(resolve, Math.min(50, Math.max(0, deadline - this.now()))));
+      }
+      if (tab.pageNavigation?.observed) throw tabUnavailable();
+      throw new WorkTabError('WAIT_NAVIGATION_ERROR', 'The owned tab did not reach the expected URL before the deadline.');
+    } catch (error) {
+      if (error instanceof WorkTabError && error.code === 'WAIT_NAVIGATION_ERROR') throw error;
+      if (!run.closed && !run.isCancelled()) this.relinquish(tab.id);
+      throw error instanceof WorkTabError ? error : tabUnavailable();
+    }
+  }
+
+  // CDP dispatches trusted input even in a background window. Keep Chrome's
+  // focus and selection listeners active throughout; suppress only the document
+  // input heuristic for this command, never beyond the current document.
+  async withAutomatedInput<T>(sessionId: string, execute: () => Promise<T>): Promise<T> {
+    const run = this.runs.get(sessionId);
+    const tab = run?.tab;
+    if (!run || !tab || !tab.page || !tab.token || !this.browser.setAutomatedInput) throw tabUnavailable();
+    const { id, page, token } = tab;
+    this.assertOwns(run, tab);
+    if (!await this.browser.setAutomatedInput(id, page, token, true)) throw tabUnavailable();
+    try {
+      this.assertOwns(run, tab);
+      return await execute();
+    } finally {
+      if (!await this.browser.setAutomatedInput(id, page, token, false).catch(() => false)) {
+        this.relinquish(id);
+      }
+    }
   }
 
   async current(sessionId: string): Promise<{ tabId: number; documentId: string; assertCurrent: () => void }> {
@@ -665,6 +838,7 @@ export class OwnedWorkflowTabs {
     if (!run) return Promise.resolve(true);
     if (run.aborting) return run.aborting;
     run.closed = true;
+    for (const tab of run.members) this.revokeCapture(tab);
     const aborting = (async () => {
       // A browser create already sent to Chrome may still produce a site tab.
       // Do not free the slot until its callback identifies the target.
@@ -698,6 +872,7 @@ export class OwnedWorkflowTabs {
     }
     if (run.finishing) return run.finishing;
     run.closed = true;
+    for (const tab of run.members) this.revokeCapture(tab);
     run.finishing = this.finishRun(run, keepTab, handOff).finally(() => {
       if (!run.aborting && this.runs.get(sessionId) === run) this.runs.delete(sessionId);
     });

@@ -3925,12 +3925,22 @@ async function captureScreenshotForTab(
   if (opts?.exactViewport && !selector && !opts.fullPage) {
     // captureVisibleTab targets the window selection, which can change mid-call.
     return withCdpLock(tabId, async () => {
+      // Chrome's debugger infobar can shrink the content area on attach.
+      // Preserve the viewport the requester saw, including its bottom edge.
+      const before = await chrome.tabs.get(tabId);
+      if (!before.width || !before.height) throw new Error('Missing screenshot viewport dimensions');
+      const [viewport] = await chrome.scripting.executeScript({
+        target: {tabId, frameIds: [0]}, func: () => ({x: window.scrollX, y: window.scrollY}),
+      });
+      const beforeScroll = viewport?.result;
+      if (!beforeScroll) throw new Error('Missing screenshot viewport position');
       const id = 'viewport-' + crypto.randomUUID();
       const handle = await cdpSessionManager.acquire(id, tabId);
       try {
         const format = normalizeScreenshotFormat(opts.format);
         const shot: any = await handle.sendCommand('Page.captureScreenshot', {
-          format, fromSurface: true, captureBeyondViewport: false,
+          format, fromSurface: true, captureBeyondViewport: true,
+          clip: {x: beforeScroll.x, y: beforeScroll.y, width: before.width, height: before.height, scale: 1},
           ...(format === 'jpeg' && {quality: clampScreenshotQuality(opts.quality)}),
         });
         if (!shot?.data) throw new Error('Chrome returned an empty screenshot');
@@ -4436,7 +4446,11 @@ function connectToNative(): void {
             answer({success:false, error_code:'session_lost', error_msg:'Agent sessions unavailable'});
             return;
           }
-          void agentSessions.handle(brokerDispatchCommandName(message), message.payload,
+          if (message.data?.session_id != null && message.data.session_id !== message.payload.session_id) {
+            answer({success:false, error_code:'session_lost', error_msg:'Conflicting session identifiers'});
+            return;
+          }
+          void agentSessions.handle(brokerDispatchCommandName(message), {...message.data, ...message.payload},
             brokerMessageWatchdogMs(message), String(portEpoch)).then(answer, () =>
               answer({success:false, error_code:'session_lost', error_msg:'Open a new agent session'}));
           return;
@@ -5337,11 +5351,12 @@ async function handleBrokerMessage(
 
       if (step?.type === 'capture_responses') { // Without a tab yet it starts on the tab navigate_to_url opens.
         const reply = await guardedBrokerSideEffect(brokerLease, 'capture_responses', async () => {
+          if (managedTab && !managedTab.capture) throw Object.assign(new Error('The work tab does not authorize response capture.'), { code: 'CAPTURE_TARGET_LOST' });
           const liveTabId = await liveTabOrDefer(tabId, messageUsesExactTabRef(message), (id) => chrome.tabs.get(id));
           if (liveTabId === undefined && tabId !== undefined) {
             commitWorkflowTabIdForLease(brokerLease, setSessionWorkflowTabId, undefined, 'clear missing capture tab');
           }
-          return networkCapture.start(workflowSessionId, liveTabId, step as any);
+          return networkCapture.start(workflowSessionId, liveTabId, step as any, managedTab?.capture);
         })
           .then((result) => ({ success: true, result }), (error: any) => ({ success: false, error_code: error?.code || 'CAPTURE_ERROR', error_msg: error?.message || String(error) }));
         sendResponseToBroker({ req_id: isOrchestratorFormat ? undefined : requestId, task_id: isOrchestratorFormat ? requestId : undefined, ...reply } as any);
@@ -5542,6 +5557,11 @@ async function handleBrokerMessage(
             'chrome.tabs.get after eval',
             () => chrome.tabs.get(tabId!)
           );
+          // Managed tabs are never bound to the legacy session. Preserve the
+          // caller's root-selector metadata from the exact tab we just read.
+          const tabLifecycle = (managedTab ? managedTab.localWorkflow : borrowedTab) ? retainedWorkflowTabLifecyclePayload(
+            updateRetainedWorkflowTabState(undefined, {frozen: (tab as any).frozen, discarded: tab.discarded}),
+          ) : undefined;
           sendResponseToBroker({
             req_id: isOrchestratorFormat ? undefined : requestId,
             task_id: isOrchestratorFormat ? requestId : undefined,
@@ -5550,6 +5570,7 @@ async function handleBrokerMessage(
               success: true,
               world: evalResponse.requested_world,
               execution_backend: evalResponse.execution_backend,
+              ...(tabLifecycle ? {tab_lifecycle: tabLifecycle} : {}),
               result: evalResponse.result,
             },
             current_url: tab.url || '',
@@ -6153,12 +6174,11 @@ async function handleBrokerMessage(
               signal: brokerLease?.abortController.signal,
             })
       );
-      // Ensure DOM snapshot and hash are properly forwarded
-      if (response.dom_snapshot || response.dom_hash) {
-        response.dom_snapshot = response.dom_snapshot;
-        response.dom_hash = response.dom_hash;
-      }
-      (response as any).current_tab_id = (response as any).current_tab_id ?? tabId;
+      // process_dom may omit correlation. Bind every reply to the worker's
+      // original request and target, never to identifiers supplied by the page.
+      response.req_id = isOrchestratorFormat ? undefined : requestId;
+      response.task_id = isOrchestratorFormat ? requestId : undefined;
+      response.current_tab_id = tabId;
       if (!managedTab) {
         try {
           (response as any).capabilities = await guardedBrokerSideEffect(

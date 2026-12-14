@@ -183,7 +183,7 @@ async function runCase(stack: Stack, site: Site, item: DailyCase, entry: Catalog
       filename: item.variant === 'upload' ? 'fixture-upload.txt' : null,
       contents: item.variant === 'upload' ? uploadContents : null,
     }]);
-    expect(result.output.submitted_message_id, side + ' verified the submitted user turn').toBe('user-fixture');
+    expect(result.output.result.submitted_message_id, side + ' verified the submitted user turn').toBe('user-fixture');
   } else {
     expect(site.submissions).toHaveLength(0);
   }
@@ -214,6 +214,27 @@ async function runCase(stack: Stack, site: Site, item: DailyCase, entry: Catalog
   // the workflow output remain in the comparison.
   delete result.run_id;
   delete result.debug;
+  // A root selector can return the browser's operation envelope. Verify
+  // transport identity before normalising only its per-profile values.
+  const envelope = result.output;
+  if (envelope?.success === true && envelope.browser_instance_id && envelope.bridge_id) {
+    expect(envelope.browser_instance_id === stack.target.browser_instance_id).toBe(true);
+    expect(envelope.bridge_id === stack.target.bridge_id).toBe(true);
+    for (const prefix of ['', 'current_']) {
+      const id = envelope[prefix + 'tab_id'];
+      if (id === undefined) continue;
+      expect(Number.isInteger(id)).toBe(true);
+      const reference = prefix + 'tab_ref';
+      if (reference in envelope) {
+        expect(envelope[reference] === 'rzn://browser/' + stack.target.browser_instance_id + '/tab/' + id).toBe(true);
+        envelope[reference] = '<tab-ref>';
+      }
+      envelope[prefix + 'tab_id'] = '<tab>';
+    }
+    envelope.browser_instance_id = '<instance>';
+    envelope.bridge_id = '<bridge>';
+    if (typeof envelope.tab_lifecycle?.updated_at_ms === 'number') envelope.tab_lifecycle.updated_at_ms = 0;
+  }
   const resultHash = await manifestContentHash(result);
   return { resultHash, files };
 }

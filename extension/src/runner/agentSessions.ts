@@ -287,9 +287,11 @@ export function createAgentSessions({ queue, tabs, enabled, dispatch, abortSessi
       if (cmd === 'execute_step' && step.type === 'switch_to_tab') return { success: true, result: true, current_tab_id: guard.tabId };
       if (cmd === 'execute_step' && step.type === 'close_current_tab') return { success: true, result: { closed: true } };
       if (cmd === 'execute_step' && (typeof step.type !== 'string' || step.type === 'use_current_tab')) return mismatch();
+      const capture = cmd === 'execute_step' && step.type === 'capture_responses'
+        ? tabs.captureFence(session.brokerId, guard.tabId, guard.documentId) : undefined;
       const result = await call(session, cmd, {
         ...body, current_tab_id: guard.tabId, use_current_tab: false, use_active_tab: false, tab_ref_target: true,
-      }, guard);
+      }, { ...guard, capture });
       // Ordinary clicks and scripts may also trigger navigation. Never send a
       // result or perform another action on a replacement/unreserved document.
       await tabs.current(session.brokerId);

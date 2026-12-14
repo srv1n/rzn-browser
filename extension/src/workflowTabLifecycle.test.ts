@@ -1,4 +1,5 @@
 import { describe, expect, it } from 'vitest';
+import { brokerStepFunction } from './runner';
 import {
   closeExactWorkflowTab,
   exactTabMissingError,
@@ -333,4 +334,132 @@ describe('owned whole-job tab lifecycle', () => {
     expect(f.stored()).toBeUndefined();
     expect(f.pages.has(11)).toBe(true);
   });
+
+  it.each(['navigate_to_url', 'open_new_tab'])('arms capture in its own blank tab before the first %s', async type => {
+    const f = setup(false, true);
+    const start = 'https://x.com/home';
+    const captures: number[] = [];
+    const revoked: number[] = [];
+    const runner = brokerStepFunction(async (message, _, guard) => {
+      if (message.cmd === 'session_open') return { success: true, result: { session_id: 'run' } };
+      expect(message.payload.step).toMatchObject({ type: 'capture_responses', url_pattern: '/search' });
+      expect(message.payload.current_tab_id).toBe(guard!.tabId);
+      expect(f.pages.get(guard!.tabId)?.url).toBe('about:blank');
+      expect(f.navigated).toEqual([]);
+      expect(guard!.capture?.current()).toBe(true);
+      captures.push(guard!.tabId);
+      guard!.capture!.onRevoke(() => revoked.push(guard!.tabId));
+      return { success: true, result: { capturing: true, tab_id: guard!.tabId } };
+    }, undefined, undefined, { tabs: f.tabs, requester: 'paired', source: 'local', site: 'x', workflowHash: 'h' });
+    const step = (action: object, extra: object = {}) =>
+      runner('browser.execute_step', { session_id: 'run', step: action, ...extra }, 100);
+    await runner('browser.session_open', { origin: 'local', site: 'x' }, 100);
+    await expect(step({ type: 'capture_responses', url_pattern: '/search' }, { current_tab_id: 1 }))
+      .resolves.toMatchObject({ success: false, error_code: 'WORK_TAB_TARGET_NOT_APPROVED' });
+    await expect(step({ type: 'capture_responses', url_pattern: '/search' }))
+      .resolves.toMatchObject({ success: true, result: { pending: true, tab_id: null } });
+    expect(f.created).toEqual([]);
+    await expect(step({ type, url: start })).resolves.toMatchObject({ success: true, current_tab_id: 10 });
+    expect(captures).toEqual([10]);
+    expect(f.created).toEqual([10]);
+    expect(f.navigated).toEqual([start]);
+    f.tabs.relinquishWindow(1);
+    expect(revoked).toEqual([10]);
+    expect(f.pages.get(1)?.url).toBe(feed);
+  });
+
+  it('does not navigate after a failed capture attachment', async () => {
+    const f = setup(false, true);
+    const runner = brokerStepFunction(async (message, _, guard) => {
+      if (message.cmd === 'session_open') return { success: true, result: { session_id: 'run' } };
+      if (message.cmd === 'session_close') return { success: true };
+      expect(guard!.tabId).toBe(10);
+      return { success: false, error_code: 'CAPTURE_ATTACH_FAILED' };
+    }, undefined, undefined, { tabs: f.tabs, requester: 'paired', source: 'local', site: 'x', workflowHash: 'h' });
+    const step = (action: object) => runner('browser.execute_step', { session_id: 'run', step: action }, 100);
+    await runner('browser.session_open', { origin: 'local', site: 'x' }, 100);
+    await step({ type: 'capture_responses', url_pattern: '/search' });
+    await expect(step({ type: 'navigate_to_url', url: 'https://x.com/home' }))
+      .resolves.toMatchObject({ success: false, error_code: 'CAPTURE_ATTACH_FAILED' });
+    expect(f.navigated).toEqual([]);
+    await runner('browser.session_close', { session_id: 'run' }, 100);
+    expect(f.closed).toEqual([10]);
+  });
+
+  it('waits for a same-origin redirect from a browser-state script, then pins the resulting document', async () => {
+    const f = setup(false, true);
+    const start = 'https://old.reddit.com/';
+    const shortcut = 'https://old.reddit.com/comments/pin1/';
+    const thread = 'https://old.reddit.com/r/alpha/comments/pin1/';
+    const dispatched: string[] = [];
+    const runner = brokerStepFunction(async (message, _, guard) => {
+      if (message.cmd === 'session_open') return { success: true, result: { session_id: 'run' } };
+      guard!.assertCurrent();
+      dispatched.push(guard!.documentId);
+      if (message.payload.step.script === 'navigate') {
+        f.tabs.navigationStarted(10, shortcut);
+        f.patch(10, { url: thread, documentId: 'canonical-thread' });
+        f.tabs.documentCommitted(10, thread, 'canonical-thread');
+        // The already issued action may respond, but only the next step can
+        // request a new guard and use the newly verified document.
+        guard!.assertCurrent();
+      }
+      return { success: true };
+    }, undefined, undefined, { tabs: f.tabs, requester: 'paired', source: 'local', site: 'reddit', workflowHash: 'h' });
+    const step = (action: object) => runner('browser.execute_step', { session_id: 'run', step: action }, 100);
+    await runner('browser.session_open', { origin: 'local', site: 'reddit' }, 100);
+    await step({ type: 'navigate_to_url', url: start });
+    const oldDocument = f.pages.get(10)!.documentId;
+    const oldToken = f.tokens.get(10);
+    expect(await step({ type: 'execute_javascript', script: 'navigate', side_effects: ['browser_state'] })).toMatchObject({ success: true });
+    expect(await step({ type: 'wait_for_navigation', url_pattern: '*old.reddit.com/r/*/comments/*' })).toEqual({
+      success: true, result: { url: thread, url_pattern: '*old.reddit.com/r/*/comments/*' },
+    });
+    expect(await step({ type: 'wait_for_element', selector: 'main' })).toMatchObject({ success: true });
+    expect(dispatched).toEqual([oldDocument, 'canonical-thread']);
+    expect(f.tokens.get(10)).not.toBe(oldToken);
+    expect(f.pages.get(1)?.url).toBe(feed);
+  });
+
+  it('re-verifies a same-document history change after a write without replaying the write', async () => {
+    const f = setup(false, true);
+    const writes: number[] = [];
+    const runner = brokerStepFunction(async (message, _, guard) => {
+      if (message.cmd === 'session_open') return { success: true, result: { session_id: 'run' } };
+      guard!.assertCurrent();
+      if (message.payload.step.script === 'write') {
+        writes.push(guard!.tabId);
+        f.patch(guard!.tabId, { url: otherFeed, dirty: true });
+        f.tabs.addressChanged(guard!.tabId, otherFeed);
+        f.tabs.documentCommitted(guard!.tabId, otherFeed, guard!.documentId);
+      }
+      return { success: true, result: f.pages.get(guard!.tabId)?.url };
+    }, undefined, undefined, { tabs: f.tabs, requester: 'paired', source: 'local', site: 'reddit', workflowHash: 'h' });
+    const step = (action: object) => runner('browser.execute_step', { session_id: 'run', step: action }, 100);
+    await runner('browser.session_open', { origin: 'local', site: 'reddit' }, 100);
+    await step({ type: 'navigate_to_url', url: feed });
+    expect(await step({ type: 'execute_javascript', script: 'write', side_effects: ['browser_state', 'external_write'] }))
+      .toMatchObject({ success: true });
+    expect(await step({ type: 'execute_javascript', script: 'read', side_effects: ['read_only'] }))
+      .toMatchObject({ success: true, result: otherFeed });
+    expect(writes).toEqual([10]);
+    expect(f.pages.get(1)?.url).toBe(feed);
+  });
+
+  it.each(['unarmed change', 'off-site redirect', 'token loss', 'user took the window', 'document mismatch'])(
+    'does not hand off authority after %s', async failure => {
+      const f = setup(false, true);
+      await f.visit('run');
+      if (failure !== 'unarmed change') await f.tabs.forWorkflowStep('run', 100, { mayNavigate: true });
+      const destination = failure === 'off-site redirect' ? 'https://other.example/' : otherFeed;
+      f.tabs.navigationStarted(10, destination);
+      f.patch(10, { url: destination, documentId: 'new-document' });
+      if (failure === 'token loss') f.tokens.delete(10);
+      if (failure === 'user took the window') f.tabs.relinquishWindow(1);
+      f.tabs.documentCommitted(10, destination, failure === 'document mismatch' ? 'different-document' : 'new-document');
+      await expect(f.tabs.forWorkflowStep('run', 100)).rejects.toMatchObject({ code: 'WORK_TAB_UNAVAILABLE' });
+      await f.tabs.finish('run', false);
+      expect(f.closed).toEqual([]);
+      expect(f.pages.get(1)?.url).toBe(feed);
+    });
 });
