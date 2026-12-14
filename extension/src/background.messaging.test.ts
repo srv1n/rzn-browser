@@ -254,3 +254,18 @@ describe('content-script navigation and cancellation', () => {
     expect(error.mock.calls[0][0]).toContain('"elapsed_ms":1000');
   });
 });
+
+it('old_cli_clear_error: refuse native workflow traffic before dispatch and preserve interactive actions', () => {
+  const {legacyWorkflowRefusal} = loadHelpers(['brokerDispatchCommandName', 'legacyWorkflowRefusal'], {});
+  for (const frame of [
+    {cmd: 'session_open', payload: {origin:'cli', run_id:'local-123'}},
+    {cmd: 'execute_step', payload: {workflow_id:'example/read', step:{type:'navigate_to_url'}}},
+    {action: 'perform_task', task_id: 'task'},
+  ]) {
+    expect(legacyWorkflowRefusal({...frame, req_id: 'old'})).toMatchObject({
+      req_id: 'old', success:false, error_code:'whole_job_required', error_msg:expect.stringMatching(/update rzn-browser/i),
+    });
+  }
+  expect(legacyWorkflowRefusal({cmd:'execute_step', payload:{step:{type:'get_dom_snapshot'}}})).toBeUndefined();
+  expect(legacyWorkflowRefusal({cmd:'job_submit'})).toBeUndefined();
+});

@@ -1,5 +1,5 @@
 import { createOwnedInactiveTab } from '../ui/fleetWindow';
-import { OwnedWorkflowTabs, WorkTabError } from '../workflowTabLifecycle';
+import { isAlreadyMissingTabError, OwnedWorkflowTabs, WorkTabError } from '../workflowTabLifecycle';
 import { inspectWorkPage } from './homePolicy';
 
 const SWEEP_ALARM = 'rzn_owned_work_tabs_sweep';
@@ -150,7 +150,9 @@ export function installOwnedWorkflowTabs(
       const [main] = await chrome.scripting.executeScript({
         target: { tabId, documentIds: [page.documentId] },
         func: inspectWorkPage,
-        args: [policy, { url: page.url, account: page.account, inactiveVerified: true }],
+        // Use an explicit string for the accountless case across the scripting
+        // boundary, where null-valued object properties can be omitted.
+        args: [policy, { url: page.url, account: page.account ?? '', inactiveVerified: true }],
       }).catch(() => []) as WorkPageInjection[];
       return main?.frameId === 0 && main.documentId === page.documentId && main.result
         ? { ...main.result, documentId: main.documentId } : null;
@@ -158,6 +160,23 @@ export function installOwnedWorkflowTabs(
     navigate: async (tabId, url) => { await chrome.tabs.update(tabId, { url }); },
     wait,
     close: (tabId) => chrome.tabs.remove(tabId),
+    abortClose: async (tabId, windowId, stillOwned) => {
+      try {
+        const tab = await chrome.tabs.get(tabId);
+        if (tab.windowId !== windowId || tab.active !== production) return false;
+        if (production) {
+          const window = await chrome.windows.get(windowId, { populate: true });
+          if (window.focused || window.state === 'minimized' ||
+              window.tabs?.length !== 1 || window.tabs[0].id !== tabId) return false;
+        }
+        // A handoff/replacement during the asynchronous browser checks wins.
+        if (!stillOwned()) return false;
+        await chrome.tabs.remove(tabId);
+        return true;
+      } catch (error) {
+        return isAlreadyMissingTabError(error);
+      }
+    },
   });
 
   chrome.tabs.onActivated.addListener(({ tabId, windowId }) => {

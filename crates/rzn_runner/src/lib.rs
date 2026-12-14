@@ -404,6 +404,12 @@ async fn run_workflow_inner(
     let mut session_id: Option<String> = None;
     let mut final_payload: Option<Value> = None;
     let mut step_outputs: HashMap<String, Value> = HashMap::new();
+    let local_selector = workflow
+        .runtime_context
+        .as_ref()
+        .filter(|_| opts.session.origin.as_deref() == Some("local"))
+        .and_then(|context| context.output_selector_step_id.as_deref())
+        .map(str::trim);
     let mut screenshots: Vec<Value> = Vec::new();
     let run_deadline = opts.deadline.map(|limit| {
         timer
@@ -572,6 +578,14 @@ async fn run_workflow_inner(
                         // base64 payload out of the selected/fallback output.
                         true if step_type == "take_screenshot" => {
                             screenshots.push(hand_over_screenshot(sink, step_id, &response)?)
+                        }
+                        _ if local_selector == Some(step_id)
+                            && response["resolved_browser_target"].is_object()
+                            && response["result"].is_object()
+                            && !is_run_result(&response["run_result"]) =>
+                        {
+                            step_outputs
+                                .insert(step_id.to_owned(), local_selector_output(&response));
                         }
                         _ => record_step_output(
                             step_id,
@@ -1560,6 +1574,55 @@ pub fn response_error_code(response: &Value) -> Option<&str> {
                 .pointer("/result/result/error/code")
                 .and_then(Value::as_str)
         })
+}
+
+/// Native step RPCs put the broker result in run_result.output before
+/// selection. Local WASM has no intermediate RunResult: retain this same layer
+/// so `$` selects the broker object and `$.result` selects the application data.
+fn local_selector_output(response: &Value) -> Value {
+    let mut output = response["result"].clone();
+    let target = &response["resolved_browser_target"];
+    let Some(instance) = target["browser_instance_id"].as_str() else {
+        return output;
+    };
+    let decorate = |object: &mut Map<String, Value>, fallback: Option<u64>| {
+        for key in ["browser_instance_id", "browser", "bridge_id"] {
+            if let Some(field) = target.get(key).filter(|value| value.is_string()) {
+                object.entry(key).or_insert_with(|| field.clone());
+            }
+        }
+        let tab = ["current_tab_id", "tab_id", "tabId"]
+            .iter()
+            .find_map(|key| object.get(*key).and_then(Value::as_u64));
+        if let Some(id) = tab.or(fallback) {
+            if tab.is_none() {
+                object.entry("current_tab_id").or_insert_with(|| json!(id));
+            }
+            object.entry("tab_id").or_insert_with(|| json!(id));
+            if let Ok(reference) = rzn_contracts::workflow::format_tab_ref(instance, id) {
+                object.entry("tab_ref").or_insert_with(|| json!(reference));
+                if fallback.is_some() || object.contains_key("current_tab_id") {
+                    object
+                        .entry("current_tab_ref")
+                        .or_insert_with(|| json!(reference));
+                }
+            }
+        }
+    };
+    if let Some(object) = output.as_object_mut() {
+        decorate(
+            object,
+            response["current_tab_id"]
+                .as_u64()
+                .or_else(|| response["tab_id"].as_u64()),
+        );
+        if let Some(Value::Array(results)) = object.get_mut("results") {
+            for entry in results.iter_mut().filter_map(Value::as_object_mut) {
+                decorate(entry, None);
+            }
+        }
+    }
+    output
 }
 
 fn record_step_output(

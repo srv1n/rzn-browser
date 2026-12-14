@@ -110,6 +110,8 @@ export interface OwnedTabBrowser {
   navigate(tabId: number, url: string): Promise<void>;
   wait(tabId: number, timeoutMs: number): Promise<void>;
   close(tabId: number): Promise<void>;
+  /** Check browser ownership without waiting for the navigating document. */
+  abortClose?(tabId: number, windowId: number, stillOwned: () => boolean): Promise<boolean>;
 }
 
 export interface ParkedWorkTab {
@@ -137,12 +139,18 @@ type OwnedTab = {
   parkedAt?: number;
   token?: string;
   policy: WorkTabPolicy;
+  closing?: Promise<CloseWorkflowTabResult>;
 };
 type ManagedRun = {
   key?: string;
   scope: OwnedWorkTabScope;
   tab?: OwnedTab;
   members: Set<OwnedTab>;
+  targets: Set<OwnedTab>;
+  creating: Set<Promise<void>>;
+  unidentifiedCreation?: boolean;
+  finishing?: Promise<void>;
+  aborting?: Promise<boolean>;
   closed: boolean;
   started: boolean;
   isCancelled: () => boolean;
@@ -220,7 +228,10 @@ export class OwnedWorkflowTabs {
         scope.policy.profileScoped ? null : scope.workflowHash, scope.policy])
       : undefined;
     if (this.runs.has(sessionId)) throw tabUnavailable();
-    this.runs.set(sessionId, { key, scope, members: new Set(), closed: false, started: false, isCancelled });
+    this.runs.set(sessionId, {
+      key, scope, members: new Set(), targets: new Set(), creating: new Set(),
+      closed: false, started: false, isCancelled,
+    });
   }
 
   relinquish(tabId: number): void {
@@ -366,6 +377,7 @@ export class OwnedWorkflowTabs {
     }
     run.tab = tab;
     run.members.add(tab);
+    run.targets.add(tab);
     tab.owner = run;
     tab.parkedAt = undefined;
     return tab;
@@ -414,7 +426,7 @@ export class OwnedWorkflowTabs {
       }
       return { tabId: tab.id, url: target, reused, skipped: false };
     } catch (error) {
-      if (tab) this.relinquish(tab.id);
+      if (tab && !run.closed && !run.isCancelled()) this.relinquish(tab.id);
       throw error;
     }
   }
@@ -425,24 +437,37 @@ export class OwnedWorkflowTabs {
     const windows = new Set<number>();
     this.creating.add(events);
     this.creatingWindows.add(windows);
+    let identified!: () => void;
+    const creating = new Promise<void>(resolve => { identified = resolve; });
+    run.creating.add(creating);
+    let tab: OwnedTab | undefined;
     try {
       const fresh = await this.browser.create(url);
-      if (typeof fresh.id !== 'number' || typeof fresh.windowId !== 'number' || events.has(fresh.id) || windows.has(fresh.windowId)) throw tabUnavailable();
-      this.assertRun(run);
-      const tab: OwnedTab = { id: fresh.id, windowId: fresh.windowId, expectedUrl: url, transitioning: true, owner: run, policy: run.scope.policy };
+      if (typeof fresh.id !== 'number' || typeof fresh.windowId !== 'number') throw tabUnavailable();
+      tab = { id: fresh.id, windowId: fresh.windowId, expectedUrl: url, transitioning: true, owner: run, policy: run.scope.policy };
+      run.targets.add(tab);
+      // Register it even when cancellation raced creation. The abort path can
+      // now close this exact tab, without letting the run start another step.
+      if (events.has(fresh.id) || windows.has(fresh.windowId)) throw tabUnavailable();
       this.tabs.set(tab.id, tab);
       run.members.add(tab);
-      try {
-        await this.settle(run, tab, timeoutMs);
-      } catch (error) {
-        this.relinquish(tab.id);
-        throw error;
-      }
-      return tab;
+    } catch (error) {
+      if (!tab) run.unidentifiedCreation = true;
+      throw error;
     } finally {
       this.creating.delete(events);
       this.creatingWindows.delete(windows);
+      run.creating.delete(creating);
+      identified();
     }
+    try {
+      await this.settle(run, tab, timeoutMs);
+    } catch (error) {
+      // Keep our proof while cancellation closes a still-navigating tab.
+      if (!run.closed && !run.isCancelled()) this.relinquish(tab.id);
+      throw error;
+    }
+    return tab;
   }
 
   async openNewTab(sessionId: string, rawUrl: string | undefined, timeoutMs: number) {
@@ -480,7 +505,7 @@ export class OwnedWorkflowTabs {
       run.tab = remaining[remaining.length - 1];
       if (!run.tab) run.started = false;
     }
-    const result = await closeExactWorkflowTab(tab.id, id => this.browser.close(id));
+    const result = await (tab.closing ??= closeExactWorkflowTab(tab.id, id => this.browser.close(id)));
     return { ...result, tabId: run.tab?.id };
   }
 
@@ -602,16 +627,58 @@ export class OwnedWorkflowTabs {
     return result;
   }
 
+  /** Fence immediately; resolve true only when every known tab is gone. */
+  abort(sessionId: string): Promise<boolean> {
+    const run = this.runs.get(sessionId);
+    if (!run) return Promise.resolve(true);
+    if (run.aborting) return run.aborting;
+    run.closed = true;
+    const aborting = (async () => {
+      // A browser create already sent to Chrome may still produce a site tab.
+      // Do not free the slot until its callback identifies the target.
+      await Promise.all(run.creating);
+      const closed = await Promise.all([...run.targets].map(async tab => {
+        try {
+          if (tab.closing) { await tab.closing; return true; }
+          const stillOwned = () => this.tabs.get(tab.id) === tab && tab.owner === run;
+          const result = await this.browser.abortClose?.(tab.id, tab.windowId, stillOwned);
+          if (result && stillOwned()) this.relinquish(tab.id);
+          return result === true;
+        } catch { return false; }
+      }));
+      const confirmed = !run.unidentifiedCreation && closed.every(Boolean);
+      if (confirmed && this.runs.get(sessionId) === run) this.runs.delete(sessionId);
+      return confirmed;
+    })().finally(() => { run.aborting = undefined; });
+    run.aborting = aborting;
+    return aborting;
+  }
+
   async finish(sessionId: string, keepTab: boolean, handOff = false): Promise<void> {
     const run = this.runs.get(sessionId);
     if (!run) return;
+    if (run.aborting && await run.aborting) return;
+    if (run.isCancelled() && this.browser.abortClose) {
+      // A normal runner close can race cancellation before the queue's grace
+      // expires. It must not drop a tab whose pending creation is not known.
+      await this.abort(sessionId);
+      return;
+    }
+    if (run.finishing) return run.finishing;
     run.closed = true;
-    this.runs.delete(sessionId);
+    run.finishing = this.finishRun(run, keepTab, handOff).finally(() => {
+      if (!run.aborting && this.runs.get(sessionId) === run) this.runs.delete(sessionId);
+    });
+    return run.finishing;
+  }
+
+  private async finishRun(run: ManagedRun, keepTab: boolean, handOff: boolean): Promise<void> {
     const tab = run.tab;
-    for (const sibling of run.members) if (sibling !== tab) await this.cleanup(sibling);
-    if (!tab || this.tabs.get(tab.id) !== tab) return;
-    if (handOff) { this.relinquish(tab.id); return; }
+    for (const sibling of run.members) if (sibling !== tab && !run.aborting) await this.cleanup(sibling);
+    if (run.aborting || !tab || this.tabs.get(tab.id) !== tab) return;
+    if (handOff && !run.isCancelled()) { this.relinquish(tab.id); return; }
     const page = await this.check(tab);
+    if (run.aborting) return;
     if (!page || !tab.page || page.documentId !== tab.page.documentId || page.dirty ||
         page.challenge || page.blocked || (!run.scope.policy.profileScoped && page.url !== 'about:blank' && page.account !== run.scope.account)) {
       this.relinquish(tab.id);
@@ -637,7 +704,7 @@ export class OwnedWorkflowTabs {
     this.relinquish(tab.id);
     if (!page || !tab.page || page.documentId !== tab.page.documentId || page.dirty ||
         page.challenge || page.blocked || page.account !== tab.page.account) return;
-    await closeExactWorkflowTab(tab.id, id => this.browser.close(id)).catch(() => undefined);
+    await (tab.closing ??= closeExactWorkflowTab(tab.id, id => this.browser.close(id))).catch(() => undefined);
   }
 
   async sweep(): Promise<void> {

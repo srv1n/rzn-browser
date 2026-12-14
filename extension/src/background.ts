@@ -25,7 +25,7 @@ import { tabNavigationChanged, type TabNavigationState } from './tabNavigation';
 import { RZN_BUILD_SIGNATURE, RZN_EXTENSION_TARGET, RZN_PAGE_TEST_BRIDGE_ENABLED, RZN_STANDALONE_FIXTURE } from './buildInfo';
 import { createLocalJobConsumer } from './runner/localConsumer';
 import { resolveWholeJob, runWholeJob } from './runner/jobConsumer';
-import { brokerStepFunction as wholeJobSteps } from './runner';
+import { brokerStepFunction as wholeJobSteps, type BrokerSessionLifetime } from './runner';
 import { createWholeJobConsumer, validateWholeJob } from '../tests/fixtures/pinnedConsumer';
 declare const __RZN_OFFLINE_FIXTURE__: boolean;
 declare const __RZN_WHOLE_JOB_DEMO__: boolean;
@@ -1335,6 +1335,21 @@ function brokerDispatchCommandName(message: BrokerMessage): string {
   return message.cmd || (message.action === 'perform_task' ? 'execute_workflow' : message.action) || 'unknown';
 }
 
+// Only the native port calls this guard. The worker's own broker and
+// interactive agent actions are not legacy workflow executions.
+function legacyWorkflowRefusal(message: BrokerMessage) {
+  const command = brokerDispatchCommandName(message);
+  const body = message.payload ?? message.data;
+  const workflowStep = command === 'execute_step' && (body?.workflow_id != null || body?.workflow_version != null);
+  const workflowOpen = command === 'session_open' && body?.run_id && ['cli', 'fleet'].includes(body.origin);
+  if (!workflowStep && !workflowOpen && command !== 'execute_workflow' && command !== 'execute_task') return;
+  return {
+    req_id: message.req_id, task_id: message.task_id, success: false,
+    error_code: 'whole_job_required',
+    error_msg: 'This extension requires whole workflow jobs. Update rzn-browser and the native host, then retry.',
+  };
+}
+
 function isBrokerControlPlaneMessage(message: BrokerMessage): boolean {
   return CONTROL_PLANE_BROKER_COMMANDS.has(brokerDispatchCommandName(message));
 }
@@ -1531,9 +1546,11 @@ function brokerLeaseIsCurrent(lease: BrokerRequestLease | null): boolean {
   if (nativePortEpochIsStale(lease.nativePortEpoch)) {
     return false;
   }
-  return lease.workflowSessionEpoch === getWorkflowSessionState(lease.workflowSessionId).brokerEpoch;
+  return (inWorkerBrokerLifetimes.get(lease)?.current() ?? true)
+    && lease.workflowSessionEpoch === getWorkflowSessionState(lease.workflowSessionId).brokerEpoch;
 }
 
+const inWorkerBrokerLifetimes = new WeakMap<BrokerRequestLease, BrokerSessionLifetime>();
 const managedBrokerTabGuards = new WeakMap<BrokerRequestLease, ManagedTabGuard>();
 
 function assertBrokerLeaseCurrent(lease: BrokerRequestLease | null, where: string): void {
@@ -4405,6 +4422,16 @@ function connectToNative(): void {
         if (maybeResolveNativeControlCallback(message)) {
           return;
         }
+        if (message.cmd === 'check_for_update') {
+          if (updater) void updater.check().catch(() => logWarn('Extension update check failed'));
+          port.postMessage({req_id: message.req_id, success: !!updater});
+          return;
+        }
+        const refusal = legacyWorkflowRefusal(message);
+        if (refusal) {
+          port.postMessage(refusal);
+          return;
+        }
         if (typeof message.cmd === 'string' && message.cmd.startsWith('job_')) {
           const response = {cmd: message.cmd + '_response', req_id: message.req_id};
           const {requester, ...body} = message.payload ?? {};
@@ -4423,6 +4450,14 @@ function connectToNative(): void {
             if (message.cmd === 'job_artifact_read') {
               return await localJobs.readArtifactChunk(requester, body.job_id, body.artifact_id, body.offset)
                 ?? {type: 'job_error', code: 'artifact_not_found', message: 'Artifact not available'};
+            }
+            const bridge = message.rzn_bridge?.supervisor_bridge_id;
+            if (typeof requester === 'string' && /^desktop:[0-9a-f]{64}$/.test(requester)
+                && typeof bridge === 'string' && bridge) {
+              // A single native port may serve multiple desktop pairings.
+              localJobBridges.delete(requester);
+              localJobBridges.set(requester, bridge);
+              if (localJobBridges.size > 128) localJobBridges.delete(localJobBridges.keys().next().value!);
             }
             return localJobs(requester, {type: message.cmd, ...body});
           })().then(
@@ -4623,6 +4658,7 @@ async function handleBrokerMessage(
         bridge_contract_version: RZN_BRIDGE_PROTOCOL_LEVEL,
         extension_worker_boot_id: EXTENSION_WORKER_BOOT_ID,
         extension_queue_id: cachedQueueId,
+        whole_jobs: localJobs ? 1 : undefined,
         ...extensionRuntimePingMetadata(),
         browser_instance_id: getCachedBrowserInstanceId(),
         supervisor_boot_id: message.rzn_bridge?.supervisor_boot_id || null,
@@ -7191,7 +7227,7 @@ if (RZN_PAGE_TEST_BRIDGE_ENABLED && !RZN_STANDALONE_FIXTURE) {
   (globalThis as any).__rznTestStartBlockedStorageInitialization = () => {
     workflowSessionsLoaded = false;
     workflowSessionsLoadPromise = null;
-    browserBootIdPromise = Promise.resolve('test-browser-boot');
+    browserBootIdPromise = Promise.resolve('fixture-browser-boot');
     resetBrowserInstanceIdCacheForTests();
     void loadWorkflowSessionsFromStorage();
     void ensureBrowserInstanceId();
@@ -7353,11 +7389,14 @@ if (RZN_PAGE_TEST_BRIDGE_ENABLED && !RZN_STANDALONE_FIXTURE) {
 
 // One broker message handled in this worker with no native host, answered through the same
 // response waiters the test bridge uses: the step function of the extension runner (fleet jobs).
-async function dispatchBrokerMessageInWorker(message: any, sessionId?: string, managed?: ManagedTabGuard): Promise<any> {
+async function dispatchBrokerMessageInWorker(
+  message: any, sessionId?: string, managed?: ManagedTabGuard, lifetime?: BrokerSessionLifetime,
+): Promise<any> {
   await loadWorkflowSessionsFromStorage();
+  if (lifetime && !lifetime.current()) throw new Error('Browser job session ended before dispatch');
   const { normalizedMessage, correlationId } = normalizeTestBrokerMessage(message);
   if (brokerDispatchCommandName(normalizedMessage) === 'session_open') {
-    const opened = `ext-run-${createBrokerLeaseId()}`;
+    const opened = lifetime?.id ?? `ext-run-${createBrokerLeaseId()}`;
     normalizedMessage.payload = { ...normalizedMessage.payload, session_id: opened };
     if (normalizedMessage.data) normalizedMessage.data = { ...normalizedMessage.data, session_id: opened };
   } else if (sessionId && !extractSessionIdCandidate(normalizedMessage as BrokerMessage)) {
@@ -7370,9 +7409,11 @@ async function dispatchBrokerMessageInWorker(message: any, sessionId?: string, m
   void dispatchBrokerMessageWithWatchdog(
     normalizedMessage as BrokerMessage,
     IN_WORKER_PORT_EPOCH,
-    managed ? async (request, session, lease) => {
-      if (lease) managedBrokerTabGuards.set(lease, managed);
+    managed || lifetime ? async (request, session, lease) => {
+      if (lease && managed) managedBrokerTabGuards.set(lease, managed);
+      if (lease && lifetime) inWorkerBrokerLifetimes.set(lease, lifetime);
       try {
+        if (lifetime && (session !== lifetime.id || !lifetime.current())) throw new Error('Browser job session ended before dispatch');
         await handleBrokerMessage(request, session, lease);
       } catch (error: any) {
         sendResponseToBrokerRaw({
@@ -7387,6 +7428,36 @@ async function dispatchBrokerMessageInWorker(message: any, sessionId?: string, m
     console.error('[RZN] in-worker broker message failed:', err);
   });
   return await response;
+}
+
+/** Bypass the per-session FIFO: a hung step cannot be asked to close itself. */
+async function abortInWorkerJobSession(sessionId: string, preserveTab: boolean): Promise<boolean> {
+  const state = workflowSessions.get(sessionId);
+  if (!state) return true; // A pending dispatcher is already fenced by its lifetime.
+  const reason = 'browser job ended';
+  state.inWorkerOpen = false;
+  invalidateWorkflowSessionEpoch(sessionId, reason);
+  if (!preserveTab) {
+    for (const lease of brokerRequestLeasesById.values()) {
+      if (lease.nativePortEpoch === IN_WORKER_PORT_EPOCH && lease.workflowSessionId === sessionId) {
+        cancelBrokerRequestLease(lease, reason);
+      }
+    }
+  }
+  // Managed tab closure is confirmed separately by OwnedWorkflowTabs.abort.
+  // Capture/CDP cleanup cannot issue any further page action after this fence
+  // and closing the tab also ends an in-flight debugger command.
+  void releaseCdpSessionResources(sessionId).catch(() => {});
+  if (state.workflowTabId === undefined) {
+    void networkCapture.stop(sessionId).catch(() => {});
+    updateWorkflowSessionMetadata(sessionId, { currentUrl: undefined, tabLifecycle: undefined });
+    scheduleWorkflowSessionPrune(sessionId);
+    return true;
+  }
+  // An unscoped binding is never evidence that we own the tab. Release
+  // metadata without removing it; a dispatched borrowed step must drain.
+  void disposeWorkflowSession(sessionId, true, true).catch(() => {});
+  return preserveTab;
 }
 
 if (!RZN_STANDALONE_FIXTURE) {
@@ -7457,6 +7528,7 @@ const fleet = installFleet({
     },
   } : {}),
   dispatch: RZN_STANDALONE_FIXTURE ? undefined : dispatchBrokerMessageInWorker,
+  abortSession: abortInWorkerJobSession,
   brokerConnected: nativeHostConfirmed,
   helperAccountStatus: async (browserInstanceId) => {
     if (!nativePort) return null;
@@ -7468,8 +7540,10 @@ let cachedQueueId: string | undefined;
 const queueIdentityReady = !isolatedFixture && fleet.queue
   ? fleet.queue.queueId().then(id => { cachedQueueId = id; }).catch(() => {})
   : Promise.resolve();
+const localJobBridges = new Map<string, string>();
 const localJobs = !isolatedFixture && fleet.queue ? createLocalJobConsumer({
   queue: fleet.queue,
+  enabled: () => fleet.localEnabled(),
   onMessage(requester, message) {
     nativePort?.postMessage({cmd: 'job_message', payload: {requester, message}});
   },
@@ -7478,7 +7552,11 @@ const localJobs = !isolatedFixture && fleet.queue ? createLocalJobConsumer({
       tabs: productionTabs, requester, source: 'local', site: resolved.site,
       workflowHash: resolved.job.workflow_hash, account: resolved.account,
       handOff: resolved.job.options.keep_tab_open,
-    } : undefined),
+    } : undefined, abortInWorkerJobSession, () => ({
+      browser: RZN_EXTENSION_TARGET,
+      browser_instance_id: getCachedBrowserInstanceId(),
+      bridge_id: localJobBridges.get(requester),
+    })),
 }) : null;
 const selfReload = RZN_STANDALONE_FIXTURE ? null : installSelfReload(fleet);
 const updater = selfReload && !isolatedFixture

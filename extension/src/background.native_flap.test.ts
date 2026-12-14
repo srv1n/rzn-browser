@@ -31,6 +31,7 @@ function background() {
     logWarn: vi.fn(),
     chrome: { tabs: { sendMessage: vi.fn() } },
     brokerRequestLeasesById: leases,
+    inWorkerBrokerLifetimes: new WeakMap(),
     getWorkflowTabId: () => undefined,
     getWorkflowSessionState: (id: string) => ({ brokerEpoch: sessionEpochs.get(id) ?? 0 }),
     invalidateWorkflowSessionEpoch: (id: string) => sessionEpochs.set(id, (sessionEpochs.get(id) ?? 0) + 1),

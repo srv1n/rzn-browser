@@ -45,7 +45,7 @@ export function isHomeDestination(url: string, home: HomePolicy): boolean {
 // serializes this function without its module scope. With a Home request,
 // inspect again in the same task as the click so drafts and account changes
 // cannot appear between the DOM check and navigation.
-export function inspectWorkPage(policy: WorkTabPolicy, click?: { url: string; account: string | null; inactiveVerified?: boolean }) {
+export function inspectWorkPage(policy: WorkTabPolicy, click?: { url: string; account: string; inactiveVerified?: boolean }) {
   const accountLink = document.querySelector<HTMLAnchorElement>(policy.accountSelector);
   let account: string | null = null;
   if (accountLink) {
@@ -79,7 +79,7 @@ export function inspectWorkPage(policy: WorkTabPolicy, click?: { url: string; ac
     homeReady: !!home && location.href === home.url && !!document.querySelector(home.readySelector),
     homeClicked: false,
   };
-  if (!home || !click || state.url !== click.url || state.url === home.url || state.account !== click.account ||
+  if (!home || !click || state.url !== click.url || state.url === home.url || state.account !== (click.account === '' ? null : click.account) ||
       state.dirty || state.challenge || state.blocked || !state.ready ||
       window.top !== window || (!click.inactiveVerified && document.hasFocus()) || new URL(home.url).origin !== location.origin) return state;
 

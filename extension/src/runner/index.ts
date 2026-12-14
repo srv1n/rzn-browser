@@ -22,8 +22,15 @@ export const RUNNER_LOAD_FAILED = 'RUNNER_WASM_LOAD_FAILED';
 
 /** The background's broker dispatcher: handles one broker message and resolves with its response. */
 export type ManagedTabGuard = { tabId: number; documentId: string; assertCurrent: () => void };
-export type BrokerDispatch = (message: any, sessionId: string, managed?: ManagedTabGuard) => Promise<any>;
+export interface BrokerSessionLifetime {
+  readonly id: string;
+  current(): boolean;
+}
+export type BrokerDispatch = (
+  message: any, sessionId: string, managed?: ManagedTabGuard, lifetime?: BrokerSessionLifetime,
+) => Promise<any>;
 export type StepFunction = (method: string, params: any, timeoutMs: number) => Promise<any>;
+export type AbortableStepFunction = StepFunction & { abort?: () => Promise<boolean> };
 export type RunnerEvent = { type: string; [key: string]: unknown };
 export type RunnerEventSink = (event: RunnerEvent) => void | string;
 
@@ -163,15 +170,30 @@ export function brokerStepFunction(
   managed?: { tabs: OwnedWorkflowTabs; scope: OwnedWorkTabScope },
   owned?: { tabs: OwnedWorkflowTabs; source: 'fleet' | 'local'; requester: string; site: string;
     workflowHash: string; account?: string; handOff?: boolean },
-): StepFunction {
+  abortSession?: (sessionId: string, preserveTab: boolean) => Promise<boolean>,
+  localTarget?: () => { browser: string; browser_instance_id: string | null; bridge_id?: string },
+): AbortableStepFunction {
   let failed = false;
+  let revoked = false;
+  let unownedOperation = false;
+  let aborting: Promise<boolean> | undefined;
+  let opening = false;
+  const controlledId = abortSession && 'ext-run-' + crypto.randomUUID();
   const runEnded = () => new WorkTabError('WORK_TAB_RUN_ENDED', 'The browser job no longer owns its slot.');
   const unapprovedTab = () => new WorkTabError('WORK_TAB_TARGET_NOT_APPROVED', 'The job may only use its managed work tab.');
-  const call = (cmd: string, payload: any, sessionId: string, guard?: ManagedTabGuard) =>
-    dispatch({ cmd, req_id: `ext-${crypto.randomUUID()}`, payload }, sessionId, guard);
+  const call = (cmd: string, payload: any, sessionId: string, guard?: ManagedTabGuard) => {
+    const lifetime = controlledId ? {
+      id: controlledId,
+      current: () => !revoked && (cmd === 'session_close' || !isCancelled()),
+    } : undefined;
+    if (lifetime && !lifetime.current()) throw runEnded();
+    const message = { cmd, req_id: 'ext-' + crypto.randomUUID(), payload };
+    return lifetime ? dispatch(message, sessionId, guard, lifetime) : dispatch(message, sessionId, guard);
+  };
 
-  return async (method, params, timeoutMs) => {
+  const step: AbortableStepFunction = async (method, params, timeoutMs) => {
     const sessionId = typeof params?.session_id === 'string' ? params.session_id : '';
+    if (revoked || (controlledId && method !== 'browser.session_open' && sessionId !== controlledId)) throw runEnded();
     switch (method) {
       case 'browser.session_open': {
         if (isCancelled()) throw runEnded();
@@ -186,13 +208,16 @@ export function brokerStepFunction(
         }
         const payload = await withExactTab(params);
         if (isCancelled()) throw runEnded();
+        if (controlledId && opening) throw runEnded();
+        opening = true;
         const response = await call('session_open', payload, '');
         const newId = response?.result?.session_id ?? response?.session_id;
         if (response?.success === false || response?.ok === false || typeof newId !== 'string' || !newId.trim()) {
           throw new WorkTabError(response?.error_code || 'SESSION_OPEN_FAILED', response?.error_msg || 'The browser did not open a workflow session.');
         }
-        if (isCancelled()) {
-          await call('session_close', { session_id: newId, keep_tab: true }, newId).catch(() => {});
+        if (controlledId && newId !== controlledId) throw runEnded();
+        if (isCancelled() || revoked) {
+          if (!revoked) await call('session_close', { session_id: newId, keep_tab: true }, newId).catch(() => {});
           throw runEnded();
         }
         managed?.tabs.open(newId, managed.scope, isCancelled);
@@ -215,6 +240,7 @@ export function brokerStepFunction(
           if (!managed) {
             const target = await withExactTab(payload);
             if (isCancelled()) throw runEnded();
+            unownedOperation = true;
             return call('execute_step', target, sessionId);
           }
 
@@ -254,6 +280,11 @@ export function brokerStepFunction(
             ? await runScroll(params, timeoutMs, execute, isCancelled)
             : await execute(params);
           if (result?.success === false || result?.ok === false) failed = true;
+          // Only the paired local adapter supplies the browser context. The
+          // runner applies it to the selected step, never to the script data.
+          if (localTarget && result?.result && typeof result.result === 'object') {
+            return { ...result, resolved_browser_target: localTarget() };
+          }
           return result;
         } catch (error) {
           failed = true;
@@ -268,6 +299,7 @@ export function brokerStepFunction(
         if (!managed) {
           const payload = await withExactTab(request);
           if (isCancelled()) throw runEnded();
+          unownedOperation = true;
           return await call('get_dom_snapshot', payload, sessionId);
         }
         if (params?.tab_ref != null || params?.current_tab_id != null || params?.use_current_tab) throw unapprovedTab();
@@ -275,8 +307,8 @@ export function brokerStepFunction(
         return await call('get_dom_snapshot', { ...request, current_tab_id: guard.tabId, tab_ref_target: true }, sessionId, guard);
       }
       case 'browser.session_close': {
-        const park = params?.outcome !== 'failed' && !failed;
-        const finish = owned ? managed?.tabs.finish(sessionId, park, owned.handOff === true)
+        const park = params?.outcome !== 'failed' && !failed && !isCancelled();
+        const finish = owned ? managed?.tabs.finish(sessionId, park, owned.handOff === true && !isCancelled())
           : managed?.tabs.finish(sessionId, params?.keep_tab === true && park);
         try {
           const payload = managed ? { session_id: sessionId, keep_tab: true } : await withExactTab(params);
@@ -289,6 +321,22 @@ export function brokerStepFunction(
         throw new Error(`${method} is not available in the extension runner`);
     }
   };
+  if (abortSession && controlledId) {
+    step.abort = () => {
+      if (aborting) return aborting;
+      revoked = true;
+      // Revoke both sides before awaiting either cleanup: owned navigation
+      // bypasses the broker, whereas dispatched page steps use a broker lease.
+      let broker: Promise<boolean>;
+      try { broker = abortSession(controlledId, !owned && !managed); }
+      catch { broker = Promise.resolve(false); }
+      const tab = managed?.tabs.abort(controlledId) ?? Promise.resolve(true);
+      aborting = Promise.all([broker, tab]).then(([sessionClosed, tabsClosed]) =>
+        sessionClosed && tabsClosed && !unownedOperation, () => false);
+      return aborting;
+    };
+  }
+  return step;
 }
 
 /**

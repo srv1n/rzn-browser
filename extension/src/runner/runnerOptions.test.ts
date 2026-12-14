@@ -73,6 +73,37 @@ it('wasm_options_reach_run: applies the provided options to the broker session a
   expect(closed).toMatchObject({ session_id: 'broker-session', keep_tab: true });
 });
 
+it('local_output_selector: keeps the native step wrapper until the manifest selects its output', async () => {
+  fixtureConsumer();
+  installBrowserMetadata();
+  // "result" here is application data; resolving $.result twice would silently lose the title.
+  const data = { title: 'fixture', result: { nested: true } };
+  const broker = { success: true, world: 'isolated', execution_backend: 'fixture', result: data };
+  const dispatch = async ({ cmd }: { cmd: string }) => {
+    if (cmd === 'session_open') return open;
+    if (cmd === 'execute_step') return { success: true, current_tab_id: 42, result: broker };
+    return { success: true };
+  };
+  const target = { browser: 'chrome', browser_instance_id: browserInstance, bridge_id: 'native-host-test' };
+  const stepFn = brokerStepFunction(dispatch, undefined, undefined, undefined, undefined, () => target);
+  const run = async (origin: string, path: string) => {
+    const workflow = {
+      ...manifest(step('read', 'execute_javascript', { script: 'return 1;' })),
+      result: { contract: 'none', output_selector: { step_id: 'read', path } },
+    };
+    const result = await runWithStep(workflow, {}, { session: { origin } }, stepFn);
+    expect(result.status).toBe('succeeded');
+    return result.output;
+  };
+  const ref = 'rzn://browser/' + browserInstance + '/tab/42';
+  expect(await run('local', '$')).toEqual({
+    ...broker, ...target, tab_id: 42, current_tab_id: 42, tab_ref: ref, current_tab_ref: ref,
+  });
+  expect(await run('local', '$.result')).toEqual(data);
+  expect(await run('local', '$.result.result.nested')).toBe(true);
+  expect(await run('fleet', '$')).toEqual(data);
+});
+
 it('rejects an exact tab reference for another browser before it can dispatch any work', async () => {
   fixtureConsumer();
   installBrowserMetadata();

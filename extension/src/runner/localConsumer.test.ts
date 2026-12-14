@@ -2,11 +2,12 @@ import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import { MemoryKeyValueStore } from '../fleet/catalog';
 import { manifestContentHash, type JobEnvelope, type JobMessage, type JobRunResult, type JsonObject } from '../fleet/contract';
 import { createJobGate } from '../fleet/gate';
-import { createSiteQueue } from '../fleet/queue';
-import { runWithStep } from './index';
+import { createSiteQueue, QUEUE_ABORT_GRACE_MS } from '../fleet/queue';
+import { defaultWorkTabPolicy, OwnedWorkflowTabs } from '../workflowTabLifecycle';
+import { brokerStepFunction, runWithStep, type BrokerDispatch } from './index';
 import { createLocalJobConsumer } from './localConsumer';
 
-vi.mock('./index', () => ({ runWithStep: vi.fn() }));
+vi.mock('./index', async importOriginal => ({ ...await importOriginal<typeof import('./index')>(), runWithStep: vi.fn() }));
 
 const paired = 'desktop:' + 'a'.repeat(64);
 const other = 'desktop:' + 'b'.repeat(64);
@@ -80,7 +81,8 @@ it('cancellation fences the running job and waits for cleanup before starting an
   await consume(paired, submit(first));
   await vi.waitFor(() => { expect(runner).toHaveBeenCalledOnce(); });
   await expect(consume(paired, submit(next))).resolves.toMatchObject({ status: 'queued' });
-  await expect(consume(paired, cancel(first.job_id))).resolves.toMatchObject({ type: 'job_cancel_reply', status: 'cancelled' });
+  await expect(consume(paired, cancel(first.job_id))).resolves.toMatchObject({ type: 'job_cancel_reply', status: 'running' });
+  await expect(consume(paired, status(first.job_id))).resolves.toMatchObject({status: 'running'});
   expect(runner.mock.calls[0][2].isCancelled?.()).toBe(true);
   expect(runner).toHaveBeenCalledOnce();
   await expect(consume(paired, status(next.job_id))).resolves.toMatchObject({ status: 'queued' });
@@ -150,4 +152,127 @@ it('returns screenshot bytes only for the pairing whose terminal result owns the
   await expect(consume.readArtifactChunk(paired, 'another-job', image.id, 0)).resolves.toBeUndefined();
   await expect(consume.readArtifactChunk(paired, job.job_id, image.id, 0))
     .resolves.toMatchObject({ offset: 0, bytes_b64: 'AQID', done: true });
+});
+
+function pending() {
+  let resolve!: () => void;
+  const promise = new Promise<void>(done => { resolve = done; });
+  return {promise, resolve};
+}
+
+it('fences a hung owned navigation and advances its site only after Chrome confirms the exact tab closed', async () => {
+  const kv = new MemoryKeyValueStore();
+  const queue = createSiteQueue(createJobGate(kv), kv, Date.now, { session: new MemoryKeyValueStore() });
+  const entered = pending(), navigation = pending(), confirming = pending();
+  const close = vi.fn(async (id: number, window: number, stillOwned: () => boolean) => {
+    expect([id, window]).toEqual([70, 60]);
+    expect(stillOwned()).toBe(true);
+    await confirming.promise;
+    return stillOwned();
+  });
+  const tabs = new OwnedWorkflowTabs({
+    create: async () => ({ id: 70, windowId: 60 }),
+    wait: async () => { entered.resolve(); await navigation.promise; },
+    navigate: vi.fn(),
+    check: vi.fn(async () => null),
+    close: vi.fn(),
+    abortClose: close,
+  });
+  const dispatched: Array<Parameters<BrokerDispatch>[3]> = [];
+  const dispatch: BrokerDispatch = async (message, _session, _managed, lifetime) => {
+    dispatched.push(lifetime);
+    expect(message.cmd).toBe('session_open');
+    return { success: true, result: { session_id: lifetime!.id } };
+  };
+  const closeSession = vi.fn(async (sessionId: string, preserveTab: boolean) => {
+    expect(sessionId).toBe(dispatched[0]?.id);
+    expect(dispatched[0]?.current()).toBe(false);
+    expect(preserveTab).toBe(false);
+    return true;
+  });
+  const consume = createLocalJobConsumer({
+    queue,
+    step: (resolved, requester) => brokerStepFunction(dispatch, resolved.isCancelled, undefined, {
+      tabs, requester, site: resolved.site, source: 'local', workflowHash: resolved.job.workflow_hash,
+    }, closeSession),
+  });
+  const first = await makeJob('hung-owned');
+  first.options.deadline_ms = Date.now() + 100;
+  const second = await makeJob('next-owned');
+  runner.mockImplementationOnce(async (_manifest, _params, _options, step) => {
+    const opened = await step('browser.session_open', { site: 'example', origin: 'local' }, 100);
+    await step('browser.execute_step', {
+      session_id: opened.session_id, step: {type: 'navigate_to_url', url: 'https://example.test/feed'},
+    }, 100);
+    return successful(first.job_id);
+  });
+  runner.mockResolvedValueOnce(successful(second.job_id));
+  await consume(paired, submit(first));
+  await entered.promise;
+  await expect(consume(paired, submit(second))).resolves.toMatchObject({status: 'queued'});
+  await vi.advanceTimersByTimeAsync(100);
+  await expect(consume(paired, status(first.job_id))).resolves.toMatchObject({status: 'expired'});
+  expect(close).not.toHaveBeenCalled();
+  await vi.advanceTimersByTimeAsync(QUEUE_ABORT_GRACE_MS - 1);
+  expect(close).not.toHaveBeenCalled();
+  await vi.advanceTimersByTimeAsync(1);
+  expect(closeSession).toHaveBeenCalledOnce();
+  expect(close).toHaveBeenCalledOnce();
+  expect(runner).toHaveBeenCalledOnce();
+
+  confirming.resolve();
+  await vi.waitFor(async () => {
+    expect(runner).toHaveBeenCalledTimes(2);
+    await expect(consume(paired, status(second.job_id))).resolves.toMatchObject({status: 'succeeded'});
+  });
+  navigation.resolve(); // A late old callback may unwind, but cannot restore its cancelled job.
+  await vi.advanceTimersByTimeAsync(0);
+  await expect(consume(paired, status(first.job_id))).resolves.toMatchObject({status: 'expired'});
+  expect(dispatched).toHaveLength(1);
+});
+
+it('does not claim a creation fence until the new browser target has been identified', async () => {
+  const creating = pending(), created = pending();
+  const close = vi.fn(async (id: number, window: number, stillOwned: () => boolean) =>
+    id === 42 && window === 4 && stillOwned());
+  const wait = vi.fn();
+  const tabs = new OwnedWorkflowTabs({
+    create: async () => { creating.resolve(); await created.promise; return {id: 42, windowId: 4}; },
+    check: vi.fn(), close: vi.fn(), navigate: vi.fn(), wait, abortClose: close,
+  });
+  tabs.open('active', { source: 'local', account: 'profile', workflowHash: 'example',
+    policy: defaultWorkTabPolicy('https://example.test') }, () => false);
+  const navigation = tabs.navigate('active', 'https://example.test/feed', 1_000);
+  const rejected = expect(navigation).rejects.toMatchObject({code: 'WORK_TAB_RUN_ENDED'});
+  await creating.promise;
+  const abort = tabs.abort('active');
+  await Promise.resolve();
+  expect(close).not.toHaveBeenCalled();
+  created.resolve();
+  await expect(abort).resolves.toBe(true);
+  await rejected;
+  expect(close).toHaveBeenCalledOnce();
+  expect(wait).not.toHaveBeenCalled();
+});
+
+it('never treats a borrowed tab as closed while its page operation is still in flight', async () => {
+  const inFlight = pending(), drain = pending();
+  const dispatch: BrokerDispatch = async (message, _, __, lifetime) => {
+    if (message.cmd === 'session_open') return {success: true, result: {session_id: lifetime!.id}};
+    inFlight.resolve();
+    await drain.promise;
+    return {success: true};
+  };
+  const fence = vi.fn(async () => true);
+  const step = brokerStepFunction(dispatch, () => false, undefined, undefined, fence);
+  const opened = await step('browser.session_open', {}, 100);
+  const read = step('browser.execute_step', {session_id: opened.session_id, step: {type: 'execute_script'}}, 100);
+  await inFlight.promise;
+
+  await expect(step.abort?.()).resolves.toBe(false);
+  expect(fence).toHaveBeenCalledExactlyOnceWith(opened.session_id, true);
+  await expect(step('browser.execute_step', {session_id: opened.session_id}, 100)).rejects
+    .toMatchObject({code: 'WORK_TAB_RUN_ENDED'});
+  drain.resolve();
+  await read;
 });

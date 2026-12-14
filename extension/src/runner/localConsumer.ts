@@ -5,12 +5,13 @@ import {
 } from '../fleet/contract';
 import type { QueueExecution, QueueReply, SiteQueue } from '../fleet/queue';
 import { createJobArtifactStore, JobArtifactError } from './artifactStore';
-import type { RunnerEvent, StepFunction } from './index';
+import type { AbortableStepFunction, RunnerEvent } from './index';
 import { JobConsumerError, resolveWholeJob, runWholeJob, type ResolvedWholeJob } from './jobConsumer';
 
 interface LocalJobDeps {
   queue: Pick<SiteQueue, 'submitDurable' | 'statusDurable' | 'cancelDurable' | 'setDurableExecutor'>;
-  step: (resolved: ResolvedWholeJob, requester: string) => StepFunction;
+  step: (resolved: ResolvedWholeJob, requester: string) => AbortableStepFunction;
+  enabled?: () => boolean | Promise<boolean>;
   onMessage?: (requester: string, message: JobMessage) => void | Promise<void>;
   now?: () => number;
 }
@@ -18,6 +19,7 @@ interface LocalJobDeps {
 const pairedRequester = /^desktop:[a-f0-9]{64}$/;
 const errorMessages: Readonly<Record<string, string>> = {
   outside_grant: 'A paired native requester is required.',
+  local_jobs_disabled: 'Local jobs are disabled.',
   invalid_job: 'Invalid whole job request.',
   invalid_workflow_hash: 'Expected the workflow revision as a SHA-256 digest.',
   invalid_manifest: 'The workflow manifest is invalid.',
@@ -147,7 +149,7 @@ function progressRecord(event: RunnerEvent, screenshotRef: string | undefined): 
  * Called only by the current authenticated native port. The supervisor derives
  * the requester from its pairing; jobs, content scripts, and pages cannot supply it.
  */
-export function createLocalJobConsumer({ queue, step, onMessage, now = Date.now }: LocalJobDeps) {
+export function createLocalJobConsumer({ queue, step, onMessage, enabled = () => true, now = Date.now }: LocalJobDeps) {
   const artifacts = createJobArtifactStore({ now });
   const emit = (requester: string, message: JobMessage) => {
     if (!onMessage) return;
@@ -162,7 +164,21 @@ export function createLocalJobConsumer({ queue, step, onMessage, now = Date.now 
     id: string,
     resolve: (cancelled: () => boolean) => Promise<ResolvedWholeJob>,
   ): QueueExecution & { onTerminal: (reply: QueueReply) => void } {
+    let handler: AbortableStepFunction | undefined;
+    let aborted = false;
+    let fencing: Promise<boolean> | undefined;
+    let discarded: (() => void) | undefined;
     return {
+      abort() {
+        if (fencing) return fencing;
+        aborted = true;
+        discarded?.();
+        // Before the browser handler is constructed there is no operation to drain.
+        const abortBrowser = handler?.abort;
+        fencing = !handler ? Promise.resolve(true)
+          : Promise.resolve().then(() => abortBrowser?.() ?? false).catch(() => false);
+        return fencing;
+      },
       onTerminal(reply) {
         const terminal = replyFor('job_status', id, reply);
         if (terminal.type === 'job_error') {
@@ -173,14 +189,19 @@ export function createLocalJobConsumer({ queue, step, onMessage, now = Date.now 
         }
       },
       async run(_remainingMs, cancelled) {
-        const resolved = await resolve(cancelled);
+        const isCancelled = () => aborted || cancelled();
+        const resolved = await resolve(isCancelled);
         let scope: ReturnType<typeof artifacts.open> | undefined;
         try {
+          if (!await enabled()) throw new JobConsumerError('local_jobs_disabled');
+          if (isCancelled()) throw new JobConsumerError('cancelled');
           const activeScope = scope = artifacts.open(requester, id, resolved.deadlineAt);
+          discarded = () => activeScope.discard();
+          handler = step(resolved, requester);
           const result = await runWholeJob(resolved, {
-            step: step(resolved, requester), now, projectResult: scrubRunErrors,
+            step: handler, now, projectResult: scrubRunErrors,
             onEvent: event => {
-              if (cancelled()) {
+              if (isCancelled()) {
                 // A missing screenshot reference would trigger the caller's fallback store.
                 if (event.type === 'screenshot') throw new JobConsumerError('cancelled');
                 return;
@@ -191,16 +212,25 @@ export function createLocalJobConsumer({ queue, step, onMessage, now = Date.now 
               return reference;
             },
           });
-          if (cancelled()) {
+          if (isCancelled()) {
             activeScope.discard();
             return result;
           }
           const terminal = await activeScope.finalize(result);
-          if (cancelled()) activeScope.discard();
+          if (isCancelled()) activeScope.discard();
           return terminal;
         } catch (error) {
           scope?.discard();
           return await executionFailure(resolved, error);
+        } finally {
+          discarded = undefined;
+          // A runner can notice cancellation before the queue grace elapses.
+          // Its promise must not settle while browser cleanup is still pending.
+          if (!fencing && isCancelled() && handler?.abort) {
+            const abortBrowser = handler.abort;
+            fencing = Promise.resolve().then(abortBrowser).catch(() => false);
+          }
+          await fencing;
         }
       },
     };
