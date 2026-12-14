@@ -4,7 +4,8 @@ import { MemoryCatalogStorage, MemoryKeyValueStore, saveSitePauses } from './cat
 import type { FleetJobAssignment, FleetResultPost } from './contract';
 import { createJobGate, localHolder } from './gate';
 import { JOB_RECORD_KEY } from './jobs';
-import { CHALLENGE_COOLDOWN_MS, createSiteQueue, QUEUE_LIMIT } from './queue';
+import { CHALLENGE_COOLDOWN_MS, createSiteQueue, MAX_QUEUE_WAIT_MS, QUEUE_ABORT_GRACE_MS, QUEUE_LIMIT } from './queue';
+import { QUEUE_JOURNAL_KEY, type QueueJournal } from './queueJournal';
 
 beforeEach(() => { vi.useFakeTimers(); vi.setSystemTime(1_000_000); });
 afterEach(() => { vi.useRealTimers(); });
@@ -246,4 +247,153 @@ it('queued_local_waits_no_busy: Reddit and LinkedIn overlap, Reddit aliases neve
   second.resolve();
   await vi.advanceTimersByTimeAsync(1);
   expect(queue.available()).toBe(true);
+});
+
+const workflowHash = 'a'.repeat(64);
+function durableRequest(jobId: string, site = 'reddit', wait = 60_000) {
+  const {payload: _, ...base} = request(jobId, site, wait);
+  return {...base, job: {job_id: jobId, workflow_id: 'fixture/read', workflow_hash: workflowHash,
+    params: {}, options: {}, manifest: {id: 'fixture/read', system: 'reddit'}}};
+}
+
+it('writes admission and running before acknowledging work or calling the runner', async () => {
+  const session = new MemoryKeyValueStore();
+  const queue = createSiteQueue(createJobGate(session), new MemoryKeyValueStore(), Date.now, {session});
+  await queue.ready;
+  const write = session.set.bind(session);
+  const admissions = deferred(), admitting = deferred(), starts = deferred(), starting = deferred();
+  session.set = async (key, value) => {
+    if (key === QUEUE_JOURNAL_KEY) {
+      const row = (value as QueueJournal).entries[0];
+      if (row?.reply.status === 'queued') { admitting.resolve(); await admissions.promise; }
+      if (row?.reply.status === 'running') { starting.resolve(); await starts.promise; }
+    }
+    await write(key, value);
+  };
+  const run = vi.fn(async () => 'done');
+  const reply = vi.fn();
+  const submitted = queue.submitDurable(durableRequest('pinned'), {run}).then(reply);
+  await admitting.promise;
+  expect(reply).not.toHaveBeenCalled();
+  expect(run).not.toHaveBeenCalled();
+  admissions.resolve();
+  await starting.promise;
+  await submitted;
+  expect(reply).toHaveBeenCalledWith({job_id: 'pinned', status: 'queued'});
+  expect(run).not.toHaveBeenCalled();
+  starts.resolve();
+  await vi.advanceTimersByTimeAsync(0);
+  expect(run).toHaveBeenCalledOnce();
+  expect(await queue.statusDurable('paired', 'pinned')).toMatchObject({status: 'succeeded', result: 'done'});
+  const persisted = await session.get<QueueJournal>(QUEUE_JOURNAL_KEY);
+  expect(persisted?.entries[0].reply).toEqual({job_id: 'pinned', status: 'succeeded', error_code: 'result_unavailable'});
+  expect(persisted?.manifests).toEqual({});
+});
+
+it('restores queue identity, interrupts the old owner and resumes waiting jobs in their original order', async () => {
+  const storage = new MemoryKeyValueStore(), session = new MemoryKeyValueStore();
+  const oldGate = createJobGate(session);
+  const old = createSiteQueue(oldGate, storage, Date.now, {session});
+  const first = deferred();
+  const run = vi.fn(() => first.promise);
+  await old.submitDurable(durableRequest('old'), {run});
+  expect(await old.statusDurable('paired', 'old')).toMatchObject({status: 'running'});
+  for (const id of ['next', 'last', 'cancel']) await old.submitDurable(durableRequest(id), {run});
+  const journal = await session.get<QueueJournal>(QUEUE_JOURNAL_KEY);
+  expect(Object.keys(journal?.manifests ?? {})).toEqual([workflowHash]);
+  expect(journal?.entries.map(row => [row.reply.job_id, row.reply.status, !!row.job])).toEqual([
+    ['old', 'running', false], ['next', 'queued', true], ['last', 'queued', true], ['cancel', 'queued', true],
+  ]);
+
+  const gate = createJobGate(session);
+  const queue = createSiteQueue(gate, storage, Date.now, {session});
+  expect(await queue.queueId()).toBe(await old.queueId());
+  expect(gate.current()).toBeNull();
+  expect(await queue.statusDurable('paired', 'old')).toEqual({job_id: 'old', status: 'interrupted'});
+  expect(await queue.statusDurable('other', 'next')).toBeNull();
+  expect(await queue.cancelDurable('paired', 'cancel')).toMatchObject({status: 'cancelled'});
+
+  const replayed: string[] = [];
+  queue.setDurableExecutor((requester, job) => ({run: async () => {
+    expect(requester).toBe('paired');
+    expect(job.manifest?.id).toBe('fixture/read');
+    replayed.push(job.job_id);
+    return job.job_id;
+  }}));
+  await vi.advanceTimersByTimeAsync(0);
+  expect(replayed).toEqual(['next', 'last']);
+  expect(await queue.statusDurable('paired', 'last')).toMatchObject({status: 'succeeded', result: 'last'});
+  expect(run).toHaveBeenCalledOnce();
+});
+
+it('ends queue waiting at the cap without shortening a running job deadline', async () => {
+  const kv = new MemoryKeyValueStore();
+  const queue = createSiteQueue(createJobGate(kv), kv);
+  await queue.ready;
+  queue.updatePauses([{system: 'reddit', reason: 'auth_wall', until_ms: null}]);
+  const never = vi.fn(async () => null);
+  queue.submit(request('paused', 'reddit', MAX_QUEUE_WAIT_MS + 60_000), never);
+  const live = deferred();
+  const run = vi.fn(() => live.promise);
+  expect(queue.submit(request('over-wait', 'linkedin', MAX_QUEUE_WAIT_MS + 60_000), run).status).toBe('running');
+  await vi.advanceTimersByTimeAsync(MAX_QUEUE_WAIT_MS);
+  expect(queue.status('paired', 'paused')).toMatchObject({status: 'backpressure'});
+  expect(queue.status('paired', 'over-wait')).toMatchObject({status: 'running'});
+  expect(never).not.toHaveBeenCalled();
+  expect(run).toHaveBeenCalledOnce();
+  live.resolve();
+  await vi.advanceTimersByTimeAsync(0);
+});
+
+it('releases a hung deadline only after the grace and a confirmed fence', async () => {
+  const kv = new MemoryKeyValueStore();
+  const queue = createSiteQueue(createJobGate(kv), kv, Date.now, {session: kv});
+  const old = deferred(), next = deferred(), confirming = deferred();
+  let cancelled = () => false;
+  const abort = vi.fn(async () => { await confirming.promise; return true; });
+  await queue.submitDurable(durableRequest('hung', 'reddit', 50), {
+    run: async (_, isCancelled) => { cancelled = isCancelled; await old.promise; }, abort,
+  });
+  const startNext = vi.fn(() => next.promise);
+  await queue.submitDurable(durableRequest('next'), {run: startNext});
+  await vi.advanceTimersByTimeAsync(50);
+  expect(cancelled()).toBe(true);
+  expect(await queue.statusDurable('paired', 'hung')).toMatchObject({status: 'expired'});
+  await vi.advanceTimersByTimeAsync(QUEUE_ABORT_GRACE_MS - 1);
+  expect(abort).not.toHaveBeenCalled();
+  await vi.advanceTimersByTimeAsync(1);
+  expect(abort).toHaveBeenCalledOnce();
+  expect(startNext).not.toHaveBeenCalled();
+  confirming.resolve();
+  await vi.advanceTimersByTimeAsync(0);
+  expect(startNext).toHaveBeenCalledOnce();
+  old.resolve();
+  await vi.advanceTimersByTimeAsync(0);
+  expect(await queue.statusDurable('paired', 'next')).toMatchObject({status: 'running'});
+  expect(await queue.statusDurable('paired', 'hung')).toMatchObject({status: 'expired'});
+  next.resolve();
+  await vi.advanceTimersByTimeAsync(0);
+});
+
+it('fails closed when session storage rejects a running checkpoint', async () => {
+  const session = new MemoryKeyValueStore();
+  const gate = createJobGate(session);
+  const queue = createSiteQueue(gate, new MemoryKeyValueStore(), Date.now, {session});
+  await queue.ready;
+  const write = session.set.bind(session);
+  session.set = async (key, snapshot) => {
+    if (key === QUEUE_JOURNAL_KEY && (snapshot as QueueJournal).entries.some(row => row.reply.status === 'running')) {
+      throw new Error('session storage rejected checkpoint');
+    }
+    await write(key, snapshot);
+  };
+  const run = vi.fn(async () => 'untouched');
+  await queue.submitDurable(durableRequest('uncommitted'), {run});
+  await expect(queue.statusDurable('paired', 'uncommitted')).resolves.toMatchObject({
+    status: 'failed', error_code: 'queue_unavailable',
+  });
+  expect(run).not.toHaveBeenCalled();
+  expect(gate.current()).toBeNull();
+  // A replacement worker still sees the safely admitted queued record.
+  expect((await session.get<QueueJournal>(QUEUE_JOURNAL_KEY))?.entries[0].reply.status).toBe('queued');
 });

@@ -4,7 +4,8 @@ import {
   exactTabMissingError,
   isExactTabMissingError,
   liveTabOrDefer,
-  listingWorkTabPolicy, OwnedWorkflowTabs, type OwnedWorkTabScope, type WorkTabPage,
+  defaultWorkTabPolicy, listingWorkTabPolicy, OwnedWorkflowTabs,
+  type OwnedTabBrowser, type OwnedWorkTabScope, type ParkedWorkTab, type WorkTabPage,
 } from './workflowTabLifecycle';
 
 describe('closeExactWorkflowTab', () => {
@@ -65,7 +66,7 @@ const defaultScope: OwnedWorkTabScope = {
   workflowHash: 'reviewed-digest', policy: listingWorkTabPolicy,
 };
 
-function setup(takeOverDuringCreation = false) {
+function setup(takeOverDuringCreation = false, persistent = false) {
   let now = 0;
   let tabId = 10;
   let documentId = 0;
@@ -82,18 +83,22 @@ function setup(takeOverDuringCreation = false) {
   const closed: number[] = [];
   const navigated: string[] = [];
   const homeClicks: string[] = [];
-  const tabs = new OwnedWorkflowTabs({
+  const tokens = new Map<number, string>();
+  const windows = new Map<number, number>();
+  let stored: readonly ParkedWorkTab[] | undefined;
+  const browser: OwnedTabBrowser = {
     create: async url => {
       const id = tabId++;
       pages.set(id, cleanPage(url));
+      windows.set(id, 1);
       created.push(id);
       if (takeOverDuringCreation) tabs.relinquish(id);
       return { id, windowId: 1 };
     },
-    check: async (id, _window, url) => {
+    check: async (id, windowId, url, _policy, token) => {
       inspected.push(id);
       const page = pages.get(id);
-      return page?.url === url ? { ...page } : null;
+      return page?.url === url && windows.get(id) === windowId && (!token || token === tokens.get(id)) ? { ...page } : null;
     },
     navigate: async (id, url) => {
       navigated.push(url);
@@ -112,7 +117,18 @@ function setup(takeOverDuringCreation = false) {
       closed.push(id);
       pages.delete(id);
     },
-  }, () => now, 100, 2);
+    ...(persistent && {
+      mark: async (id, _, _page, token, assertOwned) => {
+        assertOwned();
+        tokens.set(id, token);
+        return true;
+      },
+      loadParked: async () => structuredClone(stored),
+      saveParked: async records => { stored = structuredClone(records); },
+    }),
+  };
+  const worker = () => new OwnedWorkflowTabs(browser, () => now, 100, 2);
+  let tabs = worker();
 
   function patch(id: number, state: Partial<WorkTabPage>) {
     pages.set(id, { ...pages.get(id)!, ...state });
@@ -123,7 +139,8 @@ function setup(takeOverDuringCreation = false) {
     return await tabs.navigate(id, url, 50);
   }
 
-  return { tabs, pages, created, inspected, closed, navigated, homeClicks, patch, visit,
+  return { get tabs() { return tabs; }, pages, created, inspected, closed, navigated, homeClicks, patch, visit, tokens, windows,
+    restart: () => { tabs = worker(); }, stored: () => stored,
     elapsed: (ms: number) => { now += ms; }, readyHome: () => { homeReady = true; },
     removeHomeLink: () => { homeLink = false; }, redirectHome: (url: string) => { homeArrival = url; } };
 }
@@ -254,5 +271,66 @@ describe('owned whole-job tab lifecycle', () => {
     await expect(f.visit('warm-default', defaultScope, otherFeed)).resolves.toMatchObject({ tabId: 11, reused: true });
     expect(f.homeClicks).toEqual([]);
     expect(f.navigated).toEqual([otherFeed]);
+  });
+
+  it('default_tab_policy_any_site: reuses clean tabs across workflow hashes for five unconfigured sites', async () => {
+    const f = setup(false, true);
+    for (let i = 0; i < 5; i++) {
+      const origin = `https://site-${i}.example`;
+      const url = `${origin}/work`;
+      const scope = { ...defaultScope, system: `site-${i}`, policy: defaultWorkTabPolicy(origin) };
+      const cold = await f.visit(`cold-${i}`, scope, url);
+      await f.tabs.finish(`cold-${i}`, true);
+      await expect(f.visit(`warm-${i}`, { ...scope, workflowHash: 'other-workflow' }, url)).resolves.toMatchObject({ tabId: cold.tabId, reused: true });
+      await f.tabs.finish(`warm-${i}`, true);
+    }
+    expect(f.created).toHaveLength(5);
+    expect(f.stored()).toHaveLength(2);
+    expect(f.closed).toEqual([10, 11, 12]);
+  });
+
+  it('re-adopts only a persisted parked tab with matching document and token', async () => {
+    const f = setup(false, true);
+    await f.visit('first');
+    await f.tabs.finish('first', true);
+    expect(f.stored()).toEqual([expect.objectContaining({ id: 10, windowId: 1, url: feed, token: f.tokens.get(10) })]);
+    await f.visit('interrupted', { ...defaultScope, requesterId: 'different' });
+    f.restart();
+    await expect(f.visit('second')).resolves.toMatchObject({ tabId: 10, reused: true });
+    expect(f.stored()).toEqual([]);
+    expect(f.created).toEqual([10, 11]);
+    expect(f.closed).toEqual([]);
+    expect(f.pages.get(11)?.url).toBe(feed);
+  });
+
+  it.each(['token', 'address', 'document', 'window', 'draft'])('relinquishes rather than closing a recovered tab with changed %s', async reason => {
+    const f = setup(false, true);
+    await f.visit('first');
+    await f.tabs.finish('first', true);
+    if (reason === 'token') f.tokens.set(10, 'different-token');
+    if (reason === 'address') f.patch(10, { url: otherFeed });
+    if (reason === 'document') f.patch(10, { documentId: 'replacement' });
+    if (reason === 'window') f.windows.set(10, 42);
+    if (reason === 'draft') f.patch(10, { dirty: true });
+    f.restart();
+    await expect(f.visit('second')).resolves.toMatchObject({ tabId: 11, reused: false });
+    expect(f.closed).toEqual([]);
+    expect(f.pages.has(10)).toBe(true);
+    expect(f.pages.get(1)?.url).toBe(feed);
+  });
+
+  it('scopes open, switch, and close to the job, and hands off an explicitly kept tab', async () => {
+    const f = setup(false, true);
+    await f.visit('job');
+    await f.tabs.openNewTab('job', otherFeed, 50);
+    await f.visit('other', { ...defaultScope, requesterId: 'different' });
+    await expect(f.tabs.switchToTab('job', 12)).rejects.toMatchObject({ code: 'WORK_TAB_TARGET_NOT_APPROVED' });
+    await expect(f.tabs.closeCurrentTab('job', 1)).rejects.toMatchObject({ code: 'WORK_TAB_TARGET_NOT_APPROVED' });
+    await expect(f.tabs.switchToTab('job', 10)).resolves.toMatchObject({ tabId: 10 });
+    await expect(f.tabs.closeCurrentTab('job')).resolves.toMatchObject({ closed: true, tabId: 11 });
+    await f.tabs.finish('job', true, true);
+    expect(f.closed).toEqual([10]);
+    expect(f.stored()).toBeUndefined();
+    expect(f.pages.has(11)).toBe(true);
   });
 });

@@ -14,7 +14,7 @@ import { assetURL } from '../assetPath';
 import { ensureBrowserInstanceId } from '../browserInstanceId';
 import { createFileStore } from '../fleet/files';
 import { createStandaloneSink } from '../fleet/files_sink';
-import { type OwnedWorkflowTabs, type OwnedWorkTabScope, WorkTabError } from '../workflowTabLifecycle';
+import { defaultWorkTabPolicy, type OwnedWorkflowTabs, type OwnedWorkTabScope, WorkTabError } from '../workflowTabLifecycle';
 
 export const RUNNER_WASM_PATH = 'runner/rzn_runner_bg.wasm';
 export const RUNNER_SPIKE_MESSAGE = 'rzn_runner_spike_run';
@@ -161,6 +161,8 @@ export function brokerStepFunction(
   dispatch: BrokerDispatch,
   isCancelled = () => false,
   managed?: { tabs: OwnedWorkflowTabs; scope: OwnedWorkTabScope },
+  owned?: { tabs: OwnedWorkflowTabs; source: 'fleet' | 'local'; requester: string; site: string;
+    workflowHash: string; account?: string; handOff?: boolean },
 ): StepFunction {
   let failed = false;
   const runEnded = () => new WorkTabError('WORK_TAB_RUN_ENDED', 'The browser job no longer owns its slot.');
@@ -173,6 +175,8 @@ export function brokerStepFunction(
     switch (method) {
       case 'browser.session_open': {
         if (isCancelled()) throw runEnded();
+        if (owned && (params?.origin !== owned.source || params?.site !== owned.site ||
+            params?.tab_ref != null || params?.current_tab_id != null)) throw unapprovedTab();
         if (managed) {
           const { scope } = managed;
           if (params?.origin !== scope.source || params?.account !== scope.account || params?.site !== scope.policy.site) {
@@ -197,23 +201,53 @@ export function brokerStepFunction(
       case 'browser.execute_step': {
         const execute = async (payload: any) => {
           if (isCancelled()) throw runEnded();
+          const step = payload?.step;
+          if (owned && !managed) {
+            // Bind only to the first resolved navigation, never the active user tab.
+            if (!['navigate_to_url', 'open_new_tab'].includes(step?.type) || !step.url) throw unapprovedTab();
+            const policy = defaultWorkTabPolicy(new URL(step.url).origin);
+            managed = {tabs: owned.tabs, scope: {
+              system: owned.site, source: owned.source, requesterId: owned.requester,
+              account: owned.account || 'profile', workflowHash: owned.workflowHash, policy,
+            }};
+            managed.tabs.open(sessionId, managed.scope, isCancelled);
+          }
           if (!managed) {
             const target = await withExactTab(payload);
             if (isCancelled()) throw runEnded();
             return call('execute_step', target, sessionId);
           }
 
-          const step = payload?.step;
-          if (payload?.use_current_tab || payload?.tab_ref || step?.use_current_tab ||
-              ['open_new_tab', 'close_current_tab', 'switch_to_tab', 'take_screenshot'].includes(step?.type)) {
+          if ((!owned && payload?.use_current_tab) || payload?.tab_ref || step?.use_current_tab ||
+              (!owned && ['open_new_tab', 'close_current_tab', 'switch_to_tab', 'take_screenshot'].includes(step?.type))) {
             throw unapprovedTab();
+          }
+          if (owned && ['open_new_tab', 'close_current_tab', 'switch_to_tab'].includes(step?.type)) {
+            const identifier = step.tab_identifier ?? step.tab_id;
+            let id: number | undefined;
+            if (identifier === 'workflow' || identifier === 'current_workflow') {
+              id = (await managed.tabs.current(sessionId)).tabId;
+            } else if (identifier !== undefined) {
+              if (!/^[0-9]+$/.test(String(identifier)) || !Number.isSafeInteger(Number(identifier))) throw unapprovedTab();
+              id = Number(identifier);
+            }
+            if (step.type === 'switch_to_tab' && id === undefined) throw unapprovedTab();
+            const target = step.type === 'open_new_tab'
+              ? await managed.tabs.openNewTab(sessionId, step.url, timeoutMs)
+              : step.type === 'switch_to_tab' ? await managed.tabs.switchToTab(sessionId, id!)
+              : await managed.tabs.closeCurrentTab(sessionId, id);
+            return {success: true, result: target, current_tab_id: target.tabId};
           }
           if (step?.type === 'navigate_to_url') {
             const nav = await managed.tabs.navigate(sessionId, step.url, timeoutMs);
             return { success: true, result: nav.skipped ? { skipped: true, reason: 'verified_owned_document', url: nav.url } : true, current_url: nav.url, current_tab_id: nav.tabId };
           }
-          const guard = await managed.tabs.current(sessionId);
-          return await call('execute_step', { ...payload, current_tab_id: guard.tabId, tab_ref_target: true }, sessionId, guard);
+          const executeOwned = (guard: ManagedTabGuard) => call('execute_step', { ...payload, use_current_tab: false, current_tab_id: guard.tabId, tab_ref_target: true }, sessionId, guard);
+          if (owned && step.type === 'request_user_intervention' && ['ask','prompt','ask_user'].includes(step.approval_mode ?? 'ask_user')) {
+            payload = {...payload, step: {...step, timeout_ms: Math.min(timeoutMs, step.timeout_ms ?? timeoutMs)}};
+            return managed.tabs.withUserIntervention(sessionId, executeOwned);
+          }
+          return executeOwned(await managed.tabs.current(sessionId));
         };
         try {
           const result = params?.step?.type === 'infinite_scroll' && params.step.progress
@@ -229,6 +263,7 @@ export function brokerStepFunction(
       }
       case 'browser.snapshot': {
         if (isCancelled()) throw runEnded();
+        if (owned && !managed) throw unapprovedTab();
         const request = { ...params, options: { highlightElements: false } };
         if (!managed) {
           const payload = await withExactTab(request);
@@ -240,7 +275,9 @@ export function brokerStepFunction(
         return await call('get_dom_snapshot', { ...request, current_tab_id: guard.tabId, tab_ref_target: true }, sessionId, guard);
       }
       case 'browser.session_close': {
-        const finish = managed?.tabs.finish(sessionId, params?.keep_tab === true && params?.outcome !== 'failed' && !failed);
+        const park = params?.outcome !== 'failed' && !failed;
+        const finish = owned ? managed?.tabs.finish(sessionId, park, owned.handOff === true)
+          : managed?.tabs.finish(sessionId, params?.keep_tab === true && park);
         try {
           const payload = managed ? { session_id: sessionId, keep_tab: true } : await withExactTab(params);
           return await call('session_close', payload, sessionId);

@@ -161,6 +161,15 @@ describe('A4: a dropped broker or a restarted worker never holds the gate past t
     expect(third.current()?.holder).toBe('local:queue');
   });
 
+  it('clears an untagged legacy queue hold left by a dead worker', async () => {
+    const session = new MemoryKeyValueStore();
+    await session.set(GATE_KEY, {holder: 'local:queue', until_ms: Date.now() + 600_000});
+    const gate = createJobGate(session);
+    await gate.ready;
+    expect(gate.current()).toBeNull();
+    expect(await session.get(GATE_KEY)).toBeNull();
+  });
+
   it('a restarted worker reads the local hold from session storage and keeps it until the lease ends', async () => {
     const c = clock();
     const session = new MemoryKeyValueStore();

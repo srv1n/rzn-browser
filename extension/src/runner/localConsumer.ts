@@ -3,13 +3,13 @@ import {
   JobContractError, manifestContentHash, parseJobMessage,
   type JobMessage, type JobResult, type JobRunResult, type JobStatus, type JsonObject,
 } from '../fleet/contract';
-import type { QueueReply, SiteQueue } from '../fleet/queue';
+import type { QueueExecution, QueueReply, SiteQueue } from '../fleet/queue';
 import { createJobArtifactStore, JobArtifactError } from './artifactStore';
 import type { RunnerEvent, StepFunction } from './index';
 import { JobConsumerError, resolveWholeJob, runWholeJob, type ResolvedWholeJob } from './jobConsumer';
 
 interface LocalJobDeps {
-  queue: Pick<SiteQueue, 'submit' | 'status' | 'cancel'>;
+  queue: Pick<SiteQueue, 'submitDurable' | 'statusDurable' | 'cancelDurable' | 'setDurableExecutor'>;
   step: (resolved: ResolvedWholeJob, requester: string) => StepFunction;
   onMessage?: (requester: string, message: JobMessage) => void | Promise<void>;
   now?: () => number;
@@ -30,6 +30,7 @@ const errorMessages: Readonly<Record<string, string>> = {
   queue_unavailable: 'The browser job queue is unavailable.',
   backpressure: 'The browser job queue is full.',
   reservation_lost: 'The browser job no longer owns its site slot.',
+  result_unavailable: 'The browser restarted after completing the job and no longer has the result.',
   execution_deadline_exceeded: 'The job deadline passed.',
   result_too_large: 'The workflow result exceeds the browser transfer limit.',
   artifact_too_large: 'The workflow artifact exceeds the browser transfer limit.',
@@ -156,6 +157,59 @@ export function createLocalJobConsumer({ queue, step, onMessage, now = Date.now 
       catch { /* progress can be dropped on disconnect; status remains available */ }
     }, 0);
   };
+  function execution(
+    requester: string,
+    id: string,
+    resolve: (cancelled: () => boolean) => Promise<ResolvedWholeJob>,
+  ): QueueExecution & { onTerminal: (reply: QueueReply) => void } {
+    return {
+      onTerminal(reply) {
+        const terminal = replyFor('job_status', id, reply);
+        if (terminal.type === 'job_error') {
+          emit(requester, { type: 'job_event', job_id: id, status: 'failed', event: terminal });
+          emit(requester, { type: 'job_status_reply', job_id: id, status: 'failed' });
+        } else {
+          emit(requester, terminal);
+        }
+      },
+      async run(_remainingMs, cancelled) {
+        const resolved = await resolve(cancelled);
+        let scope: ReturnType<typeof artifacts.open> | undefined;
+        try {
+          const activeScope = scope = artifacts.open(requester, id, resolved.deadlineAt);
+          const result = await runWholeJob(resolved, {
+            step: step(resolved, requester), now, projectResult: scrubRunErrors,
+            onEvent: event => {
+              if (cancelled()) {
+                // A missing screenshot reference would trigger the caller's fallback store.
+                if (event.type === 'screenshot') throw new JobConsumerError('cancelled');
+                return;
+              }
+              const reference = activeScope.captureScreenshot(event);
+              const progress = onMessage && progressRecord(event, reference);
+              if (progress) emit(requester, { type: 'job_event', job_id: id, status: 'running', event: progress });
+              return reference;
+            },
+          });
+          if (cancelled()) {
+            activeScope.discard();
+            return result;
+          }
+          const terminal = await activeScope.finalize(result);
+          if (cancelled()) activeScope.discard();
+          return terminal;
+        } catch (error) {
+          scope?.discard();
+          return await executionFailure(resolved, error);
+        }
+      },
+    };
+  }
+  queue.setDurableExecutor((requester, job) => execution(requester, job.job_id, cancelled => {
+    if (!validRequester(requester) || !validId(job.job_id)) throw new JobConsumerError('outside_grant');
+    return resolveWholeJob(job, { source: 'local', paired: true, isCancelled: cancelled }, { now });
+  }));
+
   const consume = async (requester: unknown, raw: unknown): Promise<JobMessage> => {
     if (!validRequester(requester)) return errorReply('outside_grant');
 
@@ -169,52 +223,22 @@ export function createLocalJobConsumer({ queue, step, onMessage, now = Date.now 
       if (!validId(id)) return errorReply('invalid_job');
       jobId = id;
 
-      if (message.type === 'job_status') return replyFor(message.type, id, queue.status(requester, id));
-      if (message.type === 'job_cancel') return replyFor(message.type, id, queue.cancel(requester, id));
+      if (message.type === 'job_status') return replyFor(message.type, id, await queue.statusDurable(requester, id));
+      if (message.type === 'job_cancel') return replyFor(message.type, id, await queue.cancelDurable(requester, id));
 
       // The queue owns the cancellation capability once it grants the site slot.
       let isCancelled = () => false;
       const resolved = await resolveWholeJob(message.job, {
         source: 'local', paired: true, isCancelled: () => isCancelled(),
       }, { now });
-      const entry = queue.submit({
-        requester, jobId: id, site: resolved.site, account: resolved.account ?? '',
-        payload: resolved.job, deadlineMs: resolved.deadlineAt,
-        onTerminal: reply => {
-          const terminal = replyFor('job_status', id, reply);
-          if (terminal.type === 'job_error') {
-            emit(requester, { type: 'job_event', job_id: id, status: 'failed', event: terminal });
-            emit(requester, { type: 'job_status_reply', job_id: id, status: 'failed' });
-          } else {
-            emit(requester, terminal);
-          }
-        },
-      }, async (_remainingMs, cancelled) => {
+      const queued = execution(requester, id, async cancelled => {
         isCancelled = cancelled;
-        const scope = artifacts.open(requester, id, resolved.deadlineAt);
-        try {
-          const result = await runWholeJob(resolved, {
-            step: step(resolved, requester), now, projectResult: scrubRunErrors,
-            onEvent: event => {
-              if (cancelled()) return;
-              const reference = scope.captureScreenshot(event);
-              const progress = onMessage && progressRecord(event, reference);
-              if (progress) emit(requester, { type: 'job_event', job_id: id, status: 'running', event: progress });
-              return reference;
-            },
-          });
-          if (cancelled()) {
-            scope.discard();
-            return result;
-          }
-          const terminal = await scope.finalize(result);
-          if (cancelled()) scope.discard();
-          return terminal;
-        } catch (error) {
-          scope.discard();
-          return await executionFailure(resolved, error);
-        }
+        return resolved;
       });
+      const entry = await queue.submitDurable({
+        requester, jobId: id, site: resolved.site, account: resolved.account ?? '',
+        job: resolved.job, deadlineMs: resolved.deadlineAt, onTerminal: queued.onTerminal,
+      }, queued);
       return replyFor(message.type, id, entry);
     } catch (error) {
       const code = errorCode(error, 'invalid_job');
@@ -225,10 +249,10 @@ export function createLocalJobConsumer({ queue, step, onMessage, now = Date.now 
     }
   };
   return Object.assign(consume, {
-    readArtifactChunk(requester: unknown, jobId: unknown, artifactId: unknown, offset: unknown) {
+    async readArtifactChunk(requester: unknown, jobId: unknown, artifactId: unknown, offset: unknown) {
       if (!validRequester(requester) || !validId(jobId) || !validId(artifactId)
           || typeof offset !== 'number' || !Number.isSafeInteger(offset) || offset < 0) return;
-      const entry = queue.status(requester, jobId);
+      const entry = await queue.statusDurable(requester, jobId);
       const result = entry?.status === 'succeeded' ? entry.result as JobResult | undefined : undefined;
       if (!result?.artifacts.some(ref => ref.id === artifactId)) return;
       return artifacts.readChunk(requester, jobId, artifactId, offset);

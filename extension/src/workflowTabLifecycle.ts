@@ -75,6 +75,8 @@ export interface WorkTabPolicy {
   challengeSelector: string;
   blockedSelector: string;
   home?: HomePolicy;
+  /** Site-independent policy scopes the account to the browser profile and requester. */
+  profileScoped?: true;
 }
 
 export interface OwnedWorkTabScope {
@@ -99,11 +101,27 @@ export interface WorkTabPage {
 
 export interface OwnedTabBrowser {
   create(url: string): Promise<{ id?: number; windowId?: number }>;
-  check(tabId: number, windowId: number, url: string, policy: WorkTabPolicy): Promise<WorkTabPage | null>;
+  check(tabId: number, windowId: number, url: string, policy: WorkTabPolicy, token?: string): Promise<WorkTabPage | null>;
   clickHome?(tabId: number, windowId: number, page: WorkTabPage, policy: WorkTabPolicy, assertOwned: () => void): Promise<(WorkTabPage & { homeClicked: boolean }) | null>;
+  mark?(tabId: number, windowId: number, page: WorkTabPage, token: string, assertOwned: () => void): Promise<boolean>;
+  surface?(tabId: number, windowId: number, page: WorkTabPage, token: string, assertOwned: () => void): Promise<() => Promise<void>>;
+  loadParked?(): Promise<unknown>;
+  saveParked?(tabs: readonly ParkedWorkTab[]): Promise<void>;
   navigate(tabId: number, url: string): Promise<void>;
   wait(tabId: number, timeoutMs: number): Promise<void>;
   close(tabId: number): Promise<void>;
+}
+
+export interface ParkedWorkTab {
+  id: number;
+  windowId: number;
+  url: string;
+  documentId: string;
+  token: string;
+  key: string;
+  parkedAt: number;
+  account: string | null;
+  policy: WorkTabPolicy;
 }
 
 export const OWNED_TAB_IDLE_MS = 5 * 60_000;
@@ -117,12 +135,14 @@ type OwnedTab = {
   page?: WorkTabPage;
   owner?: ManagedRun;
   parkedAt?: number;
+  token?: string;
   policy: WorkTabPolicy;
 };
 type ManagedRun = {
   key?: string;
   scope: OwnedWorkTabScope;
   tab?: OwnedTab;
+  members: Set<OwnedTab>;
   closed: boolean;
   started: boolean;
   isCancelled: () => boolean;
@@ -143,11 +163,22 @@ function homeUnverified() {
 function canonicalUrl(url: string, exactOrigin: string) {
   try {
     const target = new URL(url);
-    if (target.origin !== exactOrigin || target.username || target.password || target.hash) return null;
+    if ((target.protocol !== 'https:' && target.protocol !== 'http:') || target.origin !== exactOrigin || target.username || target.password || target.hash) return null;
     return target.href;
   } catch {
     return null;
   }
+}
+
+export function defaultWorkTabPolicy(exactOrigin: string): WorkTabPolicy {
+  if (!canonicalUrl(exactOrigin, exactOrigin)) {
+    throw new WorkTabError('WORK_TAB_TARGET_NOT_APPROVED', 'The work tab requires an exact HTTP(S) origin.');
+  }
+  return {
+    site: exactOrigin, startPath: '^/', readySelector: 'body', accountSelector: ':not(*)',
+    guestSelector: ':not(*)', accountPath: '^$', blockedSelector: ':not(*)', profileScoped: true,
+    challengeSelector: 'form#challenge-form, #cf-challenge-running, iframe[src^="https://challenges.cloudflare.com/"]',
+  };
 }
 
 function approvedWorkStart(url: string, policy: WorkTabPolicy): string {
@@ -160,14 +191,17 @@ function approvedWorkStart(url: string, policy: WorkTabPolicy): string {
 
 export { listingWorkTabPolicy } from 'virtual:rzn-work-tab-policies';
 
-/** Owns only tabs created by this registry, for this running worker. A restart
- * discards authority: a new worker never attaches to or closes an old tab ID. */
+/** Owns only tabs it created or re-verified from a clean parked record. */
 export class OwnedWorkflowTabs {
   private readonly creating = new Set<Set<number>>();
+  private readonly creatingWindows = new Set<Set<number>>();
   private readonly runs = new Map<string, ManagedRun>();
   private readonly tabs = new Map<number, OwnedTab>();
-  /** Scope includes source, authenticated requester, site account, site and reviewed bytes. */
+  /** Reuse is scoped to source, requester, account and policy. The pinned demo also scopes by revision. */
   private readonly parked = new Map<string, OwnedTab>();
+  private restoring?: { tabs: Set<number>; windows: Set<number> };
+  private restored?: Promise<void>;
+  private writes = Promise.resolve();
 
   constructor(
     private readonly browser: OwnedTabBrowser,
@@ -182,33 +216,54 @@ export class OwnedWorkflowTabs {
       : parseHomePolicy(scope.policy.home, scope.policy.site);
     if (home) scope = { ...scope, policy: { ...scope.policy, home } };
     const key = scope.requesterId && scope.account
-      ? JSON.stringify([scope.source, scope.requesterId, scope.account, scope.policy.site, scope.workflowHash, home])
+      ? JSON.stringify([scope.source, scope.requesterId, scope.account, scope.policy.site,
+        scope.policy.profileScoped ? null : scope.workflowHash, scope.policy])
       : undefined;
-    this.runs.set(sessionId, { key, scope, closed: false, started: false, isCancelled });
+    if (this.runs.has(sessionId)) throw tabUnavailable();
+    this.runs.set(sessionId, { key, scope, members: new Set(), closed: false, started: false, isCancelled });
   }
 
   relinquish(tabId: number): void {
     // Chrome can report activation before tabs.create resolves with the new ID.
     for (const events of this.creating) events.add(tabId);
+    this.restoring?.tabs.add(tabId);
     const tab = this.tabs.get(tabId);
     if (!tab) return;
     this.tabs.delete(tabId);
-    for (const [key, parked] of this.parked) if (parked === tab) this.parked.delete(key);
+    tab.owner?.members.delete(tab);
+    for (const [key, parked] of this.parked) {
+      if (parked !== tab) continue;
+      this.parked.delete(key);
+      void this.persist().catch(() => {});
+    }
+  }
+
+  relinquishWindow(windowId: number): void {
+    for (const windows of this.creatingWindows) windows.add(windowId);
+    this.restoring?.windows.add(windowId);
+    for (const tab of this.tabs.values()) if (tab.windowId === windowId) this.relinquish(tab.id);
+  }
+
+  selectionChanged(windowId: number, selectedId: number): void {
+    for (const tab of this.tabs.values()) if (tab.windowId === windowId && tab.id !== selectedId) this.relinquish(tab.id);
   }
 
   /** Called for main-frame commits, address changes, and document replacement. */
   addressChanged(tabId: number, url: string): void {
     const tab = this.tabs.get(tabId);
+    if (!tab) this.restoring?.tabs.add(tabId);
     if (tab && tab.expectedUrl !== url) this.relinquish(tabId);
   }
 
   navigationStarted(tabId: number, url: string): void {
     const tab = this.tabs.get(tabId);
+    if (!tab) this.restoring?.tabs.add(tabId);
     if (tab && (!tab.transitioning || tab.expectedUrl !== url)) this.relinquish(tabId);
   }
 
   documentCommitted(tabId: number, url: string, documentId: string | undefined): void {
     const tab = this.tabs.get(tabId);
+    if (!tab) this.restoring?.tabs.add(tabId);
     if (tab && (tab.expectedUrl !== url || (!tab.transitioning && tab.page?.documentId !== documentId))) {
       this.relinquish(tabId);
     }
@@ -227,16 +282,64 @@ export class OwnedWorkflowTabs {
 
   private async check(tab: OwnedTab): Promise<WorkTabPage | null> {
     if (this.tabs.get(tab.id) !== tab) return null;
-    const page = await this.browser.check(tab.id, tab.windowId, tab.expectedUrl, tab.policy).catch(() => null);
+    const page = await this.browser.check(tab.id, tab.windowId, tab.expectedUrl, tab.policy, tab.transitioning ? undefined : tab.token).catch(() => null);
     return this.tabs.get(tab.id) === tab && page?.url === tab.expectedUrl ? page : null;
   }
 
-  private verifyPage(page: WorkTabPage, run: ManagedRun): void {
+  private verifyPage(page: WorkTabPage, run: ManagedRun, allowDirty = false): void {
     if (page.challenge) throw new WorkTabError('SITE_CHALLENGE', 'The site requires verification.');
-    if (page.blocked || page.account !== run.scope.account) {
+    if (page.blocked || (page.url !== 'about:blank' && !run.scope.policy.profileScoped && page.account !== run.scope.account)) {
       throw new WorkTabError('WORK_TAB_ACCOUNT_UNVERIFIED', 'Verify the site account or clear the site access prompt before retrying.');
     }
-    if (page.dirty) throw new WorkTabError('WORK_TAB_DIRTY', 'The work tab contains edits and has been left untouched.');
+    if (page.dirty && !allowDirty) throw new WorkTabError('WORK_TAB_DIRTY', 'The work tab contains edits and has been left untouched.');
+  }
+
+  private persist(): Promise<void> {
+    if (!this.browser.saveParked) return Promise.resolve();
+    const records: ParkedWorkTab[] = [];
+    for (const [key, tab] of this.parked) {
+      if (!tab.page || !tab.token || tab.parkedAt === undefined) continue;
+      records.push({ id: tab.id, windowId: tab.windowId, url: tab.expectedUrl, documentId: tab.page.documentId,
+        token: tab.token, account: tab.page.account, key, parkedAt: tab.parkedAt, policy: tab.policy });
+    }
+    const write = this.writes.then(() => this.browser.saveParked!(records));
+    this.writes = write.catch(() => {});
+    return write;
+  }
+
+  private async restoreParked(): Promise<void> {
+    if (!this.browser.loadParked || !this.browser.saveParked || !this.browser.mark) return;
+    const touched = { tabs: new Set<number>(), windows: new Set<number>() };
+    this.restoring = touched;
+    try {
+      const stored = await this.browser.loadParked();
+      if (!Array.isArray(stored)) return;
+      for (const value of stored) {
+        const row = value as Partial<ParkedWorkTab> | null;
+        if (!row || !Number.isSafeInteger(row.id) || row.id! < 0 || !Number.isSafeInteger(row.windowId) ||
+            row.windowId! < 0 || typeof row.url !== 'string' || typeof row.documentId !== 'string' || !row.documentId ||
+            typeof row.token !== 'string' || !/^[a-f0-9-]{36}$/.test(row.token) || typeof row.key !== 'string' || !row.key ||
+            typeof row.parkedAt !== 'number' || !Number.isFinite(row.parkedAt) || row.parkedAt > this.now() ||
+            (row.account !== null && typeof row.account !== 'string') || typeof row.policy?.site !== 'string' ||
+            canonicalUrl(row.url, row.policy.site) !== row.url || touched.tabs.has(row.id!) || touched.windows.has(row.windowId!)) continue;
+
+        const { id, windowId, url, documentId, token, key, parkedAt, account, policy } = row as ParkedWorkTab;
+        if (this.tabs.has(id) || this.parked.has(key)) continue;
+        const page = await this.browser.check(id, windowId, url, policy, token).catch(() => null);
+        if (!page || !page.ready || page.url !== url || page.documentId !== documentId || page.account !== account ||
+            page.blocked || page.dirty || page.challenge || touched.tabs.has(id) || touched.windows.has(windowId)) continue;
+        const tab: OwnedTab = { id, windowId, expectedUrl: url, transitioning: false, page, token, parkedAt, policy };
+        this.tabs.set(id, tab);
+        this.parked.set(key, tab);
+      }
+      await this.persist();
+    } finally {
+      this.restoring = undefined;
+    }
+  }
+
+  private async ensureRestored(): Promise<void> {
+    await (this.restored ??= this.restoreParked().catch(() => {}));
   }
 
   private async adopt(run: ManagedRun): Promise<OwnedTab | undefined> {
@@ -245,6 +348,10 @@ export class OwnedWorkflowTabs {
     if (!tab) return;
     // Remove the reference before yielding. A second session cannot claim it.
     this.parked.delete(run.key);
+    try { await this.persist(); } catch {
+      this.relinquish(tab.id);
+      throw tabUnavailable();
+    }
     const page = await this.check(tab);
     if (!page || !page.ready || !tab.page || page.documentId !== tab.page.documentId) {
       this.relinquish(tab.id);
@@ -258,6 +365,7 @@ export class OwnedWorkflowTabs {
       throw error;
     }
     run.tab = tab;
+    run.members.add(tab);
     tab.owner = run;
     tab.parkedAt = undefined;
     return tab;
@@ -301,28 +409,79 @@ export class OwnedWorkflowTabs {
       if (tab) {
         await this.transition(run, tab, target, timeoutMs);
       } else {
-        this.assertRun(run);
-        const events = new Set<number>();
-        this.creating.add(events);
-        let fresh;
-        try {
-          fresh = await this.browser.create(target);
-        } finally {
-          this.creating.delete(events);
-        }
-        if (typeof fresh.id === 'number' && events.has(fresh.id)) throw tabUnavailable();
-        this.assertRun(run);
-        if (typeof fresh.id !== 'number' || typeof fresh.windowId !== 'number') throw tabUnavailable();
-        tab = { id: fresh.id, windowId: fresh.windowId, expectedUrl: target, transitioning: true, owner: run, policy: run.scope.policy };
-        this.tabs.set(tab.id, tab);
+        tab = await this.create(run, target, timeoutMs);
         run.tab = tab;
-        await this.settle(run, tab, timeoutMs);
       }
       return { tabId: tab.id, url: target, reused, skipped: false };
     } catch (error) {
       if (tab) this.relinquish(tab.id);
       throw error;
     }
+  }
+
+  private async create(run: ManagedRun, url: string, timeoutMs: number): Promise<OwnedTab> {
+    this.assertRun(run);
+    const events = new Set<number>();
+    const windows = new Set<number>();
+    this.creating.add(events);
+    this.creatingWindows.add(windows);
+    try {
+      const fresh = await this.browser.create(url);
+      if (typeof fresh.id !== 'number' || typeof fresh.windowId !== 'number' || events.has(fresh.id) || windows.has(fresh.windowId)) throw tabUnavailable();
+      this.assertRun(run);
+      const tab: OwnedTab = { id: fresh.id, windowId: fresh.windowId, expectedUrl: url, transitioning: true, owner: run, policy: run.scope.policy };
+      this.tabs.set(tab.id, tab);
+      run.members.add(tab);
+      try {
+        await this.settle(run, tab, timeoutMs);
+      } catch (error) {
+        this.relinquish(tab.id);
+        throw error;
+      }
+      return tab;
+    } finally {
+      this.creating.delete(events);
+      this.creatingWindows.delete(windows);
+    }
+  }
+
+  async openNewTab(sessionId: string, rawUrl: string | undefined, timeoutMs: number) {
+    const run = this.runs.get(sessionId);
+    if (!run) throw tabUnavailable();
+    const target = rawUrl === undefined || rawUrl === '' || rawUrl === 'about:blank'
+      ? 'about:blank' : approvedWorkStart(rawUrl, run.scope.policy);
+    await this.ensureRestored();
+    const tab = await this.create(run, target, timeoutMs);
+    run.started = true;
+    run.tab = tab;
+    return { tabId: tab.id, url: target, reused: false, skipped: false };
+  }
+
+  async switchToTab(sessionId: string, tabId: number) {
+    const run = this.runs.get(sessionId);
+    const tab = this.tabs.get(tabId);
+    if (!run || !tab || tab.owner !== run) throw new WorkTabError('WORK_TAB_TARGET_NOT_APPROVED', 'The job may only switch to one of its own tabs.');
+    await this.verifyCurrent(run, tab);
+    run.tab = tab;
+    return { tabId, url: tab.expectedUrl };
+  }
+
+  async closeCurrentTab(sessionId: string, tabId?: number) {
+    const run = this.runs.get(sessionId);
+    const tab = tabId === undefined ? run?.tab : this.tabs.get(tabId);
+    if (!run) throw tabUnavailable();
+    if (!tab && tabId === undefined) return { closed: false, tabId: undefined };
+    if (!tab || tab.owner !== run) throw new WorkTabError('WORK_TAB_TARGET_NOT_APPROVED', 'The job may only close one of its own tabs.');
+    await this.verifyCurrent(run, tab, false);
+    this.assertOwns(run, tab);
+    this.relinquish(tab.id);
+    if (run.tab === tab) {
+      const remaining = [...run.members];
+      run.tab = remaining[remaining.length - 1];
+      if (!run.tab) run.started = false;
+    }
+    const result = await closeExactWorkflowTab(tab.id, id => this.browser.close(id));
+    return { ...result, tabId: run.tab?.id };
   }
 
   private async transitionHome(run: ManagedRun, tab: OwnedTab, page: WorkTabPage, home: HomePolicy, deadline: number): Promise<void> {
@@ -352,8 +511,7 @@ export class OwnedWorkflowTabs {
       if (destination && isHomeDestination(destination.url, home)) {
         this.verifyPage(destination, run);
         if (destination.homeReady) {
-          tab.page = destination;
-          tab.transitioning = false;
+          await this.commitPage(run, tab, destination);
           return;
         }
       }
@@ -379,22 +537,43 @@ export class OwnedWorkflowTabs {
     this.assertOwns(run, tab);
     if (!page) throw tabUnavailable();
     this.verifyPage(page, run);
+    await this.commitPage(run, tab, page);
+    return page;
+  }
+
+  private async commitPage(run: ManagedRun, tab: OwnedTab, page: WorkTabPage): Promise<void> {
+    const assertOwned = () => this.assertOwns(run, tab);
+    if (this.browser.mark && page.url !== 'about:blank') {
+      const token = crypto.randomUUID();
+      if (!await this.browser.mark(tab.id, tab.windowId, page, token, assertOwned)) throw tabUnavailable();
+      assertOwned();
+      tab.token = token;
+    }
     tab.page = page;
     tab.transitioning = false;
-    return page;
   }
 
   async current(sessionId: string): Promise<{ tabId: number; documentId: string; assertCurrent: () => void }> {
     const run = this.runs.get(sessionId);
     if (!run?.tab) throw tabUnavailable();
     const tab = run.tab;
+    const guard = await this.verifyCurrent(run, tab);
+    const assertCurrent = () => {
+      guard.assertCurrent();
+      if (run.tab !== tab) throw tabUnavailable();
+    };
+    assertCurrent();
+    return { ...guard, assertCurrent };
+  }
+
+  private async verifyCurrent(run: ManagedRun, tab: OwnedTab, allowDirty = !!tab.token): Promise<{ tabId: number; documentId: string; assertCurrent: () => void }> {
     const assertCurrent = () => this.assertOwns(run, tab);
     assertCurrent();
     const page = await this.check(tab);
     assertCurrent();
     try {
       if (!page || page.documentId !== tab.page?.documentId) throw tabUnavailable();
-      this.verifyPage(page, run);
+      this.verifyPage(page, run, allowDirty);
     } catch (error) {
       this.relinquish(tab.id);
       throw error;
@@ -402,26 +581,50 @@ export class OwnedWorkflowTabs {
     return { tabId: tab.id, documentId: page!.documentId, assertCurrent };
   }
 
-  async finish(sessionId: string, keepTab: boolean): Promise<void> {
+  async withUserIntervention<T>(sessionId: string, handle: (guard: Awaited<ReturnType<OwnedWorkflowTabs['current']>>) => Promise<T>): Promise<T> {
+    const run = this.runs.get(sessionId);
+    const tab = run?.tab;
+    if (!run || !tab) throw tabUnavailable();
+    const guard = await this.current(sessionId);
+    if (guard.tabId !== tab.id) throw tabUnavailable();
+    if (!this.browser.surface || !tab.token || !tab.page) {
+      throw new WorkTabError('WORK_TAB_INTERVENTION_UNAVAILABLE', 'The owned work window could not be brought forward.');
+    }
+    const restore = await this.browser.surface(tab.id, tab.windowId, tab.page, tab.token, guard.assertCurrent);
+    let result: T;
+    try {
+      guard.assertCurrent();
+      result = await handle(guard);
+    } finally {
+      await restore();
+    }
+    await this.verifyCurrent(run, tab);
+    return result;
+  }
+
+  async finish(sessionId: string, keepTab: boolean, handOff = false): Promise<void> {
     const run = this.runs.get(sessionId);
     if (!run) return;
     run.closed = true;
     this.runs.delete(sessionId);
     const tab = run.tab;
+    for (const sibling of run.members) if (sibling !== tab) await this.cleanup(sibling);
     if (!tab || this.tabs.get(tab.id) !== tab) return;
+    if (handOff) { this.relinquish(tab.id); return; }
     const page = await this.check(tab);
     if (!page || !tab.page || page.documentId !== tab.page.documentId || page.dirty ||
-        page.challenge || page.blocked || page.account !== run.scope.account) {
+        page.challenge || page.blocked || (!run.scope.policy.profileScoped && page.url !== 'about:blank' && page.account !== run.scope.account)) {
       this.relinquish(tab.id);
       return;
     }
-    if (keepTab && page.ready && run.key && !run.isCancelled()) {
+    if (keepTab && page.ready && page.url !== 'about:blank' && run.key && !run.isCancelled()) {
       const previous = this.parked.get(run.key);
-      if (previous && previous !== tab) await this.cleanup(previous);
-      if (this.tabs.get(tab.id) !== tab) return;
       tab.parkedAt = this.now();
       tab.owner = undefined;
       this.parked.set(run.key, tab);
+      if (previous && previous !== tab) await this.cleanup(previous);
+      if (this.tabs.get(tab.id) !== tab) return;
+      try { await this.persist(); } catch { await this.cleanup(tab); return; }
       await this.sweep();
     } else {
       await this.cleanup(tab);
@@ -438,7 +641,9 @@ export class OwnedWorkflowTabs {
   }
 
   async sweep(): Promise<void> {
+    await this.ensureRestored();
     const idle = [...this.parked.entries()].sort((a, b) => a[1].parkedAt! - b[1].parkedAt!);
+    let changed = false;
     while (idle.length) {
       const [key, tab] = idle[0];
       if (idle.length <= this.maxIdleTabs && this.now() - tab.parkedAt! < this.idleMs) break;
@@ -447,7 +652,9 @@ export class OwnedWorkflowTabs {
       // Synchronously claim the item for deletion so no session can adopt it
       // during the asynchronous document and form check.
       this.parked.delete(key);
+      changed = true;
       await this.cleanup(tab);
     }
+    if (changed) await this.persist();
   }
 }

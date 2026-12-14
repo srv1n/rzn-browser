@@ -82,6 +82,7 @@ export interface FleetBootDeps {
   runJob?: JobRunnerDeps['run'];
   localJobs?: boolean;
   jobDispatch?: BrokerDispatch;
+  ownedTabs?: import('../workflowTabLifecycle').OwnedWorkflowTabs;
   storageReady?: Promise<void>;
   wholeJob?: JobRunnerDeps['wholeJob'];
   canGiveBack?: JobRunnerDeps['canGiveBack'];
@@ -155,7 +156,10 @@ export function createFleetBoot(deps: FleetBootDeps): FleetBoot {
   const dispatch = deps.jobDispatch;
   const wholeJob = dispatch ? createFleetConsumer({
     catalog: deps.catalog, fetchManifest: (id, hash) => client.fetchManifest(id, hash),
-    stepFor: resolved => brokerStepFunction(dispatch, resolved.isCancelled),
+    stepFor: resolved => brokerStepFunction(dispatch, resolved.isCancelled, undefined, deps.ownedTabs && {
+      tabs: deps.ownedTabs, source: 'fleet', requester: resolved.job.job_id,
+      site: resolved.site, account: resolved.account, workflowHash: resolved.job.workflow_hash,
+    }),
     now: deps.now,
     projectResult: result => {
       const error = result.error;
@@ -163,7 +167,7 @@ export function createFleetBoot(deps: FleetBootDeps): FleetBoot {
         ? {...result, error: {...error, message: failureMessage(error.message, undefined)}} : result;
     },
   }) : deps.wholeJob;
-  const queue = wholeJob || deps.localJobs ? createSiteQueue(gate, deps.kv, deps.now) : undefined;
+  const queue = wholeJob || deps.localJobs ? createSiteQueue(gate, deps.kv, deps.now, deps.localJobs ? {session: deps.session} : {}) : undefined;
   let enrolled = false;
   const serverUrl = async () => (await deps.account.getDeviceToken())?.server_url ?? '';
   const emailAlerts = deps.emailAlerts ?? createEmailAlerts({ getDeviceToken: () => deps.account.getDeviceToken(), fetch: deps.fetch });

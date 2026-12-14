@@ -1,3 +1,4 @@
+import { arxivHtml } from './fixtures/timingPages';
 import { browserBundle } from './fixtures/browserBundle';
 // BFL-T-0036: the extension claims a server job, runs it with the in-extension runner and posts
 // the result, with no helper. Needs a dev build: `bun run build:dev`.
@@ -7,7 +8,7 @@ import { browserBundle } from './fixtures/browserBundle';
 // extension-runner-spike.spec.ts. The browser is signed in by seeding the account record the
 // extension keeps after a real sign-in (fleet/account.ts), so no OAuth runs here.
 import { chromium, test, expect, type BrowserContext, type Worker } from '@playwright/test';
-import { CHECK_IN_ALARM, FakeFleet, LISTING_HASH, LISTING_HTML } from './fixtures/fake-reddit-fleet';
+import { CHECK_IN_ALARM, FakeFleet, SEARCH_HASH, LISTING_HASH, LISTING_HTML } from './fixtures/fake-reddit-fleet';
 import { execFileSync } from 'child_process';
 import fs from 'fs';
 import https from 'https';
@@ -31,6 +32,10 @@ async function startRedditFixture(dir: string): Promise<number> {
   const cert = path.join(dir, 'cert.pem');
   execFileSync('openssl', ['req', '-x509', '-newkey', 'rsa:2048', '-nodes', '-keyout', key, '-out', cert, '-days', '1', '-subj', '/CN=old.reddit.com'], { stdio: 'ignore' });
   fixture = https.createServer({ key: fs.readFileSync(key), cert: fs.readFileSync(cert) }, (req, res) => {
+    if (req.headers.host === 'arxiv.org') {
+      res.writeHead(200, {'Content-Type': 'text/html'}).end(arxivHtml('fixture query'));
+      return;
+    }
     // /r/Hang never answers: the job stays mid-run until the worker is stopped.
     if (req.url?.startsWith('/r/Hang/')) {
       hangSeen = true;
@@ -90,7 +95,7 @@ test.beforeAll(async () => {
     args: [
       `--disable-extensions-except=${extensionPath}`,
       `--load-extension=${extensionPath}`,
-      `--host-resolver-rules=MAP old.reddit.com 127.0.0.1:${port}, EXCLUDE 127.0.0.1, MAP * ~NOTFOUND`, '--no-proxy-server', '--disable-background-networking', '--disable-component-update',
+      `--host-resolver-rules=MAP arxiv.org 127.0.0.1:${port}, MAP old.reddit.com 127.0.0.1:${port}, EXCLUDE 127.0.0.1, MAP * ~NOTFOUND`, '--no-proxy-server', '--disable-background-networking', '--disable-component-update',
       '--ignore-certificate-errors',
     ],
   });
@@ -120,11 +125,23 @@ test.afterAll(async () => {
   fixture?.close();
 });
 
-test('A1: a queued reddit/listing job is claimed, run and its result posted, with no helper', async () => {
+test('cloud_needs_explicit_switch: a signed-in profile checks in but takes no jobs', async () => {
+  await checkIn(worker);
+  expect(fleet.polls.at(-1).max_jobs).toBe(0);
+  const page = await context.newPage();
+  await page.goto('chrome-extension://' + extensionId + '/popup.html');
+  const enabled = await page.evaluate(() => chrome.runtime.sendMessage({
+    cmd: 'fleet_account', method: 'account.set_source', params: {source: 'cloud', enabled: true},
+  }));
+  expect(enabled).toMatchObject({success: true, result: {cloud: true, local: true}});
+  await page.close();
+});
+
+test('cloud_job_without_helper: a queued reddit/listing job is claimed, run and its result posted, with no helper', async () => {
   fleet.queue.push({
     job_id: 'job_a1',
     workflow_id: 'reddit/listing',
-    workflow_hash: `sha256:${LISTING_HASH}`,
+    workflow_hash: LISTING_HASH,
     params: { subreddit: 'NewParents', limit: 25 },
     lease_expires_at_ms: Date.now() + 10 * 60_000,
     execution_deadline_seconds: 120,
@@ -150,11 +167,25 @@ test('A1: a queued reddit/listing job is claimed, run and its result posted, wit
   expect(fleet.polls.at(-1)).toMatchObject({ active_job_ids: [], max_jobs: 1 });
 });
 
+test('cloud_jobs_any_workflow: another catalog site delivers to its own endpoint', async () => {
+  fleet.queue.push({
+    job_id: 'paper', workflow_id: 'arxiv/search', workflow_hash: SEARCH_HASH, lane: 'mine',
+    params: {search_query: 'fixture query'}, lease_expires_at_ms: Date.now() + 60_000,
+  });
+  await checkIn(worker);
+  await expect.poll(() => fleet.results.length, {timeout: 30_000}).toBe(2);
+  const [first, second] = fleet.results;
+  expect(first.path).toBe('/v1/fleet/jobs/job_a1/result');
+  expect(second.path).toBe('/v1/fleet/jobs/paper/result');
+  expect(second.body.run_result).toMatchObject({status: 'succeeded', workflow_id: 'arxiv/search',
+    output: [{arxiv_id: 'arXiv:1234.5678', title: 'Fixture paper'}]});
+});
+
 test('A4: retries to reach a missing helper during a job never cancel it', async () => {
   fleet.results = [];
   // No helper in this profile: each retry opens a native port that fails at once.
   fleet.queue.push({
-    job_id: 'job_a4',
+    job_id: 'job_a4', lane: 'mine',
     workflow_id: 'reddit/listing',
     workflow_hash: LISTING_HASH,
     params: { subreddit: 'Slow', limit: 25 },
@@ -173,7 +204,7 @@ test('A4: retries to reach a missing helper during a job never cancel it', async
 test('A3: stopping the service worker mid-job posts an interrupted result on restart', async () => {
   fleet.results = [];
   fleet.queue.push({
-    job_id: 'job_a3',
+    job_id: 'job_a3', lane: 'mine',
     workflow_id: 'reddit/listing',
     workflow_hash: LISTING_HASH,
     params: { subreddit: 'Hang' },

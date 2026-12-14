@@ -3907,11 +3907,29 @@ async function annotateScreenshotDataUrl(
 
 async function captureScreenshotForTab(
   tabId: number,
-  opts?: { format?: any; quality?: any; selector?: any; fullPage?: any }
+  opts?: { format?: any; quality?: any; selector?: any; fullPage?: any; exactViewport?: boolean }
 ): Promise<string> {
   const selector = typeof opts?.selector === 'string' && opts.selector.trim()
     ? opts.selector.trim()
     : undefined;
+  if (opts?.exactViewport && !selector && !opts.fullPage) {
+    // captureVisibleTab targets the window selection, which can change mid-call.
+    return withCdpLock(tabId, async () => {
+      const id = 'viewport-' + crypto.randomUUID();
+      const handle = await cdpSessionManager.acquire(id, tabId);
+      try {
+        const format = normalizeScreenshotFormat(opts.format);
+        const shot: any = await handle.sendCommand('Page.captureScreenshot', {
+          format, fromSurface: true, captureBeyondViewport: false,
+          ...(format === 'jpeg' && {quality: clampScreenshotQuality(opts.quality)}),
+        });
+        if (!shot?.data) throw new Error('Chrome returned an empty screenshot');
+        return 'data:image/' + format + ';base64,' + shot.data;
+      } finally {
+        await cdpSessionManager.releaseSession(id);
+      }
+    });
+  }
   if (selector || opts?.fullPage === true) {
     return await withCdpLock(tabId, async () => {
       const sessionId = `screenshot-${tabId}-${Date.now()}`;
@@ -4591,7 +4609,7 @@ async function handleBrokerMessage(
     // the asynchronous browser-instance initialization has populated the memory cache.
     // The one exception is short: claims_fleet_jobs comes from the stored device, read once per
     // worker, so the first ping after a restart already tells the supervisor (BFL-T-0037).
-    await Promise.race([fleet.ready, new Promise((resolve) => setTimeout(resolve, 250))]);
+    await Promise.race([Promise.all([fleet.ready, queueIdentityReady]), new Promise((resolve) => setTimeout(resolve, 250))]);
     sendResponseToBrokerRaw({
       req_id: isOrchestratorFormat ? undefined : requestId,
       task_id: isOrchestratorFormat ? requestId : undefined,
@@ -4604,6 +4622,7 @@ async function handleBrokerMessage(
         extension_target: RZN_EXTENSION_TARGET,
         bridge_contract_version: RZN_BRIDGE_PROTOCOL_LEVEL,
         extension_worker_boot_id: EXTENSION_WORKER_BOOT_ID,
+        extension_queue_id: cachedQueueId,
         ...extensionRuntimePingMetadata(),
         browser_instance_id: getCachedBrowserInstanceId(),
         supervisor_boot_id: message.rzn_bridge?.supervisor_boot_id || null,
@@ -5121,8 +5140,7 @@ async function handleBrokerMessage(
         }
       }
       if (stepType === 'take_screenshot') {
-        const hasExplicitClip = step.full_page === true || (typeof step.selector === 'string' && step.selector.trim());
-        if (managedTab || (inWorker && (!hasExplicitClip || workflowTabId === undefined))) {
+        if ((managedTab && isolatedFixture) || (inWorker && workflowTabId === undefined)) {
           sendResponseToBroker({
             req_id: isOrchestratorFormat ? undefined : requestId,
             task_id: isOrchestratorFormat ? requestId : undefined,
@@ -5829,6 +5847,7 @@ async function handleBrokerMessage(
             brokerLease,
             'captureScreenshotForTab',
             () => captureScreenshotForTab(tabId, {
+              exactViewport: inWorker,
               format: (step as any).format,
               quality: (step as any).quality,
               selector: (step as any).selector,
@@ -7408,8 +7427,11 @@ if (wholeJobDemo) {
 // A demo worker serves one fixture device. Never send a held reply to a
 // different endpoint or credential after a storage change.
 let demoRecipient: { origin: string; authorization: string } | undefined;
+const productionTabs = !isolatedFixture && !RZN_STANDALONE_FIXTURE
+  ? installOwnedWorkflowTabs(waitForTabComplete, {mode: 'production'}) : undefined;
 const fleet = installFleet({
-  localJobs: !isolatedFixture,
+  ownedTabs: productionTabs,
+  localJobs: !!productionTabs,
   ...(consumeWholeJob ? {
     runJob: async () => { throw new Error('Demo accepts only complete pinned jobs'); },
     wholeJob: (job, deadline, cancelled) => consumeWholeJob(job, 'fleet', deadline, cancelled, 'fixture-fleet'),
@@ -7442,12 +7464,21 @@ const fleet = installFleet({
     return response?.success ? response.result : null;
   },
 });
+let cachedQueueId: string | undefined;
+const queueIdentityReady = !isolatedFixture && fleet.queue
+  ? fleet.queue.queueId().then(id => { cachedQueueId = id; }).catch(() => {})
+  : Promise.resolve();
 const localJobs = !isolatedFixture && fleet.queue ? createLocalJobConsumer({
   queue: fleet.queue,
   onMessage(requester, message) {
     nativePort?.postMessage({cmd: 'job_message', payload: {requester, message}});
   },
-  step: resolved => wholeJobSteps(dispatchBrokerMessageInWorker, resolved.isCancelled),
+  step: (resolved, requester) => wholeJobSteps(dispatchBrokerMessageInWorker, resolved.isCancelled, undefined,
+    productionTabs && !resolved.job.options.tab_ref ? {
+      tabs: productionTabs, requester, source: 'local', site: resolved.site,
+      workflowHash: resolved.job.workflow_hash, account: resolved.account,
+      handOff: resolved.job.options.keep_tab_open,
+    } : undefined),
 }) : null;
 const selfReload = RZN_STANDALONE_FIXTURE ? null : installSelfReload(fleet);
 const updater = selfReload && !isolatedFixture

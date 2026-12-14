@@ -25,6 +25,8 @@ export function canonical(value: unknown): unknown {
   }
   return value;
 }
+const search = JSON.parse(fs.readFileSync(path.join(__dirname, 'timing/arxiv/arxiv-search.json'), 'utf8'));
+export const SEARCH_HASH = createHash('sha256').update(JSON.stringify(canonical(search))).digest('hex');
 export const LISTING_HASH = createHash('sha256').update(JSON.stringify(canonical(listing))).digest('hex');
 
 type Post = { path: string; auth: string | undefined; body: any };
@@ -54,7 +56,10 @@ export class FakeFleet {
         return reply(200, { device_status: 'active', jobs, catalog_changed: this.syncCatalog && body.catalog_hash !== 'cat1' });
       }
       if (url.pathname === '/v1/fleet/catalog') {
-        return reply(200, { catalog_hash: 'cat1', workflows: [{ workflow_id: 'reddit/listing', content_hash: LISTING_HASH, status: 'active', system: 'reddit' }] });
+        return reply(200, { catalog_hash: 'cat1', workflows: [{ workflow_id: 'reddit/listing', content_hash: LISTING_HASH, status: 'active', system: 'reddit' }, {workflow_id: search.id, content_hash: SEARCH_HASH, status: 'active', system: search.system }] });
+      }
+      if (url.pathname === '/v1/fleet/workflows/' + encodeURIComponent(search.id) + '/' + SEARCH_HASH) {
+        return reply(200, {workflow_id: search.id, content_hash: SEARCH_HASH, manifest: search});
       }
       if (url.pathname === `/v1/fleet/workflows/reddit%2Flisting/${LISTING_HASH}`) {
         return reply(200, { workflow_id: 'reddit/listing', content_hash: LISTING_HASH, manifest: listing });

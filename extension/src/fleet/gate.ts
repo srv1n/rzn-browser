@@ -13,7 +13,7 @@
 //
 // Also here: the slow retry of a native host that is not installed (standalone browsers).
 
-import { createSiteSlots } from './siteSlots';
+import { createSiteSlots, type SiteNavigation } from './siteSlots';
 import type { KeyValueStore } from './catalog';
 
 export const GATE_KEY = 'fleet.gate';
@@ -39,6 +39,9 @@ export const isLocalHold = (hold: GateHold | null) => !!hold?.holder.startsWith(
 export interface Reservation {
   current(): boolean;
   release(): void;
+  /** Scoped slots can fence immediately without freeing a draining site. */
+  fence?(): void;
+  tryVisit?(destination: string): SiteNavigation | null;
 }
 
 export interface JobGate {
@@ -64,18 +67,25 @@ export function createJobGate(kv: KeyValueStore, now: () => number = Date.now): 
   let reserved: GateHold | null = null;
   // A write issued before the record is read must not be overwritten by it.
   let touched = false;
-  const persist = () => {
+  const persist = (): Promise<void> => {
     touched = true;
-    // The local whole-job reservation is a worker-only capability. Unlike a
-    // broker session it cannot reconnect after worker death. Server holds
-    // remain recoverable via the interrupted assignment record.
-    const transient = reserved !== null && reserved.holder === localHolder('queue');
-    void kv.set(GATE_KEY, transient ? null : hold).catch(() => undefined);
+    // Mark an explicitly acquired broker session named "queue" so it can
+    // be distinguished from the old queue singleton on the next restore.
+    const queueHold = hold?.holder === localHolder('queue');
+    const stored = queueHold ? reserved ? null : {...hold, owner: 'broker'} : hold;
+    return kv.set(GATE_KEY, stored).catch(() => undefined);
   };
   const ready = kv
-    .get<GateHold | null>(GATE_KEY)
-    .then((stored) => {
-      if (!touched && stored && typeof stored.holder === 'string' && typeof stored.until_ms === 'number') hold = stored;
+    .get<(GateHold & {owner?: string}) | null>(GATE_KEY)
+    .then(async (stored) => {
+      if (touched || !stored || typeof stored.holder !== 'string' || typeof stored.until_ms !== 'number') return;
+      if (stored.holder === localHolder('queue') && stored.owner !== 'broker') {
+        // Earlier builds persisted a local queue singleton whose old worker
+        // could no longer own it after restart.
+        await persist();
+        return;
+      }
+      hold = {holder: stored.holder, until_ms: stored.until_ms};
     })
     .catch(() => undefined);
 
@@ -106,6 +116,8 @@ export function createJobGate(kv: KeyValueStore, now: () => number = Date.now): 
         scoped.add(token);
         return {
           current: () => slot.current(),
+          fence: () => slot.fence(),
+          tryVisit: destination => slot.tryVisit(destination),
           release() {
             scoped.delete(token);
             slot.release();
