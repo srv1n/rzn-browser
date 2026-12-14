@@ -8,7 +8,6 @@ import path from 'node:path';
 import { wakeBackground } from './fixtures/wake-background';
 
 test('anonymous_delta_only: signed data survives offline restart without replacing a running pin', async () => {
-  test.skip(process.env.RZN_WHOLE_JOB_DEMO !== '1', 'isolated fixture build only');
   const {privateKey, publicKey} = generateKeyPairSync('ed25519');
   const spki = [...publicKey.export({format: 'der', type: 'spki'})];
   const files = new Map<string, string>();

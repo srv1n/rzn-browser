@@ -56,7 +56,6 @@ function linkedinScriptSteps() {
 }
 
 test.describe('legacy workflow comparison', () => {
-  test.skip(process.env.RZN_WHOLE_JOB_DEMO === '1', 'legacy CDP comparisons are excluded from the isolated policy experiment');
 
   let userDataDir: string;
   let context: BrowserContext;
@@ -124,7 +123,6 @@ test.describe('legacy workflow comparison', () => {
 });
 
 test('packaged_extraction_strict_policy', async () => {
-  test.skip(process.env.RZN_WHOLE_JOB_DEMO !== '1', 'requires the unpublished demo build');
   test.setTimeout(60_000);
   const fixture = `<!doctype html>
     <html><head><title>Feed | LinkedIn policy fixture</title>

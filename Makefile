@@ -124,6 +124,10 @@ build-rust-release:
 	RZN_LOG_ENABLED=1 cargo build --release -p rzn-browser -p rzn-native-host
 
 # Build the Chrome extension for local development.
+.PHONY: build-ext-production-proof
+build-ext-production-proof:
+	cd extension && RZN_PAGE_TEST_BRIDGE_ENABLED=0 RZN_OFFLINE_FIXTURE=0 RZN_STANDALONE_FIXTURE=0 RZN_DOCUMENT_CAPTURE=0 RZN_BUILD_SIGNATURE=20261214T010203Z bash build.sh chrome "$${RZN_EXTENSION_PROOF_ROOT:?}"
+
 build-ext:
 	@echo "🌐 Building Chrome extension..."
 	cd extension && bun install --frozen-lockfile && bun run build:chrome
@@ -179,7 +183,8 @@ test-ext-e2e-run:
 
 # Convenience target: build extension and run e2e
 test-ext-e2e: export RZN_PAGE_TEST_BRIDGE_ENABLED := 1
-test-ext-e2e: build-ext test-ext-e2e-install test-ext-e2e-run
+test-ext-e2e: export RZN_E2E_NATIVE_JOBS := 1
+test-ext-e2e: build-rust build-ext test-ext-e2e-install test-ext-e2e-run
 	@echo "✅ Extension e2e complete"
 
 # One controlled extraction over both transports. Build before Playwright install
@@ -199,6 +204,13 @@ test-whole-job-core: build-ext
 test-whole-job-demo: test-whole-job-core
 	@$(MAKE) test-ext-e2e-install
 	@$(MAKE) test-ext-e2e-run ARGS='tests/whole-job-native.spec.ts tests/whole-job-restart.spec.ts tests/extension-fleet-job.spec.ts --workers=1'
+
+# Compare independent stacks against loopback. Never substitute the current
+# binary for the baseline, even if the base build is missing.
+.PHONY: test-parity
+test-parity:
+	@test -x "$(RZN_BASE_BROWSER_BIN)" || { echo "Set RZN_BASE_BROWSER_BIN to the 0d2fb52 CLI with its matching host and extension"; exit 1; }
+	@RZN_E2E_PARITY=1 $(MAKE) test-ext-e2e ARGS='tests/whole-job-daily.spec.ts tests/whole-job-cli.spec.ts --workers=1'
 
 # Verify generated action types match schema
 schema-check:

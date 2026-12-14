@@ -10,7 +10,7 @@ import { startNativeJobs, type CliOutcome } from './fixtures/nativeJobs';
 test.skip(process.env.RZN_E2E_MAC_SLEEP !== '1' || process.platform !== 'darwin',
   'Real Mac suspend proof requires RZN_E2E_MAC_SLEEP=1 and manual sleep/wake on macOS.');
 test.skip(process.env.RZN_E2E_NATIVE_JOBS !== '1', 'Build the native CLI and host, then set RZN_E2E_NATIVE_JOBS=1.');
-test.skip(process.env.RZN_WHOLE_JOB_DEMO === '1' || process.env.RZN_OFFLINE_FIXTURE === '1',
+test.skip(process.env.RZN_OFFLINE_FIXTURE === '1',
   'Requires the ordinary Chromium extension bundle with the test bridge enabled.');
 
 type NativeJobs = Awaited<ReturnType<typeof startNativeJobs>>;

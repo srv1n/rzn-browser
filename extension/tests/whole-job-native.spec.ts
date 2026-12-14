@@ -7,7 +7,7 @@ import path from 'node:path';
 import { startNativeJobs, type CliOutcome } from './fixtures/nativeJobs';
 
 test.skip(process.env.RZN_E2E_NATIVE_JOBS !== '1', 'set RZN_E2E_NATIVE_JOBS=1 after building the native CLI and host');
-test.skip(process.env.RZN_WHOLE_JOB_DEMO === '1' || process.env.RZN_OFFLINE_FIXTURE === '1', 'requires the ordinary Chromium extension bundle with only the test bridge enabled');
+test.skip(process.env.RZN_OFFLINE_FIXTURE === '1', 'requires the ordinary Chromium extension bundle with only the test bridge enabled');
 
 const fixtureText = 'whole job loopback';
 const page = `<meta charset="utf-8"><style>body{margin:0}#capture{width:113px;height:47px;background:#1264b5;color:white}</style><div id="capture">${fixtureText}</div>`;

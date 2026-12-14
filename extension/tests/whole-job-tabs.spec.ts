@@ -1,11 +1,12 @@
 import { expect, test, type Worker } from '@playwright/test';
+import path from 'node:path';
 import { createHash } from 'node:crypto';
 import { createServer, type ServerResponse } from 'node:http';
 import type { AddressInfo } from 'node:net';
 import { canonical } from './fixtures/fake-reddit-fleet';
 import { startNativeJobs } from './fixtures/nativeJobs';
 
-test.skip(process.env.RZN_WHOLE_JOB_DEMO === '1' || process.env.RZN_OFFLINE_FIXTURE === '1', 'requires the production extension with the test bridge');
+test.skip(process.env.RZN_OFFLINE_FIXTURE === '1', 'requires the production extension with the test bridge');
 
 type NativeJobs = Awaited<ReturnType<typeof startNativeJobs>>;
 const parkedKey = 'rzn_owned_work_tabs_v1';
@@ -89,15 +90,19 @@ async function call(native: NativeJobs, method: string, params: object) {
   return JSON.parse(result.stdout);
 }
 
-async function submit(native: NativeJobs, site: Site, id: string) {
+async function submitReply(native: NativeJobs, site: Site, id: string) {
   const { manifest } = site;
   const workflow_hash = createHash('sha256').update(JSON.stringify(canonical(manifest))).digest('hex');
-  const reply = await call(native, 'job.submit', {
+  return call(native, 'job.submit', {
     browser_target: { browser_instance_id: native.target.browser_instance_id },
     job: { job_id: id, workflow_id: manifest.id, workflow_hash, params: { url: site.url },
       options: { deadline_ms: Date.now() + 35_000, snapshot: 'none' }, manifest },
   });
-  expect(reply, reply.code ?? reply.error_code).toMatchObject({ type: 'job_submit_reply', job_id: id });
+}
+
+async function submit(native: NativeJobs, site: Site, id: string) {
+  const reply = await submitReply(native, site, id);
+  expect(reply, [reply.code ?? reply.error_code, reply.message].filter(Boolean).join(': ')).toMatchObject({ type: 'job_submit_reply', job_id: id });
 }
 
 async function waitForOutput(native: NativeJobs, site: Site, id: string) {
@@ -308,4 +313,23 @@ test('idle_tabs_bounded: fifty jobs across five unconfigured systems reuse clean
   } finally {
     try { await native?.close(); } finally { await Promise.all(sites.map(site => site.close())); }
   }
+});
+
+test('old_extension_clear_error: first submission rejects a mismatched bundle before opening a work tab', async () => {
+  const base = process.env.RZN_BASE_BROWSER_BIN;
+  if (!base) throw Error('Build the baseline and set RZN_BASE_BROWSER_BIN for version comparison');
+  const bundle = process.env.RZN_BASE_EXTENSION ?? path.resolve(path.dirname(base), '../../extension/dist/chrome');
+  const native = await startNativeJobs({bundle});
+  try {
+    const site = await startSite('mixed');
+    try {
+      const started = performance.now();
+      const reply = await submitReply(native, site, 'mixed-0');
+      expect(performance.now() - started).toBeLessThan(5000);
+      expect(reply).toMatchObject({type:'job_error', job_id:'mixed-0', code:'whole_job_unsupported',
+        message:expect.stringMatching(/update the extension/i)});
+      expect(site.hits).toEqual([]);
+      expect((await tabs(native.worker)).some(tab => tab.url === site.url)).toBe(false);
+    } finally { await site.close(); }
+  } finally { await native.close(); }
 });

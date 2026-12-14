@@ -86,11 +86,17 @@ type NativeJobsOptions = {
   bundle?: string;
   binary?: string;
   nativeHost?: string;
-  loopbackHttps?: { host: 'old.reddit.com' | 'www.linkedin.com'; port: number };
+  loopbackHttps?: { host: string | readonly string[]; port: number };
 };
 
 // Keep sockets under /tmp: macOS Unix socket names have a short byte limit.
 export async function startNativeJobs({ normalBackgroundScheduling = false, loopbackHttps, bundle: browserBundle = defaultBundle, binary, nativeHost }: NativeJobsOptions = {}) {
+  const loopbackHosts = typeof loopbackHttps?.host === 'string' ? [loopbackHttps.host] : loopbackHttps?.host ?? [];
+  if (loopbackHttps && (
+    !Number.isInteger(loopbackHttps.port) || loopbackHttps.port < 1 || loopbackHttps.port > 65535 ||
+    !loopbackHosts.length || loopbackHosts.some(host => !/^(?:[a-z0-9-]+\.)+[a-z]+$/.test(host))
+  )) throw Error('Expected exact fixture hostnames and a loopback port');
+  const loopbackRules = loopbackHosts.map(host => `MAP ${host} 127.0.0.1:${loopbackHttps!.port}, `).join('');
   const cli = await fs.realpath(binary ?? process.env.RZN_BROWSER_BIN ?? path.join(root, 'target/debug/rzn-browser'));
   const host = await fs.realpath(nativeHost ?? process.env.RZN_NATIVE_HOST_BIN ?? path.join(root, 'target/debug/rzn-native-host'));
   const { key } = JSON.parse(await fs.readFile(path.join(browserBundle, 'manifest.json'), 'utf8'));
@@ -194,7 +200,7 @@ export async function startNativeJobs({ normalBackgroundScheduling = false, loop
       ] : [])],
       args: [
         `--disable-extensions-except=${browserBundle}`, `--load-extension=${browserBundle}`,
-        `--host-resolver-rules=${loopbackHttps ? `MAP ${loopbackHttps.host} 127.0.0.1:${loopbackHttps.port}, ` : ''}EXCLUDE localhost, EXCLUDE 127.0.0.1, MAP * ~NOTFOUND`,
+        `--host-resolver-rules=${loopbackRules}EXCLUDE localhost, EXCLUDE 127.0.0.1, MAP * ~NOTFOUND`,
         ...(loopbackHttps ? ['--no-proxy-server', '--ignore-certificate-errors'] :
           [`--proxy-server=${deniedProxy}`, '--proxy-bypass-list=127.0.0.1;localhost']),
         '--disable-background-networking', '--disable-component-update', '--disable-sync',

@@ -9,7 +9,7 @@ import { fileURLToPath } from 'node:url';
 import { startNativeJobs, type CliOutcome } from './fixtures/nativeJobs';
 
 test.skip(process.env.RZN_E2E_NATIVE_JOBS !== '1', 'set RZN_E2E_NATIVE_JOBS=1 after building the CLI and native host');
-test.skip(process.env.RZN_WHOLE_JOB_DEMO === '1' || process.env.RZN_OFFLINE_FIXTURE === '1', 'requires the ordinary Chromium extension bundle with only the test bridge enabled');
+test.skip(process.env.RZN_OFFLINE_FIXTURE === '1', 'requires the ordinary Chromium extension bundle with only the test bridge enabled');
 
 type NativeJobs = Awaited<ReturnType<typeof startNativeJobs>>;
 type Command = (args: string[]) => Promise<CliOutcome>;

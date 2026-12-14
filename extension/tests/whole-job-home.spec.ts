@@ -9,7 +9,7 @@ import { promisify } from 'node:util';
 import { canonical } from './fixtures/fake-reddit-fleet';
 import { startNativeJobs } from './fixtures/nativeJobs';
 
-test.skip(process.env.RZN_WHOLE_JOB_DEMO === '1' || process.env.RZN_OFFLINE_FIXTURE === '1', 'requires the production extension with the test bridge');
+test.skip(process.env.RZN_OFFLINE_FIXTURE === '1', 'requires the production extension with the test bridge');
 
 type NativeJobs = Awaited<ReturnType<typeof startNativeJobs>>;
 const cases = ['missing', 'ambiguous', 'unsafe', 'offsite', 'valid'] as const;

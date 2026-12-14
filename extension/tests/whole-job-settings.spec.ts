@@ -6,7 +6,7 @@ import { browserBundle } from './fixtures/browserBundle';
 import { CHECK_IN_ALARM, FakeFleet } from './fixtures/fake-reddit-fleet';
 import { wakeBackground } from './fixtures/wake-background';
 
-test.skip(process.env.RZN_WHOLE_JOB_DEMO === '1' || process.env.RZN_OFFLINE_FIXTURE === '1',
+test.skip(process.env.RZN_OFFLINE_FIXTURE === '1',
   'requires the ordinary extension bundle with the test bridge enabled');
 
 test('production Account page keeps local and cloud choices independent', async ({}, testInfo) => {

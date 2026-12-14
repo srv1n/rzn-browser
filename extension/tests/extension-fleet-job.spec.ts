@@ -137,7 +137,7 @@ test('cloud_needs_explicit_switch: a signed-in profile checks in but takes no jo
   await page.close();
 });
 
-test('cloud_job_without_helper: a queued reddit/listing job is claimed, run and its result posted, with no helper', async () => {
+test('fleet_job_after_control_plane_removal cloud_job_without_helper: a queued reddit/listing job is claimed, run and its result posted, with no helper', async () => {
   fleet.queue.push({
     job_id: 'job_a1',
     workflow_id: 'reddit/listing',

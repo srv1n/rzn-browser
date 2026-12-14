@@ -16,33 +16,45 @@ ROOT_DIR="$(cd "${SCRIPT_DIR}/.." && pwd)"
 
 BUILD_ROOT="${SCRIPT_DIR}/.build"
 DIST_ROOT="${SCRIPT_DIR}/dist"
-MANIFEST_ARGS=()
+
+if [ "${RZN_PAGE_TEST_BRIDGE_ENABLED:-}" = "1" ]; then
+    case "${RZN_BUILD_SIGNATURE:-}" in
+        v*) echo "Release signatures cannot label a build with the test bridge" >&2; exit 2 ;;
+    esac
+fi
+
+VARIANT=""
 if [ "${RZN_STANDALONE_FIXTURE:-}" = "1" ]; then
     if [ "${RZN_OFFLINE_FIXTURE:-}" != "1" ] ||
         [ "${RZN_PAGE_TEST_BRIDGE_ENABLED:-}" != "1" ] ||
-        [ "${RZN_WHOLE_JOB_DEMO:-}" = "1" ]; then
-        echo "Standalone fixture needs RZN_OFFLINE_FIXTURE=1 and RZN_PAGE_TEST_BRIDGE_ENABLED=1, without RZN_WHOLE_JOB_DEMO." >&2
+        [ "${RZN_DOCUMENT_CAPTURE:-}" = "1" ]; then
+        echo "Standalone fixture needs RZN_OFFLINE_FIXTURE=1 and RZN_PAGE_TEST_BRIDGE_ENABLED=1, without document capture." >&2
         exit 2
     fi
-    case "${RZN_BUILD_SIGNATURE:-}" in
-        v*) echo "Release signatures cannot label a standalone fixture" >&2; exit 2 ;;
-    esac
-    BUILD_ROOT="${BUILD_ROOT}/standalone-fixture"
-    DIST_ROOT="${BUILD_ROOT}/dist"
-    MANIFEST_ARGS=(--standalone-fixture)
-elif [ "${RZN_WHOLE_JOB_DEMO:-}" = "1" ] || [ "${RZN_OFFLINE_FIXTURE:-}" = "1" ]; then
+    VARIANT="standalone-fixture"
+elif [ "${RZN_PAGE_TEST_BRIDGE_ENABLED:-}" = "1" ] && [ "${RZN_DOCUMENT_CAPTURE:-}" = "1" ]; then
+    VARIANT="document-capture"
+elif [ "${RZN_OFFLINE_FIXTURE:-}" = "1" ]; then
     if [ "${RZN_PAGE_TEST_BRIDGE_ENABLED:-}" != "1" ]; then
         echo "Offline builds require the test bridge" >&2
         exit 2
     fi
-    case "${RZN_BUILD_SIGNATURE:-}" in
-        v*) echo "Release signatures cannot label an offline build" >&2; exit 2 ;;
-    esac
-    if [ "${RZN_WHOLE_JOB_DEMO:-}" = "1" ]; then
-        BUILD_ROOT="$BUILD_ROOT/whole-job-demo"
-    else
-        BUILD_ROOT="$BUILD_ROOT/offline-fixture"
+    VARIANT="offline-fixture"
+fi
+
+OUTPUT_ROOT="${2:-}"
+if [ -n "$OUTPUT_ROOT" ]; then
+    # The production bundle test supplies a fresh private directory.
+    if [[ "$TARGET" != "chrome" || "$OUTPUT_ROOT" != /* || ! -d "$OUTPUT_ROOT" || -L "$OUTPUT_ROOT" ||
+        -n "$(ls -A "$OUTPUT_ROOT")" || -n "$VARIANT" ||
+        "${RZN_PAGE_TEST_BRIDGE_ENABLED:-}" == "1" ]]; then
+        echo "An alternate output root must be an empty absolute directory for a production Chrome build" >&2
+        exit 2
     fi
+    BUILD_ROOT="$OUTPUT_ROOT/.build"
+    DIST_ROOT="$OUTPUT_ROOT/dist"
+elif [ -n "$VARIANT" ]; then
+    BUILD_ROOT="$BUILD_ROOT/$VARIANT"
     DIST_ROOT="$BUILD_ROOT/dist"
 fi
 
@@ -76,7 +88,7 @@ build_target() {
     echo "Building background script..."
     bun x vite build --config vite.config.background.ts
 
-    if [ "${RZN_STANDALONE_FIXTURE:-}" != "1" ]; then
+    if [ "$VARIANT" != "standalone-fixture" ] && [ "$VARIANT" != "document-capture" ]; then
         echo "Building content script..."
         bun x vite build --config vite.config.content.ts
 
@@ -116,7 +128,7 @@ build_target() {
         --target "$target" \
         --source-dir "$build_dir" \
         --dist-root "$DIST_ROOT" \
-        --build-signature "$RZN_BUILD_SIGNATURE" ${MANIFEST_ARGS[@]+"${MANIFEST_ARGS[@]}"})
+        --build-signature "$RZN_BUILD_SIGNATURE")
 
 }
 

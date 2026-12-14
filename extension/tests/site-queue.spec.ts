@@ -4,7 +4,6 @@ import {withSitePolicyFixture} from './fixtures/site-policy';
 // Exercise the installed worker queue with actual browser navigations. The
 // orchestration below is a queue probe, not proof of workflow parity.
 test('independent work tabs overlap while a second Reddit tab waits', async () => {
-  test.skip(process.env.RZN_WHOLE_JOB_DEMO !== '1', 'requires the isolated queue harness');
   const requests: string[] = [];
   let release!: () => void;
   const blocked = new Promise<void>(resolve => { release = resolve; });

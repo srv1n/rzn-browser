@@ -2,7 +2,6 @@ import { test, expect } from '@playwright/test';
 import { withSitePolicyFixture } from './fixtures/site-policy';
 
 test('local grants: a different account cannot read or erase a private export', async () => {
-  test.skip(process.env.RZN_WHOLE_JOB_DEMO !== '1', 'requires the offline worker fixture');
   await withSitePolicyFixture((_req, res) => res.end('fixture'), async ({context, worker, origin}) => {
     const page = await context.newPage();
     await page.goto(origin);

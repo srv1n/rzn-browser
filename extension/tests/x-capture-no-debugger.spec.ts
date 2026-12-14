@@ -149,7 +149,6 @@ function chromiumExecutable(): string | undefined {
 const pageDone = 'return window.__fixtureDone === true;';
 
 test.describe('legacy workflow comparison', () => {
-  test.skip(process.env.RZN_WHOLE_JOB_DEMO === '1', 'legacy CDP comparisons are excluded from the isolated policy experiment');
 
   let userDataDir: string;
   let context: BrowserContext;
@@ -275,7 +274,6 @@ ${frame ? '<iframe src="/capture/frame" title="Same origin frame"></iframe>' : '
 }
 
 test('two_tab_capture_scope', async () => {
-  test.skip(process.env.RZN_WHOLE_JOB_DEMO !== '1', 'requires the unpublished demo build');
   test.skip(process.env.RZN_DOCUMENT_CAPTURE === '1', 'the original A2 observation uses the unmodified demo; scoped proof follows');
   test.setTimeout(90_000);
   const requests: string[] = [];
@@ -384,7 +382,7 @@ test('two_tab_capture_scope', async () => {
 });
 
 test('only_owned_document_instrumented: no_capture_before_grant and hooks_removed_on_stop', async () => {
-  test.skip(process.env.RZN_WHOLE_JOB_DEMO !== '1' || process.env.RZN_DOCUMENT_CAPTURE !== '1',
+  test.skip(process.env.RZN_DOCUMENT_CAPTURE !== '1',
     'requires the unpublished document capture build');
   test.setTimeout(90_000);
   const fixture = (id: string, frame = false) => scopeDocument(id, ['/responses/' + id], frame)

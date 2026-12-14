@@ -1,7 +1,9 @@
+import { execFile } from 'node:child_process';
 import { promises as fs } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { promisify } from 'node:util';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import {
   buildFor,
@@ -17,6 +19,7 @@ import {
 } from '../../scripts/build-ext';
 
 const repoRoot = path.resolve(fileURLToPath(new URL('../../', import.meta.url)));
+const run = promisify(execFile);
 
 async function readJson(filePath: string) {
   return JSON.parse(await fs.readFile(filePath, 'utf8'));
@@ -24,26 +27,66 @@ async function readJson(filePath: string) {
 
 describe('manifest generation', () => {
   beforeEach(() => {
-    // Production manifest expectations must not inherit the parent demo test run.
-    vi.stubEnv('RZN_WHOLE_JOB_DEMO', '0');
-    vi.stubEnv('RZN_OFFLINE_FIXTURE', '0');
+    for (const flag of ['RZN_PAGE_TEST_BRIDGE_ENABLED', 'RZN_OFFLINE_FIXTURE',
+      'RZN_STANDALONE_FIXTURE', 'RZN_DOCUMENT_CAPTURE']) vi.stubEnv(flag, '0');
   });
   afterEach(() => vi.unstubAllEnvs());
 
-  it.each(['RZN_WHOLE_JOB_DEMO', 'RZN_OFFLINE_FIXTURE'])('protects existing output under %s', async flag => {
-    vi.stubEnv(flag, '1');
+  it.each([
+    ['offline fixture', ['RZN_OFFLINE_FIXTURE']],
+    ['standalone fixture', ['RZN_OFFLINE_FIXTURE', 'RZN_STANDALONE_FIXTURE']],
+    ['document capture', ['RZN_DOCUMENT_CAPTURE']],
+  ])('protects existing output under %s', async (_variant, flags) => {
+    vi.stubEnv('RZN_PAGE_TEST_BRIDGE_ENABLED', '1');
+    for (const flag of flags) vi.stubEnv(flag, '1');
     const distRootDir = await fs.mkdtemp(path.join(os.tmpdir(), 'rzn-guard-'));
     const sentinel = path.join(distRootDir, 'chrome', 'manifest.json');
     try {
       await fs.mkdir(path.dirname(sentinel));
       await fs.writeFile(sentinel, 'preserved');
-      await expect(buildFor('chrome', {rootDir: repoRoot, distRootDir, copyFiles: false}))
+      await expect(buildFor('chrome', {
+        rootDir: repoRoot, distRootDir, copyFiles: false, buildSignature: 'fixture-test',
+      }))
         .rejects.toThrow('outside its private build directory');
       expect(await fs.readFile(sentinel, 'utf8')).toBe('preserved');
     } finally {
       await fs.rm(distRootDir, {recursive: true, force: true});
     }
   });
+
+  it('production_bundle_has_no_test_hooks', async () => {
+    const output = await fs.mkdtemp(path.join(os.tmpdir(), 'rzn-production-bundle-'));
+    try {
+      await run('make', ['--no-print-directory', 'build-ext-production-proof'], {
+        cwd: repoRoot,
+        env: { ...process.env, RZN_EXTENSION_PROOF_ROOT: output },
+        timeout: 90_000,
+      });
+      const dir = path.join(output, 'dist', 'chrome');
+      const background = await fs.readFile(path.join(dir, 'background.js'), 'utf8');
+      expect(background).toContain(RZN_NATIVE_HOST_NAME);
+      const forbidden = [
+        '__rznTest', '__rznWholeJob', '__rznFixture', '__rznDocumentScope', '__rznRunner',
+        '__rznFleet', '__rznUpdater', '__rznNativeHostConfirmed', 'rzn_runner_spike_run',
+        'com.rzn.browser.whole_job_demo',
+        // Check stable strings as well as function names, which minification can rename.
+        'createPublicCatalog', '/public/v1/index.json',
+        'openGrantedFiles', 'rzn-granted-files',
+        'verifyEnrolledLocalScript', 'Local script needs approval for this pairing, revision and scope',
+        'captureOwnedFetch', 'Document observation expired',
+        'waitInOwnedDocument', 'Unsupported document wait',
+      ];
+      const leaked = forbidden.filter(marker => background.includes(marker));
+      expect(leaked).toEqual([]);
+
+      const base = await readJson(path.join(repoRoot, 'extension', 'src', 'manifest.base.json'));
+      const chrome = await readJson(path.join(repoRoot, 'extension', 'src', 'manifest.chrome.json'));
+      const manifest = await readJson(path.join(dir, 'manifest.json'));
+      expect(manifest).toEqual({ ...base, ...chrome, version: '2026.1214.102.3' });
+    } finally {
+      await fs.rm(output, { recursive: true, force: true });
+    }
+  }, 120_000);
 
   it('generates Chrome, Edge, and Chromium MV3 manifests from base plus overlays', async () => {
     for (const target of CHROMIUM_EXTENSION_TARGETS) {
