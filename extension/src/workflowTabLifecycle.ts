@@ -426,6 +426,9 @@ export class OwnedWorkflowTabs {
     const page = await this.check(tab);
     if (!page || !page.ready || !tab.page || page.documentId !== tab.page.documentId) {
       this.relinquish(tab.id);
+      // Once a warm Home reset has claimed a parked tab, an inconclusive
+      // check must not turn the same request into direct URL navigation.
+      if (run.scope.policy.home) throw homeUnverified();
       return;
     }
     try {

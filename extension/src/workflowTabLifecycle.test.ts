@@ -245,6 +245,18 @@ describe('owned whole-job tab lifecycle', () => {
     expect(f.navigated).toEqual([otherFeed]);
   });
 
+  it('does not bypass a warm Home reset when the parked document changed during adoption', async () => {
+    const f = setup();
+    await f.visit('cold', homeScope);
+    await f.tabs.finish('cold', true);
+    f.patch(10, {documentId: 'replacement'});
+    await expect(f.visit('warm', homeScope, otherFeed)).rejects.toMatchObject({code: 'WORK_TAB_HOME_UNVERIFIED'});
+    expect(f.created).toEqual([10]);
+    expect(f.navigated).toEqual([]);
+    expect(f.homeClicks).toEqual([]);
+    expect(f.closed).toEqual([]);
+  });
+
   it.each(['missing control', 'missing ready marker', 'unexpected destination'])('stops on Home verification failure: %s', async failure => {
     const f = setup();
     if (failure === 'missing control') f.removeHomeLink();
