@@ -2,7 +2,7 @@ import { z } from 'zod';
 import { isWorkflowId, type CatalogStorage, type ManifestFetcher } from '../fleet/catalog';
 import type { JobResult, JobRunResult, RunResultLike } from '../fleet/contract';
 import { loadJobManifest } from '../fleet/jobs';
-import { runWithStep, type StepFunction } from './index';
+import { runWithStep, type AbortableStepFunction, type StepFunction } from './index';
 import { JobConsumerError, resolveWholeJob, runWholeJob, type ResolvedWholeJob } from './jobConsumer';
 
 const unsigned = z.number().int().nonnegative().safe();
@@ -20,25 +20,26 @@ const assignment = z.object({
 }).strict();
 
 interface FleetConsumerDeps {
+  queue?: import('../fleet/queue').SiteQueue;
   catalog: CatalogStorage;
   fetchManifest: ManifestFetcher;
   /** Supplies the transport's browser broker only after validating source, revision and scope. */
-  stepFor(resolved: ResolvedWholeJob): StepFunction;
+  stepFor(resolved: ResolvedWholeJob): AbortableStepFunction;
   now?: () => number;
   projectResult?(result: JobRunResult, source: 'local' | 'cloud'): JobRunResult;
 }
 
 export type FleetWholeJobResult = JobResult & { run_result: JobRunResult & RunResultLike };
 
-function selectsTab(value: unknown, ignoreSessionPreference = false): boolean {
+function selectsTab(value: unknown): boolean {
   if (!value || typeof value !== 'object') return false;
   const fields = value as Record<string, unknown>;
   return fields.tab_ref != null || fields.current_tab_id != null || fields.tab_id != null ||
     fields.target_tab_id != null || fields.tab_ref_target === true || fields.use_active_tab === true ||
-    (!ignoreSessionPreference && fields.use_current_tab === true);
+    fields.use_current_tab === true;
 }
 
-function validateTabScope(resolved: ResolvedWholeJob): boolean {
+function validateTabScope(resolved: ResolvedWholeJob): void {
   const { manifest } = resolved;
   for (const entry of Array.isArray(manifest.steps) ? manifest.steps : []) {
     const action = entry && typeof entry === 'object' && !Array.isArray(entry) && entry.action;
@@ -49,20 +50,18 @@ function validateTabScope(resolved: ResolvedWholeJob): boolean {
     }
   }
   const runtime = manifest.runtime;
-  return runtime !== null && typeof runtime === 'object' && !Array.isArray(runtime) && runtime.requires_existing_session === true;
+  if (runtime && typeof runtime === 'object' && !Array.isArray(runtime) && runtime.requires_existing_session === true) {
+    throw new JobConsumerError('outside_grant');
+  }
 }
 
-function fleetStep(step: StepFunction, requiresSignedInBrowser: boolean): StepFunction {
+function fleetStep(step: StepFunction): StepFunction {
   return async (method, payload, timeoutMs) => {
-    // The shared runner translates the manifest's session hint into `use_current_tab` on the
-    // envelope. Cloud jobs can use existing cookies in the job's own tab, never a visible tab.
-    const fromSessionHint = method === 'browser.execute_step' && requiresSignedInBrowser;
-    if (selectsTab(payload, fromSessionHint) || selectsTab(payload?.step) || payload?.step?.type === 'switch_to_tab' ||
+    if (selectsTab(payload) || selectsTab(payload?.step) || payload?.step?.type === 'switch_to_tab' ||
         (method === 'browser.session_close' && payload?.keep_tab === true)) {
       throw new JobConsumerError('outside_grant');
     }
-    const scoped = fromSessionHint && payload?.use_current_tab === true ? { ...payload, use_current_tab: false } : payload;
-    return step(method, scoped, timeoutMs);
+    return step(method, payload, timeoutMs);
   };
 }
 
@@ -70,26 +69,53 @@ function fleetStep(step: StepFunction, requiresSignedInBrowser: boolean): StepFu
 export function createFleetConsumer(deps: FleetConsumerDeps) {
   const now = deps.now ?? Date.now;
   const lookup = (id: string, hash: string) => loadJobManifest(deps.catalog, deps.fetchManifest, id, hash);
-  return async (raw: unknown, deadlineMs: number, isCancelled: () => boolean): Promise<FleetWholeJobResult> => {
+  return async (raw: unknown, deadlineMs: number, isCancelled: () => boolean, recipient?: string): Promise<FleetWholeJobResult> => {
     const parsed = assignment.safeParse(raw);
     if (!parsed.success) throw new JobConsumerError('invalid_job');
     const { job_id, workflow_id, workflow_hash, params, lease_expires_at_ms, lane } = parsed.data;
     if (lane !== 'mine') throw new JobConsumerError('outside_grant');
-    const deadlineAt = now() + deadlineMs;
+    const saved = recipient ? deps.queue?.waitingFleet('fleet:' + recipient, job_id) : undefined;
+    const deadlineAt = saved?.options.deadline_ms ?? now() + deadlineMs;
     if (!Number.isSafeInteger(deadlineMs) || !Number.isSafeInteger(deadlineAt) || deadlineMs <= 0 || lease_expires_at_ms === undefined) {
       throw new JobConsumerError('execution_deadline_exceeded');
     }
     const resolved = await resolveWholeJob({ job_id, workflow_id, workflow_hash, params, options: { deadline_ms: deadlineAt } },
-      { source: 'cloud', lane, leaseExpiresAtMs: lease_expires_at_ms, isCancelled }, { loadManifest: lookup, now });
-    const requiresSignedInBrowser = validateTabScope(resolved);
-    const result = await runWholeJob(resolved, {
-      step: fleetStep(deps.stepFor(resolved), requiresSignedInBrowser),
-      now,
-      projectResult: deps.projectResult,
-      // Keep the production fleet RunResult identity. Job IDs are still unchanged in the session.
-      run: (manifest, params, options, step, onEvent) =>
-        runWithStep(manifest, params, { ...options, runId: `fleet-${job_id}` }, step, onEvent),
+      { source: 'cloud', lane, leaseExpiresAtMs: lease_expires_at_ms, isCancelled }, { loadManifest: saved?.manifest ? async () => saved.manifest : lookup, now });
+    validateTabScope(resolved);
+    if (isCancelled()) throw new JobConsumerError('cancelled');
+    let handler: AbortableStepFunction | undefined;
+    const execute = async (cancelled: () => boolean) => {
+      const current = {...resolved, isCancelled: () => cancelled() || isCancelled()};
+      if (current.isCancelled()) throw new JobConsumerError('cancelled');
+      handler = deps.stepFor(current);
+      const result = await runWholeJob(current, {
+        step: fleetStep(handler),
+        now,
+        projectResult: deps.projectResult,
+        // Keep the production fleet RunResult identity. Job IDs are still unchanged in the session.
+        run: (manifest, params, options, step, onEvent) =>
+          runWithStep(manifest, params, { ...options, runId: `fleet-${job_id}` }, step, onEvent),
+      });
+      return { ...result, run_result: { ...result.run_result } };
+    };
+    const queue = deps.queue;
+    if (!queue) return execute(isCancelled);
+    if (!recipient) throw new JobConsumerError('outside_grant');
+    // Derive the site only from the verified manifest. A workflow ID is not a site lock.
+    return new Promise<FleetWholeJobResult>((resolve, reject) => {
+      const finish = (reply: import('../fleet/queue').QueueReply) => {
+        if (reply.result) resolve(reply.result as FleetWholeJobResult);
+        else reject(new JobConsumerError(reply.error_code ?? reply.status));
+      };
+      void queue.submitFleet({
+        requester: 'fleet:' + recipient, jobId: job_id, site: resolved.site, account: resolved.account ?? 'profile',
+        job: {...resolved.job, manifest: resolved.manifest}, deadlineMs: resolved.deadlineAt, onTerminal: finish,
+      }, {
+        run: (_remaining, cancelled) => execute(cancelled),
+        abort: () => handler ? handler.abort?.() ?? false : true,
+      }).then(reply => {
+        if (reply.status !== 'running' && reply.status !== 'queued') finish(reply);
+      }, reject);
     });
-    return { ...result, run_result: { ...result.run_result } };
   };
 }

@@ -1,5 +1,7 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest';
-import { MemoryCatalogStorage } from '../fleet/catalog';
+import { createSiteQueue } from '../fleet/queue';
+import { createJobGate } from '../fleet/gate';
+import { MemoryCatalogStorage, MemoryKeyValueStore } from '../fleet/catalog';
 import { manifestContentHash, type JobRunResult, type JsonObject } from '../fleet/contract';
 import { createFleetConsumer } from './fleetConsumer';
 import type { RunOptions, StepFunction } from './index';
@@ -12,7 +14,7 @@ vi.mock('./index', () => ({ runWithStep }));
 const now = () => 1_720_000_000_000;
 const leaseExpires = now() + 1000;
 const manifest: JsonObject = {
-  id: 'example/search', system: 'example', runtime: { requires_existing_session: true },
+  id: 'example/search', system: 'example', runtime: { requires_existing_session: false },
   params: { properties: { query: { kind: 'string', required: true } } },
   steps: [{ id: 'query', action: { kind: 'execute_javascript', inputs: { script: 'return window.__rzn_params.query;' } } }],
 };
@@ -34,9 +36,16 @@ async function fixture(revision = manifest) {
   return { catalog, fetchManifest, step, stepFor, wire, deps: { catalog, fetchManifest, stepFor, now } };
 }
 
-beforeEach(() => runWithStep.mockReset());
+beforeEach(() => { runWithStep.mockReset(); });
 
 describe('fleet whole-job adapter', () => {
+  it('explicit_tab_local_only: refuses a cloud manifest requiring the active session before any step', async () => {
+    const { deps, wire, stepFor } = await fixture({...manifest, runtime: {requires_existing_session: true}});
+    await expect(createFleetConsumer(deps)(wire, 1000, () => false)).rejects.toMatchObject({code: 'outside_grant'});
+    expect(stepFor).not.toHaveBeenCalled();
+    expect(runWithStep).not.toHaveBeenCalled();
+  });
+
   it('fetches exactly the assigned revision and preserves the projected production RunResult', async () => {
     const { catalog, deps, fetchManifest, step, stepFor, wire } = await fixture();
     const old = { ...manifest, version: 'old' };
@@ -48,7 +57,7 @@ describe('fleet whole-job adapter', () => {
         runId: 'fleet-fixture', deadlineMs: 1000, workflowHash: wire.workflow_hash,
         session: { origin: 'fleet', jobId: 'fixture', site: 'example' },
       });
-      await guardedStep('browser.execute_step', { use_current_tab: true, step: { type: 'execute_javascript' } }, 100);
+      await guardedStep('browser.execute_step', { use_current_tab: false, step: { type: 'execute_javascript' } }, 100);
       return {
         version: 'rzn.run_result', run_id: opts.runId, workflow_id: wire.workflow_id, status: 'failed',
         output: [{ title: 'Partially collected data' }], debug: { trace_id: 'fixture-trace' },
@@ -128,6 +137,7 @@ describe('fleet whole-job adapter', () => {
         { step: { type: 'switch_to_tab' } },
         { tab_ref: 'rzn://browser/other/tab/4' },
         { current_tab_id: 4 },
+        { use_current_tab: true },
         { step: { type: 'execute_javascript', use_current_tab: true } },
       ]) {
         await expect(scoped('browser.execute_step', payload, 50)).rejects.toMatchObject({ code: 'outside_grant' });
@@ -137,4 +147,28 @@ describe('fleet whole-job adapter', () => {
     await createFleetConsumer(deps)(wire, 1000, () => false);
     expect(step).not.toHaveBeenCalled();
   });
+});
+
+it('local_and_cloud_share_queue: lock on the verified manifest system even under a different workflow prefix', async () => {
+  const kv = new MemoryKeyValueStore();
+  const queue = createSiteQueue(createJobGate(kv, now), kv, now, {session:kv});
+  await queue.ready;
+  let release!: () => void;
+  const hold = new Promise<void>(resolve => { release = resolve; });
+  const request = {requester: 'local', jobId: 'other', site: 'reddit', payload: {}, account: 'alice'};
+  expect(queue.submit(request, () => hold).status).toBe('running');
+  const {deps, wire} = await fixture({...manifest, system: 'reddit'});
+  const cloud = createFleetConsumer({...deps, queue});
+  runWithStep.mockImplementation(async (_manifest, _params, opts) => ({
+    version: 'rzn.run_result', status: 'succeeded', workflow_id: wire.workflow_id, run_id: opts.runId!, output: [],
+  }));
+  const waiting = cloud(wire, 500, () => false, 'device');
+  await vi.waitFor(() => expect(queue.status('fleet:device', 'fixture')?.status).toBe('queued'));
+  expect(runWithStep).not.toHaveBeenCalled();
+  const unrelated = await fixture({...manifest, system: 'linkedin'});
+  await createFleetConsumer({...unrelated.deps, queue})({...unrelated.wire, job_id: 'second'}, 500, () => false, 'device');
+  expect(runWithStep).toHaveBeenCalledOnce();
+  release();
+  await waiting;
+  expect(runWithStep.mock.calls.map(args => args[0].system)).toEqual(['linkedin', 'reddit']);
 });

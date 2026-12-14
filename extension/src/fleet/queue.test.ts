@@ -96,11 +96,14 @@ it('applies backpressure without accepting more work or evicting a live job', as
   expect(queue.submit(request('0'), run).status).toBe('queued');
   queue.cancel('paired', '0');
   expect(queue.submit(request('extra'), run).status).toBe('queued');
+  expect(queue.canPoll()).toBe(true);
   expect(queue.submit(request('runnable', 'other'), run).status).toBe('running');
+  expect(queue.canPoll()).toBe(false);
   expect(queue.submit(request('overflow', 'other'), run).status).toBe('backpressure');
   expect(run).not.toHaveBeenCalled();
   await vi.advanceTimersByTimeAsync(0);
   expect(run).toHaveBeenCalledOnce();
+  expect(queue.canPoll()).toBe(true);
 });
 
 it('a stale callback cannot release the next reservation or overwrite its own expiry', async () => {
@@ -136,7 +139,7 @@ it('a stale callback cannot release the next reservation or overwrite its own ex
   expect(gate.current()).toBeNull();
 });
 
-it('keeps a challenge cooldown across restart and never shortens it to meet a caller deadline', async () => {
+it('challenge_and_pause_respected: keeps a challenge cooldown across restart and never shortens it to meet a caller deadline', async () => {
   const kv = new MemoryKeyValueStore();
   const first = createSiteQueue(createJobGate(kv), kv);
   await first.ready;
@@ -144,11 +147,18 @@ it('keeps a challenge cooldown across restart and never shortens it to meet a ca
   await vi.advanceTimersByTimeAsync(0);
   const next = createSiteQueue(createJobGate(kv), kv);
   await next.ready;
-  next.updatePauses([]);
+  expect(CHALLENGE_COOLDOWN_MS).toBe(15 * 60_000);
+  next.updatePauses([{system:'paused', reason:'site_challenge', until_ms:Date.now() + 500}]);
+  const other = vi.fn(async () => null);
+  expect(next.submit(request('outside','other'), other).status).toBe('running');
+  expect(next.submit(request('cloud','paused'), other).status).toBe('queued');
+  await vi.advanceTimersByTimeAsync(0);
+  expect(other).toHaveBeenCalledOnce();
   const run = vi.fn(async () => null);
   next.submit(request('expires'), run);
   await vi.advanceTimersByTimeAsync(CHALLENGE_COOLDOWN_MS - 1);
   expect(run).not.toHaveBeenCalled();
+  expect(other).toHaveBeenCalledTimes(2);
   expect(next.submit(request('allowed'), run).status).toBe('queued');
   await vi.advanceTimersByTimeAsync(1);
   expect(run).toHaveBeenCalledOnce();
@@ -234,7 +244,7 @@ it('queued_local_waits_no_busy: Reddit and LinkedIn overlap, Reddit aliases neve
   const first = deferred(), second = deferred();
   const order: string[] = [];
   queue.submit(request('r1', 'reddit'), async () => { order.push('r1'); await first.promise; });
-  queue.submit(request('r2', 'https://old.reddit.com/r/test'), async () => { order.push('r2'); });
+  queue.submit({...request('r2', 'https://old.reddit.com/r/test'), account: 'second-account'}, async () => { order.push('r2'); });
   queue.submit(request('l1', 'linkedin'), async () => { order.push('l1'); await second.promise; });
   await vi.advanceTimersByTimeAsync(1);
   expect(order).toEqual(['r1', 'l1']);
@@ -345,7 +355,7 @@ it('ends queue waiting at the cap without shortening a running job deadline', as
   await vi.advanceTimersByTimeAsync(0);
 });
 
-it('releases a hung deadline only after the grace and a confirmed fence', async () => {
+it('deadline_aborts_and_frees_slot: releases a hung deadline only after the grace and a confirmed fence', async () => {
   const kv = new MemoryKeyValueStore();
   const queue = createSiteQueue(createJobGate(kv), kv, Date.now, {session: kv});
   const old = deferred(), next = deferred(), confirming = deferred();

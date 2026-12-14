@@ -82,6 +82,7 @@ export interface FleetBootDeps {
   runJob?: JobRunnerDeps['run'];
   localJobs?: boolean;
   jobDispatch?: BrokerDispatch;
+  abortSession?: (sessionId: string, preserveTab: boolean) => Promise<boolean>;
   ownedTabs?: import('../workflowTabLifecycle').OwnedWorkflowTabs;
   storageReady?: Promise<void>;
   wholeJob?: JobRunnerDeps['wholeJob'];
@@ -154,12 +155,14 @@ export function createFleetBoot(deps: FleetBootDeps): FleetBoot {
     } catch { return false; }
   };
   const dispatch = deps.jobDispatch;
+  const queue = deps.wholeJob || dispatch || deps.localJobs ? createSiteQueue(gate, deps.kv, deps.now, dispatch || deps.localJobs ? {session: deps.session} : {}) : undefined;
   const wholeJob = dispatch ? createFleetConsumer({
+    queue,
     catalog: deps.catalog, fetchManifest: (id, hash) => client.fetchManifest(id, hash),
     stepFor: resolved => brokerStepFunction(dispatch, resolved.isCancelled, undefined, deps.ownedTabs && {
       tabs: deps.ownedTabs, source: 'fleet', requester: resolved.job.job_id,
       site: resolved.site, account: resolved.account, workflowHash: resolved.job.workflow_hash,
-    }),
+    }, deps.abortSession),
     now: deps.now,
     projectResult: result => {
       const error = result.error;
@@ -167,7 +170,6 @@ export function createFleetBoot(deps: FleetBootDeps): FleetBoot {
         ? {...result, error: {...error, message: failureMessage(error.message, undefined)}} : result;
     },
   }) : deps.wholeJob;
-  const queue = wholeJob || deps.localJobs ? createSiteQueue(gate, deps.kv, deps.now, deps.localJobs ? {session: deps.session} : {}) : undefined;
   let enrolled = false;
   const serverUrl = async () => (await deps.account.getDeviceToken())?.server_url ?? '';
   const emailAlerts = deps.emailAlerts ?? createEmailAlerts({ getDeviceToken: () => deps.account.getDeviceToken(), fetch: deps.fetch });
@@ -195,6 +197,7 @@ export function createFleetBoot(deps: FleetBootDeps): FleetBoot {
         loadManifest: (id, hash) => loadJobManifest(deps.catalog, client.fetchManifest, id, hash),
         run: deps.runJob,
         wholeJob,
+        sharedQueue: !!dispatch,
         queue,
         canGiveBack: deps.canGiveBack,
         keepalive: deps.keepalive,
@@ -288,6 +291,10 @@ export function createFleetBoot(deps: FleetBootDeps): FleetBoot {
         onDifferent: (system) => deps.notify?.differentAccount(system),
       }) : undefined;
 
+  // An alarm that wakes the worker can arrive while start() is awaiting storage.
+  // Complete orphan recovery before a new poll can replace the active record.
+  let recovery: Promise<void> | undefined;
+  const recoverJobs = () => recovery ??= jobs?.recover() ?? Promise.resolve();
   const client: FleetClient = createFleetClient({
     serverUrl,
     getDeviceToken,
@@ -414,7 +421,7 @@ export function createFleetBoot(deps: FleetBootDeps): FleetBoot {
         const alarms = deps.alarms ?? globalThis.chrome?.alarms;
         if (alarms && !await alarms.get(expiryAlarm)) await alarms.create(expiryAlarm, {periodInMinutes: 1});
       }
-      await jobs?.recover();
+      await recoverJobs();
       notice = (await deps.kv.get<UpdateNotice>(UPDATE_NOTICE_KEY)) ?? NO_NOTICE;
       if (notice.updateNeeded) {
         // A reload with a newer manifest clears the notice before the next check-in.
@@ -429,6 +436,7 @@ export function createFleetBoot(deps: FleetBootDeps): FleetBoot {
         return true;
       }
       if (alarm.name !== CHECK_IN_ALARM) return false;
+      if (dispatch) await recoverJobs();
       await settle(await client.checkIn());
       await jobs?.flushPending();
       return true;

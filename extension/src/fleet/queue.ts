@@ -1,4 +1,4 @@
-// One local queue per extension worker. Site slots are independent; waiting jobs
+// One local and fleet queue per extension worker. Site slots are independent; waiting jobs
 // and compact terminal state survive worker restarts in the session journal.
 import { normalizeSiteKey } from './siteSlots';
 import { activeSitePauses, type KeyValueStore } from './catalog';
@@ -64,9 +64,11 @@ interface Entry {
   started?: boolean;
   abortAt?: number;
   aborting?: boolean;
+  resolveDrain?: () => void;
 }
 
 const key = (requester: string, jobId: string) => JSON.stringify([requester, jobId]);
+const isFleet = (requester: string) => requester.startsWith('fleet:');
 
 // Inputs arrive as JSON. Sort keys so a reconnect may reserialize the same object.
 function fingerprint(site: string, account: string, payload: unknown): string {
@@ -165,9 +167,13 @@ export function createSiteQueue(
       entry.abortAt = (outcome.status === 'expired' ? Math.min(now(), entry.deadline) : now()) + QUEUE_ABORT_GRACE_MS;
     }
     const settled = persist && entry.durable && !unavailable ? checkpoint() : Promise.resolve();
+    // Record cancellation immediately for crash recovery, but do not tell the
+    // local requester cleanup is complete until the runner or broker releases.
+    const drain = entry.durable && !isFleet(entry.requester) && entry.lease && outcome.status === 'cancelled'
+      ? new Promise<void>(resolve => { entry.resolveDrain = resolve; }) : undefined;
     const notify = entry.onTerminal;
     entry.onTerminal = undefined;
-    void settled.then(() => {
+    void Promise.all([settled, drain]).then(() => {
       try { notify?.(entry.reply); } catch { /* status is still available on reconnect */ }
     }, () => {
       try { notify?.({job_id: entry.reply.job_id, status: 'failed', error_code: 'queue_unavailable'}); } catch { /* best effort */ }
@@ -178,6 +184,8 @@ export function createSiteQueue(
     lease.release();
     if (active.get(entry.site) !== entry) return;
     active.delete(entry.site);
+    entry.resolveDrain?.();
+    entry.resolveDrain = undefined;
     entry.lease = undefined;
     entry.execution = undefined;
     // Eligible sites launch independently. Preserve arrival order within each site.
@@ -270,7 +278,10 @@ export function createSiteQueue(
       const entry = pending[0];
       if (!entry.admitted) continue;
       if (!entry.execution) {
-        if (!entry.job || !executor) continue;
+        // Restored cloud work keeps its place in line, but the desktop executor
+        // must never consume it. Fleet recovery verifies the device and lease
+        // before reattaching the original job's execution and result callback.
+        if (!entry.job || !executor || isFleet(entry.requester)) continue;
         try {
           entry.execution = executor(entry.requester, entry.job);
           entry.onTerminal ??= entry.execution.onTerminal;
@@ -370,6 +381,17 @@ export function createSiteQueue(
     return result;
   }
 
+  function waitingFleet(requester: string, jobId: string): JobEnvelope | undefined {
+    const entry = records.get(key(requester, jobId));
+    if (!isFleet(requester) || entry?.reply.status !== 'queued' || entry.execution || entry.lease) return;
+    return structuredClone(entry.job);
+  }
+
+  function submitFleet(request: DurableQueueRequest, execution: QueueExecution): Promise<QueueReply> {
+    if (!isFleet(request.requester)) return Promise.resolve(failure(request.jobId, 'invalid_request'));
+    return submitDurable(request, execution);
+  }
+
   async function admitDurably(request: DurableQueueRequest, execution?: QueueExecution): Promise<QueueReply> {
     await ready;
     const {jobId} = request;
@@ -379,6 +401,17 @@ export function createSiteQueue(
       const {manifest, ...jobRef} = job;
       if (!manifest || jobId !== jobRef.job_id || !/^[a-f0-9]{64}$/.test(jobRef.workflow_hash)) return failure(jobId, 'invalid_request');
       const signature = await manifestContentHash([normalizeSiteKey(request.site), request.account, jobRef]);
+      const restored = records.get(key(request.requester, jobId));
+      if (execution && isFleet(request.requester) && restored?.reply.status === 'queued'
+          && !restored.execution && !restored.lease) {
+        if (restored.fingerprint !== signature || restored.site !== normalizeSiteKey(request.site)
+            || restored.deadline !== request.deadlineMs) return failure(jobId, 'job_conflict');
+        restored.execution = execution;
+        restored.onTerminal = request.onTerminal ?? execution.onTerminal;
+        pump();
+        await writes;
+        return restored.reply;
+      }
       const {entry, reply} = admit(request, signature, execution, job);
       if (!entry) {
         await writes;
@@ -422,12 +455,32 @@ export function createSiteQueue(
     try {
       operation(requester, jobId);
       await writes;
-      return unavailable ? failure(jobId, 'queue_unavailable') : records.get(key(requester, jobId))?.reply ?? null;
+      const entry = records.get(key(requester, jobId));
+      if (unavailable) return failure(jobId, 'queue_unavailable');
+      if (entry?.resolveDrain) return {job_id: jobId, status: 'running' as const};
+      return entry?.reply ?? null;
     } catch { return failure(jobId, 'queue_unavailable'); }
   }
 
   return {
-    ready, submit, submitDurable, updatePauses, observe, status, cancel,
+    ready, submit, submitDurable, submitFleet, waitingFleet, updatePauses, observe, status, cancel,
+    async cancelFleet(requester: string, jobId: string) {
+      if (!isFleet(requester)) return;
+      // Cancellation can race a still-hashing admission.
+      await admissions;
+      await durableReply(cancel, requester, jobId);
+    },
+    async pruneFleet(requester?: string, jobId?: string) {
+      await ready;
+      for (const entry of records.values()) {
+        if (isFleet(entry.requester) && !entry.execution && entry.reply.status === 'queued'
+            && (entry.requester !== requester || entry.reply.job_id !== jobId)) {
+          finish(entry, {status: 'cancelled'});
+        }
+      }
+      pump();
+      await writes;
+    },
     async queueId(): Promise<string> {
       await ready;
       if (!queueId || unavailable) throw new Error('queue storage unavailable');
@@ -441,7 +494,8 @@ export function createSiteQueue(
       pump();
       // The destination is unknown until assignment. The fleet owns a separate
       // single flight, but still has to reserve the actual site before starting.
-      return initialized && !unavailable && !gate.hasExclusiveHold();
+      return initialized && !unavailable && !gate.hasExclusiveHold() && records.size < HISTORY_LIMIT
+        && [...records.values()].filter(e => e.forgetAt === undefined).length < QUEUE_LIMIT;
     },
     available(site?: string): boolean {
       pump();
