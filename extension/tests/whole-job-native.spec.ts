@@ -47,7 +47,7 @@ function manifest(name: string, script: string, screenshot = false) {
       step('read', 'execute_javascript', {world: 'isolated', return_value: true, script}, ['read_only']),
       ...(screenshot ? [step('clip', 'take_screenshot', {selector: '#capture', format: 'png'}, ['read_only', 'file_write'])] : []),
     ],
-    result: {contract: 'none', include_debug: false, output_selector: {step_id: 'read', path: '$'}},
+    result: {contract: 'none', include_debug: false, output_selector: {step_id: 'read', path: '$.result'}},
   };
 }
 

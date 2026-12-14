@@ -4,7 +4,7 @@ import { createHash } from 'node:crypto';
 import fs from 'node:fs/promises';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { browserBundle } from './browserBundle';
+import { browserBundle as defaultBundle } from './browserBundle';
 import { wakeBackground } from './wake-background';
 
 const root = fileURLToPath(new URL('../../../', import.meta.url));
@@ -81,10 +81,18 @@ async function attachWorker(context: BrowserContext, url: string): Promise<Worke
   return worker as unknown as Worker;
 }
 
+type NativeJobsOptions = {
+  normalBackgroundScheduling?: boolean;
+  bundle?: string;
+  binary?: string;
+  nativeHost?: string;
+  loopbackHttps?: { host: 'old.reddit.com' | 'www.linkedin.com'; port: number };
+};
+
 // Keep sockets under /tmp: macOS Unix socket names have a short byte limit.
-export async function startNativeJobs() {
-  const cli = await fs.realpath(process.env.RZN_BROWSER_BIN ?? path.join(root, 'target/debug/rzn-browser'));
-  const host = await fs.realpath(process.env.RZN_NATIVE_HOST_BIN ?? path.join(root, 'target/debug/rzn-native-host'));
+export async function startNativeJobs({ normalBackgroundScheduling = false, loopbackHttps, bundle: browserBundle = defaultBundle, binary, nativeHost }: NativeJobsOptions = {}) {
+  const cli = await fs.realpath(binary ?? process.env.RZN_BROWSER_BIN ?? path.join(root, 'target/debug/rzn-browser'));
+  const host = await fs.realpath(nativeHost ?? process.env.RZN_NATIVE_HOST_BIN ?? path.join(root, 'target/debug/rzn-native-host'));
   const { key } = JSON.parse(await fs.readFile(path.join(browserBundle, 'manifest.json'), 'utf8'));
   if (typeof key !== 'string') throw Error('The test bundle requires a stable extension key');
   const extensionId = createHash('sha256').update(Buffer.from(key, 'base64')).digest('hex')
@@ -181,11 +189,14 @@ export async function startNativeJobs() {
     await fs.rm(marker, {force: true});
     const context = await chromium.launchPersistentContext(profileDir, {
       channel: 'chromium', headless: true, env, deviceScaleFactor: 1,
-      ignoreDefaultArgs: ['--disable-extensions'],
+      ignoreDefaultArgs: ['--disable-extensions', ...(normalBackgroundScheduling ? [
+        '--disable-background-timer-throttling', '--disable-backgrounding-occluded-windows', '--disable-renderer-backgrounding',
+      ] : [])],
       args: [
         `--disable-extensions-except=${browserBundle}`, `--load-extension=${browserBundle}`,
-        '--host-resolver-rules=EXCLUDE localhost, EXCLUDE 127.0.0.1, MAP * ~NOTFOUND',
-        `--proxy-server=${deniedProxy}`, '--proxy-bypass-list=127.0.0.1;localhost',
+        `--host-resolver-rules=${loopbackHttps ? `MAP ${loopbackHttps.host} 127.0.0.1:${loopbackHttps.port}, ` : ''}EXCLUDE localhost, EXCLUDE 127.0.0.1, MAP * ~NOTFOUND`,
+        ...(loopbackHttps ? ['--no-proxy-server', '--ignore-certificate-errors'] :
+          [`--proxy-server=${deniedProxy}`, '--proxy-bypass-list=127.0.0.1;localhost']),
         '--disable-background-networking', '--disable-component-update', '--disable-sync',
       ],
     });

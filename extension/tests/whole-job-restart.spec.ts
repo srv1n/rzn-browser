@@ -54,7 +54,7 @@ async function startPageFixture(blocked: string[]) {
           side_effects: ['read_only'],
         } },
       ],
-      result: { output_selector: { step_id: 'read', path: '$' } },
+      result: { output_selector: { step_id: 'read', path: '$.result' } },
     },
     async close() {
       server.closeAllConnections();
