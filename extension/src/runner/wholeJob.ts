@@ -6,14 +6,19 @@ import {
   demoPersonalRead, permitsPersonalRead, requireJob, REVIEWED_DIGEST, verifiedRevision, type PersonalReadGrant,
 } from '../fleet/scriptAuthority';
 import { type OwnedWorkflowTabs, listingWorkTabPolicy } from '../workflowTabLifecycle';
-import { brokerStepFunction, loadRunner, type BrokerDispatch } from './index';
-import { runWorkflow } from './pkg/rzn_runner.js';
+import { brokerStepFunction, loadRunner, runWithStep, type BrokerDispatch, type RunOptions, type RunnerEventSink } from './index';
 
 const fields = ['job_id', 'workflow_id', 'workflow_hash', 'params'];
 const fleetFields = [...fields, 'lane', 'priority', 'single_delivery', 'lease_expires_at_ms', 'execution_deadline_seconds', 'contract'];
 export { REVIEWED_DIGEST };
 type Source = 'local' | 'fleet';
 type ReadPersonalGrant = () => PersonalReadGrant | null;
+/** Trusted in-worker inputs; these are never taken from the job envelope. */
+type WholeJobRunOptions = Pick<RunOptions, 'approvalMode' | 'continueOnTimeout' | 'stepRpcGraceMs' | 'snapshotMode' | 'screenshots'> & {
+  tabRef?: string;
+  retainTabOnClose?: boolean;
+  onEvent?: RunnerEventSink;
+};
 
 async function resolveWholeJob(job: FleetJobAssignment, source: Source, personalGrant: ReadPersonalGrant) {
   requireJob(source === 'local' || source === 'fleet', 'outside_grant', 'Unknown transport');
@@ -55,7 +60,10 @@ export function createWholeJobConsumer(
   workTabs?: OwnedWorkflowTabs,
   personalGrant: ReadPersonalGrant = () => demoPersonalRead,
 ) {
-  return async (job: FleetJobAssignment, source: Source, deadlineMs = 90_000, cancelled = () => false, requesterId = '') => {
+  return async (
+    job: FleetJobAssignment, source: Source, deadlineMs = 90_000, cancelled = () => false, requesterId = '',
+    { onEvent, tabRef, retainTabOnClose, ...options }: WholeJobRunOptions = {},
+  ) => {
     let result: RunResultLike;
     try {
       job = structuredClone(job);
@@ -67,13 +75,18 @@ export function createWholeJobConsumer(
       requireJob(remaining > 0 && !isCancelled(), 'outside_grant', 'Expired or cancelled before execution');
       const step = brokerStepFunction(dispatch, isCancelled, workTabs && {
         tabs: workTabs,
-        scope: {source, requesterId, account: 'guest', workflowHash: job.workflow_hash, policy: listingWorkTabPolicy},
+        scope: {source, requesterId, system: manifest.system, account: 'guest', workflowHash: job.workflow_hash, policy: listingWorkTabPolicy},
       });
       onInvoke(job.job_id);
-      result = await runWorkflow(manifest, params, {
+      result = await runWithStep(manifest, params, {
+        ...options,
         source, runId: job.job_id, workflowHash: job.workflow_hash, deadlineMs: remaining, isCancelled,
-        ...(workTabs && {session: {origin: source, jobId: job.job_id, retainTabOnClose: true, account: 'guest', site: listingWorkTabPolicy.site}}),
-      }, step, () => {});
+        session: {
+          origin: source, jobId: job.job_id, tabRef,
+          retainTabOnClose: retainTabOnClose ?? Boolean(workTabs),
+          ...(workTabs && { account: 'guest', site: listingWorkTabPolicy.site }),
+        },
+      }, step, onEvent);
     } catch (error: any) {
       result = {version: 'rzn.run_result', run_id: job?.job_id ?? '', workflow_id: job?.workflow_id ?? '', status: 'failed', error: {code: error?.code || 'runner_failed', message: error?.message || String(error)}};
     }

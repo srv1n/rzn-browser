@@ -70,6 +70,8 @@ function setup(takeOverDuringCreation = false) {
   let tabId = 10;
   let documentId = 0;
   let homeReady = false;
+  let homeLink = true;
+  let homeArrival: string | undefined;
   const cleanPage = (url: string): WorkTabPage => ({
     url, documentId: String(++documentId), account: 'guest', dirty: false,
     blocked: false, ready: true, homeReady,
@@ -79,6 +81,7 @@ function setup(takeOverDuringCreation = false) {
   const inspected: number[] = [];
   const closed: number[] = [];
   const navigated: string[] = [];
+  const homeClicks: string[] = [];
   const tabs = new OwnedWorkflowTabs({
     create: async url => {
       const id = tabId++;
@@ -96,6 +99,14 @@ function setup(takeOverDuringCreation = false) {
       navigated.push(url);
       pages.set(id, cleanPage(url));
     },
+    clickHome: async (id, _, page, policy, assertOwned) => {
+      assertOwned();
+      if (!homeLink || !policy.home) return { ...page, homeClicked: false };
+      homeClicks.push(policy.home.url);
+      const url = homeArrival ?? policy.home.url;
+      pages.set(id, cleanPage(url));
+      return { ...page, homeClicked: true };
+    },
     wait: async () => {},
     close: async id => {
       closed.push(id);
@@ -112,7 +123,9 @@ function setup(takeOverDuringCreation = false) {
     return await tabs.navigate(id, url, 50);
   }
 
-  return { tabs, pages, created, inspected, closed, navigated, patch, visit, elapsed: (ms: number) => { now += ms; }, readyHome: () => { homeReady = true; } };
+  return { tabs, pages, created, inspected, closed, navigated, homeClicks, patch, visit,
+    elapsed: (ms: number) => { now += ms; }, readyHome: () => { homeReady = true; },
+    removeHomeLink: () => { homeLink = false; }, redirectHome: (url: string) => { homeArrival = url; } };
 }
 
 describe('owned whole-job tab lifecycle', () => {
@@ -200,33 +213,46 @@ describe('owned whole-job tab lifecycle', () => {
     expect([...f.pages.keys()]).toEqual([1, 2, 11]);
   });
 
-  it('home_state_verified: leaves the failed Home tab and uses only the explicitly approved fresh start', async () => {
+  const homeScope = { ...defaultScope, system: 'reddit' };
+  const home = 'https://old.reddit.com/';
+
+  it('clicks the reviewed Home control on a warm claim with a different target', async () => {
     const f = setup();
-    const home = 'https://old.reddit.com/';
-    const scope: OwnedWorkTabScope = { ...defaultScope, policy: {
-      ...listingWorkTabPolicy, home: { url: home, readySelector: '#home', fallback: 'approved_start' },
-    } };
-    await f.visit('cold', scope);
+    f.readyHome();
+    await f.visit('cold', homeScope);
     await f.tabs.finish('cold', true);
-    await expect(f.visit('warm', scope, otherFeed)).resolves.toMatchObject({ tabId: 11, reused: false });
-    expect(f.navigated).toEqual([home]);
-    expect(f.closed).toEqual([]);
-    expect(f.pages.get(10)?.url).toEqual(home);
-    expect(f.pages.get(11)?.url).toEqual(otherFeed);
-    await expect(f.visit('unapproved', scope, 'https://old.reddit.com/submit')).rejects.toMatchObject({ code: 'WORK_TAB_TARGET_NOT_APPROVED' });
-    expect(f.created).toEqual([10, 11]);
+    await expect(f.visit('warm', homeScope, otherFeed)).resolves.toMatchObject({ tabId: 10, reused: true });
+    expect(f.created).toEqual([10]);
+    expect(f.homeClicks).toEqual([home]);
+    expect(f.navigated).toEqual([otherFeed]);
   });
 
-  it('does not proceed on Home failure when fallback was not approved', async () => {
+  it.each(['missing control', 'missing ready marker', 'unexpected destination'])('stops on Home verification failure: %s', async failure => {
     const f = setup();
-    const home = 'https://old.reddit.com/';
-    const scope: OwnedWorkTabScope = { ...defaultScope, policy: {
-      ...listingWorkTabPolicy, home: { url: home, readySelector: '#home', fallback: 'stop' },
-    } };
-    await f.visit('cold', scope);
+    if (failure === 'missing control') f.removeHomeLink();
+    if (failure === 'unexpected destination') {
+      f.readyHome();
+      f.redirectHome(`${home}login/`);
+    }
+    await f.visit('cold', homeScope);
     await f.tabs.finish('cold', true);
-    await expect(f.visit('warm', scope, otherFeed)).rejects.toMatchObject({ code: 'WORK_TAB_HOME_UNVERIFIED' });
+    await expect(f.visit('warm', homeScope, otherFeed)).rejects.toMatchObject({ code: 'WORK_TAB_HOME_UNVERIFIED' });
     expect(f.created).toEqual([10]);
-    expect(f.navigated).toEqual([home]);
+    expect(f.navigated).toEqual([]);
+    expect(f.homeClicks).toEqual(failure === 'missing control' ? [] : [home]);
+    expect(f.closed).toEqual([]);
+  });
+
+  it('keeps exact-page reuse even with Home, and direct navigation without a Home policy', async () => {
+    const f = setup();
+    f.removeHomeLink();
+    await f.visit('cold-home', homeScope);
+    await f.tabs.finish('cold-home', true);
+    await expect(f.visit('same', homeScope)).resolves.toMatchObject({ tabId: 10, skipped: true });
+    await f.visit('cold-default');
+    await f.tabs.finish('cold-default', true);
+    await expect(f.visit('warm-default', defaultScope, otherFeed)).resolves.toMatchObject({ tabId: 11, reused: true });
+    expect(f.homeClicks).toEqual([]);
+    expect(f.navigated).toEqual([otherFeed]);
   });
 });

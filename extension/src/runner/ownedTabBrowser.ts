@@ -1,5 +1,6 @@
 import { createOwnedInactiveTab } from '../ui/fleetWindow';
-import { OwnedWorkflowTabs, type WorkTabPolicy } from '../workflowTabLifecycle';
+import { OwnedWorkflowTabs } from '../workflowTabLifecycle';
+import { inspectWorkPage } from './homePolicy';
 
 const SWEEP_ALARM = 'rzn_owned_work_tabs_sweep';
 
@@ -9,41 +10,7 @@ function available(tab: chrome.tabs.Tab, windowId: number, url: string): boolean
     !tab.pendingUrl && tab.status === 'complete' && tab.url === url;
 }
 
-// Runs in the isolated top frame of a tab the extension already owns. Report
-// state only: no form values, user text, or unrelated tabs leave the document.
-function inspectWorkPage(policy: WorkTabPolicy) {
-  const accountLink = document.querySelector<HTMLAnchorElement>(policy.accountSelector);
-  let account: string | null = null;
-  if (accountLink) {
-    const accountPath = new URL(accountLink.href).pathname;
-    account = accountPath.match(new RegExp(policy.accountPath, 'i'))?.[1]?.toLowerCase() ?? null;
-  } else if (document.querySelector(policy.guestSelector)) {
-    account = 'guest';
-  }
-
-  const dirty = Array.from(document.querySelectorAll<HTMLInputElement | HTMLTextAreaElement | HTMLSelectElement>('input, textarea, select')).some(control => {
-    if (control instanceof HTMLSelectElement) {
-      return Array.from(control.options).some((option, index, options) =>
-        option.selected !== (option.defaultSelected || (index === 0 && !control.multiple && !options.some(o => o.defaultSelected))));
-    }
-    if (control instanceof HTMLInputElement) {
-      if (control.type === 'hidden' || control.type === 'button' || control.type === 'submit' || control.type === 'reset') return false;
-      if (control.type === 'checkbox' || control.type === 'radio') return control.checked !== control.defaultChecked;
-      if (control.type === 'file') return !!control.files?.length;
-    }
-    return control.value !== control.defaultValue;
-  }) || Array.from(document.querySelectorAll<HTMLElement>('[contenteditable]')).some(el => el.isContentEditable && (!!el.textContent?.trim() || !!el.querySelector('img,video,audio,iframe')));
-
-  return {
-    url: location.href,
-    account,
-    dirty,
-    challenge: !!document.querySelector(policy.challengeSelector),
-    blocked: !!document.querySelector(policy.blockedSelector),
-    ready: !!document.querySelector(policy.readySelector),
-    homeReady: !!policy.home && !!document.querySelector(policy.home.readySelector),
-  };
-}
+type WorkPageInjection = chrome.scripting.InjectionResult<ReturnType<typeof inspectWorkPage>> & { documentId?: string };
 
 export function installOwnedWorkflowTabs(wait: (tabId: number, timeoutMs: number) => Promise<void>): OwnedWorkflowTabs {
   const tabs = new OwnedWorkflowTabs({
@@ -58,12 +25,31 @@ export function installOwnedWorkflowTabs(wait: (tabId: number, timeoutMs: number
         target: { tabId, documentIds: [before.documentId] },
         func: inspectWorkPage,
         args: [policy],
-      }) as Array<chrome.scripting.InjectionResult<ReturnType<typeof inspectWorkPage>> & { documentId?: string }>;
+      }) as WorkPageInjection[];
       if (main?.frameId !== 0 || main.documentId !== before.documentId || !main.result ||
           !available(await chrome.tabs.get(tabId), windowId, url)) return null;
       const frame = await chrome.webNavigation.getFrame({ tabId, frameId: 0 });
       if (!frame || frame.errorOccurred || frame.documentLifecycle !== 'active' || frame.documentId !== main.documentId || frame.url !== url) return null;
       return { ...main.result, documentId: main.documentId };
+    },
+    clickHome: async (tabId, windowId, page, policy, assertOwned) => {
+      const frame = await chrome.webNavigation.getFrame({ tabId, frameId: 0 });
+      if (!frame || frame.errorOccurred || frame.documentLifecycle !== 'active' ||
+          frame.documentId !== page.documentId || frame.url !== page.url ||
+          !available(await chrome.tabs.get(tabId), windowId, page.url)) return null;
+      // Page focus is emulated by automation clients even on background tabs.
+      // Ask the browser which tab is selected and require positive evidence
+      // of a different selection in this exact window before dispatch.
+      const selected = await chrome.tabs.query({active: true, windowId});
+      if (selected.length !== 1 || !selected[0].id || selected[0].id === tabId) return null;
+      assertOwned();
+      const [main] = await chrome.scripting.executeScript({
+        target: { tabId, documentIds: [page.documentId] },
+        func: inspectWorkPage,
+        args: [policy, { url: page.url, account: page.account, inactiveVerified: true }],
+      }).catch(() => []) as WorkPageInjection[];
+      return main?.frameId === 0 && main.documentId === page.documentId && main.result
+        ? { ...main.result, documentId: main.documentId } : null;
     },
     navigate: async (tabId, url) => { await chrome.tabs.update(tabId, { url }); },
     wait,

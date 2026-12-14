@@ -1,3 +1,5 @@
+import { isHomeDestination, packagedHomePolicy, parseHomePolicy, type HomePolicy } from './runner/homePolicy';
+
 export interface CloseWorkflowTabResult {
   closed: boolean;
   alreadyMissing: boolean;
@@ -72,10 +74,11 @@ export interface WorkTabPolicy {
   accountPath: string;
   challengeSelector: string;
   blockedSelector: string;
-  home?: { url: string; readySelector: string; fallback: 'approved_start' | 'stop' };
+  home?: HomePolicy;
 }
 
 export interface OwnedWorkTabScope {
+  system?: string;
   source: 'local' | 'fleet';
   requesterId?: string;
   account: string;
@@ -97,6 +100,7 @@ export interface WorkTabPage {
 export interface OwnedTabBrowser {
   create(url: string): Promise<{ id?: number; windowId?: number }>;
   check(tabId: number, windowId: number, url: string, policy: WorkTabPolicy): Promise<WorkTabPage | null>;
+  clickHome?(tabId: number, windowId: number, page: WorkTabPage, policy: WorkTabPolicy, assertOwned: () => void): Promise<(WorkTabPage & { homeClicked: boolean }) | null>;
   navigate(tabId: number, url: string): Promise<void>;
   wait(tabId: number, timeoutMs: number): Promise<void>;
   close(tabId: number): Promise<void>;
@@ -130,6 +134,10 @@ export class WorkTabError extends Error {
 
 function tabUnavailable() {
   return new WorkTabError('WORK_TAB_UNAVAILABLE', 'The owned tab is closed, changed, or no longer available.');
+}
+
+function homeUnverified() {
+  return new WorkTabError('WORK_TAB_HOME_UNVERIFIED', 'The reviewed Home link or destination could not be verified.');
 }
 
 function canonicalUrl(url: string, exactOrigin: string) {
@@ -169,8 +177,12 @@ export class OwnedWorkflowTabs {
   ) {}
 
   open(sessionId: string, scope: OwnedWorkTabScope, isCancelled: () => boolean): void {
+    const home = scope.policy.home === undefined
+      ? packagedHomePolicy(scope.system, scope.policy.site)
+      : parseHomePolicy(scope.policy.home, scope.policy.site);
+    if (home) scope = { ...scope, policy: { ...scope.policy, home } };
     const key = scope.requesterId && scope.account
-      ? JSON.stringify([scope.source, scope.requesterId, scope.account, scope.policy.site, scope.workflowHash])
+      ? JSON.stringify([scope.source, scope.requesterId, scope.account, scope.policy.site, scope.workflowHash, home])
       : undefined;
     this.runs.set(sessionId, { key, scope, closed: false, started: false, isCancelled });
   }
@@ -275,17 +287,11 @@ export class OwnedWorkflowTabs {
 
         const home = run.scope.policy.home;
         if (reusable && home) {
-          const homeUrl = canonicalUrl(home.url, run.scope.policy.site);
-          if (!homeUrl) throw new WorkTabError('WORK_TAB_HOME_NOT_APPROVED', 'Home URL is outside the reviewed site.');
-          const homePage = await this.transition(run, tab, homeUrl, timeoutMs);
-          if (!homePage.homeReady) {
-            this.relinquish(tab.id);
-            run.tab = undefined;
-            tab = undefined;
-            if (home.fallback !== 'approved_start') {
-              throw new WorkTabError('WORK_TAB_HOME_UNVERIFIED', 'The reviewed Home state did not appear.');
-            }
-          }
+          const deadline = Date.now() + timeoutMs;
+          await this.transitionHome(run, tab, page, home, deadline);
+          if (isHomeDestination(target, home)) return { tabId: tab.id, url: target, reused: true, skipped: false };
+          timeoutMs = deadline - Date.now();
+          if (timeoutMs <= 0) throw homeUnverified();
         }
       } else if (!reusable) {
         throw tabUnavailable();
@@ -317,6 +323,44 @@ export class OwnedWorkflowTabs {
       if (tab) this.relinquish(tab.id);
       throw error;
     }
+  }
+
+  private async transitionHome(run: ManagedRun, tab: OwnedTab, page: WorkTabPage, home: HomePolicy, deadline: number): Promise<void> {
+    const assertOwned = () => {
+      this.assertOwns(run, tab);
+      if (Date.now() >= deadline) throw homeUnverified();
+    };
+    assertOwned();
+    if (isHomeDestination(page.url, home)) {
+      if (!page.homeReady) throw homeUnverified();
+      return;
+    }
+
+    tab.expectedUrl = home.url;
+    tab.transitioning = true;
+    const clicked = await this.browser.clickHome?.(tab.id, tab.windowId, page, tab.policy, assertOwned);
+    assertOwned();
+    if (!clicked || clicked.url !== page.url || clicked.documentId !== page.documentId) throw homeUnverified();
+    this.verifyPage(clicked, run);
+    if (!clicked.homeClicked) throw homeUnverified();
+
+    // The old tab can still report complete immediately after a click; wait
+    // for Home's own URL and marker, including same-document navigation.
+    while (Date.now() < deadline) {
+      const destination = await this.check(tab);
+      assertOwned();
+      if (destination && isHomeDestination(destination.url, home)) {
+        this.verifyPage(destination, run);
+        if (destination.homeReady) {
+          tab.page = destination;
+          tab.transitioning = false;
+          return;
+        }
+      }
+      const remaining = deadline - Date.now();
+      if (remaining > 0) await new Promise(resolve => setTimeout(resolve, Math.min(50, remaining)));
+    }
+    throw homeUnverified();
   }
 
   private async transition(run: ManagedRun, tab: OwnedTab, url: string, timeoutMs: number): Promise<WorkTabPage> {

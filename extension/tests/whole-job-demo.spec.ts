@@ -92,14 +92,28 @@ test('whole-job demo compares actual CLI and helper-free fleet against golden Re
     const pendingPage = new Promise<void>(resolve => { releasePage = resolve; });
     let releaseQueue!: () => void;
     const queuePage = new Promise<void>(resolve => { releaseQueue = resolve; });
+    const homeVisits: number[] = [];
+    const withHome = LISTING_HTML.replace('<div id="siteTable">', `
+      <header id="header"><a id="header-img" href="/">Home</a></header>
+      <script>document.getElementById('header-img').addEventListener('click', () => sessionStorage.setItem('viaHome','yes'))</script>
+      <div id="siteTable">`);
     fixture = https.createServer({ key: await fs.readFile(key), cert: await fs.readFile(cert) }, async (req, res) => {
-      if (req.url === '/r/Personal/top/') {
+      if (req.url === '/') {
+        homeVisits.push(requests.length);
+        // A direct tabs.update to the same URL cannot satisfy the readiness check.
+        res.writeHead(200, {'content-type':'text/html','cache-control':'no-store'}).end(`
+          <body data-rzn-fixture-guest><script>
+          if (sessionStorage.getItem('viaHome') === 'yes') {
+            sessionStorage.removeItem('viaHome');
+            document.body.appendChild(document.createElement('div')).id='siteTable';
+          }</script></body>`);
+      } else if (req.url === '/r/Personal/top/') {
         res.writeHead(200, {'content-type': 'text/html'}).end(LISTING_HTML + '<div contenteditable="true" id="draft"></div>');
       } else if (req.url?.startsWith('/r/NewParents/')) {
         requests.push(req.url);
         if (req.url.endsWith('&after=first')) await queuePage;
         if (requests.length === 6) await pendingPage;
-        res.writeHead(200, { 'content-type': 'text/html', 'cache-control': 'no-store' }).end(LISTING_HTML);
+        res.writeHead(200, { 'content-type': 'text/html', 'cache-control': 'no-store' }).end(withHome);
       } else res.writeHead(404).end();
     });
     await new Promise<void>(resolve => fixture!.listen(0, '127.0.0.1', resolve));
@@ -274,7 +288,12 @@ test('whole-job demo compares actual CLI and helper-free fleet against golden Re
     // disconnect so queued work cannot start before status and cancellation.
     const queueJob = (after: string) => ({...job('queue-' + after), params: {...params, after}});
     const first = submit(queueJob('first'));
-    await expect.poll(() => requests.at(-1), {timeout: 10_000}).toContain('&after=first');
+    await Promise.race([
+      expect.poll(() => requests.at(-1), {timeout: 10_000}).toContain('&after=first'),
+      first.then(reply => { throw new Error('Unexpected early completion ' + JSON.stringify({
+        homeVisits, status: reply.status, error: reply.run_result?.error?.code,
+      })); }),
+    ]);
     const second = submit(queueJob('second'));
     try {
       await expect.poll(() => status('queue-second')).toMatchObject({status: 'queued'});
@@ -312,6 +331,7 @@ test('whole-job demo compares actual CLI and helper-free fleet against golden Re
     expect(await invocations(local.worker)).toEqual([localJob.job_id, 'queue-first', 'queue-second']);
     expect(await nativeSteps(local.worker)).toEqual([]);
     expect(await snapshot()).toEqual(retained);
+    expect(homeVisits).toEqual([1, 2]);
     await expect(personal.locator('#draft')).toHaveText('unsaved personal draft');
     console.log('Work tab reused across three jobs; personal tab, focus and draft preserved');
     const queueTrace = (await frames(local.worker)).slice(trace.length);
@@ -470,7 +490,8 @@ test('whole-job demo compares actual CLI and helper-free fleet against golden Re
       const results = i === 1 ? resultIds.map(id => 'fleet/v1/fleet/jobs/' + id + '/result') : [];
       expect(urls.filter(u => u.startsWith('fleet/') && u !== 'fleet/v1/fleet/poll')).toEqual(results);
       expect(urls.includes('fleet/v1/fleet/poll')).toBe(i === 1);
-      expect(urls.filter(u => !['site/r/NewParents/top/', 'site/r/Personal/top/', 'site/favicon.ico', 'fleet/v1/fleet/poll', ...results].includes(u))).toEqual([]);
+      expect(urls.filter(u => u === 'site/')).toHaveLength(i === 0 ? 2 : 0);
+      expect(urls.filter(u => !['site/', 'site/r/NewParents/top/', 'site/r/Personal/top/', 'site/favicon.ico', 'fleet/v1/fleet/poll', ...results].includes(u))).toEqual([]);
       if (i !== 2) expect(sockets).toContain('127.0.0.1:' + port);
       if (i === 1) expect(sockets).toContain(new URL(serverUrl).host);
     }
