@@ -397,6 +397,7 @@ enum CdpState {
 pub struct BrokerClient {
     transport: Transport,
     supervisor_client: Option<SupervisorEndpointClient>,
+    agent_session_open: bool,
     pub session: BrokerSession,
     task_counter: std::sync::atomic::AtomicU64, // Optimization #9: monotonic counter
     current_dom_context: Option<DomContext>,    // Current DOM context for frame_id resolution
@@ -414,6 +415,7 @@ impl BrokerClient {
         Self {
             transport,
             supervisor_client: None,
+            agent_session_open: false,
             session: BrokerSession::new(),
             task_counter: std::sync::atomic::AtomicU64::new(1),
             current_dom_context: None,
@@ -487,6 +489,44 @@ impl BrokerClient {
         match self.transport {
             Transport::Native => self.supervisor_client.is_some(),
         }
+    }
+
+    /// Queue this agent's own work tab. With no URL the first navigation binds its site.
+    pub async fn open_agent_session(&mut self, url: Option<&str>) -> PlanResult<()> {
+        if self.agent_session_open {
+            return Ok(());
+        }
+        if !self.is_connected() {
+            self.connect().await?;
+        }
+        let client = self.supervisor_client.as_mut().ok_or_else(|| {
+            PlanError::BrokerError("Supervisor endpoint is not connected".to_string())
+        })?;
+        let response = client.call_tool("browser.session_open", json!({"url":url})).await?;
+        if !supervisor_response_success(&response) {
+            let code = response["error_code"].as_str().unwrap_or("session_open_failed");
+            let message = response["error"].as_str().or_else(|| response["error_msg"].as_str())
+                .unwrap_or("Could not queue an agent session");
+            return Err(PlanError::BrokerError(format!("{code}: {message}")));
+        }
+        let id = response["session_id"].as_str().filter(|id| !id.is_empty()).ok_or_else(|| {
+            PlanError::BrokerError("Agent session open did not return a session ID".to_string())
+        })?;
+        self.session = BrokerSession {session_id:id.to_string(), ..BrokerSession::new()};
+        self.agent_session_open = true;
+        Ok(())
+    }
+
+    pub async fn close_agent_session(&mut self) -> PlanResult<()> {
+        if !self.agent_session_open {
+            return Ok(());
+        }
+        self.agent_session_open = false;
+        let session = std::mem::take(&mut self.session);
+        if let Some(client) = self.supervisor_client.as_mut() {
+            client.call_tool("browser.session_close", json!({"session_id":session.session_id})).await?;
+        }
+        Ok(())
     }
 
     /// Execute a single step through the broker
@@ -1475,9 +1515,10 @@ impl BrokerClient {
 
     /// Disconnect from broker
     pub async fn disconnect(&mut self) -> PlanResult<()> {
+        let close = self.close_agent_session().await;
         self.supervisor_client = None;
         info!("Disconnected from broker");
-        Ok(())
+        close
     }
 
     /// Update session state from broker response
@@ -1602,11 +1643,18 @@ impl BrokerClient {
         }
 
         let data = message.data.clone().unwrap_or_else(|| json!({}));
-        let session_id = data
+        let caller_session = data
             .get("session_id")
             .and_then(|v| v.as_str())
-            .map(|v| v.to_string())
-            .unwrap_or_else(|| self.session.session_id.clone());
+            .filter(|id| !id.is_empty() && *id != self.session.session_id)
+            .map(str::to_string);
+        let session_id = match caller_session {
+            Some(id) => id,
+            None => {
+                self.open_agent_session(None).await?;
+                self.session.session_id.clone()
+            }
+        };
 
         if message.action != ACTION_PERFORM_TASK {
             return self
@@ -1695,6 +1743,7 @@ impl BrokerClient {
             return Ok(response);
         }
 
+        data["session_id"] = json!(session_id);
         inject_static_command_context(&mut data, &session_id, self.session.current_tab_id);
 
         let structured = self

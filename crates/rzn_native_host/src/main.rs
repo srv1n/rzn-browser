@@ -40,8 +40,6 @@ use tokio::time::{timeout, Duration, Instant};
 use tracing::{info, warn};
 use uuid::Uuid;
 
-mod cloud;
-
 const CHROME_TO_NATIVE_HOST_MAX_BYTES: usize = 64 * 1024 * 1024; // Chrome protocol limit.
 const NATIVE_HOST_TO_CHROME_MAX_BYTES: usize = 1024 * 1024; // Chrome protocol limit.
 const EXTENSION_CALL_TIMEOUT_MS: u64 = 20000;
@@ -711,8 +709,7 @@ async fn connect_supervisor_runtime_inner(
             "chrome_native_messaging": true,
             "extension_rpc": true,
             "accepts_extension_call_method": SUPERVISOR_EXTENSION_CALL_METHOD
-        },
-        "cloud": cloud::native_host_cloud_bridge_status()
+        }
     });
     merge_native_host_launch_metadata(&mut params, launch_context);
 
@@ -1332,18 +1329,8 @@ fn rewrite_cancel_target(payload: &mut Value, active_requests: &HashMap<String, 
     }
 }
 
-fn cloud_supervisor_method(cmd: &str) -> Option<&'static str> {
-    match cmd {
-        "cloud_get_status" => Some("cloud.status"),
-        "cloud_set_config" => Some("cloud.set_config"),
-        "cloud_clear_config" => Some("cloud.clear_config"),
-        _ => None,
-    }
-}
-
-fn build_native_control_response(
+fn build_supervisor_rpc_response(
     request: &Value,
-    cmd: &str,
     success: bool,
     result: Value,
     error: Option<String>,
@@ -1353,7 +1340,7 @@ fn build_native_control_response(
         .and_then(|value| value.as_str())
         .unwrap_or("native-host-control");
     let mut response = json!({
-        "cmd": format!("{}_response", cmd),
+        "cmd": "supervisor_rpc_response",
         "req_id": req_id,
         "success": success,
         "result": result
@@ -1373,48 +1360,36 @@ fn build_native_control_response(
     response
 }
 
-async fn forward_supervisor_cloud_control_command(
+async fn forward_supervisor_rpc(
     request: &Value,
     socket_arg: Option<String>,
     token_arg: Option<String>,
-) -> Option<Result<Value>> {
-    let cmd = request.get("cmd").and_then(|value| value.as_str())?;
-    let payload = request.get("payload").cloned().unwrap_or_else(|| json!({}));
-    let method = if cmd == "supervisor_rpc" {
-        match payload.get("method").and_then(Value::as_str) {
-            Some(method) if !method.is_empty() => method.to_string(),
-            _ => {
-                return Some(Ok(build_native_control_response(
-                    request,
-                    cmd,
-                    false,
-                    json!({}),
-                    Some("INVALID_SUPERVISOR_RPC: payload.method is required".to_string()),
-                )))
-            }
-        }
-    } else {
-        cloud_supervisor_method(cmd)?.to_string()
+) -> Result<Value> {
+    let Some(method) = request
+        .pointer("/payload/method")
+        .and_then(Value::as_str)
+        .filter(|method| !method.is_empty())
+    else {
+        return Ok(build_supervisor_rpc_response(
+            request,
+            false,
+            json!({}),
+            Some("INVALID_SUPERVISOR_RPC: payload.method is required".to_string()),
+        ));
     };
-    let params = if cmd == "supervisor_rpc" {
-        payload.get("params").cloned().unwrap_or_else(|| json!({}))
-    } else {
-        payload
-    };
-    let deadline_method = method.clone();
-    let (method, params) = if cmd == "supervisor_rpc" {
-        (
-            "native_host.rpc".to_string(),
-            json!({"method": method, "params": params}),
-        )
-    } else {
-        (method, params)
-    };
-    Some(
-        call_supervisor_client(socket_arg, token_arg, &method, params, &deadline_method)
-            .await
-            .map(|result| build_native_control_response(request, cmd, true, result, None)),
+    let params = request
+        .pointer("/payload/params")
+        .cloned()
+        .unwrap_or_else(|| json!({}));
+    call_supervisor_client(
+        socket_arg,
+        token_arg,
+        "native_host.rpc",
+        json!({"method": method, "params": params}),
+        method,
     )
+    .await
+    .map(|result| build_supervisor_rpc_response(request, true, result, None))
 }
 
 fn handle_native_control_command(value: &Value, bridge_connected: bool) -> Option<Value> {
@@ -1463,8 +1438,7 @@ fn handle_native_control_command(value: &Value, bridge_connected: bool) -> Optio
                     "available": bridge_connected,
                     "bridge_connected": bridge_connected,
                     "status": if bridge_connected { "connected" } else { "disconnected" }
-                },
-                "cloud": cloud::native_host_cloud_bridge_status()
+                }
             }
         })),
         _ => None,
@@ -2055,7 +2029,7 @@ async fn main() -> Result<()> {
                 }
                 continue;
             }
-            if control_cmd == "supervisor_rpc" || cloud_supervisor_method(&control_cmd).is_some() {
+            if control_cmd == "supervisor_rpc" {
                 let native_tx_control = native_tx_native.clone();
                 let request = v.clone();
                 let active_endpoint = active_bridges_native.lock().await.keys().next().cloned();
@@ -2068,13 +2042,8 @@ async fn main() -> Result<()> {
                     .map(|endpoint| endpoint.token_path.to_string_lossy().to_string())
                     .or_else(|| token_arg_for_control.clone());
                 tokio::spawn(async move {
-                    let response = forward_supervisor_cloud_control_command(
-                        &request,
-                        control_socket,
-                        control_token,
-                    )
-                    .await
-                    .expect("recognized supervisor control command");
+                    let response =
+                        forward_supervisor_rpc(&request, control_socket, control_token).await;
                     match response {
                         Ok(response) => {
                             if let Ok(bytes) = serde_json::to_vec(&response) {
@@ -2082,11 +2051,8 @@ async fn main() -> Result<()> {
                             }
                         }
                         Err(error) => {
-                            let cmd =
-                                cmd_field(&request, "cmd").unwrap_or_else(|| "cloud".to_string());
-                            let response = build_native_control_response(
+                            let response = build_supervisor_rpc_response(
                                 &request,
-                                &cmd,
                                 false,
                                 json!({}),
                                 Some(error.to_string()),
@@ -2873,13 +2839,12 @@ mod tests {
 
     #[tokio::test]
     async fn supervisor_rpc_requires_a_method() {
-        let response = forward_supervisor_cloud_control_command(
+        let response = forward_supervisor_rpc(
             &json!({"cmd":"supervisor_rpc","req_id":"rpc-1","payload":{}}),
             None,
             None,
         )
         .await
-        .expect("supervisor_rpc is a control command")
         .expect("missing method is a protocol response, not a transport error");
 
         assert_eq!(
@@ -3169,18 +3134,7 @@ mod tests {
                 .and_then(Value::as_bool),
             Some(true)
         );
-        assert_eq!(
-            response
-                .pointer("/result/cloud/runtime_owner")
-                .and_then(|v| v.as_str()),
-            Some("supervisor")
-        );
-        assert_eq!(
-            response
-                .pointer("/result/cloud/native_host_dispatch")
-                .and_then(|v| v.as_str()),
-            Some("disabled")
-        );
+        assert!(response.pointer("/result/cloud").is_none());
     }
 
     #[test]

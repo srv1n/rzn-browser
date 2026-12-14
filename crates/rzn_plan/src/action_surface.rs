@@ -367,10 +367,11 @@ pub async fn extract(
     let limit = request.limit.max(1);
     let scope = request.scope_selector.clone();
 
-    match planner
-        .extract_schema_id_first(fields, limit, scope)
-        .await?
-    {
+    let extracted = planner.extract_schema_id_first(fields, limit, scope).await;
+    if let Err(error) = planner.close_agent_session().await {
+        log::warn!("Could not close the browser agent session: {error}");
+    }
+    match extracted? {
         Some(items) => Ok(SurfaceExtractResult {
             items,
             raw_inventory_excerpt: "extract_schema_id_first".to_string(),

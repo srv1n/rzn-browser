@@ -10,7 +10,6 @@
 
 mod agent_output;
 mod cli_jobs;
-mod cloud;
 mod fleet_catalog;
 mod fleet_cli;
 mod log_buffer;
@@ -21,7 +20,6 @@ mod run_store;
 mod settings;
 mod skill_installer;
 mod supervisor;
-mod supervisor_cloud;
 mod supervisor_control;
 mod supervisor_fleet;
 mod supervisor_service;
@@ -34,7 +32,6 @@ mod workflow_runner;
 
 use anyhow::Context;
 use clap::{Args, Parser, Subcommand, ValueEnum};
-use cloud::{handle_cloud_commands, CloudCommands};
 use colored::Colorize;
 use comfy_table::{
     modifiers::UTF8_ROUND_CORNERS,
@@ -165,10 +162,6 @@ enum Commands {
     /// Report broken workflows to RZN
     #[command(subcommand)]
     Report(ReportCommands),
-
-    /// Hosted cloud control plane operations
-    #[command(subcommand)]
-    Cloud(CloudCommands),
 
     /// Fleet device enrollment and status (join this laptop to a fleet)
     #[command(subcommand)]
@@ -944,6 +937,10 @@ struct ObserveArgs {
     /// Instruction (e.g., "find product cards", "find search results")
     instruction: String,
 
+    /// Page to load in the agent's work tab
+    #[arg(long)]
+    url: Option<String>,
+
     /// Optional CSS scope to limit observation (e.g., "#main, main")
     #[arg(long)]
     scope: Option<String>,
@@ -981,6 +978,10 @@ struct ExtractSchemaArgs {
     #[arg(long)]
     fields: String,
 
+    /// Page to load in the agent's work tab
+    #[arg(long)]
+    url: Option<String>,
+
     /// Maximum number of items to return
     #[arg(long, default_value = "10")]
     limit: usize,
@@ -998,6 +999,10 @@ struct ExtractSchemaArgs {
 struct ObserveLlmArgs {
     /// Focus for observation (e.g., "actions to sign in")
     instruction: String,
+
+    /// Page to load in the agent's work tab
+    #[arg(long)]
+    url: Option<String>,
 
     /// Optional CSS scope selector
     #[arg(long)]
@@ -1275,12 +1280,6 @@ async fn main() {
         Commands::Report(cmd) => {
             if let Err(e) = handle_report_commands(cmd).await {
                 eprintln!("report command failed: {}", e);
-                process::exit(1);
-            }
-        }
-        Commands::Cloud(cmd) => {
-            if let Err(e) = handle_cloud_commands(cmd).await {
-                eprintln!("❌ cloud command failed: {}", e);
                 process::exit(1);
             }
         }
@@ -4249,7 +4248,11 @@ async fn handle_llm_autonomous(args: AutonomousArgs, config: PlanConfig) {
     }
 
     // Execute autonomous instruction
-    match planner.execute_autonomous(request).await {
+    let result = planner.execute_autonomous(request).await;
+    if let Err(error) = planner.close_agent_session().await {
+        log::warn!("Could not close the browser agent session: {error}");
+    }
+    match result {
         Ok(response) => {
             if args.json {
                 let out = json!({
@@ -7189,37 +7192,35 @@ async fn handle_observe(
     args: ObserveArgs,
     config: PlanConfig,
 ) -> Result<(), Box<dyn std::error::Error>> {
+    let url = agent_start_url(args.url.as_deref())?;
     let mut broker_client = create_broker_client(&config).await?;
-    // Ensure we have a tab and DOM
-    let _ = broker_client.get_dom_snapshot().await;
+    broker_client.open_agent_session(Some(url)).await?;
 
     let resp = broker_client
         .observe(&args.instruction, args.scope.as_deref(), Some(args.max))
-        .await?;
+        .await;
+    if let Err(error) = broker_client.close_agent_session().await {
+        log::warn!("Could not close the browser agent session: {error}");
+    }
 
-    println!("{}", serde_json::to_string_pretty(&resp)?);
+    println!("{}", serde_json::to_string_pretty(&resp?)?);
     Ok(())
+}
+
+fn agent_start_url(url: Option<&str>) -> Result<&str, &'static str> {
+    url.map(str::trim).filter(|url| !url.is_empty()).ok_or(
+        "Pass --url <URL> so the agent can load the page in its own work tab.",
+    )
 }
 
 async fn handle_action_surface_act(
     args: ActArgs,
     config: PlanConfig,
 ) -> Result<(), Box<dyn std::error::Error>> {
+    let url = agent_start_url(args.url.as_deref())?;
     let llm_client = create_llm_client(&config)?;
     let mut broker_client = create_broker_client(&config).await?;
-
-    if let Some(url) = args.url.clone() {
-        println!("🌐 Navigating to {}", url);
-        let step = Step {
-            id: "prefetch_nav".to_string(),
-            name: format!("Navigate to {}", url),
-            kind: StepKind::NavigateToUrl {
-                url,
-                wait: Some("domcontentloaded".to_string()),
-            },
-        };
-        broker_client.execute_step(&step).await?;
-    }
+    broker_client.open_agent_session(Some(url)).await?;
 
     let mut options = SurfaceActOptions::default();
     options.scope_selector = args.scope.clone();
@@ -7227,7 +7228,11 @@ async fn handle_action_surface_act(
 
     let execution =
         action_surface_execute_act(&llm_client, &mut broker_client, &args.instruction, options)
-            .await?;
+            .await;
+    if let Err(error) = broker_client.close_agent_session().await {
+        log::warn!("Could not close the browser agent session: {error}");
+    }
+    let execution = execution?;
 
     if args.json {
         let out = json!({
@@ -7257,8 +7262,8 @@ async fn handle_action_surface_extract(
     args: ExtractSchemaArgs,
     config: PlanConfig,
 ) -> Result<(), Box<dyn std::error::Error>> {
+    let url = agent_start_url(args.url.as_deref())?;
     let llm_client = create_llm_client(&config)?;
-    let broker_client = create_broker_client(&config).await?;
 
     let fields_value: Value = serde_json::from_str(&args.fields)?;
     let fields_array = fields_value
@@ -7293,6 +7298,8 @@ async fn handle_action_surface_extract(
         scope_selector: args.scope.clone(),
     };
 
+    let mut broker_client = create_broker_client(&config).await?;
+    broker_client.open_agent_session(Some(url)).await?;
     let result = action_surface_extract(llm_client, broker_client, request).await?;
 
     if args.json {
@@ -7310,8 +7317,10 @@ async fn handle_action_surface_observe(
     args: ObserveLlmArgs,
     config: PlanConfig,
 ) -> Result<(), Box<dyn std::error::Error>> {
+    let url = agent_start_url(args.url.as_deref())?;
     let llm_client = create_llm_client(&config)?;
     let mut broker_client = create_broker_client(&config).await?;
+    broker_client.open_agent_session(Some(url)).await?;
 
     let observe = action_surface_observe(
         &llm_client,
@@ -7322,7 +7331,11 @@ async fn handle_action_surface_observe(
         args.max,
         Some(0.1),
     )
-    .await?;
+    .await;
+    if let Err(error) = broker_client.close_agent_session().await {
+        log::warn!("Could not close the browser agent session: {error}");
+    }
+    let observe = observe?;
 
     let payload = json!({
         "actions": observe.actions,
@@ -7453,6 +7466,14 @@ mod tests {
             workflow_pull_url(&args),
             "https://github.com/srv1n/rzn-browser/archive/main.tar.gz"
         );
+    }
+
+    #[test]
+    fn no_paired_actor_cloud() {
+        use clap::CommandFactory;
+        let cli = Cli::command();
+        assert!(cli.find_subcommand("cloud").is_none());
+        assert!(cli.find_subcommand("fleet").is_some());
     }
 
     #[test]
