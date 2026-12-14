@@ -1,0 +1,140 @@
+import { beforeEach, describe, expect, it, vi } from 'vitest';
+import { MemoryCatalogStorage } from '../fleet/catalog';
+import { manifestContentHash, type JobRunResult, type JsonObject } from '../fleet/contract';
+import { createFleetConsumer } from './fleetConsumer';
+import type { RunOptions, StepFunction } from './index';
+
+const { runWithStep } = vi.hoisted(() => ({
+  runWithStep: vi.fn<(manifest: JsonObject, params: JsonObject, options: RunOptions, step: StepFunction) => Promise<JobRunResult>>(),
+}));
+vi.mock('./index', () => ({ runWithStep }));
+
+const now = () => 1_720_000_000_000;
+const leaseExpires = now() + 1000;
+const manifest: JsonObject = {
+  id: 'example/search', system: 'example', runtime: { requires_existing_session: true },
+  params: { properties: { query: { kind: 'string', required: true } } },
+  steps: [{ id: 'query', action: { kind: 'execute_javascript', inputs: { script: 'return window.__rzn_params.query;' } } }],
+};
+
+async function fixture(revision = manifest) {
+  const hash = await manifestContentHash(revision);
+  const catalog = new MemoryCatalogStorage();
+  const fetchManifest = vi.fn(async (id: string, requested: string) => {
+    if (id !== revision.id || requested !== hash) throw new Error('Missing fixture revision');
+    return { workflow_id: id, content_hash: requested, manifest: revision };
+  });
+  const step = vi.fn<StepFunction>().mockResolvedValue({ success: true });
+  const stepFor = vi.fn(() => step);
+  const wire = {
+    job_id: 'fixture', workflow_id: String(revision.id), workflow_hash: hash, params: { query: 'fixture query' },
+    priority: 0, single_delivery: true, execution_deadline_seconds: 30,
+    lease_expires_at_ms: leaseExpires, lane: 'mine', contract: null,
+  };
+  return { catalog, fetchManifest, step, stepFor, wire, deps: { catalog, fetchManifest, stepFor, now } };
+}
+
+beforeEach(() => runWithStep.mockReset());
+
+describe('fleet whole-job adapter', () => {
+  it('fetches exactly the assigned revision and preserves the projected production RunResult', async () => {
+    const { catalog, deps, fetchManifest, step, stepFor, wire } = await fixture();
+    const old = { ...manifest, version: 'old' };
+    await catalog.putWorkflow({ workflow_id: wire.workflow_id, content_hash: await manifestContentHash(old), manifest: old });
+    runWithStep.mockImplementationOnce(async (resolvedManifest, params, opts, guardedStep) => {
+      expect(resolvedManifest).toEqual(manifest);
+      expect(params).toEqual(wire.params);
+      expect(opts).toMatchObject({
+        runId: 'fleet-fixture', deadlineMs: 1000, workflowHash: wire.workflow_hash,
+        session: { origin: 'fleet', jobId: 'fixture', site: 'example' },
+      });
+      await guardedStep('browser.execute_step', { use_current_tab: true, step: { type: 'execute_javascript' } }, 100);
+      return {
+        version: 'rzn.run_result', run_id: opts.runId, workflow_id: wire.workflow_id, status: 'failed',
+        output: [{ title: 'Partially collected data' }], debug: { trace_id: 'fixture-trace' },
+        warnings: [{ code: 'partial', message: 'Partial output' }],
+        error: { code: 'browser_failed', message: 'Original' },
+      };
+    });
+    const projectResult = vi.fn((result: JobRunResult): JobRunResult => ({
+      ...result, error: result.error ? { ...result.error, message: 'Scrubbed' } : result.error,
+    }));
+
+    const result = await createFleetConsumer({ ...deps, projectResult })(wire, 5000, () => false);
+    expect(stepFor).toHaveBeenCalledOnce();
+    expect(fetchManifest).toHaveBeenCalledExactlyOnceWith(wire.workflow_id, wire.workflow_hash);
+    expect(runWithStep).toHaveBeenCalledOnce();
+    expect(step).toHaveBeenCalledExactlyOnceWith('browser.execute_step', {
+      use_current_tab: false, step: { type: 'execute_javascript' },
+    }, 100);
+    expect(projectResult).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ error: { code: 'browser_failed', message: 'Original' } }), 'cloud');
+    expect(result.run_result).toEqual({
+      version: 'rzn.run_result', run_id: 'fleet-fixture', workflow_id: wire.workflow_id, status: 'failed',
+      output: [{ title: 'Partially collected data' }], debug: { trace_id: 'fixture-trace' },
+      warnings: [{ code: 'partial', message: 'Partial output' }],
+      error: { code: 'browser_failed', message: 'Scrubbed' },
+    });
+    expect(result.result_hash).toBe(await manifestContentHash(result.run_result));
+  });
+
+  it('refuses caller code, routing or tab controls and unsupported lanes before lookup or browser access', async () => {
+    const { deps, fetchManifest, stepFor, wire } = await fixture();
+    const consume = createFleetConsumer(deps);
+    for (const extra of [
+      { manifest }, { script: 'arbitrary source' }, { source: 'local' }, { reply_to: 'caller' },
+      { tab_ref: 'rzn://browser/unknown/tab/10' }, { options: { keep_tab_open: true } },
+    ]) await expect(consume({ ...wire, ...extra }, 1000, () => false)).rejects.toMatchObject({ code: 'invalid_job' });
+    for (const lane of [undefined, 'pool', 'team']) {
+      await expect(consume({ ...wire, lane }, 1000, () => false)).rejects.toMatchObject({ code: 'outside_grant' });
+    }
+    await expect(consume({ ...wire, workflow_hash: `sha256:${wire.workflow_hash}` }, 1000, () => false))
+      .rejects.toMatchObject({ code: 'invalid_workflow_hash' });
+    await expect(consume({ ...wire, lease_expires_at_ms: now() }, 1000, () => false))
+      .rejects.toMatchObject({ code: 'execution_deadline_exceeded' });
+    expect(fetchManifest).not.toHaveBeenCalled();
+    expect(stepFor).not.toHaveBeenCalled();
+    expect(runWithStep).not.toHaveBeenCalled();
+  });
+
+  it('rejects a missing catalog hash, a bad cached revision, and undeclared parameters before access', async () => {
+    const { catalog, deps, fetchManifest, stepFor, wire } = await fixture();
+    const consume = createFleetConsumer(deps);
+    const wrongHash = '1'.repeat(64);
+    await expect(consume({ ...wire, workflow_hash: wrongHash }, 1000, () => false))
+      .rejects.toMatchObject({ code: 'catalog_lookup_failed' });
+    expect(fetchManifest).toHaveBeenCalledExactlyOnceWith(wire.workflow_id, wrongHash);
+    await catalog.putWorkflow({ workflow_id: wire.workflow_id, content_hash: wire.workflow_hash, manifest: { ...manifest, name: 'different revision' } });
+    await expect(consume(wire, 1000, () => false)).rejects.toMatchObject({ code: 'manifest_mismatch' });
+    await catalog.deleteWorkflow(wire.workflow_id);
+    await expect(consume({ ...wire, params: { script: 'undeclared' } }, 1000, () => false))
+      .rejects.toMatchObject({ code: 'invalid_inputs', message: 'invalid_inputs' });
+    expect(stepFor).not.toHaveBeenCalled();
+    expect(runWithStep).not.toHaveBeenCalled();
+  });
+
+  it('rejects an explicit tab selector in a catalog step before calling the runner', async () => {
+    const { deps, stepFor, wire } = await fixture({ ...manifest, steps: [
+      { id: 'borrow', action: { kind: 'execute_javascript', options: { use_active_tab: true } } },
+    ] });
+    await expect(createFleetConsumer(deps)(wire, 1000, () => false)).rejects.toMatchObject({ code: 'outside_grant' });
+    expect(stepFor).not.toHaveBeenCalled();
+    expect(runWithStep).not.toHaveBeenCalled();
+  });
+
+  it('fences browser-directed tab selectors at the step boundary', async () => {
+    const { deps, step, wire } = await fixture();
+    runWithStep.mockImplementationOnce(async (_manifest, _params, options, scoped) => {
+      for (const payload of [
+        { step: { type: 'switch_to_tab' } },
+        { tab_ref: 'rzn://browser/other/tab/4' },
+        { current_tab_id: 4 },
+        { step: { type: 'execute_javascript', use_current_tab: true } },
+      ]) {
+        await expect(scoped('browser.execute_step', payload, 50)).rejects.toMatchObject({ code: 'outside_grant' });
+      }
+      return { version: 'rzn.run_result', run_id: options.runId, workflow_id: wire.workflow_id, status: 'failed' };
+    });
+    await createFleetConsumer(deps)(wire, 1000, () => false);
+    expect(step).not.toHaveBeenCalled();
+  });
+});

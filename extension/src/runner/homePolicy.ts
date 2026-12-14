@@ -1,4 +1,5 @@
 import type { WorkTabPolicy } from '../workflowTabLifecycle';
+import { workTabPolicies } from 'virtual:rzn-work-tab-policies';
 
 export interface HomePolicy {
   /** The exact address to verify after clicking the site's Home link. */
@@ -8,13 +9,9 @@ export interface HomePolicy {
   readonly label?: string;
 }
 
-const packaged = import.meta.glob<{ site: string; home: unknown }>(
-  '../../../workflows/*/policies/work-tab.json', { eager: true, import: 'default' },
-);
-
 export function packagedHomePolicy(system: string | undefined, exactOrigin: string): HomePolicy | undefined {
-  if (!system || !/^[a-z0-9_-]+$/.test(system)) return undefined;
-  const config = packaged[`../../../workflows/${system}/policies/work-tab.json`];
+  if (!system || !Object.prototype.hasOwnProperty.call(workTabPolicies, system)) return undefined;
+  const config = workTabPolicies[system];
   return config?.site === exactOrigin ? parseHomePolicy(config.home, exactOrigin) : undefined;
 }
 

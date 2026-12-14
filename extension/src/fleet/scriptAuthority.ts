@@ -1,39 +1,6 @@
 import { manifestContentHash } from './catalog';
 import type { FleetJobAssignment } from './contract';
 
-export const REVIEWED_DIGEST = 'sha256:536110a0daa8e5f0b78c46b345071915ee05358c96f4f5ebb29cd738bdcd12d3';
-
-export interface PersonalReadGrant {
-  namespace: 'personal';
-  workflowId: string;
-  digest: string;
-  origin: string;
-  account: string;
-  effect: 'reviewed_public_read';
-  expiresAtMs?: number;
-}
-
-// Preinstalled only in the isolated fixture. A catalog entry, manifest effect
-// declaration or local enrollment is never a personal-cloud grant.
-export const demoPersonalRead: Readonly<PersonalReadGrant> = Object.freeze({
-  namespace: 'personal',
-  workflowId: 'reddit/listing',
-  digest: REVIEWED_DIGEST,
-  origin: 'https://old.reddit.com',
-  account: 'guest',
-  effect: 'reviewed_public_read',
-});
-
-export function permitsPersonalRead(grant: PersonalReadGrant | null, now: number): boolean {
-  return grant?.namespace === 'personal'
-    && grant.workflowId === demoPersonalRead.workflowId
-    && grant.digest === REVIEWED_DIGEST
-    && grant.origin === demoPersonalRead.origin
-    && grant.account === demoPersonalRead.account
-    && grant.effect === 'reviewed_public_read'
-    && (grant.expiresAtMs === undefined || Number.isSafeInteger(grant.expiresAtMs) && grant.expiresAtMs > now);
-}
-
 export class JobRejection extends Error {
   constructor(readonly code: string, message: string) { super(message); }
 }

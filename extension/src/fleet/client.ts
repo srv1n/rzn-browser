@@ -124,6 +124,7 @@ export interface FleetClientDeps {
   accounts?: AccountsSource;
   /** Ask the server for a job (`max_jobs: 1` when idle). Off until the runner exists. */
   claimJobs?: boolean;
+  canClaim?: () => Promise<boolean>;
   onAssignments?: (jobs: FleetJobAssignment[], recipient: string) => void | Promise<void>;
   onCancellations?: (jobIds: string[]) => void | Promise<void>;
   onSitePauses?: (pauses: FleetSitePause[]) => void;
@@ -250,6 +251,7 @@ export function createFleetClient(deps: FleetClientDeps): FleetClient {
     const accounts = (await deps.accounts?.list()) ?? [];
     const catalogHash = await heldCatalogHash(deps.catalog);
     const busy = (await deps.isBusy?.()) ?? false;
+    const accepting = deps.claimJobs && (!deps.canClaim || await deps.canClaim());
     const request: FleetPollRequest = {
       health: {
         browser_running: true,
@@ -262,7 +264,7 @@ export function createFleetClient(deps: FleetClientDeps): FleetClient {
         accounts,
       },
       active_job_ids: activeIds,
-      max_jobs: deps.claimJobs && !busy && activeIds.length === 0 ? 1 : 0,
+      max_jobs: accepting && !busy && activeIds.length === 0 ? 1 : 0,
       catalog_hash: catalogHash,
       sites_cleared: cleared,
     };
@@ -302,7 +304,7 @@ export function createFleetClient(deps: FleetClientDeps): FleetClient {
     await saveSitePauses(deps.kv, response.sites_paused ?? []);
     if (!await current()) return getState();
     if (response.cancellations?.length) await deps.onCancellations?.(response.cancellations);
-    if (deps.claimJobs && response.jobs?.length) await deps.onAssignments?.(response.jobs, recipient);
+    if (accepting && response.jobs?.length && (!deps.canClaim || await deps.canClaim())) await deps.onAssignments?.(response.jobs, recipient);
     if (!await current()) return getState();
 
     const next = await patch({

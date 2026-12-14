@@ -34,7 +34,7 @@ function redactedValue(_: string, label: string, value: string): string {
   return quote === '"' || quote === "'" ? `${label}${quote}[redacted]${quote}` : `${label}[redacted]`;
 }
 
-function failureMessage(value: unknown, errorClass: unknown): string {
+export function failureMessage(value: unknown, errorClass: unknown): string {
   if (typeof value === 'string' && value) {
     const safe = value
       .replace(/(\b(?:authorization|(?:set-)?cookie)["']?[ \t]*[:=][ \t]*)("(?:\\.|[^"\\\r\n])*"?|'(?:\\.|[^'\\\r\n])*'?|[^\r\n]+)/gi, redactedValue)

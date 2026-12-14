@@ -1,7 +1,9 @@
 import { defineConfig } from 'vite';
 import { fixtureDefines } from './fixtureBuild';
+import { workTabPolicyRegistry } from './workTabPolicyBuild';
 
 export default defineConfig({
+  plugins: [workTabPolicyRegistry()],
   define: {
     __RZN_DOCUMENT_CAPTURE__: JSON.stringify(process.env.RZN_DOCUMENT_CAPTURE === '1'),
     ...fixtureDefines,

@@ -52,6 +52,8 @@ describe('packaged Home policy', () => {
     expect(packagedHomePolicy('linkedin', 'https://linkedin.com')).toBeUndefined();
     expect(packagedHomePolicy('reddit', site)).toBeUndefined();
     expect(packagedHomePolicy('unknown', site)).toBeUndefined();
+    expect(packagedHomePolicy(undefined, site)).toBeUndefined();
+    expect(packagedHomePolicy('../linkedin', site)).toBeUndefined();
   });
 
   it.each([

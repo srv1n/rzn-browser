@@ -4,7 +4,7 @@ import { createFileStore } from '../fleet/files';
 import { memoryRoot } from '../fleet/files_testkit';
 import { fixtureConsumer, fixtureOutput } from './fixtureHarness';
 import { brokerStepFunction, runWithStep, type RunnerEvent } from './index';
-import { REVIEWED_DIGEST } from './wholeJob';
+import { REVIEWED_DIGEST } from '../../tests/fixtures/pinnedConsumer';
 
 const browserInstance = '11111111-2222-4333-8444-555555555555';
 const open = { success: true, result: { session_id: 'broker-session' } };

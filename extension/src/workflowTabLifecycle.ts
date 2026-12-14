@@ -158,7 +158,7 @@ function approvedWorkStart(url: string, policy: WorkTabPolicy): string {
   return allowed;
 }
 
-export { default as listingWorkTabPolicy } from '../../workflows/reddit/policies/listing-work-tab.json';
+export { listingWorkTabPolicy } from 'virtual:rzn-work-tab-policies';
 
 /** Owns only tabs created by this registry, for this running worker. A restart
  * discards authority: a new worker never attaches to or closes an old tab ID. */

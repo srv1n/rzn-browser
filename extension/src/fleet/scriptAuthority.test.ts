@@ -2,11 +2,12 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import listing from '../../../workflows/reddit/reddit-listing.json';
 import { fixtureConsumer, fixtureOutput } from '../runner/fixtureHarness';
 import { brokerStepFunction, runWithStep } from '../runner';
-import { createWholeJobConsumer, validateWholeJob } from '../runner/wholeJob';
+import { createWholeJobConsumer, validateWholeJob } from '../../tests/fixtures/pinnedConsumer';
 import { manifestContentHash } from './catalog';
 import {
-  demoPersonalRead, REVIEWED_DIGEST, verifyEnrolledLocalScript, type PersonalReadGrant,
-} from './scriptAuthority';
+  demoPersonalRead, REVIEWED_DIGEST, type PersonalReadGrant,
+} from '../../tests/fixtures/pinnedConsumer';
+import { verifyEnrolledLocalScript } from './scriptAuthority';
 
 const job = {
   job_id: 'script', workflow_id: listing.id, workflow_hash: REVIEWED_DIGEST,

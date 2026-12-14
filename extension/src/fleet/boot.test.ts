@@ -207,6 +207,47 @@ async function jobBoot(extra: Partial<FleetBootDeps> = {}, runJob: FleetBootDeps
   return { boot, bodies, kv, catalog };
 }
 
+it('cloud_needs_explicit_switch and source_guards_independent: ignore unsolicited jobs and drain on disable', async () => {
+  vi.stubGlobal('chrome', {runtime: {id: 'ext', getURL: () => 'chrome-extension://ext/'}});
+  const capacities: number[] = [];
+  const finished: string[] = [];
+  let release!: () => void;
+  const waiting = new Promise<void>(resolve => { release = resolve; });
+  const wholeJob = vi.fn(async (job, _deadline, cancelled) => {
+    await waiting;
+    if (!cancelled()) finished.push(job.job_id);
+    return {workflow_hash: 'h', result_hash: 'r', run_result: {
+      version: 'rzn.run_result', status: 'succeeded' as const, workflow_id: job.workflow_id, run_id: job.job_id,
+    }};
+  });
+  try {
+    const {boot} = await jobBoot({localJobs: true, wholeJob, fetch: (async (url: string, init: RequestInit) => {
+      if (!url.endsWith('/poll')) return Response.json({ok: true});
+      capacities.push(JSON.parse(String(init.body)).max_jobs);
+      return Response.json({device_status: 'active', jobs: [{job_id: 'j' + capacities.length,
+        workflow_id: 'fixture/read', workflow_hash: 'h', lane: 'mine', params: {}, lease_expires_at_ms: Date.now() + 60_000}]});
+    }) as typeof fetch});
+    const toggle = async (source: string, enabled: boolean) => {
+      expect((await boot.handleMessage({method: 'account.set_source', params: {source, enabled}}, OWN_PAGE)).success).toBe(true);
+    };
+    await boot.client.checkIn();
+    expect(await boot.localEnabled()).toBe(true);
+    expect(wholeJob).not.toHaveBeenCalled();
+    await toggle('local', false);
+    expect(await boot.localEnabled()).toBe(false);
+    await toggle('cloud', true);
+    await boot.client.checkIn();
+    await vi.waitFor(() => expect(wholeJob).toHaveBeenCalledOnce());
+    await toggle('cloud', false);
+    release();
+    await boot.jobs!.idle();
+    await boot.client.checkIn();
+    expect(capacities).toEqual([0, 1, 0]);
+    expect(finished).toEqual(['j2']);
+    expect(wholeJob).toHaveBeenCalledOnce();
+  } finally { release(); vi.unstubAllGlobals(); }
+});
+
 it('a restored server hold alone does not stall default polls, but a local run blocks claims', async () => {
   const session = new MemoryKeyValueStore();
   await session.set(GATE_KEY, {holder: serverHolder('interrupted'), until_ms: Date.now() + 600_000});

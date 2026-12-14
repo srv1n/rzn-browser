@@ -4,7 +4,7 @@ import { FakeFleet } from '../../tests/fixtures/fake-reddit-fleet';
 import { createFleetClient } from '../fleet/client';
 import { MemoryCatalogStorage, MemoryKeyValueStore } from '../fleet/catalog';
 import { createJobRunner } from '../fleet/jobs';
-import { REVIEWED_DIGEST } from './wholeJob';
+import { REVIEWED_DIGEST } from '../../tests/fixtures/pinnedConsumer';
 
 afterEach(() => vi.unstubAllGlobals());
 it('runs the same pinned listing through WASM for both sources with browser steps stubbed', async ({ onTestFinished }) => {

@@ -8,6 +8,8 @@
 // - A revoked device is forgotten (the session stays), so the Account page offers "Add this browser".
 // - After each check-in the update notice is recomputed, stored and shown on the toolbar badge.
 
+import { createFleetConsumer } from '../runner/fleetConsumer';
+import { createSourceSettings } from './sourceSettings';
 import * as account from './account';
 import { chromeKeyValueStore, idbCatalogStorage, type CatalogStorage, type KeyValueStore } from './catalog';
 import { BusyError, createAccountsList, NoWhoamiError, TOP_SITES } from './accounts_list';
@@ -33,7 +35,7 @@ import { createFileStore } from './files';
 import { createStandaloneSink, refuseUploadStandalone } from './files_sink';
 import { brokerStepFunction, runWithStep, type BrokerDispatch } from '../runner';
 import type { RunResultLike } from './contract';
-import { activityEntry, coerceParams, createActivity, readOnly, testParams, type Activity, type TestableWorkflow } from './activity';
+import { failureMessage, activityEntry, coerceParams, createActivity, readOnly, testParams, type Activity, type TestableWorkflow } from './activity';
 
 export const UPDATE_NOTICE_KEY = 'fleet.updateNotice';
 /** The updater's record (`updater.ts` UPDATER_KEY), read here for the Account page. */
@@ -78,6 +80,9 @@ export interface FleetBootDeps {
   now?: () => number;
   /** Runs a server job's manifest. Present means this browser claims jobs (it has a device token only when signed in via the extension). */
   runJob?: JobRunnerDeps['run'];
+  localJobs?: boolean;
+  jobDispatch?: BrokerDispatch;
+  storageReady?: Promise<void>;
   wholeJob?: JobRunnerDeps['wholeJob'];
   canGiveBack?: JobRunnerDeps['canGiveBack'];
   /** `chrome.storage.session` in the extension: the running job and the results not yet taken. */
@@ -107,7 +112,7 @@ export interface FleetBoot {
   jobs: JobRunner | null;
   /** One job at a time across server jobs and local runs. */
   gate: JobGate;
-  /** Available for the isolated whole-job consumer only. */
+  localEnabled(): Promise<boolean>;
   queue?: SiteQueue;
   /** For the bridge hello: this extension is signed in and enrolled itself, so it claims for its browser. */
   claimsFleetJobs(): boolean;
@@ -139,7 +144,26 @@ export function createFleetBoot(deps: FleetBootDeps): FleetBoot {
 
   const session = deps.session ?? deps.kv;
   const gate = createJobGate(session, deps.now);
-  const queue = deps.wholeJob ? createSiteQueue(gate, deps.kv, deps.now) : undefined;
+  const sources = deps.localJobs ? createSourceSettings(deps.kv) : undefined;
+  const enabled = async (source: 'local' | 'cloud') => {
+    if (!sources) return true;
+    try {
+      await deps.storageReady;
+      return (await sources.view())[source];
+    } catch { return false; }
+  };
+  const dispatch = deps.jobDispatch;
+  const wholeJob = dispatch ? createFleetConsumer({
+    catalog: deps.catalog, fetchManifest: (id, hash) => client.fetchManifest(id, hash),
+    stepFor: resolved => brokerStepFunction(dispatch, resolved.isCancelled),
+    now: deps.now,
+    projectResult: result => {
+      const error = result.error;
+      return error && typeof error === 'object' && !Array.isArray(error)
+        ? {...result, error: {...error, message: failureMessage(error.message, undefined)}} : result;
+    },
+  }) : deps.wholeJob;
+  const queue = wholeJob || deps.localJobs ? createSiteQueue(gate, deps.kv, deps.now) : undefined;
   let enrolled = false;
   const serverUrl = async () => (await deps.account.getDeviceToken())?.server_url ?? '';
   const emailAlerts = deps.emailAlerts ?? createEmailAlerts({ getDeviceToken: () => deps.account.getDeviceToken(), fetch: deps.fetch });
@@ -149,7 +173,7 @@ export function createFleetBoot(deps: FleetBootDeps): FleetBoot {
     const credentials = await deps.account.getDeviceToken();
     return credentials ? {origin: credentials.server_url.replace(/\/+$/, ''), token: credentials.device_token} : null;
   };
-  const getFixtureRecipient = deps.wholeJob ? getCredentials : undefined;
+  const getFixtureRecipient = wholeJob ? getCredentials : undefined;
   const fixtureScope = getFixtureRecipient && (async () => {
     const to = await getFixtureRecipient();
     return to ? fixtureRecipientBinding(to.origin, to.token) : undefined;
@@ -166,7 +190,7 @@ export function createFleetBoot(deps: FleetBootDeps): FleetBoot {
         getFixtureRecipient,
         loadManifest: (id, hash) => loadJobManifest(deps.catalog, client.fetchManifest, id, hash),
         run: deps.runJob,
-        wholeJob: deps.wholeJob,
+        wholeJob,
         queue,
         canGiveBack: deps.canGiveBack,
         keepalive: deps.keepalive,
@@ -265,12 +289,13 @@ export function createFleetBoot(deps: FleetBootDeps): FleetBoot {
     getDeviceToken,
     getCredentials,
     claimJobs: jobs !== null,
+    canClaim: () => enabled("cloud"),
     accounts,
     // A scoped local job does not monopolize unrelated sites.
     isBusy: async () => {
       await gate.ready;
       if (queue) await queue.ready;
-      return (jobs?.isRunning() ?? false) || (queue ? !queue.canPoll() : isLocalHold(gate.current()));
+      return (jobs?.isRunning() ?? false) || (wholeJob && queue ? !queue.canPoll() : isLocalHold(gate.current()));
     },
     onSitePauses: queue?.updatePauses,
     getActiveJobIds: recipient => jobs?.activeJobIds(recipient) ?? [],
@@ -301,15 +326,16 @@ export function createFleetBoot(deps: FleetBootDeps): FleetBoot {
   /** Claiming for this browser: a runner, a stored device, and no revoke/dormant stop. */
   async function refreshEnrolled(state?: FleetClientState) {
     const status = (state ?? (await client.getState())).status;
-    enrolled = jobs !== null && !!(await deps.account.getDeviceToken()) && status !== 'stopped_revoked' && status !== 'stopped_dormant';
+    enrolled = jobs !== null && await enabled('cloud') && !!(await deps.account.getDeviceToken()) && status !== 'stopped_revoked' && status !== 'stopped_dormant';
   }
   // Read at construction, so the first ping after a worker restart already answers correctly.
   const ready = refreshEnrolled().catch(() => undefined);
 
   async function settle(state: FleetClientState) {
     if (state.status === 'stopped_revoked' && (await deps.account.getDeviceToken())) {
+      await sources?.set('cloud', false);
       await deps.account.forgetDevice();
-      if (deps.wholeJob) await jobs?.revoke();
+      if (wholeJob) await jobs?.revoke();
     }
     await refreshEnrolled(state);
     if (state.status === 'stopped_revoked' || state.status === 'stopped_dormant') {
@@ -364,6 +390,7 @@ export function createFleetBoot(deps: FleetBootDeps): FleetBoot {
     jobs,
     gate,
     queue,
+    localEnabled: () => enabled('local'),
     claimsFleetJobs: () => enrolled,
     ready,
     gateLocalMessage(cmd, sessionId, stepBudgetMs) {
@@ -379,7 +406,7 @@ export function createFleetBoot(deps: FleetBootDeps): FleetBoot {
     brokerFound: () => clearBrokerMissing(session),
     async start() {
       // A job on record from a worker that died is reported before this worker asks for another.
-      if (deps.wholeJob && jobs) {
+      if (wholeJob && jobs) {
         const alarms = deps.alarms ?? globalThis.chrome?.alarms;
         if (alarms && !await alarms.get(expiryAlarm)) await alarms.create(expiryAlarm, {periodInMinutes: 1});
       }
@@ -393,7 +420,7 @@ export function createFleetBoot(deps: FleetBootDeps): FleetBoot {
       await settle(await client.getState());
     },
     async handleAlarm(alarm) {
-      if (deps.wholeJob && jobs && alarm.name === expiryAlarm) {
+      if (wholeJob && jobs && alarm.name === expiryAlarm) {
         await jobs.expirePending();
         return true;
       }
@@ -403,6 +430,17 @@ export function createFleetBoot(deps: FleetBootDeps): FleetBoot {
       return true;
     },
     async handleMessage(message, sender) {
+      if (sources && message?.method === 'account.set_source') {
+        const allowed = await deps.account.handleMessage({method: 'account.status'}, sender);
+        if (!allowed.success) return allowed;
+        await deps.storageReady;
+        if (message.params?.source === 'cloud' && message.params.enabled === true && !await deps.account.getDeviceToken()) {
+          return {success: false, error: 'Sign in before taking workflows.'};
+        }
+        const response = await sources.handleMessage(message, sender);
+        if (response.success) await refreshEnrolled();
+        return response;
+      }
       if (message?.method === 'account.sign_in' || message?.method === 'account.add_browser') {
         const browserId = typeof message?.params?.browser_instance_id === 'string' ? message.params.browser_instance_id : '';
         const helper = browserId ? await deps.helperAccountStatus?.(browserId).catch(() => null) : null;
@@ -470,9 +508,10 @@ export function createFleetBoot(deps: FleetBootDeps): FleetBoot {
       }
       // Sign-out can wait for remote revocation. Stop work and drop payloads
       // as soon as the sender has passed the account page check.
-      if (deps.wholeJob && message?.method === 'account.sign_out') {
+      if (wholeJob && message?.method === 'account.sign_out') {
         const allowed = await deps.account.handleMessage({method: 'account.status'}, sender);
         if (!allowed.success) return allowed;
+        await sources?.set('cloud', false);
         enrolled = false;
         await Promise.all([client.stop(), jobs?.revoke()]);
       }
@@ -483,6 +522,7 @@ export function createFleetBoot(deps: FleetBootDeps): FleetBoot {
           const state = await client.getState();
           reply.result = {
             ...reply.result,
+            ...(sources && {sources: await sources.view()}),
             fleet: { state: state.status, reason: state.reason, last_check_in_ms: state.lastCheckInMs },
             accounts: (await accounts?.list()) ?? [],
             fleet_accounts: accounts ? { added: await accounts.added(), sites: await catalogSites(), setup_done: await accounts.setupDone() } : undefined,
@@ -495,13 +535,14 @@ export function createFleetBoot(deps: FleetBootDeps): FleetBoot {
         }
         case 'account.sign_in':
         case 'account.add_browser':
+          await sources?.set('cloud', false);
           // A new device token: clear any revoke/dormant stop and check in now.
-          if (deps.wholeJob) await jobs?.revoke();
+          if (wholeJob) await jobs?.revoke();
           await client.resume().catch(() => undefined);
           await settle(await client.getState());
           break;
         case 'account.sign_out':
-          if (!deps.wholeJob) await client.stop();
+          if (!wholeJob) await client.stop();
           enrolled = false;
           break;
       }
@@ -569,9 +610,11 @@ export function installFleet(extra: Partial<FleetBootDeps> & { dispatch?: Broker
   const { dispatch, brokerConnected, ...rest } = extra;
   // The fixture grants no content script access to either of these stores.
   // Wait before reading account credentials or accepting a fixture assignment.
-  const accessReady = extra.wholeJob ? account.restrictFixtureStorage() : Promise.resolve();
+  const accessReady = extra.wholeJob || extra.localJobs ? account.restrictFixtureStorage() : Promise.resolve();
   void accessReady.catch(() => console.warn('[fleet] fixture storage protection unavailable'));
   const boot = createFleetBoot({
+    storageReady: accessReady,
+    jobDispatch: extra.localJobs ? dispatch : undefined,
     runJob: dispatch ? extensionJobRun(dispatch, brokerConnected ?? (() => false)) : undefined,
     helperConnected: brokerConnected,
     session: chrome.storage?.session ? chromeKeyValueStore(chrome.storage.session) : undefined,

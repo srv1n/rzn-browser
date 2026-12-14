@@ -1,3 +1,4 @@
+import { failureMessage } from './activity';
 // Server jobs in the extension (BFL-T-0036; backend docs/plans/browser-fleet/extension-runner.md
 // sections 3.3 and 3.4). Mirrors the helper's `supervisor_fleet.rs`: one job at a time, the same
 // `FleetResultPost`, the same outcomes.
@@ -16,7 +17,7 @@ import type { CatalogStorage, KeyValueStore, ManifestFetcher } from './catalog';
 import { manifestContentHash } from './catalog';
 import { SERVER_HOLD_FALLBACK_MS, serverHolder, waitForGate, type JobGate, type Reservation } from './gate';
 import type { SiteQueue } from './queue';
-import { MAX_PENDING_RESULT_MS, MAX_RESULT_BYTES, projectWholeJobResult } from './resultPrivacy';
+import { MAX_PENDING_RESULT_MS, MAX_RESULT_BYTES } from './resultPrivacy';
 import {
   BROWSER_UNAVAILABLE,
   type FleetJobAssignment,
@@ -296,7 +297,11 @@ export function createJobRunner(deps: JobRunnerDeps): JobRunner {
     if (state.signal.aborted) return;
     if (deps.wholeJob && (!digests || state.cancelled)) {
       if (state.cancelled) result = failedResult(runId, job.workflow_id, 'cancelled', 'Workflow was cancelled');
-      result = projectWholeJobResult(result, job.job_id);
+      result = { ...result, run_id: job.job_id, workflow_id: job.workflow_id };
+      if (result.error && typeof result.error === 'object') {
+        const failure = result.error as {message?: string};
+        result.error = {...failure, message: failureMessage(failure.message, undefined)};
+      }
       if (state.cancelled) result.status = 'cancelled';
       digests = {
         workflow_hash: job.workflow_hash,

@@ -3,17 +3,20 @@ import { mountAccount } from '.';
 import { authorizeUrl, codeFrom, pkce, redirectUri, serverUrl, waitForCode } from './signin';
 import { TestElement, TestRoot, route } from '../testDom';
 
-const signedIn = { signed_in: true, enrolled: true, user_email: 'me@example.com', user_id: 'u1', device_id: 'dev-1', device_name: 'mac', server_url: 'https://app.rzn.ai', fleet: { state: 'polling', last_poll_ms: 1 } };
+const defaults = { cloud: false, local: true };
+const signedIn = { signed_in: true, enrolled: true, user_email: 'me@example.com', user_id: 'u1', device_id: 'dev-1', device_name: 'mac', server_url: 'https://app.rzn.ai', fleet: { state: 'polling', last_poll_ms: 1 }, sources: defaults };
 
 describe('Account tab', () => {
   afterEach(() => vi.unstubAllGlobals());
 
   it('offers sign-in, not a server URL and code, when signed out', async () => {
     const root = new TestRoot(); const button = new TestElement(); root.children.set('[data-sign-in]', button);
-    const call: any = vi.fn(async (method: string): Promise<any> => method === 'account.status' ? { signed_in: false } : method === 'settings.get' ? { server_url: '' } : { runs: [] });
+    const call: any = vi.fn(async (method: string): Promise<any> => method === 'account.status' ? { signed_in: false, sources: defaults } : method === 'settings.get' ? { server_url: '' } : { runs: [] });
     const signIn = vi.fn().mockResolvedValue({ ok: true });
     const dispose = await mountAccount(root as any, call, route('account'), { signIn });
     expect(root.innerHTML).toContain('Sign in to RZN'); expect(root.innerHTML).not.toContain('app.rzn.ai'); expect(root.innerHTML).not.toContain('Enrollment code');
+    expect(root.innerHTML).toContain('data-local-source checked');
+    expect(root.innerHTML).not.toContain('data-cloud-source');
     await button.fire('click');
     expect(signIn).toHaveBeenCalledWith('https://app.rzn.ai', call);
     dispose();
@@ -32,7 +35,38 @@ describe('Account tab', () => {
     const call: any = vi.fn(async (method: string): Promise<any> => method === 'account.status' ? signedIn : {});
     const dispose = await mountAccount(root as any, call, route('account'));
     for (const text of ['Account', 'Signed in as', 'me@example.com', 'This browser', 'mac', 'Connected', 'Sign out']) expect(root.innerHTML).toContain(text);
-    expect(root.innerHTML).not.toMatch(/fleet|job|enrol|device id|workflow/i);
+    expect(root.innerHTML).not.toMatch(/fleet|job|enrol|device id/i);
+    dispose();
+  });
+
+  it('turns cloud and local workflows on or off independently in the Account page', async () => {
+    const root = new TestRoot();
+    const cloud = new TestElement(); root.children.set('[data-cloud-source]', cloud);
+    const local = new TestElement(); root.children.set('[data-local-source]', local);
+    const sources = { cloud: false, local: true };
+    const call: any = vi.fn(async (method: string, params: { source: 'cloud' | 'local'; enabled: boolean }) => {
+      if (method === 'account.status') return { ...signedIn, sources: { ...sources } };
+      if (method === 'account.set_source') sources[params.source] = params.enabled;
+      return {};
+    });
+    const dispose = await mountAccount(root as any, call, route('account'));
+    expect(root.innerHTML).toContain('>Take workflows</button>');
+    expect(root.innerHTML).toContain('Cloud workflows are off');
+    expect(root.innerHTML).toContain('data-local-source checked');
+    expect(call.mock.calls.map(([method]: [string]) => method)).not.toContain('account.set_source');
+    await cloud.fire('click');
+    expect(call).toHaveBeenCalledWith('account.set_source', { source: 'cloud', enabled: true });
+    expect(root.innerHTML).toContain('Taking cloud workflows');
+    expect(root.innerHTML).toContain('data-local-source checked');
+    local.checked = false;
+    await local.fire('change');
+    expect(call).toHaveBeenCalledWith('account.set_source', { source: 'local', enabled: false });
+    expect(root.innerHTML).toContain('Taking cloud workflows');
+    expect(root.innerHTML).not.toContain('data-local-source checked');
+    await cloud.fire('click');
+    expect(call).toHaveBeenCalledWith('account.set_source', { source: 'cloud', enabled: false });
+    expect(root.innerHTML).toContain('Cloud workflows are off');
+    expect(root.innerHTML).not.toContain('data-local-source checked');
     dispose();
   });
 
@@ -266,6 +300,7 @@ describe('Account tab, accounts the person adds', () => {
     const done = new TestElement(); root.children.set('[data-finish-setup]', done);
     const dispose = await mountAccount(root as any, call, route('account'));
     expect(root.innerHTML).toContain('Add your accounts'); expect(root.innerHTML).toContain('data-check="x"'); expect(root.innerHTML).toMatch(SAME);
+    expect(root.innerHTML).toContain('>Take workflows</button>');
     await done.fire('click');
     expect(call).toHaveBeenCalledWith('account.finish_setup', {});
     dispose();

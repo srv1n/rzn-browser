@@ -23,9 +23,10 @@ import { RZN_EVAL_ERROR_KEY, evalErrorFromScriptingResult } from './scriptingEva
 import { buildScriptEvalBody } from './scriptingEvalBody';
 import { tabNavigationChanged, type TabNavigationState } from './tabNavigation';
 import { RZN_BUILD_SIGNATURE, RZN_EXTENSION_TARGET, RZN_PAGE_TEST_BRIDGE_ENABLED, RZN_STANDALONE_FIXTURE } from './buildInfo';
+import { createLocalJobConsumer } from './runner/localConsumer';
 import { resolveWholeJob, runWholeJob } from './runner/jobConsumer';
 import { brokerStepFunction as wholeJobSteps } from './runner';
-import { createWholeJobConsumer, validateWholeJob } from './runner/wholeJob';
+import { createWholeJobConsumer, validateWholeJob } from '../tests/fixtures/pinnedConsumer';
 declare const __RZN_OFFLINE_FIXTURE__: boolean;
 declare const __RZN_WHOLE_JOB_DEMO__: boolean;
 declare const __RZN_DOCUMENT_CAPTURE__: boolean;
@@ -4386,6 +4387,32 @@ function connectToNative(): void {
         if (maybeResolveNativeControlCallback(message)) {
           return;
         }
+        if (typeof message.cmd === 'string' && message.cmd.startsWith('job_')) {
+          const response = {cmd: message.cmd + '_response', req_id: message.req_id};
+          const {requester, ...body} = message.payload ?? {};
+          const send = (reply: object) => {
+            if (nativePort === port) port.postMessage({...response, ...reply});
+          };
+          if (!localJobs || Object.hasOwn(body, 'type')) {
+            send({success: false, error_code: 'invalid_job'});
+            return;
+          }
+          void (async () => {
+            if (message.cmd === 'job_submit' && !await fleet.localEnabled()) {
+              return {type: 'job_error', code: 'local_jobs_disabled', message: 'Local jobs are disabled'};
+            }
+            if (nativePort !== port || portEpoch !== nativePortEpoch) throw new Error('disconnected');
+            if (message.cmd === 'job_artifact_read') {
+              return await localJobs.readArtifactChunk(requester, body.job_id, body.artifact_id, body.offset)
+                ?? {type: 'job_error', code: 'artifact_not_found', message: 'Artifact not available'};
+            }
+            return localJobs(requester, {type: message.cmd, ...body});
+          })().then(
+            result => send({success: true, result}),
+            () => send({success: false, error_code: 'invalid_job'}),
+          );
+          return;
+        }
         if (wholeJobDemo && message.cmd?.startsWith('demo_job_')) {
           // Keep the native bridge free for cancellation and status during a run.
           // The supervisor derives the requester from the pairing, never the job.
@@ -7382,6 +7409,7 @@ if (wholeJobDemo) {
 // different endpoint or credential after a storage change.
 let demoRecipient: { origin: string; authorization: string } | undefined;
 const fleet = installFleet({
+  localJobs: !isolatedFixture,
   ...(consumeWholeJob ? {
     runJob: async () => { throw new Error('Demo accepts only complete pinned jobs'); },
     wholeJob: (job, deadline, cancelled) => consumeWholeJob(job, 'fleet', deadline, cancelled, 'fixture-fleet'),
@@ -7414,6 +7442,13 @@ const fleet = installFleet({
     return response?.success ? response.result : null;
   },
 });
+const localJobs = !isolatedFixture && fleet.queue ? createLocalJobConsumer({
+  queue: fleet.queue,
+  onMessage(requester, message) {
+    nativePort?.postMessage({cmd: 'job_message', payload: {requester, message}});
+  },
+  step: resolved => wholeJobSteps(dispatchBrokerMessageInWorker, resolved.isCancelled),
+}) : null;
 const selfReload = RZN_STANDALONE_FIXTURE ? null : installSelfReload(fleet);
 const updater = selfReload && !isolatedFixture
   ? installUpdater({ selfReload, updateNeeded: () => fleet.updateNotice().updateNeeded, testOverrides: RZN_PAGE_TEST_BRIDGE_ENABLED })
@@ -8974,7 +9009,7 @@ if (guardListener(chrome.runtime?.onMessage, 'chrome.runtime.onMessage')) {
     }).then(sendResponse, () => sendResponse({ success: false, error: 'Account status is unavailable' }));
     return true;
   }
-  if (wholeJobDemo && typeof message?.cmd === 'string' && message.cmd.startsWith('demo_job_')) {
+  if (typeof message?.cmd === 'string' && /^(?:demo_)?job_/.test(message.cmd)) {
     sendResponse({ success: false, error_code: 'native_port_required' });
     return false;
   }

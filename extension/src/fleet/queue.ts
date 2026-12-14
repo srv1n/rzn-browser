@@ -10,7 +10,7 @@ export const QUEUE_LIMIT = 32;
 export const HISTORY_LIMIT = 128;
 export const CHALLENGE_COOLDOWN_MS = 15 * 60_000;
 const COOLDOWNS = 'fleet.siteCooldowns';
-const MAX_WAIT_MS = 10 * 60_000;
+const NO_DEADLINE = Number.MAX_SAFE_INTEGER;
 const RECONNECT_MS = 2 * 60_000;
 
 export interface QueueRequest {
@@ -20,7 +20,8 @@ export interface QueueRequest {
   account: string;
   payload: unknown;
   /** Absolute epoch time, including time spent waiting. */
-  deadlineMs: number;
+  deadlineMs?: number;
+  onTerminal?: (reply: QueueReply) => void;
 }
 
 export interface QueueReply {
@@ -37,6 +38,7 @@ interface Entry {
   deadline: number;
   fingerprint: string;
   run?: Run;
+  onTerminal?: QueueRequest['onTerminal'];
   reply: QueueReply;
   forgetAt?: number;
 }
@@ -89,7 +91,12 @@ export function createSiteQueue(gate: JobGate, kv: KeyValueStore, now = Date.now
     if (entry.forgetAt !== undefined) return;
     entry.reply = {job_id: entry.reply.job_id, ...outcome};
     entry.run = undefined;
-    entry.forgetAt = Math.max(entry.deadline, now()) + RECONNECT_MS;
+    entry.forgetAt = (entry.deadline === NO_DEADLINE ? now() : Math.max(entry.deadline, now())) + RECONNECT_MS;
+    const notify = entry.onTerminal;
+    entry.onTerminal = undefined;
+    if (notify) queueMicrotask(() => {
+      try { notify(entry.reply); } catch { /* status is still available on reconnect */ }
+    });
   }
 
   async function run(entry: Entry, lease: Reservation) {
@@ -151,7 +158,7 @@ export function createSiteQueue(gate: JobGate, kv: KeyValueStore, now = Date.now
       entry.reply = {job_id: entry.reply.job_id, status: 'running'};
       void Promise.resolve().then(() => run(entry, lease));
     }
-    if (wake < Infinity) timer = setTimeout(pump, Math.max(0, wake - now()));
+    if (wake < NO_DEADLINE) timer = setTimeout(pump, Math.min(2_147_483_647, Math.max(0, wake - now())));
   }
 
   const ready = Promise.all([gate.ready, activeSitePauses(kv, now()), kv.get<Record<string, number>>(COOLDOWNS)])
@@ -163,17 +170,16 @@ export function createSiteQueue(gate: JobGate, kv: KeyValueStore, now = Date.now
 
   function submit(request: QueueRequest, execute: Run): QueueReply {
     pump();
-    const {requester, jobId, account, payload, deadlineMs} = request;
+    const {requester, jobId, account, payload, deadlineMs = NO_DEADLINE} = request;
     const site = typeof request.site === 'string' ? siteKey(request.site) : '';
     const failure = (error_code: string): QueueReply => ({job_id: jobId, status: 'failed', error_code});
     if (![requester, jobId, site].every(s => typeof s === 'string' && s.trim() && s.length <= 256)
-      || typeof account !== 'string' || account.length > 256 || !Number.isSafeInteger(deadlineMs)
-      || deadlineMs > now() + MAX_WAIT_MS) return failure('invalid_request');
+      || typeof account !== 'string' || account.length > 256 || !Number.isSafeInteger(deadlineMs)) return failure('invalid_request');
     if (unavailable) return failure('queue_unavailable');
     let signature: string;
     try { signature = fingerprint(site, account, payload); }
     catch { return failure('invalid_request'); }
-    if (signature.length > 65_536) return failure('request_too_large');
+    if (new TextEncoder().encode(signature).byteLength > 1024 * 1024 + 4096) return failure('request_too_large');
     const id = key(requester, jobId);
     const known = records.get(id);
     if (known) return known.fingerprint === signature ? known.reply : failure('job_conflict');
@@ -184,7 +190,7 @@ export function createSiteQueue(gate: JobGate, kv: KeyValueStore, now = Date.now
     if (live.length >= QUEUE_LIMIT || live.filter(e => e.site === site).length >= QUEUE_LIMIT - 1
       || records.size >= HISTORY_LIMIT) return {job_id: jobId, status: 'backpressure'};
     const entry: Entry = {
-      site, deadline: deadlineMs, fingerprint: signature, run: execute, reply: {job_id: jobId, status: 'queued'},
+      site, onTerminal: request.onTerminal, deadline: deadlineMs, fingerprint: signature, run: execute, reply: {job_id: jobId, status: 'queued'},
     };
     records.set(id, entry);
     const line = waiting.get(site) ?? [];

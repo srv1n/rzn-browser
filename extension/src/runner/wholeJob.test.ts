@@ -1,5 +1,5 @@
 import { describe, expect, it, vi } from 'vitest';
-import { createWholeJobConsumer, REVIEWED_DIGEST, validateWholeJob } from './wholeJob';
+import { createWholeJobConsumer, REVIEWED_DIGEST, validateWholeJob } from '../../tests/fixtures/pinnedConsumer';
 
 const job = {job_id: 'cli-1', workflow_id: 'reddit/listing', workflow_hash: REVIEWED_DIGEST, params: {subreddit: 'NewParents', limit: 2}};
 

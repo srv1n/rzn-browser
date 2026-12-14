@@ -5,7 +5,7 @@ import { fileURLToPath } from 'node:url';
 import { promisify } from 'node:util';
 import { expect, it, vi } from 'vitest';
 import { fixtureConsumer, fixtureOutput } from './fixtureHarness';
-import { REVIEWED_DIGEST } from './wholeJob';
+import { REVIEWED_DIGEST } from '../../tests/fixtures/pinnedConsumer';
 
 const exec = promisify(execFile);
 const root = fileURLToPath(new URL('../../../', import.meta.url));

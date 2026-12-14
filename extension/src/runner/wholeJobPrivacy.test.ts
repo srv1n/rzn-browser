@@ -1,9 +1,9 @@
-import { projectWholeJobResult } from '../fleet/resultPrivacy';
+import { projectWholeJobResult } from '../../tests/fixtures/pinnedConsumer';
 import { afterEach, expect, it, vi } from 'vitest';
 import { MemoryKeyValueStore } from '../fleet/catalog';
 import { createJobRunner, PENDING_RESULTS_KEY } from '../fleet/jobs';
 import { fixtureConsumer, fixtureOutput } from './fixtureHarness';
-import { REVIEWED_DIGEST } from './wholeJob';
+import { REVIEWED_DIGEST } from '../../tests/fixtures/pinnedConsumer';
 
 afterEach(() => vi.unstubAllGlobals());
 

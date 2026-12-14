@@ -2,7 +2,7 @@
 // WASM bytes, workflow, input expansion and result serialization are real.
 import { readFileSync } from 'node:fs';
 import { vi } from 'vitest';
-import { createWholeJobConsumer } from './wholeJob';
+import { createWholeJobConsumer } from '../../tests/fixtures/pinnedConsumer';
 
 export const fixtureOutput = {
   type: 'rzn.items/v2', listing: 'feed', next_cursor: null,
