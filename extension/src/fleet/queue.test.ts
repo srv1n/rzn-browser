@@ -155,7 +155,7 @@ it('keeps a challenge cooldown across restart and never shortens it to meet a ca
 
 it('site_queue_and_poll_race: a lost slot gives back a safe read; concurrent offers reserve once before storage', async () => {
   const session = new MemoryKeyValueStore();
-  const polling = deferred(), reply = deferred(), local = deferred(), remote = deferred();
+  const parallel = deferred(), polling = deferred(), reply = deferred(), local = deferred(), remote = deferred();
   const capacities: number[] = [];
   const posts: FleetResultPost[] = [];
   const job = (job_id: string): FleetJobAssignment => ({job_id, workflow_id: 'fixture/list', workflow_hash: 'h',
@@ -171,7 +171,7 @@ it('site_queue_and_poll_race: a lost slot gives back a safe read; concurrent off
     runJob: async () => { throw new Error('unexpected fallback'); },
     wholeJob: async assignment => {
       runs.push(assignment.job_id);
-      await remote.promise;
+      if (assignment.job_id === 'parallel') await parallel.promise; else await remote.promise;
       return {workflow_hash: 'h', result_hash: 'r', run_result: {
         version: 'rzn.run_result', run_id: assignment.job_id, workflow_id: assignment.workflow_id, status: 'succeeded',
       }};
@@ -198,20 +198,30 @@ it('site_queue_and_poll_race: a lost slot gives back a safe read; concurrent off
     run_result: {failure_summary: {error_class: 'browser_unavailable'}}});
   expect(boot.gate.current()?.holder).toBe(localHolder('queue'));
   await boot.client.checkIn();
-  expect(capacities).toEqual([1, 0]);
   expect(await session.get(JOB_RECORD_KEY)).toBeUndefined();
+  expect(capacities).toEqual([1, 1]);
+  await boot.jobs!.onAssignments([{...job('parallel'), workflow_id: 'other/list'}]);
+  await vi.waitFor(() => expect(runs).toEqual(['parallel']));
+  expect(boot.queue!.status('paired', 'cli')?.status).toBe('running');
+  await boot.client.checkIn();
+  expect(capacities).toEqual([1, 1, 0]);
+  parallel.resolve();
+  await boot.jobs!.idle();
+  expect(posts.at(-1)).toMatchObject({job_id: 'parallel', status: 'succeeded'});
+  expect(boot.queue!.status('paired', 'cli')?.status).toBe('running');
+  expect(await session.get(JOB_RECORD_KEY)).toBeNull();
   local.resolve();
   await vi.advanceTimersByTimeAsync(0);
   await boot.jobs!.onAssignments([{...job('write'), single_delivery: true}]);
-  expect(await session.get(JOB_RECORD_KEY)).toBeUndefined();
-  expect(runs).toEqual([]);
+  expect(await session.get(JOB_RECORD_KEY)).toBeNull();
+  expect(runs).toEqual(['parallel']);
   await Promise.all([boot.jobs!.onAssignments([job('one')]), boot.jobs!.onAssignments([job('two')])]);
   expect(boot.gate.current()?.holder).toBe('server:one');
   expect(await session.get(JOB_RECORD_KEY)).toMatchObject({job_id: 'one'});
-  expect(runs).toEqual(['one']);
+  expect(runs).toEqual(['parallel', 'one']);
   remote.resolve();
   await boot.jobs!.idle();
-  expect(posts.map(post => [post.job_id, post.status])).toEqual([['lost', 'aborted'], ['two', 'aborted'], ['one', 'succeeded']]);
+  expect(posts.map(post => [post.job_id, post.status])).toEqual([['lost', 'aborted'], ['parallel', 'succeeded'], ['two', 'aborted'], ['one', 'succeeded']]);
   expect(boot.gate.current()).toBeNull();
 });
 

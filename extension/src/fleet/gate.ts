@@ -47,6 +47,7 @@ export interface JobGate {
   /** The live hold, or null. An expired hold is dropped here. */
   current(): GateHold | null;
   reserve(holder: string, untilMs: number, site?: string): Reservation | null;
+  hasExclusiveHold(): boolean;
   available(site?: string): boolean;
   /** Take or renew the gate for `holder` until `untilMs`; refused while someone else holds it. */
   acquire(holder: string, untilMs: number): AcquireResult;
@@ -90,6 +91,7 @@ export function createJobGate(kv: KeyValueStore, now: () => number = Date.now): 
   return {
     ready,
     current,
+    hasExclusiveHold() { current(); return hold !== null; },
     available(site) {
       current();
       return !hold && slots.available(site);

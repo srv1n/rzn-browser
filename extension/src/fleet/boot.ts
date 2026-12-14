@@ -266,11 +266,11 @@ export function createFleetBoot(deps: FleetBootDeps): FleetBoot {
     getCredentials,
     claimJobs: jobs !== null,
     accounts,
-    // A local run holding the browser: claim nothing and report busy.
+    // A scoped local job does not monopolize unrelated sites.
     isBusy: async () => {
       await gate.ready;
       if (queue) await queue.ready;
-      return (jobs?.isRunning() ?? false) || (queue ? !queue.available() : isLocalHold(gate.current()));
+      return (jobs?.isRunning() ?? false) || (queue ? !queue.canPoll() : isLocalHold(gate.current()));
     },
     onSitePauses: queue?.updatePauses,
     getActiveJobIds: recipient => jobs?.activeJobIds(recipient) ?? [],

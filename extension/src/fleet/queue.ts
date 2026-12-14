@@ -208,6 +208,12 @@ export function createSiteQueue(gate: JobGate, kv: KeyValueStore, now = Date.now
       pump();
       return entry.reply;
     },
+    canPoll(): boolean {
+      pump();
+      // The destination is unknown until assignment. The fleet owns a separate
+      // single flight, but still has to reserve the actual site before starting.
+      return initialized && !unavailable && !gate.hasExclusiveHold();
+    },
     available(site?: string): boolean {
       pump();
       return initialized && !unavailable && (!site ? active.size === 0 : !active.has(siteKey(site))) && gate.available(site)
