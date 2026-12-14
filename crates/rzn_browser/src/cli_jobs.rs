@@ -165,6 +165,28 @@ fn is_read_only(manifest: &WorkflowManifest) -> bool {
     })
 }
 
+pub(crate) async fn ensure_job_ready<F, Fut>(mut call: F, target: Option<&Value>) -> Result<Value>
+where
+    F: FnMut(&'static str, Value) -> Fut,
+    Fut: Future<Output = Result<Value>>,
+{
+    ensure_supervisor_run_ready(
+        |method, mut params| {
+            params["whole_jobs"] = json!(supervisor::WHOLE_JOBS_VERSION);
+            let response = call(method, params);
+            async move {
+                let ready = response.await?;
+                if let Some(issue) = supervisor::job_version_error(&ready) {
+                    return Err(job_failure(issue.code, issue.message));
+                }
+                Ok(ready)
+            }
+        },
+        target,
+    )
+    .await
+}
+
 pub(crate) async fn run(
     config: SupervisorConfig,
     target: Option<Value>,
@@ -197,7 +219,7 @@ pub(crate) async fn run(
         })
         .map(|tab| json!({"browser_instance_id": tab.browser_instance_id}));
     supervisor::ensure_running(config.clone()).await?;
-    ensure_supervisor_run_ready(
+    ensure_job_ready(
         |method, params| supervisor::call(config.clone(), method, params),
         tab_target.as_ref().or(target.as_ref()),
     )
@@ -379,6 +401,16 @@ fn update_required() -> anyhow::Error {
 
 fn wire_error(reply: &Value) -> anyhow::Error {
     let code = reply["code"].as_str().unwrap_or("job_error");
+    // A worker may have changed between CLI preflight and admission. Keep
+    // the selected worker's version diagnostic from the supervisor.
+    if matches!(code, "whole_job_unsupported" | "version_mismatch") {
+        if let Some(message) = reply["message"]
+            .as_str()
+            .filter(|m| !m.is_empty() && *m != code)
+        {
+            return job_failure(code, message);
+        }
+    }
     if matches!(
         code,
         "whole_job_unavailable"
@@ -1097,13 +1129,5 @@ mod tests {
             .unwrap()
             .contains("Missing required parameters: subreddit"));
         assert!(crate::resolve_named_workflow_path("fixture-never-exists/absent").is_err());
-        for value in [
-            crate::create_google_search_test_workflow(None),
-            crate::create_simple_navigation_test_workflow(None),
-        ] {
-            let loaded =
-                rzn_runner::load_manifest_value(value, &HashMap::new(), "test-browser").unwrap();
-            validate_steps(&loaded.steps).unwrap();
-        }
     }
 }

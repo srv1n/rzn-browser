@@ -10,6 +10,58 @@ const RECONNECT_MS: u64 = 120_000;
 const EVENT_LIMIT: usize = 64;
 const FRAME_TIMEOUT: u64 = 5_000;
 
+pub(crate) const WHOLE_JOBS_VERSION: u64 = 1;
+
+pub(crate) struct JobVersionError {
+    pub code: &'static str,
+    pub message: String,
+    update_extension: bool,
+}
+
+// Check the selected worker's ping, not cached queue identity or the generic
+// bridge contract: both also exist on workers that predate whole jobs.
+pub(crate) fn job_version_error(ready: &Value) -> Option<JobVersionError> {
+    let ready = ready.get("readiness").unwrap_or(ready);
+    let probe = &ready["native_host_bridge"]["probe"];
+    if probe["target_match_ok"] == false
+        || (probe["transport_ok"] != true && !readiness_value_ready(ready))
+    {
+        return None;
+    }
+    let result = &probe["response"]["result"];
+    let version = result["whole_jobs"].as_u64();
+    if version == Some(WHOLE_JOBS_VERSION) {
+        return None;
+    }
+    let advertised = match version {
+        Some(n) => n.to_string(),
+        None if result["whole_jobs"].is_null() => "not advertised".into(),
+        None => "invalid".into(),
+    };
+    let build = result["extension_build_signature"]
+        .as_str()
+        .unwrap_or("unknown");
+    let update_extension = version.is_none_or(|n| n < WHOLE_JOBS_VERSION);
+    let action = if update_extension {
+        "Please update the extension, then retry."
+    } else {
+        "Please update rzn-browser and its native host, then retry."
+    };
+    Some(JobVersionError {
+        code: if version.is_some() { "version_mismatch" } else { "whole_job_unsupported" },
+        message: format!(
+            "rzn-browser {} requires whole_jobs {WHOLE_JOBS_VERSION}; extension build {build}: whole_jobs {advertised}. {action}",
+            env!("CARGO_PKG_VERSION")
+        ),
+        update_extension,
+    })
+}
+
+enum JobBridge {
+    Ready(String),
+    Refused(JobVersionError),
+}
+
 #[derive(Default)]
 pub(super) struct Routes(Mutex<HashMap<(String, String), Arc<Slot>>>);
 
@@ -231,7 +283,33 @@ impl SupervisorState {
         .await;
     }
 
-    async fn ready_job_bridge(&self, target: &Value) -> Result<Option<NativeHostBridge>> {
+    pub(super) async fn check_job_version(&self, ready: &Value) -> Option<JobVersionError> {
+        let issue = job_version_error(ready)?;
+        let ready = ready.get("readiness").unwrap_or(ready);
+        if issue.update_extension {
+            if let Some(id) = ready
+                .pointer("/native_host_bridge/probe/response/resolved_browser_target/bridge_id")
+                .and_then(Value::as_str)
+            {
+                // Older workers may not recognize the update command. Never
+                // wait for a reconnect or replace the diagnostic on failure.
+                let _ = self
+                    .try_call_native_bridge_raw_inner(
+                        "check_for_update",
+                        json!({}),
+                        None,
+                        Some(350),
+                        None,
+                        false,
+                        BridgeTarget::BridgeId(id.to_owned()),
+                    )
+                    .await;
+            }
+        }
+        Some(issue)
+    }
+
+    async fn ready_job_bridge(&self, target: &Value) -> Result<JobBridge> {
         if target.get("browser_instance_id").is_some() || target.get("preferred").is_some() {
             self.probe_job_instances().await;
         }
@@ -250,8 +328,8 @@ impl SupervisorState {
         {
             ready = self.runtime_heal(params).await?["readiness"].take();
         }
-        if ready["diagnostic"]["cause"] == READINESS_CAUSE_STALE_EXTENSION_BUNDLE {
-            return Ok(None);
+        if let Some(issue) = self.check_job_version(&ready).await {
+            return Ok(JobBridge::Refused(issue));
         }
         ensure!(readiness_value_ready(&ready), "{}", ready["error"]);
         // Use the exact port just checked; resolving a default again could
@@ -260,13 +338,7 @@ impl SupervisorState {
             .pointer("/native_host_bridge/probe/response/resolved_browser_target/bridge_id")
             .and_then(Value::as_str)
             .context("readiness missing bridge ID")?;
-        self.native_bridges
-            .lock()
-            .await
-            .get(id)
-            .cloned()
-            .map(Some)
-            .context("browser disconnected before submit")
+        Ok(JobBridge::Ready(id.to_owned()))
     }
 
     pub(crate) async fn dispatch_job(&self, method: &str, params: Value) -> Result<Value> {
@@ -353,8 +425,18 @@ impl SupervisorState {
                 "job ID already in run history"
             );
             drop(route);
-            let Some(bridge) = self.ready_job_bridge(&target).await? else {
-                return Ok(error(&id, "whole_job_unsupported"));
+            let bridge = match self.ready_job_bridge(&target).await? {
+                JobBridge::Ready(id) => self
+                    .native_bridges
+                    .lock()
+                    .await
+                    .get(&id)
+                    .cloned()
+                    .context("browser disconnected before submit")?,
+                JobBridge::Refused(issue) => {
+                    return Ok(json!({"type":"job_error","job_id":id,
+                        "code":issue.code,"message":issue.message}));
+                }
             };
             let owner = Owner::read(&bridge)?;
             ensure!(

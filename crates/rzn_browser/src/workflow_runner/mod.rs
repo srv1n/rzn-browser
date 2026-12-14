@@ -123,6 +123,11 @@ pub(crate) fn step_execution_payload(
 pub(crate) fn validate_steps(steps: &[RuntimeStep]) -> Result<()> {
     for (index, step) in steps.iter().enumerate() {
         let executor_step = step.executor_step();
+        // The runner validates and executes wait internally (timing::Wait::parse).
+        // Only its probes are browser actions; the wait itself is never dispatched.
+        if executor_step["type"] == "wait" {
+            continue;
+        }
         if let Err(err) = dsl::validate_action_value(&executor_step) {
             return Err(anyhow!(
                 "Step {} failed schema validation: {}",

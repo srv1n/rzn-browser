@@ -48,7 +48,7 @@ use rzn_contracts::workflow::{
 };
 use rzn_core::dsl::LogMessage;
 use rzn_core::secure_files::{append_secret_file_capped, secure_dir};
-use rzn_core::{FieldSpec, Step, StepKind};
+use rzn_core::{Step, StepKind};
 use rzn_plan::action_surface::{
     execute_act as action_surface_execute_act, extract as action_surface_extract,
     observe as action_surface_observe, SurfaceActOptions, SurfaceExtractField,
@@ -130,10 +130,6 @@ enum Commands {
     #[command(subcommand)]
     Mcp(McpCommands),
 
-    /// Test browser automation through the local supervisor without requiring an API key
-    #[command(name = "test-browser")]
-    TestBrowser(TestBrowserArgs),
-
     /// Telemetry and trace analysis
     #[command(subcommand)]
     Telemetry(TelemetryCommands),
@@ -141,10 +137,6 @@ enum Commands {
     /// LLM Autonomous mode - uses static actions for CSP compliance
     #[command(name = "llm-auto")]
     LlmAuto(AutonomousArgs),
-
-    /// Fast, code-first extraction for common sites (no LLM required)
-    #[command(name = "quick-extract")]
-    QuickExtract(QuickExtractArgs),
 
     /// Observe page structure and return candidate selectors (no LLM)
     #[command(name = "observe")]
@@ -578,17 +570,6 @@ struct SupervisorRunArgs {
 }
 
 #[derive(Args, Debug)]
-struct TestBrowserArgs {
-    /// Starting URL for the test (optional)
-    #[arg(long)]
-    url: Option<String>,
-
-    /// Test scenario to run
-    #[arg(long, default_value = "google-search")]
-    scenario: String,
-}
-
-#[derive(Args, Debug)]
 struct AutonomousArgs {
     /// Natural language instruction to execute
     instruction: String,
@@ -959,23 +940,6 @@ struct WorkflowValidateArgs {
 }
 
 #[derive(Args, Debug)]
-struct QuickExtractArgs {
-    /// Site profile to use (google|amazon)
-    site: String,
-
-    /// Search query
-    query: String,
-
-    /// Number of results to return (default 10)
-    #[arg(long, default_value = "10")]
-    top: usize,
-
-    /// Prefer CDP-first input strategy for this run
-    #[arg(long)]
-    cdp_first: bool,
-}
-
-#[derive(Args, Debug)]
 struct ObserveArgs {
     /// Instruction (e.g., "find product cards", "find search results")
     instruction: String,
@@ -1266,23 +1230,11 @@ async fn main() {
                 }
             }
         },
-        Commands::TestBrowser(args) => {
-            if let Err(err) = handle_test_browser(args).await {
-                eprintln!("[ERROR] Browser test failed: {}", err);
-                process::exit(1);
-            }
-        }
         Commands::Telemetry(cmd) => {
             handle_telemetry_commands(cmd).await;
         }
         Commands::LlmAuto(args) => {
             handle_llm_autonomous(args, config).await;
-        }
-        Commands::QuickExtract(args) => {
-            if let Err(e) = handle_quick_extract(args, config).await {
-                eprintln!("❌ quick-extract failed: {}", e);
-                process::exit(1);
-            }
         }
         Commands::Observe(args) => {
             if let Err(e) = handle_observe(args, config).await {
@@ -3873,121 +3825,6 @@ async fn handle_supervisor_run(args: SupervisorRunArgs) -> anyhow::Result<()> {
             Err(err)
         }
     }
-}
-
-async fn handle_test_browser(args: TestBrowserArgs) -> anyhow::Result<()> {
-    println!(" RZN BROWSER AUTOMATION TEST");
-    println!("   ├─ Scenario: {}", args.scenario);
-    println!("   ├─ URL: {:?}", args.url);
-    println!("   ├─ Backend: supervisor");
-    println!("   └─ Mode: Hardcoded test (no LLM required)");
-    println!();
-
-    // Create a simple hardcoded workflow for testing
-    let test_workflow = match args.scenario.as_str() {
-        "google-search" => create_google_search_test_workflow(args.url),
-        "simple-navigation" => create_simple_navigation_test_workflow(args.url),
-        _ => {
-            anyhow::bail!(
-                "unknown test scenario `{}`; available scenarios: google-search, simple-navigation",
-                args.scenario
-            );
-        }
-    };
-
-    // Use a unique path so concurrent diagnostics cannot overwrite each other.
-    let temp_file =
-        std::env::temp_dir().join(format!("rzn_test_workflow_{}.json", uuid::Uuid::new_v4()));
-    let temp_file_ref = workflow_path_as_unicode(&temp_file).map_err(anyhow::Error::msg)?;
-    std::fs::write(&temp_file, serde_json::to_string_pretty(&test_workflow)?)
-        .with_context(|| format!("write test workflow {}", temp_file.display()))?;
-    println!(
-        "[NOTE] Created temporary test workflow: {}",
-        temp_file.display()
-    );
-
-    println!("[START] Executing test workflow...");
-    let run_result = handle_supervisor_run(SupervisorRunArgs {
-        workflow_ref: WorkflowRefArgs {
-            workflow_or_system: temp_file_ref,
-            workflow_name: None,
-        },
-        target: BrowserTargetArgs::default(),
-        params: Vec::new(),
-        tab_ref: None,
-        keep_tab_open: false,
-        snapshot: DEFAULT_SNAPSHOT_MODE.to_string(),
-        timeout: None,
-        app_base: None,
-        output_file: None,
-        download_dir: None,
-        max_download_mib: rzn_browser::asset_download::DEFAULT_ASSET_MAX_MIB,
-    })
-    .await;
-
-    let cleanup_result = std::fs::remove_file(&temp_file)
-        .with_context(|| format!("remove test workflow {}", temp_file.display()));
-    match (&run_result, cleanup_result) {
-        (_, Ok(())) => println!("[OK] Cleaned up temporary test workflow"),
-        (Ok(()), Err(err)) => return Err(err),
-        (Err(_), Err(err)) => eprintln!("[WARN] {}", err),
-    }
-
-    run_result?;
-    println!("[OK] Test completed successfully!");
-    Ok(())
-}
-
-fn workflow_path_as_unicode(path: &Path) -> Result<String, String> {
-    path.to_str().map(str::to_owned).ok_or_else(|| {
-        format!(
-            "workflow path is not valid Unicode and cannot be passed to the CLI runner: {}",
-            path.display()
-        )
-    })
-}
-
-fn create_google_search_test_workflow(start_url: Option<String>) -> serde_json::Value {
-    let url = start_url.unwrap_or_else(|| "https://www.google.com".to_string());
-
-    json!({
-        "id": "test/google_search",
-        "name": "Test Google Search",
-        "description": "Simple test workflow for Google search",
-        "version": "1.0.0",
-        "schema_version": WORKFLOW_CONTRACT,
-        "system": "test",
-        "capability": "test.google_search",
-        "side_effects": [{"class": "browser_state"}],
-        "runtime": {"actor": "supervisor"},
-        "steps": [
-            {"id": "step_1", "action": {"kind": "navigate_to_url", "inputs": {"url": url}, "side_effects": ["browser_state"]}},
-            {"id": "step_2", "action": {"kind": "close_current_tab", "side_effects": ["browser_state"]}}
-        ],
-        "result": {}
-    })
-}
-
-fn create_simple_navigation_test_workflow(start_url: Option<String>) -> serde_json::Value {
-    let url = start_url.unwrap_or_else(|| "https://example.com".to_string());
-
-    json!({
-        "id": "test/simple_navigation",
-        "name": "Test Simple Navigation",
-        "description": "Simple test workflow for basic navigation",
-        "version": "1.0.0",
-        "schema_version": WORKFLOW_CONTRACT,
-        "system": "test",
-        "capability": "test.simple_navigation",
-        "side_effects": [{"class": "read_only"}, {"class": "browser_state"}],
-        "runtime": {"actor": "supervisor"},
-        "steps": [
-            {"id": "step_1", "action": {"kind": "navigate_to_url", "inputs": {"url": url}, "side_effects": ["browser_state"]}},
-            {"id": "step_2", "timeout_ms": 3000, "action": {"kind": "wait_for_timeout", "side_effects": ["read_only"]}},
-            {"id": "step_3", "action": {"kind": "close_current_tab", "side_effects": ["browser_state"]}}
-        ],
-        "result": {}
-    })
 }
 
 async fn handle_telemetry_commands(cmd: TelemetryCommands) {
@@ -7513,315 +7350,6 @@ async fn handle_action_surface_observe(
     Ok(())
 }
 
-async fn handle_quick_extract(
-    args: QuickExtractArgs,
-    config: PlanConfig,
-) -> Result<(), Box<dyn std::error::Error>> {
-    let mut broker = create_broker_client(&config).await?;
-
-    // Normalize site
-    let site = args.site.to_lowercase();
-    if site != "google" && site != "amazon" {
-        return Err(format!("Unsupported site: {} (supported: google, amazon)", site).into());
-    }
-
-    // Optional: enable CDP-first flags for this domain
-    if args.cdp_first {
-        let mut overrides = serde_json::Map::new();
-        if site == "google" {
-            overrides.insert("www.google.com".to_string(), json!({ "cdpEnable": true }));
-            overrides.insert("google.com".to_string(), json!({ "cdpEnable": true }));
-        } else if site == "amazon" {
-            overrides.insert("www.amazon.com".to_string(), json!({ "cdpEnable": true }));
-            overrides.insert("amazon.com".to_string(), json!({ "cdpEnable": true }));
-        }
-        let _ = broker.set_flags(Value::Object(overrides)).await; // best-effort
-    }
-
-    // Navigate to site
-    let url = if site == "google" {
-        "https://www.google.com"
-    } else {
-        "https://www.amazon.com"
-    };
-    let nav = Step {
-        id: "nav".to_string(),
-        name: format!("Navigate to {}", url),
-        kind: StepKind::NavigateToUrl {
-            url: url.to_string(),
-            wait: Some("domcontentloaded".to_string()),
-        },
-    };
-    let _ = broker.execute_step(&nav).await?;
-
-    // Wait for search box, fill and submit
-    if site == "google" {
-        let wait = Step {
-            id: "wait_q".to_string(),
-            name: "Wait for search box".to_string(),
-            kind: StepKind::WaitForElement {
-                selector: "input[name='q'], textarea[name='q']".to_string(),
-                frame_id: None,
-                condition: None,
-                timeout_ms: Some(12_000),
-            },
-        };
-        let _ = broker.execute_step(&wait).await?;
-        let fill = Step {
-            id: "fill_q".to_string(),
-            name: "Fill query".to_string(),
-            kind: StepKind::FillInputField {
-                selector: "input[name='q'], textarea[name='q']".to_string(),
-                value: args.query.clone(),
-                frame_id: None,
-                clear_first: Some(true),
-                simulate_typing: Some(false),
-                delay_ms: None,
-                timeout_ms: Some(12_000),
-            },
-        };
-        let _ = broker.execute_step(&fill).await?;
-        // Use generic submit action (robust across suggestion overlays/forms/buttons)
-        let submit_raw = json!({
-            "type": "submit_text_query",
-            "selector": "input[name='q'], textarea[name='q']",
-            "press_enter_first": true,
-            "try_form_submit": true,
-            "timeoutMs": 8000
-        });
-        let _ = broker.execute_raw_step(submit_raw).await; // best-effort; fallback waits below
-                                                           // Wait for results (more permissive than #search to handle UI variants)
-        let wait_res = Step {
-            id: "wait_results".to_string(),
-            name: "Wait results".to_string(),
-            kind: StepKind::WaitForElement {
-                selector: "#search h3, .MjjYud h3, .g h3, h3".to_string(),
-                frame_id: None,
-                condition: None,
-                timeout_ms: Some(12_000),
-            },
-        };
-        let wait_resp = broker.execute_step(&wait_res).await?;
-        let mut waited_ok = wait_resp
-            .get("success")
-            .and_then(|v| v.as_bool())
-            .unwrap_or(true);
-        if !waited_ok {
-            // Fallback 1: click the Google Search button
-            let click_btn = Step { id: "click_search".to_string(), name: "Click Google Search".to_string(), kind: StepKind::ClickElement { selector: "input[name='btnK'], input[value='Google Search'], button[aria-label*='Search']".to_string(), frame_id: None, random_offset: Some(true), timeout_ms: Some(5_000) } };
-            let _ = broker.execute_step(&click_btn).await?;
-            let wait2 = Step {
-                id: "wait_results2".to_string(),
-                name: "Wait results (h3)".to_string(),
-                kind: StepKind::WaitForElement {
-                    selector: "#search h3, .MjjYud h3, .g h3, h3".to_string(),
-                    frame_id: None,
-                    condition: None,
-                    timeout_ms: Some(10_000),
-                },
-            };
-            let wait2_resp = broker.execute_step(&wait2).await?;
-            waited_ok = wait2_resp
-                .get("success")
-                .and_then(|v| v.as_bool())
-                .unwrap_or(true);
-        }
-        if !waited_ok {
-            // Fallback 2: requestSubmit() on the form programmatically
-            let js = r#"(function(){
-              try {
-                var el = document.querySelector("input[name='q'], textarea[name='q']");
-                if (!el) return { ok: false, reason: 'no_input' };
-                el.focus();
-                var form = el.closest('form');
-                if (form && form.requestSubmit) { form.requestSubmit(); return { ok: true, method: 'requestSubmit' }; }
-                if (form && form.submit) { form.submit(); return { ok: true, method: 'submit' }; }
-                // Fallback to clicking submit
-                var btn = document.querySelector("input[value='Google Search'], button[aria-label*='Search']");
-                if (btn) { btn.click(); return { ok: true, method: 'click' }; }
-                return { ok: false, reason: 'no_method' };
-              } catch(e){ return { ok: false, error: String(e) }; }
-            })();"#;
-            let raw = json!({ "type": "execute_javascript", "script": js });
-            let _ = broker.execute_raw_step(raw).await?;
-            let wait3 = Step {
-                id: "wait_results3".to_string(),
-                name: "Wait results (final)".to_string(),
-                kind: StepKind::WaitForElement {
-                    selector: "#search h3, .MjjYud h3, .g h3, h3".to_string(),
-                    frame_id: None,
-                    condition: None,
-                    timeout_ms: Some(10_000),
-                },
-            };
-            let _ = broker.execute_step(&wait3).await?;
-        }
-
-        // Helper to extract items array from extension response
-        let extract_items = |resp: &Value| -> Vec<Value> {
-            if let Some(arr) = resp.get("result").and_then(|v| v.as_array()) {
-                return arr.clone();
-            }
-            if let Some(arr) = resp
-                .get("result")
-                .and_then(|v| v.get("results"))
-                .and_then(|v| v.as_array())
-            {
-                return arr.clone();
-            }
-            if let Some(arr) = resp.get("results").and_then(|v| v.as_array()) {
-                return arr.clone();
-            }
-            Vec::new()
-        };
-
-        // Observe → Extract with the generic structured extractor (no site profiles)
-        let obs = broker
-            .observe("find search results", Some("#search, main, body"), Some(6))
-            .await?;
-        let mut resp = json!({});
-        let mut items: Vec<Value> = Vec::new();
-        if let Some(best_sel) = obs
-            .get("result")
-            .and_then(|r| r.get("candidates"))
-            .and_then(|c| c.as_array())
-            .and_then(|a| a.first())
-            .and_then(|c| c.get("selector"))
-            .and_then(|s| s.as_str())
-        {
-            let extraction_step = json!({
-                "type": "extract_structured_data",
-                "item_selector": best_sel,
-                "fields": [
-                    {"name": "title", "selector": "h3"},
-                    {"name": "url", "selector": "a", "attribute": "href"},
-                    {"name": "snippet", "selector": "p"}
-                ]
-            });
-            resp = broker.execute_raw_step(extraction_step).await?;
-            items = extract_items(&resp);
-        }
-
-        if items.len() > args.top {
-            items.truncate(args.top);
-        }
-        let arr = Value::Array(items);
-        // Pretty print if it looks like search results (title/url/snippet). If empty, print raw response too.
-        let mut pretty = result_formatter::format_google_search_results(&arr);
-        if arr.as_array().map(|a| a.is_empty()).unwrap_or(false) {
-            pretty.push_str("\n\n[debug] Raw extension response:\n");
-            pretty.push_str(
-                &serde_json::to_string_pretty(&resp)
-                    .unwrap_or_else(|_| "<serialize error>".to_string()),
-            );
-        }
-        println!("{}", pretty);
-    } else {
-        // amazon
-        let wait = Step {
-            id: "wait_q".to_string(),
-            name: "Wait for search box".to_string(),
-            kind: StepKind::WaitForElement {
-                selector: "#twotabsearchtextbox".to_string(),
-                frame_id: None,
-                condition: None,
-                timeout_ms: Some(10_000),
-            },
-        };
-        let _ = broker.execute_step(&wait).await?;
-        let fill = Step {
-            id: "fill_q".to_string(),
-            name: "Fill query".to_string(),
-            kind: StepKind::FillInputField {
-                selector: "#twotabsearchtextbox".to_string(),
-                value: args.query.clone(),
-                frame_id: None,
-                clear_first: Some(true),
-                simulate_typing: Some(false),
-                delay_ms: None,
-                timeout_ms: Some(10_000),
-            },
-        };
-        let _ = broker.execute_step(&fill).await?;
-        // Click search button instead of Enter for Amazon
-        let click = Step {
-            id: "submit".to_string(),
-            name: "Submit search".to_string(),
-            kind: StepKind::ClickElement {
-                selector: "#nav-search-submit-button".to_string(),
-                frame_id: None,
-                random_offset: Some(true),
-                timeout_ms: Some(10_000),
-            },
-        };
-        let _ = broker.execute_step(&click).await?;
-        // Wait for results to load
-        let wait_res = Step {
-            id: "wait_results".to_string(),
-            name: "Wait results".to_string(),
-            kind: StepKind::WaitForElement {
-                selector: ".s-result-item, [data-component-type='s-search-result']".to_string(),
-                frame_id: None,
-                condition: None,
-                timeout_ms: Some(12_000),
-            },
-        };
-        let _ = broker.execute_step(&wait_res).await?;
-
-        // Extract product cards
-        let fields = vec![
-            FieldSpec {
-                name: "title".to_string(),
-                selector: "h2 a span, .s-title-instructions-style".to_string(),
-                attribute: None,
-                post_processing: vec![],
-            },
-            FieldSpec {
-                name: "url".to_string(),
-                selector: "h2 a".to_string(),
-                attribute: Some("href".to_string()),
-                post_processing: vec![],
-            },
-            FieldSpec {
-                name: "price".to_string(),
-                selector: ".a-price .a-offscreen, .a-price-whole".to_string(),
-                attribute: None,
-                post_processing: vec![],
-            },
-            FieldSpec {
-                name: "rating".to_string(),
-                selector: ".a-icon-alt, [aria-label*='out of']".to_string(),
-                attribute: None,
-                post_processing: vec![],
-            },
-        ];
-        let extract = Step {
-            id: "extract".to_string(),
-            name: "Extract listings".to_string(),
-            kind: StepKind::ExtractStructuredData {
-                item_selector: ".s-result-item, [data-component-type='s-search-result']"
-                    .to_string(),
-                limit: None,
-                fields,
-                frame_id: None,
-                extraction_type: None,
-            },
-        };
-        let resp = broker.execute_step(&extract).await?;
-        let mut items = resp
-            .get("result")
-            .and_then(|v| v.as_array())
-            .cloned()
-            .unwrap_or_default();
-        if items.len() > args.top {
-            items.truncate(args.top);
-        }
-        println!("{}", serde_json::to_string_pretty(&Value::Array(items))?);
-    }
-
-    Ok(())
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -7925,6 +7453,16 @@ mod tests {
             workflow_pull_url(&args),
             "https://github.com/srv1n/rzn-browser/archive/main.tar.gz"
         );
+    }
+
+    #[test]
+    fn cli_has_no_hardcoded_recipes() {
+        for parts in [["quick", "extract"], ["test", "browser"]] {
+            let command = parts.join("-");
+            let err = Cli::try_parse_from(["rzn-browser", &command]).unwrap_err();
+            assert_eq!(err.kind(), clap::error::ErrorKind::InvalidSubcommand);
+        }
+        assert!(Cli::try_parse_from(["rzn-browser", "run", "google", "search"]).is_ok());
     }
 
     #[test]
@@ -8894,20 +8432,6 @@ mod tests {
             }
             other => panic!("expected capability resolve command, got {:?}", other),
         }
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn workflow_path_rejects_non_unicode_before_use() {
-        use std::ffi::OsString;
-        use std::os::unix::ffi::OsStringExt;
-
-        let path = PathBuf::from(OsString::from_vec(vec![
-            b'/', b't', b'm', b'p', b'/', 0xff, b'.', b'j', b's', b'o', b'n',
-        ]));
-        let err = workflow_path_as_unicode(&path).expect_err("non-Unicode path must be rejected");
-
-        assert!(err.contains("workflow path is not valid Unicode"));
     }
 
     #[test]

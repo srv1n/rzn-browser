@@ -44,6 +44,7 @@ mod job_artifacts;
 
 #[path = "supervisor_jobs.rs"]
 mod jobs;
+pub(crate) use jobs::{job_version_error, WHOLE_JOBS_VERSION};
 
 #[path = "supervisor_capture.rs"]
 mod capture;
@@ -2214,8 +2215,20 @@ impl SupervisorState {
                 self.control.end_run_if(Some(run_id));
                 Ok(json!({"ok": true}))
             }
-            "runtime.ensure_ready" => self.ensure_ready(params).await,
-            "runtime.heal" => self.runtime_heal(params).await,
+            "runtime.ensure_ready" | "runtime.heal" => {
+                // Only workflow clients request a whole-job preflight. Keep
+                // the raw ping in the reply for the CLI's own version check.
+                let job_preflight = params.get("whole_jobs").is_some();
+                let ready = if method == "runtime.ensure_ready" {
+                    self.ensure_ready(params).await?
+                } else {
+                    self.runtime_heal(params).await?
+                };
+                if job_preflight {
+                    let _ = self.check_job_version(&ready).await;
+                }
+                Ok(ready)
+            }
             "cloud.status" => Ok(self.cloud_status().await),
             "cloud.set_config" => self.cloud_set_config(params).await,
             "cloud.clear_config" => self.cloud_clear_config().await,
@@ -3220,6 +3233,28 @@ impl SupervisorState {
         name: &str,
         params: Value,
     ) -> Result<Option<Value>> {
+        const UPDATE_CLI: &str =
+            "Please update rzn-browser and its native host to run whole workflow jobs, then retry.";
+        // Session open is local; an old CLI ignores a missing session ID
+        // but does stop on transport errors. Refuse before it can open a tab.
+        if name == "browser.session_open"
+            && params["origin"] == "cli"
+            && !params["run_id"].is_null()
+        {
+            return Err(anyhow!("whole_job_required: {UPDATE_CLI}"));
+        }
+        if name == "browser.execute_step"
+            && (!params["workflow_id"].is_null() || !params["workflow_version"].is_null())
+        {
+            return Ok(Some(with_run_result(
+                name,
+                json!({
+                    "ok":false, "success":false, "error_code":"whole_job_required",
+                    "error":UPDATE_CLI, "error_msg":UPDATE_CLI
+                }),
+                true,
+            )));
+        }
         if let Some(blocked) = enforce_manifest_side_effect_policy(name, &params) {
             return Ok(Some(blocked));
         }
@@ -7809,6 +7844,125 @@ mod tests {
             }
         }
 
+        async fn version_probe(
+            state: &SupervisorState,
+            rx: &mut mpsc::UnboundedReceiver<Vec<u8>>,
+            version: Option<u64>,
+            expect_update: bool,
+        ) {
+            let frame: Value = serde_json::from_slice(&rx.recv().await.unwrap()).unwrap();
+            assert_eq!(frame["params"]["cmd"], "ping");
+            let mut reply = current_bridge_ping_response(frame["id"].clone(), "worker-build");
+            let result = &mut reply["result"]["result"];
+            result["browser_instance_id"] = json!("profile-chrome");
+            result["extension_queue_id"] = json!("queue");
+            if let Some(version) = version {
+                result["whole_jobs"] = json!(version);
+            } else {
+                result.as_object_mut().unwrap().remove("whole_jobs");
+            }
+            assert!(complete_bridge_response_for_test(state, "chrome", &reply).await);
+            if expect_update {
+                let update: Value = serde_json::from_slice(&rx.recv().await.unwrap()).unwrap();
+                assert_eq!(update["params"]["cmd"], "check_for_update");
+                let unsupported = json!({"id":update["id"],"result":{"success":false,"error_code":"UNKNOWN_COMMAND"}});
+                assert!(complete_bridge_response_for_test(state, "chrome", &unsupported).await);
+            }
+        }
+
+        #[tokio::test]
+        async fn old_extension_clear_error() {
+            let state = state();
+            let mut chrome = connect(&state, "chrome").await;
+            let mut edge = connect(&state, "edge").await;
+            let target = json!({"bridge_id":"chrome"});
+            let (reply, ()) = timeout(Duration::from_secs(5), async {
+                tokio::join!(
+                    crate::cli_jobs::ensure_job_ready(
+                        |method, params| state.dispatch(method, params),
+                        Some(&target),
+                    ),
+                    version_probe(&state, &mut chrome, None, true)
+                )
+            })
+            .await
+            .expect("old extension must fail within five seconds");
+            let message = reply.unwrap_err().to_string();
+            assert!(message.contains("update the extension") && message.contains("retry"));
+            assert!(
+                message.contains("worker-build") && message.contains("whole_jobs not advertised")
+            );
+            assert!(chrome.try_recv().is_err() && edge.try_recv().is_err());
+
+            // Generic readiness for interactive clients neither requires
+            // whole jobs nor triggers an update check.
+            let (interactive, ()) = tokio::join!(
+                state.dispatch("runtime.ensure_ready", json!({"browser_target":target})),
+                version_probe(&state, &mut chrome, None, false)
+            );
+            assert_eq!(interactive.unwrap()["ready"], true);
+            assert!(chrome.try_recv().is_err() && edge.try_recv().is_err());
+        }
+
+        #[tokio::test]
+        async fn contract_version_mismatch() {
+            for (version, update, guidance) in [
+                (0, true, "update the extension"),
+                (2, false, "update rzn-browser"),
+            ] {
+                let state = state();
+                let mut chrome = connect(&state, "chrome").await;
+                let target = json!({"bridge_id":"chrome"});
+                let (reply, ()) = timeout(Duration::from_secs(5), async {
+                    tokio::join!(
+                        state.dispatch("job.submit", request("version", target)),
+                        version_probe(&state, &mut chrome, Some(version), update)
+                    )
+                })
+                .await
+                .unwrap();
+                let reply = reply.unwrap();
+                assert_eq!(reply["code"], "version_mismatch");
+                let message = reply["message"].as_str().unwrap();
+                assert!(message.contains("whole_jobs 1"));
+                assert!(message.contains(&format!("whole_jobs {version}")));
+                assert!(message.contains(guidance));
+                assert!(chrome.try_recv().is_err());
+            }
+        }
+
+        #[tokio::test]
+        async fn old_cli_clear_error() {
+            let state = state();
+            let mut chrome = connect(&state, "chrome").await;
+            let error = state
+                .dispatch(
+                    "browser.session_open",
+                    json!({
+                        "origin":"cli", "run_id":"old-cli"
+                    }),
+                )
+                .await
+                .unwrap_err()
+                .to_string();
+            assert!(error.contains("whole_job_required") && error.contains("update rzn-browser"));
+            let step = state
+                .dispatch(
+                    "browser.execute_step",
+                    json!({
+                        "workflow_id":"example/read","step":{"type":"open_new_tab"}
+                    }),
+                )
+                .await
+                .unwrap();
+            assert_eq!(step["error_code"], "whole_job_required");
+            assert!(step["error_msg"]
+                .as_str()
+                .unwrap()
+                .contains("update rzn-browser"));
+            assert!(chrome.try_recv().is_err());
+        }
+
         #[tokio::test]
         async fn dashboard_and_capture_use_whole_jobs_dashboard() {
             let state = Arc::new(state());
@@ -8589,6 +8743,7 @@ mod tests {
                 "success": true,
                 "result": {
                     "pong": true,
+                    "whole_jobs": WHOLE_JOBS_VERSION,
                     "extension_build_signature": build,
                     "bridge_contract_version": EXPECTED_EXTENSION_BRIDGE_BROWSER_CONTRACT,
                     "extension_id": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",

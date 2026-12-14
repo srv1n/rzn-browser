@@ -157,6 +157,9 @@ rzn-browser workflow list google
 rzn-browser run google search --param search_query="browser automation"
 ```
 
+If the workflow cannot connect to Chrome, run `rzn-browser runtime doctor` to
+check the local runtime and `rzn-browser heal` to repair it.
+
 ## Prereqs
 
 - Google Chrome
@@ -314,7 +317,6 @@ The same runtime exposes a few surfaces that are not fixed workflows:
 | --- | --- |
 | `rzn-browser llm-auto "<task>"` | LLM drives the browser when the flow is still ambiguous |
 | `rzn-browser observe` | returns candidate selectors for a page, no LLM required |
-| `rzn-browser quick-extract` | fast code-first extraction for common sites |
 | `rzn-browser act` / `extract-schema` | single planned action, or structured extraction from a DOM inventory |
 | `rzn-browser mcp` | serve the runtime to an MCP-based agent over stdio |
 | `rzn-browser fleet enroll` | join this machine to a fleet of your own devices |
@@ -323,6 +325,9 @@ The same runtime exposes a few surfaces that are not fixed workflows:
 The extension also ships a dashboard for runs, logs, workflows, fleet status, and settings — useful when you want to watch a run rather than read its JSON.
 
 ## Workflow Catalog
+
+Use `rzn-browser run amazon search --param search_query="desk lamp"` to extract
+product listings from Amazon.
 
 Every shipped system lives under `workflows/<system>/`, and the packs above are the human-readable index. For the authoritative list on your machine — including anything you have imported yourself — ask the CLI rather than a table that can drift:
 
