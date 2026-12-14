@@ -23,6 +23,8 @@ import { RZN_EVAL_ERROR_KEY, evalErrorFromScriptingResult } from './scriptingEva
 import { buildScriptEvalBody } from './scriptingEvalBody';
 import { tabNavigationChanged, type TabNavigationState } from './tabNavigation';
 import { RZN_BUILD_SIGNATURE, RZN_EXTENSION_TARGET, RZN_PAGE_TEST_BRIDGE_ENABLED, RZN_STANDALONE_FIXTURE } from './buildInfo';
+import { resolveWholeJob, runWholeJob } from './runner/jobConsumer';
+import { brokerStepFunction as wholeJobSteps } from './runner';
 import { createWholeJobConsumer, validateWholeJob } from './runner/wholeJob';
 declare const __RZN_OFFLINE_FIXTURE__: boolean;
 declare const __RZN_WHOLE_JOB_DEMO__: boolean;
@@ -7420,6 +7422,20 @@ const updater = selfReload && !isolatedFixture
 // BFL-T-0033 extension-runner spike, dev builds only: the WASM runner's steps go through the
 // broker dispatcher above (no native host); see src/runner/index.ts.
 if (RZN_PAGE_TEST_BRIDGE_ENABLED && !RZN_STANDALONE_FIXTURE) {
+  // Accessible only by the test worker, never through an extension or page message.
+  (globalThis as any).__rznTestJob = async (job: unknown, catalog?: Record<string, unknown>) => {
+    const resolved = catalog
+      ? await resolveWholeJob(job, {source: 'cloud', lane: 'mine', leaseExpiresAtMs: Date.now() + 60_000}, {
+          loadManifest: async (id, hash) => catalog[id + ':' + hash],
+        })
+      : await resolveWholeJob(job, {source: 'local', paired: true});
+    const events: string[] = [];
+    const result = await runWholeJob(resolved, {
+      step: wholeJobSteps(dispatchBrokerMessageInWorker),
+      onEvent: event => { events.push(event.type); },
+    });
+    return {result, events};
+  };
   (globalThis as any).__rznFleet = fleet; // dev builds: tests trigger a check-in without waiting 30 s
   (globalThis as any).__rznUpdater = updater; // dev builds: tests run an update check
   (globalThis as any).__rznNativeHostConfirmed = nativeHostConfirmed;

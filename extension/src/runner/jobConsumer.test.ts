@@ -86,6 +86,9 @@ describe('source-bound whole-job consumer', () => {
     await expect(attempt(cloudJob, { ...cloud, lane: 'pool' }, noLookup)).rejects.toMatchObject({ code: 'outside_grant' });
     await expect(attempt(cloudJob, { ...cloud, lane: 'team' }, noLookup)).rejects.toMatchObject({ code: 'outside_grant' });
     await expect(attempt(job, { ...paired, paired: false }, noLookup)).rejects.toMatchObject({ code: 'outside_grant' });
+    for (const options of [{tab_ref: 'rzn://browser/test/tab/5'}, {keep_tab_open: true}]) {
+      await expect(attempt({...cloudJob, options}, cloud, noLookup)).rejects.toMatchObject({ code: 'outside_grant' });
+    }
     expect(noLookup).not.toHaveBeenCalled();
     await expect(attempt(cloudJob, cloud, vi.fn(async () => undefined))).rejects.toMatchObject({ code: 'catalog_lookup_failed' });
     await expect(attempt(cloudJob, cloud, vi.fn(async () => ({ ...job.manifest, name: 'cache mismatch' }))))

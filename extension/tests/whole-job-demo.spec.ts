@@ -1,3 +1,4 @@
+import { listingGolden as expected } from './fixtures/fake-reddit-fleet';
 import { browserBundle } from './fixtures/browserBundle';
 import { wakeBackground } from './fixtures/wake-background';
 import { chromium, expect, test, type BrowserContext, type Worker } from '@playwright/test';
@@ -20,20 +21,6 @@ const wasmPath = 'runner/rzn_runner_bg.wasm';
 const workflowHash = 'sha256:' + LISTING_HASH;
 const params = { subreddit: 'NewParents', limit: 25 };
 const job = (job_id: string) => ({ job_id, workflow_id: 'reddit/listing', workflow_hash: workflowHash, params });
-const expected = {
-  type: 'rzn.items/v2', listing: 'feed', next_cursor: null,
-  items: ['aaa111', 'bbb222'].map(id => {
-    const url = `https://www.reddit.com/r/NewParents/comments/${id}/post_${id}/`;
-    return {
-      type: 'rzn.item/v2', key: 'reddit:thread:' + id, kind: 'thread', url, title: 'Post ' + id,
-      author: { id: 'parent_' + id, name: 'u/parent_' + id, url: `https://www.reddit.com/user/parent_${id}/` },
-      published_at: '2025-12-03T00:00:00+00:00',
-      published_in: { id: 'NewParents', name: 'r/NewParents', url: 'https://www.reddit.com/r/NewParents/' },
-      fields: { domain: 'self.NewParents', link: url, is_self: true, over_18: false },
-      counts: { score: 42, comments: 7 },
-    };
-  }),
-};
 const resultHash = 'sha256:' + createHash('sha256').update(JSON.stringify(canonical({
   status: 'succeeded', output: expected, error: null,
 }))).digest('hex');

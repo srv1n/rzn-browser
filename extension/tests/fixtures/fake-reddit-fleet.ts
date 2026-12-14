@@ -72,3 +72,18 @@ export class FakeFleet {
     return `http://127.0.0.1:${(this.server.address() as any).port}`;
   }
 }
+
+export const listingGolden = {
+  type: 'rzn.items/v2', listing: 'feed', next_cursor: null,
+  items: ['aaa111', 'bbb222'].map(id => {
+    const url = `https://www.reddit.com/r/NewParents/comments/${id}/post_${id}/`;
+    return {
+      type: 'rzn.item/v2', key: 'reddit:thread:' + id, kind: 'thread', url, title: 'Post ' + id,
+      author: { id: 'parent_' + id, name: 'u/parent_' + id, url: `https://www.reddit.com/user/parent_${id}/` },
+      published_at: '2025-12-03T00:00:00+00:00',
+      published_in: { id: 'NewParents', name: 'r/NewParents', url: 'https://www.reddit.com/r/NewParents/' },
+      fields: { domain: 'self.NewParents', link: url, is_self: true, over_18: false },
+      counts: { score: 42, comments: 7 },
+    };
+  }),
+};

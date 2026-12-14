@@ -55,10 +55,10 @@ export async function resolveWholeJob(
   const { source, account, isCancelled } = context;
   const now = deps.now ?? Date.now;
   const lease = source === 'cloud' ? context.leaseExpiresAtMs : undefined;
-  if (source === 'local' ? context.paired !== true : context.lane !== 'mine' || !deps.loadManifest) {
+  if (source === 'local' ? context.paired !== true : context.lane !== 'mine') {
     throw new JobConsumerError('outside_grant');
   }
-  if (source === 'cloud' && (!Number.isSafeInteger(lease) || lease <= now())) {
+  if (source === 'cloud' && (lease === undefined || !Number.isSafeInteger(lease) || lease <= now())) {
     throw new JobConsumerError('execution_deadline_exceeded');
   }
 
@@ -79,9 +79,15 @@ export async function resolveWholeJob(
 
   let manifest = job.manifest;
   if (source === 'cloud') {
+    // Only the paired local transport can borrow or retain a browser tab.
+    if (job.options.tab_ref !== undefined || job.options.keep_tab_open) {
+      throw new JobConsumerError('outside_grant');
+    }
+    const lookup = deps.loadManifest;
+    if (!lookup) throw new JobConsumerError('outside_grant');
     let found: unknown;
     try {
-      found = await deps.loadManifest(job.workflow_id, job.workflow_hash);
+      found = await lookup(job.workflow_id, job.workflow_hash);
     } catch {
       throw new JobConsumerError('catalog_lookup_failed');
     }
