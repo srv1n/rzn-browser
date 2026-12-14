@@ -8,6 +8,7 @@
 
 import type { FleetCatalog, FleetCatalogEntry, FleetSitePause, FleetWorkflowFetchResponse } from './contract';
 import { z } from 'zod';
+import { manifestContentHash } from './manifestHash';
 import { sha256Hex } from './release_verify';
 import { compareVersions } from './version';
 
@@ -152,41 +153,7 @@ export function idbCatalogStorage(factory: IDBFactory = indexedDB, name = 'rzn-f
 // Content hash
 // ---------------------------------------------------------------------------
 
-function compareCodePoints(a: string, b: string): number {
-  // UTF-8 byte order equals code point order; JS default sort is UTF-16 order.
-  const ia = a[Symbol.iterator]();
-  const ib = b[Symbol.iterator]();
-  for (;;) {
-    const x = ia.next();
-    const y = ib.next();
-    if (x.done || y.done) return x.done === y.done ? 0 : x.done ? -1 : 1;
-    const d = x.value.codePointAt(0)! - y.value.codePointAt(0)!;
-    if (d !== 0) return d;
-  }
-}
-
-function canonicalize(value: unknown): unknown {
-  if (Array.isArray(value)) return value.map(canonicalize);
-  if (value && typeof value === 'object') {
-    const out: Record<string, unknown> = {};
-    for (const key of Object.keys(value).sort(compareCodePoints)) {
-      out[key] = canonicalize((value as Record<string, unknown>)[key]);
-    }
-    return out;
-  }
-  return value;
-}
-
-/**
- * sha256 hex of the compact JSON with object keys recursively sorted by byte order: the same
- * digest as `manifest_content_hash` in crates/rzn_browser/src/workflow_cache.rs. Floats that
- * serde_json and JSON.stringify print differently would disagree; manifests carry integers.
- */
-export async function manifestContentHash(manifest: unknown): Promise<string> {
-  const bytes = new TextEncoder().encode(JSON.stringify(canonicalize(manifest)));
-  const digest = await crypto.subtle.digest('SHA-256', bytes);
-  return [...new Uint8Array(digest)].map((b) => b.toString(16).padStart(2, '0')).join('');
-}
+export { manifestContentHash };
 
 function normalizeHash(hash: string): string {
   return hash.startsWith('sha256:') ? hash.slice('sha256:'.length) : hash;

@@ -4,4 +4,5 @@
 
 pub mod browser;
 pub mod fleet;
+pub mod job;
 pub mod workflow;

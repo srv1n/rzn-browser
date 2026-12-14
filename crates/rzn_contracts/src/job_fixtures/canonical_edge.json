@@ -1,0 +1,22 @@
+{
+  "value": {
+    "2": "second",
+    "10": "tenth",
+    "array": [
+      {
+        "z": "\b\t\n\f\r\u0001",
+        "a": [
+          "café",
+          null,
+          true
+        ]
+      }
+    ],
+    "𐀀": 1,
+    "": 2,
+    "__proto__": {
+      "a": "key, not a prototype"
+    }
+  },
+  "hash": "81f77fab369ebf16725a7d10cb65be7f2c40483b208b8507f589cdf6f7273073"
+}

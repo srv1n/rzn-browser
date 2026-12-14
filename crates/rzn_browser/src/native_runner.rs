@@ -341,8 +341,8 @@ async fn run_once(
 }
 
 fn workflow_hash(path: &str) -> Result<String> {
-    use sha2::{Digest, Sha256};
-    Ok(hex::encode(Sha256::digest(std::fs::read(path)?)))
+    let value = serde_json::from_slice(&std::fs::read(path)?)?;
+    Ok(rzn_contracts::job::manifest_content_hash(&value))
 }
 
 fn epoch_ms() -> i64 {

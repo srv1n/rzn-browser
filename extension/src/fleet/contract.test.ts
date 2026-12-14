@@ -1,8 +1,15 @@
+import { readFileSync, readdirSync } from 'node:fs';
+import { join } from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { describe, expect, it } from 'vitest';
 import {
   ERROR_CODES,
   FLEET_PROTOCOL,
+  MAX_JOB_FRAME_BYTES,
+  manifestContentHash,
   parseFleetError,
+  parseJobEnvelope,
+  parseJobMessage,
   type DeviceHealth,
   type FleetEnrollRequest,
   type FleetEnrollResponse,
@@ -11,6 +18,7 @@ import {
   type FleetPollResponse,
   type FleetResultPost,
   type FleetWorkflowFetchResponse,
+  type JobEnvelope,
 } from './contract';
 
 // Snapshots copied from the tests in crates/rzn_contracts/src/fleet.rs. Typing them against the
@@ -125,5 +133,92 @@ describe('fleet contract field names', () => {
     expect(parseFleetError('{"error":{"code":"device_revoked","message":"gone"}}')).toEqual({ code: 'device_revoked', message: 'gone' });
     expect(parseFleetError('{"code":"device_dormant","message":"idle"}')).toEqual({ code: 'device_dormant', message: 'idle' });
     expect(parseFleetError('<html>')).toBeNull();
+  });
+});
+
+const fixtureBase = new URL('../../../crates/rzn_contracts/src/job_fixtures/', import.meta.url);
+function readFixture(name: string) {
+  return JSON.parse(readFileSync(new URL(name, fixtureBase), 'utf8'));
+}
+const workflowRoot = fileURLToPath(new URL('../../../workflows/', import.meta.url));
+
+function workflowManifests(directory: string, relative = ''): [string, unknown][] {
+  const manifests: [string, unknown][] = [];
+  for (const entry of readdirSync(directory, { withFileTypes: true })) {
+    const path = join(directory, entry.name);
+    const name = relative + entry.name;
+    if (entry.isDirectory()) {
+      manifests.push(...workflowManifests(path, name + '/'));
+    } else if (entry.isFile() && name.endsWith('.json')) {
+      const value = JSON.parse(readFileSync(path, 'utf8'));
+      if (value?.schema_version === 'rzn.workflow_manifest') manifests.push([name, value]);
+    }
+  }
+  return manifests;
+}
+
+const roundtrip = readFixture('roundtrip.json');
+const localJob: JobEnvelope = roundtrip[0].job;
+
+describe('whole-job contract', () => {
+  it('job_contract_roundtrip', () => {
+    for (const fixture of roundtrip) {
+      const parsed = parseJobMessage(fixture);
+      expect(parsed).toEqual(fixture);
+      expect(parseJobMessage(JSON.parse(JSON.stringify(parsed)))).toEqual(parsed);
+    }
+    const submit = roundtrip[0];
+    const completed = roundtrip[4];
+    for (const invalid of [
+      { ...submit, reply_to: 'caller-chosen' },
+      { ...submit, source: 'local' },
+      { ...submit, job: { ...localJob, source: 'local' } },
+      { ...submit, job: { ...localJob, reply_to: 'caller-chosen' } },
+      { ...submit, job: { ...localJob, reply_address: 'caller-chosen' } },
+      { ...submit, job: { ...localJob, options: { ...localJob.options, extra: true } } },
+      { ...submit, job: { ...localJob, options: { deadline_ms: null } } },
+      { ...submit, job: { ...localJob, options: { step_rpc_grace_ms: Number.MAX_SAFE_INTEGER + 1 } } },
+      { ...submit, job: { ...localJob, manifest: null } },
+      { ...submit, job: { ...localJob, params: [] } },
+      { ...completed, result: null },
+      { ...completed, status: 'timed_out' },
+      { ...completed, result: { ...completed.result, unknown: true } },
+      { ...completed, result: { ...completed.result, run_result: { ...completed.result.run_result, unknown: true } } },
+      { ...completed, result: { ...completed.result, artifacts: [{ ...completed.result.artifacts[0], unknown: true }] } },
+      { ...roundtrip[3], result: completed.result },
+    ]) expect(() => parseJobMessage(invalid)).toThrow();
+  });
+
+  it('canonical_hash_matches_across_languages', async () => {
+    const expected: Record<string, string> = readFixture('manifest_hashes.json');
+    const manifests = workflowManifests(workflowRoot);
+    expect(manifests.map(([name]) => name).sort()).toEqual(Object.keys(expected).sort());
+    for (const [name, value] of manifests) expect(await manifestContentHash(value), name).toBe(expected[name]);
+    const edge = readFixture('canonical_edge.json');
+    expect(await manifestContentHash(edge.value)).toBe(edge.hash);
+  });
+
+  it('manifest_binding_by_source', async () => {
+    const { manifest, ...cloudJob } = localJob;
+    expect(await parseJobEnvelope(localJob, 'local')).toEqual(localJob);
+    expect(await parseJobEnvelope(cloudJob, 'cloud')).toEqual(cloudJob);
+    await expect(parseJobEnvelope(cloudJob, 'local')).rejects.toMatchObject({ code: 'manifest_required' });
+    await expect(parseJobEnvelope(localJob, 'cloud')).rejects.toMatchObject({ code: 'manifest_forbidden' });
+    await expect(parseJobEnvelope({ ...localJob, manifest: { ...manifest, revision: 'changed' } }, 'local'))
+      .rejects.toMatchObject({ code: 'manifest_mismatch' });
+    await expect(parseJobEnvelope({ ...localJob, workflow_id: 'another/workflow' }, 'local'))
+      .rejects.toMatchObject({ code: 'manifest_mismatch' });
+    await expect(parseJobEnvelope({ ...cloudJob, workflow_hash: `sha256:${cloudJob.workflow_hash}` }, 'cloud'))
+      .rejects.toMatchObject({ code: 'invalid_workflow_hash' });
+  });
+
+  it('job_too_large_refused', async () => {
+    const job = { ...localJob, params: { query: '' } };
+    const overhead = new TextEncoder().encode(JSON.stringify({ type: 'job_submit', job })).byteLength;
+    const atLimit = { ...job, params: { query: 'x'.repeat(MAX_JOB_FRAME_BYTES - overhead) } };
+    expect(await parseJobEnvelope(atLimit, 'local')).toEqual(atLimit);
+    // A multi-byte suffix must be measured in bytes, with the submit framing included.
+    const overLimit = { ...atLimit, params: { query: atLimit.params.query.slice(0, -1) + 'é' } };
+    await expect(parseJobEnvelope(overLimit, 'local')).rejects.toMatchObject({ code: 'job_too_large' });
   });
 });
