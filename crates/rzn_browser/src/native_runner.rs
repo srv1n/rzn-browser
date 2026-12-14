@@ -469,7 +469,7 @@ impl StepTransport for CliStepTransport {
 }
 
 /// Prints the exact CLI progress lines the run loop used to emit inline.
-struct CliEventSink;
+pub(crate) struct CliEventSink;
 
 impl RunEventSink for CliEventSink {
     fn on_session_open(&self, session_id: Option<&str>) {
@@ -516,7 +516,7 @@ impl RunEventSink for CliEventSink {
     }
 }
 
-async fn ensure_supervisor_run_ready<F, Fut>(
+pub(crate) async fn ensure_supervisor_run_ready<F, Fut>(
     mut supervisor_call: F,
     browser_target: Option<&Value>,
 ) -> Result<Value>

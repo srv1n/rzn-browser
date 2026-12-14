@@ -2,7 +2,7 @@
 //!
 //! For a site the owner switched on (`Settings::capture_sites`, default none), the extension
 //! reports a page it finished loading in an ordinary tab (`capture.page`, never a workflow tab).
-//! The supervisor reads that tab in place with the site's read workflow: the run binds the
+//! The supervisor submits the site's read workflow as one local job: the extension binds the
 //! owner's tab (`tab_ref`), keeps it open afterwards, and runs no navigation or scroll step, so
 //! nothing happens on the page the owner did not do. The items it returns are queued and pushed in
 //! batches through the backend push door (`POST /api/indexes/:id/sources/:key/items`) to the
@@ -28,7 +28,7 @@
 //! What a read in place cannot give whole ([`to_read_whole`]: an X or LinkedIn post held back
 //! for its collapsed text, an X post the owner opened, whose thread the page shows only as far as
 //! it has drawn it) is read again by the same reader run whole, in a background tab of its own
-//! (origin `capture`, opened inactive and closed after), one post at a time, [`WHOLE_GAP`] apart,
+//! (in the same browser, opened inactive and closed after), one post at a time, [`WHOLE_GAP`] apart,
 //! each post at most once. The owner's tab is never touched.
 //!
 //! Stubbed this round: the push target and its bearer token are a hand-written file (no shared
@@ -38,22 +38,24 @@
 use std::collections::HashMap;
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
+#[cfg(test)]
 use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, Mutex as StdMutex, OnceLock};
 
 use anyhow::{anyhow, bail, Context, Result};
 use async_trait::async_trait;
+use rzn_contracts::job::{manifest_content_hash, JobEnvelope, JobOptions, JobSnapshot};
+use rzn_contracts::workflow::parse_tab_ref;
 use serde::Deserialize;
 use serde_json::{json, Value};
 use tokio::time::Duration;
 use uuid::Uuid;
 
 use super::SupervisorState;
+use crate::cli_jobs::{run_job, JobRpc, Stop};
 use crate::settings::SettingsStore;
-use crate::workflow_runner::{
-    execute_workflow, load_workflow_value_for_run, RunEventSink, RunOptions, SessionSpec,
-    SnapshotMode,
-};
+#[cfg(test)]
+use rzn_runner::load_workflow_value_for_run;
 
 /// A batch is sent when it holds this many items...
 pub(super) const BATCH_MAX_ITEMS: usize = 25;
@@ -251,9 +253,16 @@ pub(super) struct Capture {
 /// whether the background reader is running.
 #[derive(Debug, Default)]
 pub(super) struct WholeQueue {
-    waiting: std::collections::VecDeque<(Reader, String)>,
-    asked: std::collections::HashSet<String>,
+    waiting: std::collections::VecDeque<(WholeReader, String)>,
+    asked: std::collections::HashSet<(String, String)>,
     running: bool,
+}
+
+/// A fresh tab must still belong to the profile that supplied the original page.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct WholeReader {
+    reader: Reader,
+    browser: String,
 }
 
 impl Capture {
@@ -282,19 +291,30 @@ impl Capture {
         }
     }
 
-    /// Ask for `urls` to be read whole by `reader`, each at most once; `true` when the
-    /// background reader must be started (it was idle and a post now waits).
-    pub(super) fn want_whole(&self, reader: Reader, urls: Vec<String>) -> bool {
+    #[cfg(test)]
+    fn want_whole(&self, reader: Reader, urls: Vec<String>) -> bool {
+        self.want_whole_in(reader, "test", urls)
+    }
+
+    /// Ask for each URL once per browser. Start a worker only if the queue was idle.
+    fn want_whole_in(&self, reader: Reader, browser: &str, urls: Vec<String>) -> bool {
         let mut whole = lock(&self.whole);
         if whole.asked.len() > SEEN_MAX {
             whole.asked.clear();
         }
         for url in urls {
-            if whole.waiting.len() >= WHOLE_QUEUE_MAX || whole.asked.contains(&url) {
+            if whole.waiting.len() >= WHOLE_QUEUE_MAX
+                || !whole.asked.insert((browser.to_owned(), url.clone()))
+            {
                 continue;
             }
-            whole.asked.insert(url.clone());
-            whole.waiting.push_back((reader, url));
+            whole.waiting.push_back((
+                WholeReader {
+                    reader,
+                    browser: browser.to_owned(),
+                },
+                url,
+            ));
         }
         let start = !whole.running && !whole.waiting.is_empty();
         whole.running |= start;
@@ -302,7 +322,7 @@ impl Capture {
     }
 
     /// The next post to read whole; `None` (and the reader stops) when none waits.
-    pub(super) fn next_whole(&self) -> Option<(Reader, String)> {
+    fn next_whole(&self) -> Option<(WholeReader, String)> {
         let mut whole = lock(&self.whole);
         let next = whole.waiting.pop_front();
         whole.running = next.is_some();
@@ -504,6 +524,11 @@ pub(super) async fn page(state: &Arc<SupervisorState>, params: Value) -> Result<
         state.capture.skipped(&url, reason, json!({}));
         return Ok(json!({"read": false, "reason": reason}));
     };
+    let Ok(tab) = parse_tab_ref(tab_ref) else {
+        let reason = "invalid_tab_ref";
+        state.capture.skipped(&url, reason, json!({}));
+        return Ok(json!({"read": false, "reason": reason}));
+    };
     let tab_ref = tab_ref.to_string();
     let from = params.get("from").and_then(Value::as_str);
     let rendered = params.get("rendered").and_then(Value::as_bool) == Some(true);
@@ -525,13 +550,14 @@ pub(super) async fn page(state: &Arc<SupervisorState>, params: Value) -> Result<
     tokio::spawn(async move {
         let started = now_ms();
         let entry = json!({"event": "page_read", "url": url, "workflow_id": workflow_id});
-        match read(&owned, reader, &url, Some(&tab_ref)).await {
+        let browser = &tab.browser_instance_id;
+        match read(&owned, reader, &url, browser, Some(&tab_ref)).await {
             Ok(items) => {
                 let (whole, held) = whole_items(items);
                 let again = to_read_whole(reader, &whole, &held);
                 // A scroll that found nothing new leaves no line; the page's load left one.
                 keep(&owned, entry, whole, held, started, rendered).await;
-                if owned.capture.want_whole(reader, again) {
+                if owned.capture.want_whole_in(reader, browser, again) {
                     read_whole_in_background(owned);
                 }
             }
@@ -577,19 +603,19 @@ fn read_failed(mut entry: Value, error: &anyhow::Error, started: i64) -> Value {
     entry
 }
 
-/// Read the posts waiting in [`Capture::want_whole`], one at a time, each with its site's
+/// Read the posts waiting in [`Capture::want_whole_in`], one at a time, each with its site's
 /// reader run whole in a background tab; [`WHOLE_GAP`] between reads. Nothing is read while
 /// automation is paused (the posts waiting are dropped).
 fn read_whole_in_background(state: Arc<SupervisorState>) {
     tokio::spawn(async move {
-        while let Some((reader, url)) = state.capture.next_whole() {
+        while let Some((WholeReader { reader, browser }, url)) = state.capture.next_whole() {
             if state.control.paused() {
                 continue;
             }
             let started = now_ms();
             let entry = json!({"event": "page_read", "url": url, "workflow_id": reader.workflow,
                 "in_background": true});
-            match read(&state, reader, &url, None).await {
+            match read(&state, reader, &url, &browser, None).await {
                 Ok(items) => {
                     let (whole, held) = whole_items(items);
                     keep(&state, entry, whole, held, started, false).await;
@@ -807,13 +833,20 @@ pub(super) fn whole_items(items: Vec<Value>) -> (Vec<Value>, Vec<Value>) {
     (whole, held)
 }
 
-/// Run the reader with `url` as its parameter; its items. With `tab_ref` it runs on the owner's
-/// tab, in place (no navigation or scrolling); without, whole, in a background tab of its own
-/// that the extension opens inactive (origin `capture`) and closes after.
+#[async_trait]
+impl JobRpc for SupervisorState {
+    async fn call(&self, method: &'static str, params: Value) -> Result<Value> {
+        self.dispatch_job(method, params).await
+    }
+}
+
+/// Bind the owner's tab only for a filtered in-place read. A whole read uses
+/// an extension-owned background tab in the same browser.
 async fn read(
-    state: &Arc<SupervisorState>,
+    state: &SupervisorState,
     reader: Reader,
     url: &str,
+    browser: &str,
     tab_ref: Option<&str>,
 ) -> Result<Vec<Value>> {
     let path = state.resolve_local_workflow(reader.workflow)?;
@@ -822,28 +855,36 @@ async fn read(
     if tab_ref.is_some() {
         in_place(&mut manifest)?;
     }
-    let params = HashMap::from([(reader.param.to_string(), url.to_string())]);
-    let workflow = load_workflow_value_for_run(manifest, &params)?;
-    let transport = crate::supervisor_fleet::InProcessTransport {
-        state: state.clone(),
-        cancel: Arc::new(AtomicBool::new(false)),
-    };
-    let opts = RunOptions {
-        run_id: format!("capture-{}", Uuid::new_v4()),
-        workflow_hash: None,
-        params,
-        deadline: Some(READ_DEADLINE),
-        session: SessionSpec {
-            tab_ref: tab_ref.map(str::to_string),
-            retain_tab_on_close: tab_ref.is_some(),
-            origin: Some("capture".to_string()),
-            ..SessionSpec::default()
+    let mut job = JobEnvelope {
+        job_id: format!("capture-{}", Uuid::new_v4()),
+        workflow_id: reader.workflow.to_owned(),
+        workflow_hash: manifest_content_hash(&manifest),
+        manifest: Some(manifest),
+        params: [(reader.param.to_owned(), json!(url))]
+            .into_iter()
+            .collect(),
+        options: JobOptions {
+            tab_ref: tab_ref.map(str::to_owned),
+            keep_tab_open: Some(tab_ref.is_some()),
+            deadline_ms: Some(now_ms() as u64 + READ_DEADLINE.as_millis() as u64),
+            snapshot: Some(JobSnapshot::None),
+            screenshots: Some(false),
+            ..JobOptions::default()
         },
-        snapshot_mode: SnapshotMode::None,
-        workflow_path: path.to_string_lossy().into_owned(),
-        artifacts_dir: None,
     };
-    let result = execute_workflow(&transport, &QuietSink, workflow, opts).await;
+    let target = json!({"browser_instance_id": browser});
+    let deadline = async {
+        tokio::time::sleep(READ_DEADLINE).await;
+        Stop::Deadline
+    };
+    // Do not replay a read after interruption: the owner's tab may have navigated.
+    run_job(state, &mut job, Some(&target), false, deadline, |_| {}).await?;
+    // The supervisor records the complete result before publishing its terminal
+    // event, including outputs that were too large to fit in that event.
+    let (_, result) = state
+        .run_store
+        .get(&job.job_id)?
+        .context("missing capture result")?;
     if result.status != rzn_contracts::workflow::RunStatus::Succeeded {
         return Err(anyhow!("read failed: {}", failure_of(&result)));
     }
@@ -863,9 +904,6 @@ pub(super) fn failure_of(result: &rzn_contracts::workflow::RunResult) -> String 
         _ => error,
     }
 }
-
-struct QuietSink;
-impl RunEventSink for QuietSink {}
 
 /// Keep only the steps a read in place runs: those that declare nothing but `read_only` and
 /// are not of a kind in [`NOT_IN_PLACE`]. Script steps are told they run in place and get no
@@ -960,6 +998,84 @@ fn lock<T>(m: &StdMutex<T>) -> std::sync::MutexGuard<'_, T> {
 
 fn now_ms() -> i64 {
     chrono::Utc::now().timestamp_millis()
+}
+
+#[cfg(test)]
+#[tokio::test]
+async fn dashboard_and_capture_use_whole_jobs_capture() {
+    use super::tests::whole_jobs::{acknowledge, connect, state};
+    use rzn_contracts::workflow::RUN_RESULT_CONTRACT;
+
+    let state = Arc::new(state());
+    let mut edge = connect(&state, "edge").await;
+    let mut chrome = connect(&state, "chrome").await;
+    let epoch = state.native_bridges.lock().await["chrome"].epoch;
+    let dir = state.paths.app_base.join("workflow_cache/x/open");
+    std::fs::create_dir_all(&dir).unwrap();
+    let manifest = json!({"id":"x/open","steps":[
+        {"action":{"kind":"navigate_to_url","side_effects":["browser_state"]}},
+        {"action":{"kind":"execute_javascript","side_effects":["read_only"],
+            "inputs":{"captured_responses":true}}}
+    ]});
+    std::fs::write(dir.join("manifest.json"), manifest.to_string()).unwrap();
+    state
+        .settings
+        .patch(json!({"capture_sites":["x.com"]}))
+        .unwrap();
+    let url = "https://x.com/ada/status/1";
+    let tab = "rzn://browser/profile-chrome/tab/42";
+    let reply = state
+        .dispatch_shared("capture.page", json!({"url":url,"tab_ref":tab}))
+        .await
+        .unwrap();
+    assert_eq!(reply["read"], true);
+    let item = json!({"type":"rzn.item/v2","key":"x:post:1","kind":"post","url":url,
+        "author":{"name":"Ada","id":"ada"},"published_in":{"name":"X","id":"x.com"},
+        "published_at":"2026-11-20T09:00:00Z","blocks":[{"id":"1","kind":"post","text":"hi"}]});
+
+    // An opened post causes a second, whole read. The bridge fixture accepts only
+    // readiness pings and one job_submit per read, never native step commands.
+    for in_owner_tab in [true, false] {
+        let payload = acknowledge(&state, "chrome", &mut chrome).await;
+        let job = &payload["job"];
+        assert_eq!(job["params"], json!({"url":url}));
+        assert_eq!(job["options"]["keep_tab_open"], in_owner_tab);
+        assert_eq!(job["options"]["snapshot"], "none");
+        assert_eq!(job["options"]["screenshots"], false);
+        assert_eq!(
+            job["workflow_hash"],
+            manifest_content_hash(&job["manifest"])
+        );
+        if in_owner_tab {
+            assert_eq!(job["options"]["tab_ref"], tab);
+            let steps = job["manifest"]["steps"].as_array().unwrap();
+            assert_eq!(steps.len(), 1);
+            let inputs = &steps[0]["action"]["inputs"];
+            assert_eq!(inputs["params"]["in_place"], true);
+            assert!(inputs.get("captured_responses").is_none());
+        } else {
+            assert!(job["options"].get("tab_ref").is_none());
+            assert_eq!(job["manifest"], manifest);
+            assert_eq!(lock(&state.capture.batch).items, vec![item.clone()]);
+        }
+        let run = json!({"version":RUN_RESULT_CONTRACT,"run_id":job["job_id"],
+            "workflow_id":"x/open","status":"succeeded","output":item});
+        state
+            .receive_job_message(
+                "chrome",
+                epoch,
+                &json!({
+                    "requester":payload["requester"],"message":{"type":"job_status_reply",
+                        "job_id":job["job_id"],"status":"succeeded","result":{
+                            "run_result":run,"artifacts":[],"workflow_hash":job["workflow_hash"],
+                            "result_hash":manifest_content_hash(&run)}}
+                }),
+            )
+            .await
+            .unwrap();
+    }
+    assert!(chrome.try_recv().is_err());
+    assert!(edge.try_recv().is_err());
 }
 
 #[cfg(test)]

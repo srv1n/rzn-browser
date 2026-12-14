@@ -9,6 +9,7 @@
 )]
 
 mod agent_output;
+mod cli_jobs;
 mod cloud;
 #[cfg(feature = "whole-job-demo")]
 mod demo_job;
@@ -44,7 +45,6 @@ use comfy_table::{
 };
 use fleet_cli::{handle_fleet_commands, FleetCommands};
 use mcp_browser::{run_browser_mcp_server, BrowserMcpArgs};
-use native_runner::{SnapshotMode, SupervisorRunConfig};
 use rzn_contracts::workflow::{
     validate_manifest_value, ParamDef, ParamKind, WorkflowManifest, WORKFLOW_CONTRACT,
 };
@@ -238,6 +238,10 @@ struct RunArgs {
     /// Snapshot mode for runs: none | after-step | on-error
     #[arg(long, default_value = DEFAULT_SNAPSHOT_MODE)]
     snapshot: String,
+
+    /// Limit queueing and execution to this many seconds. By default there is no deadline.
+    #[arg(long, value_name = "SECONDS", value_parser = clap::value_parser!(u64).range(1..=cli_jobs::MAX_TIMEOUT_SECS))]
+    timeout: Option<u64>,
 
     /// Override APP_BASE for supervisor socket/token/runtime files
     #[arg(long)]
@@ -556,6 +560,10 @@ struct SupervisorRunArgs {
     /// Snapshot mode for runs: none | after-step | on-error
     #[arg(long, default_value = DEFAULT_SNAPSHOT_MODE)]
     snapshot: String,
+
+    /// Limit queueing and execution to this many seconds.
+    #[arg(long, value_name = "SECONDS", value_parser = clap::value_parser!(u64).range(1..=cli_jobs::MAX_TIMEOUT_SECS))]
+    timeout: Option<u64>,
 
     /// Override APP_BASE for supervisor socket/token/runtime files
     #[arg(long)]
@@ -1232,7 +1240,7 @@ async fn main() {
         Commands::Run(args) => {
             if let Err(err) = handle_run(args).await {
                 eprintln!("❌ run failed: {}", err);
-                process::exit(1);
+                process::exit(if err.is::<cli_jobs::Cancelled>() { 130 } else { 1 });
             }
         }
         Commands::Update(args) => {
@@ -3124,6 +3132,7 @@ async fn handle_run(args: RunArgs) -> anyhow::Result<()> {
         tab_ref,
         keep_tab_open,
         snapshot,
+        timeout,
         app_base,
         output_file,
         download_dir,
@@ -3137,6 +3146,7 @@ async fn handle_run(args: RunArgs) -> anyhow::Result<()> {
         tab_ref,
         keep_tab_open,
         snapshot,
+        timeout,
         app_base,
         output_file,
         download_dir,
@@ -3820,23 +3830,18 @@ async fn handle_supervisor_run(args: SupervisorRunArgs) -> anyhow::Result<()> {
         println!();
     }
 
-    let snapshot_mode = match args.snapshot.to_lowercase().as_str() {
-        "after-step" | "after" => SnapshotMode::AfterStep,
-        "none" => SnapshotMode::None,
-        _ => SnapshotMode::OnError,
-    };
+    let options = cli_jobs::options_from_cli(&args.snapshot, args.tab_ref, args.keep_tab_open);
 
-    let config = SupervisorRunConfig {
-        workflow_path: resolved_workflow.to_string_lossy().to_string(),
-        params,
-        snapshot_mode,
-        app_base: args.app_base,
+    match cli_jobs::run(
+        supervisor_config,
         browser_target,
-        tab_ref: args.tab_ref,
-        keep_tab_open: args.keep_tab_open,
-    };
-
-    match native_runner::run_supervisor_workflow(config).await {
+        &resolved_workflow,
+        params,
+        options,
+        args.timeout,
+    )
+    .await
+    {
         Ok(payload) => {
             process_workflow_output(
                 payload.as_ref(),
@@ -3848,13 +3853,19 @@ async fn handle_supervisor_run(args: SupervisorRunArgs) -> anyhow::Result<()> {
             Ok(())
         }
         Err(err) => {
+            if err.is::<cli_jobs::Cancelled>() {
+                return Err(err);
+            }
             if let Some(code) = err
                 .downcast_ref::<WorkflowRunFailure>()
                 .and_then(|failure| failure.error_code.as_deref())
+                .or_else(|| {
+                    err.downcast_ref::<cli_jobs::JobFailure>()
+                        .map(|failure| failure.code.as_str())
+                })
             {
                 // Automation callers may safely branch on this single stable
-                // marker. It is emitted only from an extension/supervisor
-                // error_code, never inferred from human-readable prose.
+                // marker. It comes from a typed error, never inferred from human-readable prose.
                 eprintln!("RZN_ERROR_CODE={}", code);
             }
             if let Some(rendered) =
@@ -3921,6 +3932,7 @@ async fn handle_test_browser(args: TestBrowserArgs) -> anyhow::Result<()> {
         tab_ref: None,
         keep_tab_open: false,
         snapshot: DEFAULT_SNAPSHOT_MODE.to_string(),
+        timeout: None,
         app_base: None,
         output_file: None,
         download_dir: None,
@@ -3954,20 +3966,18 @@ fn create_google_search_test_workflow(start_url: Option<String>) -> serde_json::
     let url = start_url.unwrap_or_else(|| "https://www.google.com".to_string());
 
     json!({
-        "id": "test_google_search",
+        "id": "test/google_search",
         "name": "Test Google Search",
         "description": "Simple test workflow for Google search",
         "version": "1.0.0",
-        "last_updated": chrono::Utc::now().to_rfc3339(),
-        "schema_version": "rzn.workflow_manifest",
-        "version": "1.0.0",
+        "schema_version": WORKFLOW_CONTRACT,
         "system": "test",
         "capability": "test.google_search",
-        "side_effects": [{"class": "read_only"}],
+        "side_effects": [{"class": "browser_state"}],
         "runtime": {"actor": "supervisor"},
         "steps": [
-            {"id": "step_1", "action": {"kind": "navigate_to_url", "url": url}},
-            {"id": "step_2", "action": {"kind": "close_current_tab"}}
+            {"id": "step_1", "action": {"kind": "navigate_to_url", "inputs": {"url": url}, "side_effects": ["browser_state"]}},
+            {"id": "step_2", "action": {"kind": "close_current_tab", "side_effects": ["browser_state"]}}
         ],
         "result": {}
     })
@@ -3977,21 +3987,19 @@ fn create_simple_navigation_test_workflow(start_url: Option<String>) -> serde_js
     let url = start_url.unwrap_or_else(|| "https://example.com".to_string());
 
     json!({
-        "id": "test_simple_navigation",
+        "id": "test/simple_navigation",
         "name": "Test Simple Navigation",
         "description": "Simple test workflow for basic navigation",
         "version": "1.0.0",
-        "last_updated": chrono::Utc::now().to_rfc3339(),
-        "schema_version": "rzn.workflow_manifest",
-        "version": "1.0.0",
+        "schema_version": WORKFLOW_CONTRACT,
         "system": "test",
         "capability": "test.simple_navigation",
-        "side_effects": [{"class": "read_only"}],
+        "side_effects": [{"class": "read_only"}, {"class": "browser_state"}],
         "runtime": {"actor": "supervisor"},
         "steps": [
-            {"id": "step_1", "action": {"kind": "navigate_to_url", "url": url}},
-            {"id": "step_2", "action": {"kind": "wait_for_timeout", "timeout_ms": 3000}},
-            {"id": "step_3", "action": {"kind": "close_current_tab"}}
+            {"id": "step_1", "action": {"kind": "navigate_to_url", "inputs": {"url": url}, "side_effects": ["browser_state"]}},
+            {"id": "step_2", "timeout_ms": 3000, "action": {"kind": "wait_for_timeout", "side_effects": ["read_only"]}},
+            {"id": "step_3", "action": {"kind": "close_current_tab", "side_effects": ["browser_state"]}}
         ],
         "result": {}
     })

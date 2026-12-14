@@ -317,7 +317,7 @@ impl DiagnosticScrubber {
         Self { tokens }
     }
 
-    fn text(&self, text: &str) -> String {
+    pub(crate) fn text(&self, text: &str) -> String {
         let lower = text.to_ascii_lowercase();
         let mut out = String::with_capacity(text.len());
         let mut copied = 0;
