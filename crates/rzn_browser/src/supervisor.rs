@@ -7638,7 +7638,7 @@ mod tests {
             rx
         }
 
-        async fn submit(
+        pub(in crate::supervisor) async fn submit(
             state: &SupervisorState,
             id: &str,
             bridge: &str,

@@ -67,8 +67,9 @@ pub(super) struct Routes(Mutex<HashMap<(String, String), Arc<Slot>>>);
 
 #[derive(Default)]
 struct Slot {
-    // A bridge can send events before it acknowledges admission. Never hold
-    // the route lock while awaiting a job_submit/status/cancel response.
+    // Commands and terminal notifications serialize route replacement and
+    // finalization. Ordered progress runs on the bridge reader and takes
+    // only the route lock: never hold it across a bridge round trip.
     commands: Mutex<()>,
     route: Mutex<Option<Route>>,
     changed: Notify,
@@ -555,7 +556,7 @@ impl SupervisorState {
             }
             return Ok(reply);
         }
-        self.accept_message(&slot, &bridge_id, &requester, reply)
+        self.accept_message(&slot, &bridge_id, &requester, None, reply)
             .await
     }
 
@@ -591,19 +592,12 @@ impl SupervisorState {
                 ),
             "invalid job notification"
         );
-        {
-            // Never stall the socket reader behind an artifact download.
-            let route = if event {
-                slot.route.try_lock()?
-            } else {
-                slot.route.lock().await
-            };
-            ensure!(
-                route.as_ref().is_some_and(|r| r.owner.matches(&owner)),
-                "wrong job owner"
-            );
-        }
-        self.accept_message(&slot, bridge_id, &requester, message.clone())
+        let _serial = if event {
+            None
+        } else {
+            Some(slot.commands.lock().await)
+        };
+        self.accept_message(&slot, bridge_id, &requester, Some(&owner), message.clone())
             .await?;
         Ok(())
     }
@@ -613,6 +607,7 @@ impl SupervisorState {
         slot: &Slot,
         bridge_id: &str,
         requester: &str,
+        owner: Option<&Owner>,
         mut message: Value,
     ) -> Result<Value> {
         let id = message["job_id"]
@@ -627,12 +622,14 @@ impl SupervisorState {
             );
         }
         serde_json::from_value::<JobMessage>(message.clone()).context("invalid job message")?;
-        let mut guard = if event {
-            slot.route.try_lock()?
-        } else {
-            slot.route.lock().await
-        };
+        // A concurrent subscription read or admission acknowledgement is
+        // not backpressure. Wait for its short critical section so even the
+        // first step immediately following session_open reaches the cursor.
+        let mut guard = slot.route.lock().await;
         let route = guard.as_mut().context("missing job route")?;
+        if let Some(owner) = owner {
+            ensure!(route.owner.matches(owner), "wrong job owner");
+        }
         if route.terminal {
             return Ok(if message["type"] == "job_submit_reply" {
                 message
@@ -692,6 +689,10 @@ impl SupervisorState {
                     );
                 }
                 if !refs.is_empty() {
+                    // The command guard keeps this route stable. Release the
+                    // event lock so the reader can reach artifact replies
+                    // even when another progress frame arrives first.
+                    drop(guard);
                     if let Err(e) =
                         job_artifacts::materialize(self, bridge_id, requester, &mut message).await
                     {
@@ -703,6 +704,7 @@ impl SupervisorState {
                         };
                         message = error(&id, code);
                     }
+                    guard = slot.route.lock().await;
                 }
             } else if message["type"] == "job_submit_reply" && status != "expired" {
                 // Admission carries no result. The terminal notification or
@@ -715,6 +717,7 @@ impl SupervisorState {
             if terminal["type"] != "job_error" {
                 terminal["type"] = json!("job_status_reply");
             }
+            let route = guard.as_mut().context("missing job route")?;
             self.record_terminal(route, &id, terminal)?;
             slot.changed.notify_waiters();
         }
@@ -882,5 +885,113 @@ impl SupervisorState {
         if let Some(runs) = snapshot["active_runs"].as_array_mut() {
             runs.append(&mut active);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::supervisor::tests::whole_jobs::{connect, state, submit};
+
+    #[tokio::test]
+    async fn step_start_waits_for_subscription_reader() {
+        let state = state();
+        let mut chrome = connect(&state, "chrome").await;
+        let payload = submit(
+            &state,
+            "job",
+            "chrome",
+            json!({"bridge_id":"chrome"}),
+            &mut chrome,
+        )
+        .await;
+        let epoch = state.native_bridges.lock().await["chrome"].epoch;
+        let requester = payload["requester"].as_str().unwrap();
+        let slot = state
+            .job_routes
+            .slot(requester, "job", false)
+            .await
+            .unwrap();
+        let params = json!({"requester":requester,"message":{
+            "type":"job_event","job_id":"job","status":"running",
+            "event":{"type":"step_start","index":0,"total":2,"step_id":"open","step_type":"navigate_to_url"}
+        }});
+
+        // Poll the event while a subscription holds the route, then release
+        // that lock. The reader must wait instead of dropping this frame.
+        let reader = slot.route.lock().await;
+        let delivery = state.receive_job_message("chrome", epoch, &params);
+        tokio::pin!(delivery);
+        tokio::select! {
+            biased;
+            result = &mut delivery => panic!("event did not wait for the reader: {result:?}"),
+            _ = std::future::ready(()) => {}
+        }
+        drop(reader);
+        delivery.await.unwrap();
+        let batch = state
+            .dispatch("job.events", json!({"job_id":"job","after":0}))
+            .await
+            .unwrap();
+        assert_eq!(batch["cursor"], 1);
+        assert_eq!(batch["messages"][0], params["message"]);
+    }
+
+    #[tokio::test]
+    async fn progress_does_not_block_artifact_reply_on_same_bridge() {
+        let state = state();
+        let mut chrome = connect(&state, "chrome").await;
+        let payload = submit(
+            &state,
+            "job",
+            "chrome",
+            json!({"bridge_id":"chrome"}),
+            &mut chrome,
+        )
+        .await;
+        let epoch = state.native_bridges.lock().await["chrome"].epoch;
+        let requester = &payload["requester"];
+        let run = json!({"version":RUN_RESULT_CONTRACT,"run_id":"job","workflow_id":"example/read",
+            "status":"succeeded","output":{"artifacts":{"screenshots":[{"path":"rzn-artifact:shot"}]}}});
+        let artifact = json!({"id":"shot","uri":"rzn-artifact:shot","kind":"screenshot",
+            "media_type":"image/png","byte_count":8,"sha256":hex::encode(Sha256::digest(b"\x89PNG\r\n\x1a\n"))});
+        let terminal = json!({"requester":requester,"message":{
+            "type":"job_status_reply","job_id":"job","status":"succeeded",
+            "result":{"run_result":run,"artifacts":[artifact],"workflow_hash":payload["job"]["workflow_hash"],
+                "result_hash":manifest_content_hash(&run)}
+        }});
+        let reader = async {
+            let frame: Value = serde_json::from_slice(&chrome.recv().await.unwrap()).unwrap();
+            assert_eq!(frame["params"]["cmd"], "job_artifact_read");
+            let event = json!({"requester":requester,"message":{"type":"job_event","job_id":"job",
+                "status":"running","event":{"type":"session_close"}}});
+            state
+                .receive_job_message("chrome", epoch, &event)
+                .await
+                .unwrap();
+            let reply = json!({"id":frame["id"],"result":{"success":true,"result":{
+                "artifact":artifact,"offset":0,"bytes_b64":"iVBORw0KGgo=","done":true
+            }}});
+            assert!(
+                state
+                    .complete_native_bridge_response("chrome", epoch, &reply)
+                    .await
+            );
+        };
+        let (result, ()) = timeout(Duration::from_secs(2), async {
+            tokio::join!(
+                state.receive_job_message("chrome", epoch, &terminal),
+                reader
+            )
+        })
+        .await
+        .expect("reader stalled before the artifact reply");
+        result.unwrap();
+        let batch = state
+            .dispatch("job.events", json!({"job_id":"job","after":0}))
+            .await
+            .unwrap();
+        assert_eq!(batch["messages"][0]["event"]["type"], "session_close");
+        assert_eq!(batch["messages"][1]["status"], "succeeded");
     }
 }
