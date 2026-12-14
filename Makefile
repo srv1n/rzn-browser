@@ -57,7 +57,7 @@ help:
 	@echo "  make schema-check  - Verify actions schema ↔ generated types"
 	@echo "  make test-ext-unit [ARGS='path'] - Run extension Vitest tests"
 	@echo "  make test-whole-job-core - Exercise both transports and WASM with stubbed page steps"
-	@echo "  make test-whole-job-demo - Compare CLI and fake-fleet results on the local Reddit fixture"
+	@echo "  make test-whole-job-demo - Exercise native and fleet jobs on loopback"
 	@echo "  make test-setup-ext-sync - Verify canonical runtime extension sync"
 	@echo "  make test-release-extension VERSION=1.2.3 - Build and validate the exact release extension path"
 	@echo "  make test-release-install - Verify release installer upgrades and legacy-path refresh"
@@ -189,16 +189,16 @@ build-runner-wasm:
 	@$(MAKE) rust ARGS='build -p rzn_runner --target wasm32-unknown-unknown --release'
 	wasm-bindgen --target web --omit-default-module-path --out-dir extension/src/runner/pkg target/wasm32-unknown-unknown/release/rzn_runner.wasm
 
-test-whole-job-core test-whole-job-demo: export RZN_WHOLE_JOB_DEMO := 1
+test-whole-job-demo: export RZN_E2E_NATIVE_JOBS := 1
 test-whole-job-core test-whole-job-demo: export RZN_PAGE_TEST_BRIDGE_ENABLED := 1
 test-whole-job-core: build-ext
-	@$(MAKE) rust ARGS='build -p rzn-browser -p rzn-native-host --features rzn-browser/whole-job-demo'
-	@$(MAKE) rust ARGS='test -p rzn-browser --features whole-job-demo --bin rzn-browser demo_job::tests'
+	@$(MAKE) rust ARGS='build -p rzn-browser -p rzn-native-host'
+	@$(MAKE) rust ARGS='test -p rzn-browser -p rzn-native-host'
 	@$(MAKE) test-ext-unit ARGS='src/runner src/fleet/jobs.test.ts src/fleet/boot.test.ts'
 
 test-whole-job-demo: test-whole-job-core
 	@$(MAKE) test-ext-e2e-install
-	@$(MAKE) test-ext-e2e-run ARGS='tests/whole-job-demo.spec.ts --workers=1'
+	@$(MAKE) test-ext-e2e-run ARGS='tests/whole-job-native.spec.ts tests/whole-job-restart.spec.ts tests/extension-fleet-job.spec.ts --workers=1'
 
 # Verify generated action types match schema
 schema-check:

@@ -48,10 +48,6 @@ mod jobs;
 #[path = "supervisor_capture.rs"]
 mod capture;
 
-#[cfg(feature = "whole-job-demo")]
-#[path = "supervisor_demo.rs"]
-mod demo;
-
 pub(crate) const RZN_LOCAL_PROTOCOL: &str = "rzn.local";
 const SUPERVISOR_LOCK_FILENAME: &str = "rzn-supervisor.lock";
 pub(crate) const SUPERVISOR_OWNER_LOCK_FILENAME: &str = "rzn-supervisor-owner.lock";
@@ -207,8 +203,6 @@ pub(crate) struct SupervisorState {
     supervisor_boot_id: String,
     bridge_epoch_counter: AtomicU64,
     native_bridges: Mutex<HashMap<String, NativeHostBridge>>,
-    #[cfg(feature = "whole-job-demo")]
-    demo_routes: demo::Routes,
     job_routes: jobs::Routes,
     native_bridge_pending: Mutex<HashMap<String, PendingNativeCall>>,
     native_bridge_health: Mutex<HashMap<String, NativeBridgeHealth>>,
@@ -1538,8 +1532,6 @@ impl SupervisorState {
             supervisor_boot_id,
             bridge_epoch_counter: AtomicU64::new(0),
             native_bridges: Mutex::new(HashMap::new()),
-            #[cfg(feature = "whole-job-demo")]
-            demo_routes: demo::Routes::default(),
             job_routes: jobs::Routes::default(),
             native_bridge_pending: Mutex::new(HashMap::new()),
             native_bridge_health: Mutex::new(HashMap::new()),
@@ -2159,18 +2151,6 @@ impl SupervisorState {
         match method {
             "job.submit" | "job.status" | "job.cancel" | "job.events" => {
                 self.dispatch_job(method, params).await
-            }
-            #[cfg(feature = "whole-job-demo")]
-            crate::demo_job::METHOD | crate::demo_job::STATUS | crate::demo_job::CANCEL => {
-                if method == crate::demo_job::METHOD && self.control.paused() {
-                    bail!(AUTOMATION_PAUSED_MESSAGE);
-                }
-                let token = self
-                    .token
-                    .get()
-                    .context("no authenticated desktop pairing")?;
-                let (cmd, payload) = crate::demo_job::prepare(method, params, token, now_ms())?;
-                self.dispatch_demo_job(cmd, payload).await
             }
             "runtime.hello" | "runtime.status" => Ok(self.runtime_status().await),
             "browser.targets" => Ok(self.browser_targets().await),
@@ -3882,11 +3862,6 @@ impl SupervisorState {
         if let Some(error) = response.get("error") {
             if matches!(cmd, "job_submit" | "job_status" | "job_cancel") && error["code"] == -32006
             {
-                return Ok(Some(bridge_queue_full_response(cmd, &active_bridge_id)));
-            }
-            #[cfg(feature = "whole-job-demo")]
-            if cmd.starts_with("demo_job_") && error["code"] == -32006 {
-                // The native host refused this frame before forwarding it.
                 return Ok(Some(bridge_queue_full_response(cmd, &active_bridge_id)));
             }
             let error_message = native_host_bridge_error_message(error);
@@ -7601,18 +7576,6 @@ fn native_host_bridge_error_cause(error: &Value) -> &'static str {
         .unwrap_or(READINESS_CAUSE_SERVICE_WORKER_UNRESPONSIVE)
 }
 
-#[cfg(feature = "whole-job-demo")]
-pub(super) fn demo_bridge_disconnected(error: &anyhow::Error) -> bool {
-    let message = error.to_string();
-    is_native_bridge_transient_dispatch_error(&message)
-        || message.contains("NO_BROWSER_BRIDGE_CONNECTED")
-        || message.contains("BROWSER_INSTANCE_NOT_CONNECTED")
-        || message.contains("BRIDGE_NOT_FOUND")
-        || message.contains("demo job requires a connected native host")
-        // The browser may close stdio while the supervisor awaits a status frame.
-        || message.contains("native messaging stdin closed by browser")
-}
-
 fn is_native_bridge_transient_dispatch_error(message: &str) -> bool {
     let message = message.to_ascii_lowercase();
     message.contains("native-host bridge response channel closed")
@@ -7677,13 +7640,6 @@ fn supervisor_request_timeout_ms(method: &str, params: &Value) -> u64 {
                     })
             })
         });
-    #[cfg(feature = "whole-job-demo")]
-    if matches!(
-        method,
-        crate::demo_job::METHOD | crate::demo_job::STATUS | crate::demo_job::CANCEL
-    ) {
-        return crate::demo_job::TIMEOUT_MS + REQUEST_TIMEOUT_GRACE_MS;
-    }
     if matches!(method, "job.submit" | "runs.start" | "runs.replay") {
         return supervisor_request_timeout_ms("runtime.heal", &json!({})) + REQUEST_TIMEOUT_MS;
     }
@@ -7747,13 +7703,17 @@ mod tests {
         use rzn_contracts::job::manifest_content_hash;
 
         pub(in crate::supervisor) fn state() -> SupervisorState {
+            paired_state("paired")
+        }
+
+        fn paired_state(token: &str) -> SupervisorState {
             let state = SupervisorState::new(SupervisorConfig {
                 app_base: Some(PathBuf::from(format!(
                     "/tmp/rzj-{}",
                     &Uuid::new_v4().to_string()[..8]
                 ))),
             });
-            state.token.set("paired".into()).unwrap();
+            state.token.set(token.into()).unwrap();
             state
         }
 
@@ -7801,6 +7761,15 @@ mod tests {
             bridge: &str,
             rx: &mut mpsc::UnboundedReceiver<Vec<u8>>,
         ) -> Value {
+            reply_to_admission(state, bridge, rx, false).await
+        }
+
+        async fn reply_to_admission(
+            state: &SupervisorState,
+            bridge: &str,
+            rx: &mut mpsc::UnboundedReceiver<Vec<u8>>,
+            queue_full: bool,
+        ) -> Value {
             let mut pinged = false;
             loop {
                 let raw = timeout(Duration::from_secs(2), rx.recv())
@@ -7828,8 +7797,13 @@ mod tests {
                     .as_str()
                     .unwrap()
                     .starts_with("desktop:"));
-                let response = json!({"id":frame["id"],"result":{"success":true,
-                        "result":{"type":"job_submit_reply","job_id":id,"status":"running"}}});
+                let response = if queue_full {
+                    // The native host rejected this frame before sending it to the extension.
+                    json!({"id":frame["id"],"error":{"code":-32006,"message":"queue full"}})
+                } else {
+                    json!({"id":frame["id"],"result":{"success":true,
+                        "result":{"type":"job_submit_reply","job_id":id,"status":"running"}}})
+                };
                 assert!(complete_bridge_response_for_test(state, bridge, &response).await);
                 break payload.clone();
             }
@@ -7910,10 +7884,66 @@ mod tests {
         }
 
         #[tokio::test]
+        async fn job_backpressure_does_not_claim_a_browser() {
+            let state = state();
+            let mut chrome = connect(&state, "chrome").await;
+            let (reply, _) = tokio::join!(
+                state.dispatch(
+                    "job.submit",
+                    request("retry", json!({"bridge_id":"chrome"}))
+                ),
+                reply_to_admission(&state, "chrome", &mut chrome, true),
+            );
+            assert_eq!(reply.unwrap()["code"], "backpressure");
+            let status = state
+                .dispatch("job.status", json!({"job_id":"retry"}))
+                .await
+                .unwrap();
+            assert_eq!(status["code"], "job_not_found");
+            assert!(chrome.try_recv().is_err());
+
+            let mut edge = connect(&state, "edge").await;
+            submit(
+                &state,
+                "retry",
+                "edge",
+                json!({"bridge_id":"edge"}),
+                &mut edge,
+            )
+            .await;
+            assert!(chrome.try_recv().is_err());
+        }
+
+        #[tokio::test]
+        async fn job_requesters_are_distinct_between_pairings() {
+            let first = paired_state("first");
+            let second = paired_state("second");
+            let mut first_rx = connect(&first, "chrome").await;
+            let mut second_rx = connect(&second, "chrome").await;
+            let (first_payload, second_payload) = tokio::join!(
+                submit(
+                    &first,
+                    "job",
+                    "chrome",
+                    json!({"bridge_id":"chrome"}),
+                    &mut first_rx
+                ),
+                submit(
+                    &second,
+                    "job",
+                    "chrome",
+                    json!({"bridge_id":"chrome"}),
+                    &mut second_rx
+                ),
+            );
+            assert_ne!(first_payload["requester"], second_payload["requester"]);
+        }
+
+        #[tokio::test]
         async fn job_reconnect_follows_the_queue_and_never_resubmits() {
             let state = state();
             let mut chrome = connect(&state, "chrome").await;
-            submit(
+            let payload = submit(
                 &state,
                 "a",
                 "chrome",
@@ -7922,6 +7952,11 @@ mod tests {
             )
             .await;
             state.clear_native_bridge("chrome").await;
+            let repeat = state
+                .dispatch("job.submit", request("a", json!({"bridge_id":"chrome"})))
+                .await
+                .unwrap();
+            assert_eq!(repeat["status"], "running");
             let batch = state
                 .dispatch("job.events", json!({"job_id":"a"}))
                 .await
@@ -7945,6 +7980,10 @@ mod tests {
                 )
                 .unwrap();
                 assert_eq!(frame["params"]["cmd"], "job_status");
+                assert_eq!(
+                    frame["params"]["payload"]["requester"],
+                    payload["requester"]
+                );
                 let response = json!({"id":frame["id"],"result":{"success":true,
                     "result":{"type":"job_status_reply","job_id":"a","status":"running"}}});
                 assert!(complete_bridge_response_for_test(&state, "new", &response).await);
@@ -7963,6 +8002,11 @@ mod tests {
                 .await
                 .unwrap();
             assert_eq!(result["status"], "interrupted");
+            let cancelled = state
+                .dispatch("job.cancel", json!({"job_id":"a"}))
+                .await
+                .unwrap();
+            assert_eq!(cancelled["status"], "interrupted");
             assert!(replacement.try_recv().is_err());
         }
 
@@ -7991,6 +8035,16 @@ mod tests {
                 .is_err());
             assert!(state.run_store.get("job").unwrap().is_none());
             params["message"]["result"]["result_hash"] = json!(manifest_content_hash(&run));
+            let mut mismatched = params.clone();
+            mismatched["message"]["result"]["run_result"]["run_id"] = json!("another");
+            let wrong_run_hash =
+                manifest_content_hash(&mismatched["message"]["result"]["run_result"]);
+            mismatched["message"]["result"]["result_hash"] = json!(wrong_run_hash);
+            assert!(state
+                .receive_job_message("chrome", epoch, &mismatched)
+                .await
+                .is_err());
+            assert!(state.run_store.get("job").unwrap().is_none());
             for _ in 0..2 {
                 state
                     .receive_job_message("chrome", epoch, &params)
@@ -8162,133 +8216,6 @@ mod tests {
                 tokio::join!(check, client);
             }
             assert!(chrome.try_recv().is_err());
-        }
-    }
-
-    #[cfg(feature = "whole-job-demo")]
-    mod demo_routes {
-        use super::*;
-        use crate::demo_job::{CANCEL, METHOD, STATUS};
-
-        fn submit() -> Value {
-            json!({
-                "job":{"job_id":"local", "workflow_id":"reddit/listing",
-                    "workflow_hash":format!("sha256:{}", "1".repeat(64)), "params":{}},
-                "deadline_ms":now_ms() + 60_000,
-            })
-        }
-
-        async fn connect(state: &SupervisorState, id: &str) -> mpsc::UnboundedReceiver<Vec<u8>> {
-            let (tx, rx) = mpsc::unbounded_channel();
-            let metadata = NativeHostBridgeMetadata::from_hello_params(
-                &json!({"caller_origin":"chrome-extension://aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa/"}),
-                false,
-            )
-            .unwrap();
-            state
-                .register_native_bridge_with_metadata(id.to_owned(), tx, metadata)
-                .await;
-            rx
-        }
-
-        async fn frame(
-            state: &SupervisorState,
-            id: &str,
-            rx: &mut mpsc::UnboundedReceiver<Vec<u8>>,
-            method: &str,
-            status: &str,
-        ) {
-            let params = if method == METHOD {
-                submit()
-            } else {
-                json!({"job_id":"local"})
-            };
-            let responder = async {
-                loop {
-                    let raw = timeout(Duration::from_secs(1), rx.recv())
-                        .await
-                        .unwrap()
-                        .unwrap();
-                    let request: Value = serde_json::from_slice(&raw).unwrap();
-                    let cmd = &request["params"]["cmd"];
-                    let reply = if cmd == "ping" {
-                        current_bridge_ping_response(request["id"].clone(), "demo")
-                    } else {
-                        assert_eq!(cmd, &json!(method.replace('.', "_")));
-                        json!({"id":request["id"],"result":{"success":true,
-                            "result":{"job_id":"local","status":status}}})
-                    };
-                    assert!(complete_bridge_response_for_test(state, id, &reply).await);
-                    if cmd != "ping" {
-                        break;
-                    }
-                }
-            };
-            let (result, ()) = tokio::join!(state.dispatch(method, params), responder);
-            assert_eq!(result.unwrap()["status"], status);
-        }
-
-        #[tokio::test]
-        async fn cancel_queued_and_reconnect_pins_accepting_worker() {
-            let state = SupervisorState::new(test_config());
-            state.token.set("paired".to_string()).unwrap();
-            let mut first = connect(&state, "first").await;
-            frame(&state, "first", &mut first, METHOD, "queued").await;
-            state.clear_native_bridge("first").await;
-
-            let (other, mut wrong) = mpsc::unbounded_channel();
-            register_bridge_with_target_for_test(&state, "other", other, "other-profile", "chrome")
-                .await;
-            let control = json!({"job_id":"local"});
-            for (method, params) in [
-                (STATUS, control.clone()),
-                (CANCEL, control.clone()),
-                (METHOD, submit()),
-            ] {
-                let error = state.dispatch(method, params).await.unwrap_err();
-                assert!(demo_bridge_disconnected(&error));
-            }
-
-            let mut fresh = connect(&state, "fresh").await;
-            frame(&state, "fresh", &mut fresh, STATUS, "queued").await;
-            frame(&state, "fresh", &mut fresh, METHOD, "queued").await;
-            frame(&state, "fresh", &mut fresh, CANCEL, "cancelled").await;
-            assert!(wrong.try_recv().is_err());
-
-            // A new extension worker on the very same profile has no in-memory
-            // deduplication history and must not run the original job again.
-            let mut ping = current_bridge_ping_response(json!("ping"), "demo");
-            ping["result"]["result"]["extension_worker_boot_id"] = json!("replacement");
-            state
-                .record_native_bridge_ping_success("fresh", &ping["result"], 1)
-                .await;
-            for (method, params) in [
-                (STATUS, control.clone()),
-                (METHOD, submit()),
-                (CANCEL, control),
-            ] {
-                let result = state.dispatch(method, params).await.unwrap();
-                assert_eq!(
-                    result,
-                    json!({"job_id":"local","status":"failed",
-                    "error_code":"worker_interrupted","outcome":"unknown"})
-                );
-            }
-            assert!(fresh.try_recv().is_err());
-        }
-
-        #[tokio::test]
-        async fn explicit_non_admission_does_not_claim_owner() {
-            let state = SupervisorState::new(test_config());
-            state.token.set("paired".to_string()).unwrap();
-            let mut first = connect(&state, "first").await;
-            frame(&state, "first", &mut first, METHOD, "backpressure").await;
-            let status = state
-                .dispatch(STATUS, json!({"job_id":"local"}))
-                .await
-                .unwrap();
-            assert_eq!(status["status"], "not_found");
-            assert!(first.try_recv().is_err());
         }
     }
 

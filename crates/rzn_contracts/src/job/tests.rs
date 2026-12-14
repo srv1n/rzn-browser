@@ -29,7 +29,7 @@ fn job_contract_roundtrip() {
         JobEnvelope::decode_submit(&bytes, JobSource::Local),
         Ok(local_envelope())
     );
-    for field in ["source", "reply_to", "reply_address"] {
+    for field in ["source", "reply_to", "reply_address", "callback_url"] {
         let mut wire = submit.clone();
         wire[field] = json!("caller-supplied");
         assert!(

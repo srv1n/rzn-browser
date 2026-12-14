@@ -11,8 +11,6 @@
 mod agent_output;
 mod cli_jobs;
 mod cloud;
-#[cfg(feature = "whole-job-demo")]
-mod demo_job;
 mod fleet_catalog;
 mod fleet_cli;
 mod log_buffer;
@@ -106,10 +104,6 @@ struct Cli {
 
 #[derive(Subcommand, Debug)]
 enum Commands {
-    /// Submit a pinned reddit/listing job, check its status or cancel it
-    #[cfg(feature = "whole-job-demo")]
-    DemoJob(demo_job::Args),
-
     /// Run a workflow through the local browser supervisor
     Run(RunArgs),
 
@@ -1228,15 +1222,6 @@ async fn main() {
     let config = PlanConfig::default();
 
     match cli.command {
-        #[cfg(feature = "whole-job-demo")]
-        Commands::DemoJob(args) => match demo_job::run(&args).await {
-            Ok(true) => {}
-            Ok(false) => process::exit(1),
-            Err(error) => {
-                eprintln!("demo job failed: {error:#}");
-                process::exit(1);
-            }
-        },
         Commands::Run(args) => {
             if let Err(err) = handle_run(args).await {
                 eprintln!("❌ run failed: {}", err);
