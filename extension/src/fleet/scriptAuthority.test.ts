@@ -37,14 +37,18 @@ describe('trusted_local_scripts_preserved', () => {
     expect(verified.manifest.steps[2].action.inputs.script).toBe('return document.title;');
     fixtureConsumer(); // real WASM, stubbed browser operations
     const scripts: string[] = [];
+    const commands: string[] = [];
     const result = await runWithStep(verified.manifest, verified.params as Record<string, unknown>,
       {source: 'local', workflowHash: local.workflow_hash}, brokerStepFunction(async message => {
+        commands.push(message.cmd);
+        if (message.cmd === 'session_open') return {success: true, result: {session_id: 'enrolled-local-session'}};
         const script = message.payload?.step?.script;
         if (script) scripts.push(script);
         return {ok: true, success: true, result: script ? fixtureOutput : true};
       }));
     expect(result.status).toBe('succeeded');
     expect(scripts).toEqual(['return document.title;']);
+    expect(commands).toEqual(['session_open', 'execute_step', 'execute_step', 'execute_step', 'session_close']);
     await expect(verifyEnrolledLocalScript(local, desktop, grant, read)).rejects.toMatchObject({code: 'workflow_digest_mismatch'});
     await expect(validateWholeJob(local, 'local')).rejects.toMatchObject({code: 'workflow_digest_mismatch'});
     await expect(validateWholeJob({...mine(), workflow_hash: local.workflow_hash}, 'fleet')).rejects.toMatchObject({code: 'workflow_digest_mismatch'});
@@ -90,8 +94,11 @@ describe('no_remote_code_substitution', () => {
   it('stops after a personal grant is withdrawn between WASM steps', async () => {
     fixtureConsumer(); // install the packaged WASM fixture
     const executed: string[] = [];
+    const commands: string[] = [];
     let approved = true;
     const consume = createWholeJobConsumer(async message => {
+      commands.push(message.cmd);
+      if (message.cmd === 'session_open') return {success: true, result: {session_id: 'enrolled-fleet-session'}};
       if (message.cmd === 'execute_step') {
         executed.push(message.payload.step.type ?? message.payload.step.kind);
         approved = false;
@@ -101,6 +108,7 @@ describe('no_remote_code_substitution', () => {
     const outcome = await consume(mine(), 'fleet');
     expect(outcome.status).not.toBe('succeeded');
     expect(executed).toEqual(['navigate_to_url']);
+    expect(commands).toEqual(['session_open', 'execute_step', 'session_close']);
   });
 });
 

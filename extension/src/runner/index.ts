@@ -11,6 +11,9 @@
 import initRunner, { runWorkflow } from './pkg/rzn_runner.js';
 import { runScroll } from './scroll';
 import { assetURL } from '../assetPath';
+import { ensureBrowserInstanceId } from '../browserInstanceId';
+import { createFileStore } from '../fleet/files';
+import { createStandaloneSink } from '../fleet/files_sink';
 import { type OwnedWorkflowTabs, type OwnedWorkTabScope, WorkTabError } from '../workflowTabLifecycle';
 
 export const RUNNER_WASM_PATH = 'runner/rzn_runner_bg.wasm';
@@ -18,10 +21,11 @@ export const RUNNER_SPIKE_MESSAGE = 'rzn_runner_spike_run';
 export const RUNNER_LOAD_FAILED = 'RUNNER_WASM_LOAD_FAILED';
 
 /** The background's broker dispatcher: handles one broker message and resolves with its response. */
-export type ManagedTabGuard = { documentId: string; assertCurrent: () => void };
+export type ManagedTabGuard = { tabId: number; documentId: string; assertCurrent: () => void };
 export type BrokerDispatch = (message: any, sessionId: string, managed?: ManagedTabGuard) => Promise<any>;
 export type StepFunction = (method: string, params: any, timeoutMs: number) => Promise<any>;
 export type RunnerEvent = { type: string; [key: string]: unknown };
+export type RunnerEventSink = (event: RunnerEvent) => void | string;
 
 export interface RunOptions {
   runId?: string;
@@ -29,16 +33,20 @@ export interface RunOptions {
   deadlineMs?: number;
   snapshotMode?: 'none' | 'after_step' | 'on_error';
   stepRpcGraceMs?: number;
-  /** Hand screenshots to the event callback (type 'screenshot', with bytes); it answers with their reference. */
+  approvalMode?: string;
+  continueOnTimeout?: boolean;
+  platform?: string;
+  /** Store screenshots in OPFS unless disabled or the screenshot event callback supplies a reference. */
   screenshots?: boolean;
   source?: string;
   isCancelled?: () => boolean;
   session?: {
-    origin: string;
-    jobId: string;
-    account: string;
-    site: string;
-    retainTabOnClose: boolean;
+    origin?: string;
+    jobId?: string;
+    account?: string;
+    site?: string;
+    tabRef?: string;
+    retainTabOnClose?: boolean;
   };
 }
 
@@ -90,10 +98,59 @@ export async function runWithStep(
   params: Record<string, unknown>,
   options: RunOptions,
   step: StepFunction,
-  onEvent: (event: RunnerEvent) => void | string = () => {},
+  onEvent?: RunnerEventSink,
 ): Promise<any> {
   await loadRunner();
-  return await runWorkflow(manifest, params, options, step, onEvent);
+  return await runLoadedWorkflow(manifest, params, options, step, onEvent);
+}
+
+async function hostPlatform(): Promise<string | undefined> {
+  const os = (await globalThis.chrome?.runtime?.getPlatformInfo?.().catch(() => undefined))?.os;
+  return os === 'mac' ? 'macos' : os === 'win' ? 'windows' : os;
+}
+
+async function runLoadedWorkflow(
+  manifest: unknown,
+  params: Record<string, unknown>,
+  options: RunOptions,
+  step: StepFunction,
+  onEvent?: RunnerEventSink,
+): Promise<any> {
+  const screenshots = options.screenshots ?? true;
+  const effective = {
+    ...options,
+    platform: options.platform ?? await hostPlatform(),
+    screenshots,
+    ...(screenshots && { runId: options.runId ?? `ext-${crypto.randomUUID()}` }),
+  };
+  const files = effective.screenshots && effective.runId
+    ? createStandaloneSink(createFileStore(), effective.runId) : undefined;
+  let result: any;
+  try {
+    result = await runWorkflow(manifest, params, effective, step, (event: RunnerEvent) => {
+      const reference = onEvent?.(event);
+      if (event.type === 'screenshot') {
+        return typeof reference === 'string' && reference ? reference : files?.onEvent(event);
+      }
+    });
+  } finally {
+    const saved = await files?.flush();
+    if (result?.status === 'succeeded' && saved?.dropped.length) {
+      throw new Error(`Screenshot could not be stored: ${saved.dropped[0].reason}`);
+    }
+  }
+  return result;
+}
+
+async function withExactTab(params: any) {
+  if (params?.tab_ref == null) return params;
+  const { tab_ref, ...rest } = params;
+  const match = typeof tab_ref === 'string' && /^rzn:\/\/browser\/([^/]+)\/tab\/(\d+)$/.exec(tab_ref);
+  const tabId = match ? Number(match[2]) : NaN;
+  if (!match || !Number.isSafeInteger(tabId) || match[1] !== await ensureBrowserInstanceId()) {
+    throw new WorkTabError('INVALID_TAB_REF', 'The tab reference must name an exact tab in this browser instance.');
+  }
+  return { ...rest, current_tab_id: tabId, tab_id: tabId, tab_ref_target: true };
 }
 
 /**
@@ -107,40 +164,56 @@ export function brokerStepFunction(
 ): StepFunction {
   let failed = false;
   const runEnded = () => new WorkTabError('WORK_TAB_RUN_ENDED', 'The browser job no longer owns its slot.');
+  const unapprovedTab = () => new WorkTabError('WORK_TAB_TARGET_NOT_APPROVED', 'The job may only use its managed work tab.');
+  const call = (cmd: string, payload: any, sessionId: string, guard?: ManagedTabGuard) =>
+    dispatch({ cmd, req_id: `ext-${crypto.randomUUID()}`, payload }, sessionId, guard);
 
   return async (method, params, timeoutMs) => {
     const sessionId = typeof params?.session_id === 'string' ? params.session_id : '';
     switch (method) {
       case 'browser.session_open': {
         if (isCancelled()) throw runEnded();
-        const newId = `ext-run-${crypto.randomUUID()}`;
         if (managed) {
-          const { scope, tabs } = managed;
+          const { scope } = managed;
           if (params?.origin !== scope.source || params?.account !== scope.account || params?.site !== scope.policy.site) {
             throw new WorkTabError('WORK_TAB_SCOPE_MISMATCH', 'The browser runner did not receive its approved tab scope.');
           }
-          tabs.open(newId, scope, isCancelled);
+          if (params?.tab_ref != null || params?.current_tab_id != null || params?.use_current_tab) throw unapprovedTab();
         }
-        return { ok: true, session_id: newId };
+        const payload = await withExactTab(params);
+        if (isCancelled()) throw runEnded();
+        const response = await call('session_open', payload, '');
+        const newId = response?.result?.session_id ?? response?.session_id;
+        if (response?.success === false || response?.ok === false || typeof newId !== 'string' || !newId.trim()) {
+          throw new WorkTabError(response?.error_code || 'SESSION_OPEN_FAILED', response?.error_msg || 'The browser did not open a workflow session.');
+        }
+        if (isCancelled()) {
+          await call('session_close', { session_id: newId, keep_tab: true }, newId).catch(() => {});
+          throw runEnded();
+        }
+        managed?.tabs.open(newId, managed.scope, isCancelled);
+        return { success: true, session_id: newId };
       }
       case 'browser.execute_step': {
         const execute = async (payload: any) => {
           if (isCancelled()) throw runEnded();
-          const message = { cmd: 'execute_step', req_id: `ext-step-${crypto.randomUUID()}`, payload };
-          if (!managed) return dispatch(message, sessionId);
+          if (!managed) {
+            const target = await withExactTab(payload);
+            if (isCancelled()) throw runEnded();
+            return call('execute_step', target, sessionId);
+          }
 
           const step = payload?.step;
           if (payload?.use_current_tab || payload?.tab_ref || step?.use_current_tab ||
-              ['open_new_tab', 'close_current_tab', 'switch_to_tab'].includes(step?.type)) {
-            throw new WorkTabError('WORK_TAB_TARGET_NOT_APPROVED', 'The job may only use its managed work tab.');
+              ['open_new_tab', 'close_current_tab', 'switch_to_tab', 'take_screenshot'].includes(step?.type)) {
+            throw unapprovedTab();
           }
           if (step?.type === 'navigate_to_url') {
             const nav = await managed.tabs.navigate(sessionId, step.url, timeoutMs);
             return { success: true, result: nav.skipped ? { skipped: true, reason: 'verified_owned_document', url: nav.url } : true, current_url: nav.url, current_tab_id: nav.tabId };
           }
           const guard = await managed.tabs.current(sessionId);
-          message.payload = { ...payload, current_tab_id: guard.tabId, tab_ref_target: true };
-          return await dispatch(message, sessionId, guard);
+          return await call('execute_step', { ...payload, current_tab_id: guard.tabId, tab_ref_target: true }, sessionId, guard);
         };
         try {
           const result = params?.step?.type === 'infinite_scroll' && params.step.progress
@@ -154,17 +227,28 @@ export function brokerStepFunction(
           throw error;
         }
       }
+      case 'browser.snapshot': {
+        if (isCancelled()) throw runEnded();
+        const request = { ...params, options: { highlightElements: false } };
+        if (!managed) {
+          const payload = await withExactTab(request);
+          if (isCancelled()) throw runEnded();
+          return await call('get_dom_snapshot', payload, sessionId);
+        }
+        if (params?.tab_ref != null || params?.current_tab_id != null || params?.use_current_tab) throw unapprovedTab();
+        const guard = await managed.tabs.current(sessionId);
+        return await call('get_dom_snapshot', { ...request, current_tab_id: guard.tabId, tab_ref_target: true }, sessionId, guard);
+      }
       case 'browser.session_close': {
         const finish = managed?.tabs.finish(sessionId, params?.keep_tab === true && params?.outcome !== 'failed' && !failed);
         try {
-          const payload = managed ? { session_id: sessionId, keep_tab: true } : params;
-          return await dispatch({ cmd: 'session_close', req_id: `ext-close-${crypto.randomUUID()}`, payload }, sessionId);
+          const payload = managed ? { session_id: sessionId, keep_tab: true } : await withExactTab(params);
+          return await call('session_close', payload, sessionId);
         } finally {
           await finish;
         }
       }
       default:
-        // browser.snapshot is best-effort in the runner; the spike runs with snapshots off.
         throw new Error(`${method} is not available in the extension runner`);
     }
   };
@@ -177,8 +261,6 @@ export function brokerStepFunction(
  * broker runs are untouched either way.
  */
 export function installRunnerSpike(dispatch: BrokerDispatch): void {
-  const step = brokerStepFunction(dispatch);
-
   const run = async (message: any) => {
     let load: { loadMs: number; cached: boolean };
     try {
@@ -189,12 +271,12 @@ export function installRunnerSpike(dispatch: BrokerDispatch): void {
     const events: string[] = [];
     const started = performance.now();
     try {
-      const result = await runWorkflow(
+      const result = await runLoadedWorkflow(
         message.manifest,
         message.params || {},
         { source: 'extension-spike', ...(message.options || {}) },
-        step,
-        (event: RunnerEvent) => events.push(event.type),
+        brokerStepFunction(dispatch),
+        (event) => { events.push(event.type); },
       );
       return { ok: true, result, events, load_ms: load.loadMs, load_cached: load.cached, run_ms: performance.now() - started };
     } catch (error: any) {

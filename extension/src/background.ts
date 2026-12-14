@@ -996,6 +996,7 @@ const WORKFLOW_SESSION_STORAGE_KEY = 'workflow_sessions';
 const fleetWindows = new FleetWindowRegistry();
 
 interface WorkflowSessionState {
+  inWorkerOpen?: boolean;
   workflowTabId?: number;
   currentUrl?: string;
   tabLifecycle?: RetainedWorkflowTabState;
@@ -1474,7 +1475,7 @@ function scheduleWorkflowSessionPrune(sessionId: string): void {
 
   const pruneIfIdle = () => {
     if (workflowSessions.get(normalized) !== state || state.queue !== queueTail) return;
-    if (state.workflowTabId !== undefined || state.currentUrl || state.tabLifecycle) return;
+    if (state.inWorkerOpen || state.workflowTabId !== undefined || state.currentUrl || state.tabLifecycle) return;
     for (const lease of brokerRequestLeasesById.values()) {
       if (lease.workflowSessionId === normalized) return;
     }
@@ -2047,13 +2048,15 @@ async function disposeWorkflowSession(
   const normalized = normalizeSessionId(sessionId);
   const state = workflowSessions.get(normalized);
   const tabId = state?.workflowTabId;
+  const keepWorkerTab = !!state?.inWorkerOpen && keepTab;
+  if (state) state.inWorkerOpen = false;
 
   // Capture ends with the run: detach before the tab is kept, parked or closed.
   await networkCapture.stop(normalized).catch((error) => console.warn('[NetworkCapture] stop failed:', error));
 
   const fleetCleanup = await fleetWindows.closeSession(
     normalized,
-    keepFleetWindow,
+    keepFleetWindow || keepWorkerTab,
   );
 
   // Preserve the epoch and FIFO: deleting state resets the epoch to zero on
@@ -2065,7 +2068,7 @@ async function disposeWorkflowSession(
   });
 
   if (fleetCleanup.handled) {
-    return { closed: fleetCleanup.closed, tabId };
+    return { closed: fleetCleanup.closed, retained: keepWorkerTab && tabId !== undefined && !fleetCleanup.closed, tabId };
   }
 
   if (tabId === undefined) {
@@ -4631,13 +4634,48 @@ async function handleBrokerMessage(
   await loadWorkflowSessionsFromStorage();
   assertBrokerLeaseCurrent(brokerLease, 'after workflow session load');
   const workflowSessionId = normalizeSessionId(sessionId || resolveSessionId(message));
+  const inWorker = brokerLease?.nativePortEpoch === IN_WORKER_PORT_EPOCH;
+  if (brokerDispatchCommandName(message) === 'session_open') {
+    if (inWorker) {
+      getWorkflowSessionState(workflowSessionId).inWorkerOpen = true;
+      rememberFleetSession(message, workflowSessionId);
+    }
+    sendResponseToBrokerRaw({
+      req_id: message.req_id,
+      task_id: message.task_id,
+      success: inWorker,
+      ...(inWorker ? { result: { session_id: workflowSessionId } } : {
+        error_code: 'UNKNOWN_COMMAND', error_msg: 'session_open is handled by the native supervisor',
+      }),
+    }, { lease: brokerLease });
+    return;
+  }
+  if (inWorker && workflowSessionId.startsWith('ext-run-') && brokerDispatchCommandName(message) !== 'session_close'
+      && !getWorkflowSessionState(workflowSessionId).inWorkerOpen) {
+    sendResponseToBrokerRaw({
+      req_id: message.req_id, task_id: message.task_id, success: false,
+      error_code: 'SESSION_NOT_OPEN', error_msg: 'The browser runner session has already ended.',
+    }, { lease: brokerLease });
+    return;
+  }
   rememberFleetSession(message, workflowSessionId);
   let workflowTabId = getWorkflowTabId(workflowSessionId);
   const requestedTabId = resolveRequestedTabId(message);
   const managedTab = brokerLease ? managedBrokerTabGuards.get(brokerLease) : undefined;
+  const borrowedTab = inWorker && messageUsesExactTabRef(message);
   if (managedTab) {
     // The managed registry owns these tab IDs. Never persist them as a legacy
     // session binding or reattach to one after the registry loses authority.
+    if (requestedTabId !== managedTab.tabId) {
+      sendResponseToBrokerRaw({
+        req_id: message.req_id, task_id: message.task_id, success: false,
+        error_code: 'WORK_TAB_TARGET_NOT_APPROVED', error_msg: 'The request does not target the approved work tab.',
+      }, { lease: brokerLease });
+      return;
+    }
+    workflowTabId = managedTab.tabId;
+  } else if (borrowedTab) {
+    // An instance-scoped tab supplied by the caller is not owned by this run.
     workflowTabId = requestedTabId;
   } else if (requestedTabId !== undefined) {
     commitWorkflowTabIdForLease(
@@ -5053,6 +5091,19 @@ async function handleBrokerMessage(
           return;
         }
       }
+      if (stepType === 'take_screenshot') {
+        const hasExplicitClip = step.full_page === true || (typeof step.selector === 'string' && step.selector.trim());
+        if (managedTab || (inWorker && (!hasExplicitClip || workflowTabId === undefined))) {
+          sendResponseToBroker({
+            req_id: isOrchestratorFormat ? undefined : requestId,
+            task_id: isOrchestratorFormat ? requestId : undefined,
+            success: false,
+            error_code: 'SCREENSHOT_TARGET_NOT_APPROVED',
+            error_msg: 'This runner requires an explicitly authorized, tab-scoped screenshot.',
+          });
+          return;
+        }
+      }
       const requiresExistingTab =
         stepType !== 'open_new_tab' &&
         stepType !== 'navigate_to_url' &&
@@ -5066,7 +5117,11 @@ async function handleBrokerMessage(
         sessionMayUseActiveTab(workflowSessionId, prefersCurrentTab);
 
       // First check if we have a stored workflow tab
-      if (workflowTabId !== undefined && requiresExistingTab) {
+      if (borrowedTab) {
+        if (workflowTabId === undefined) throw createMissingWorkflowTabError(workflowSessionId, 'exact execute_step');
+        tabId = await guardedBrokerSideEffect(brokerLease, 'chrome.tabs.get exact step target',
+          () => liveTabOrDefer(workflowTabId, true, (id) => chrome.tabs.get(id)));
+      } else if (workflowTabId !== undefined && requiresExistingTab) {
         try {
           const tab = await guardedBrokerSideEffect(
             brokerLease,
@@ -5094,10 +5149,10 @@ async function handleBrokerMessage(
         }
       }
 
-      // A managed job must never recover from missing ownership by selecting
-      // an active tab or creating a provisional tab for a non-navigation step.
-      if (workflowTabId === undefined && requiresExistingTab && managedTab) {
-        throw createMissingWorkflowTabError(workflowSessionId, 'managed execute_step');
+      // A managed job or a tab-scoped screenshot may not select an active tab
+      // or create a provisional tab in place of its original target.
+      if (workflowTabId === undefined && requiresExistingTab && (managedTab || (inWorker && stepType === 'take_screenshot'))) {
+        throw createMissingWorkflowTabError(workflowSessionId, stepType || 'managed execute_step');
       }
 
       // If no workflow tab, either bind to the visible active tab or create a dedicated one.
@@ -5150,7 +5205,7 @@ async function handleBrokerMessage(
             () => ensureContentReady(tabId!, 'contentScript.js', 8000).catch(() => {})
           );
         }
-      } else {
+      } else if (!borrowedTab) {
         tabId = workflowTabId;
       }
 
@@ -5480,6 +5535,9 @@ async function handleBrokerMessage(
           if (targetTabId === undefined) {
             throw new Error(`Invalid tab_identifier: ${String(tabIdentifier)}`);
           }
+          if (borrowedTab && targetTabId !== workflowTabId) {
+            throw new Error('A step cannot switch away from its exact tab reference.');
+          }
 
           // Validate tab exists
           await guardedBrokerSideEffect(
@@ -5493,12 +5551,9 @@ async function handleBrokerMessage(
             'chrome.tabs.update switch_to_tab',
             () => chrome.tabs.update(targetTabId!, { active: true })
           );
-          commitWorkflowTabIdForLease(
-            brokerLease,
-            setSessionWorkflowTabId,
-            targetTabId,
-            'bind switch_to_tab workflow tab'
-          );
+          if (!borrowedTab) {
+            commitWorkflowTabIdForLease(brokerLease, setSessionWorkflowTabId, targetTabId, 'bind switch_to_tab workflow tab');
+          }
 
           await guardedBrokerSideEffect(
             brokerLease,
@@ -5549,6 +5604,9 @@ async function handleBrokerMessage(
             } as any);
             return;
           }
+          if (borrowedTab && maybeTabId !== workflowTabId) {
+            throw new Error('A step cannot close a tab other than its exact tab reference.');
+          }
 
           const closeResult = await closeExactWorkflowTab(maybeTabId, (targetTabId) =>
             guardedBrokerSideEffect(
@@ -5558,7 +5616,7 @@ async function handleBrokerMessage(
             )
           );
 
-          if (workflowTabId === maybeTabId) {
+          if (getWorkflowTabId(workflowSessionId) === maybeTabId) {
             commitWorkflowTabIdForLease(
               brokerLease,
               setSessionWorkflowTabId,
@@ -5917,7 +5975,7 @@ async function handleBrokerMessage(
         req_id: isOrchestratorFormat ? undefined : requestId,
         task_id: isOrchestratorFormat ? requestId : undefined,
         success: false,
-        error_code: 'CONTENT_SCRIPT_ERROR',
+        error_code: borrowedTab && isExactTabMissingError(error) ? 'TAB_MISSING' : 'CONTENT_SCRIPT_ERROR',
         error_msg: (error as Error).message
       });
     }
@@ -5926,6 +5984,10 @@ async function handleBrokerMessage(
     // Forward to content script for DOM processing - use workflow tab if available
     try {
       let tabId: number;
+      const mustHaveTab = inWorker || !!managedTab;
+      if (mustHaveTab && workflowTabId === undefined) {
+        throw createMissingWorkflowTabError(workflowSessionId, 'snapshot');
+      }
       const mayUseCurrentTab =
         sessionMayUseActiveTab(workflowSessionId) ||
         messageEnvelopeUsesCurrentTab(message) ||
@@ -5943,9 +6005,11 @@ async function handleBrokerMessage(
             tabId = workflowTabId;
             console.log(`Using workflow tab for DOM processing: ${tabId}`);
           } else {
+            if (mustHaveTab) throw createMissingWorkflowTabError(workflowSessionId, 'snapshot');
             commitWorkflowTabIdForLease(brokerLease, setSessionWorkflowTabId, undefined, 'clear missing DOM workflow tab');
           }
         } catch (e) {
+          if (mustHaveTab) throw borrowedTab ? exactTabMissingError(workflowTabId, e) : e;
           commitWorkflowTabIdForLease(brokerLease, setSessionWorkflowTabId, undefined, 'clear inaccessible DOM workflow tab');
         }
       }
@@ -5995,7 +6059,9 @@ async function handleBrokerMessage(
       const targetTab = await guardedBrokerSideEffect(
         brokerLease,
         'chrome.tabs.get DOM request target',
-        () => chrome.tabs.get(tabId)
+        () => chrome.tabs.get(tabId).catch((error) => {
+          throw borrowedTab ? exactTabMissingError(tabId, error) : error;
+        })
       );
       const targetUrl = tabContentTargetUrl(targetTab);
       if (!isContentScriptTargetUrl(targetUrl)) {
@@ -6010,22 +6076,28 @@ async function handleBrokerMessage(
         return;
       }
 
-      // Ensure the content script is injected and responsive before sending
-      await guardedBrokerSideEffect(
-        brokerLease,
-        'ensureContentReady DOM request',
-        () => ensureContentReady(tabId, 'contentScript.js', 8000)
-      );
+      if (!managedTab) {
+        await guardedBrokerSideEffect(
+          brokerLease,
+          'ensureContentReady DOM request',
+          () => ensureContentReady(tabId, 'contentScript.js', 8000)
+        );
+      }
 
       // Target the top-level frame to avoid iframe snapshots (e.g., YouTube embeds)
+      const domMessage = attachBrokerLeaseToMessage(message, brokerLease);
       const response = await guardedBrokerSideEffect(
         brokerLease,
         'sendMessageTopFrameWithRetry DOM request',
-        () => sendMessageTopFrameWithRetry(tabId, attachBrokerLeaseToMessage(message, brokerLease), {
-          attempts: 3,
-          timeoutMs: 8000,
-          signal: brokerLease?.abortController.signal,
-        })
+        () => managedTab
+          ? withMessageTimeout(chrome.tabs.sendMessage(tabId, withContentScriptCommand(domMessage), {
+              frameId: 0, documentId: managedTab.documentId,
+            }), 5000, 'managed DOM request')
+          : sendMessageTopFrameWithRetry(tabId, domMessage, {
+              attempts: 3,
+              timeoutMs: 8000,
+              signal: brokerLease?.abortController.signal,
+            })
       );
       // Ensure DOM snapshot and hash are properly forwarded
       if (response.dom_snapshot || response.dom_hash) {
@@ -6033,14 +6105,16 @@ async function handleBrokerMessage(
         response.dom_hash = response.dom_hash;
       }
       (response as any).current_tab_id = (response as any).current_tab_id ?? tabId;
-      try {
-        (response as any).capabilities = await guardedBrokerSideEffect(
-          brokerLease,
-          'buildCapabilities DOM request',
-          () => buildCapabilities(tabId)
-        );
-      } catch (e) {
-        // Non-fatal; capabilities are best-effort.
+      if (!managedTab) {
+        try {
+          (response as any).capabilities = await guardedBrokerSideEffect(
+            brokerLease,
+            'buildCapabilities DOM request',
+            () => buildCapabilities(tabId)
+          );
+        } catch {
+          // Non-fatal; capabilities are best-effort.
+        }
       }
       sendResponseToBroker(response);
     } catch (error) {
@@ -6063,7 +6137,8 @@ async function handleBrokerMessage(
         req_id: isOrchestratorFormat ? undefined : requestId,
         task_id: isOrchestratorFormat ? requestId : undefined,
         success: false,
-        error_code: 'DOM_PROCESSING_ERROR',
+        error_code: borrowedTab && isExactTabMissingError(error) ? 'TAB_MISSING'
+          : (inWorker || managedTab) && isMissingWorkflowTabError(error) ? 'NO_WORKFLOW_TAB' : 'DOM_PROCESSING_ERROR',
         error_msg: (error as Error).message
       });
     }
@@ -7233,7 +7308,11 @@ if (RZN_PAGE_TEST_BRIDGE_ENABLED && !RZN_STANDALONE_FIXTURE) {
 async function dispatchBrokerMessageInWorker(message: any, sessionId?: string, managed?: ManagedTabGuard): Promise<any> {
   await loadWorkflowSessionsFromStorage();
   const { normalizedMessage, correlationId } = normalizeTestBrokerMessage(message);
-  if (sessionId && !extractSessionIdCandidate(normalizedMessage as BrokerMessage)) {
+  if (brokerDispatchCommandName(normalizedMessage) === 'session_open') {
+    const opened = `ext-run-${createBrokerLeaseId()}`;
+    normalizedMessage.payload = { ...normalizedMessage.payload, session_id: opened };
+    if (normalizedMessage.data) normalizedMessage.data = { ...normalizedMessage.data, session_id: opened };
+  } else if (sessionId && !extractSessionIdCandidate(normalizedMessage as BrokerMessage)) {
     normalizedMessage.payload = { ...(normalizedMessage.payload || {}), session_id: normalizeSessionId(sessionId) };
   }
   const response = waitForTestBrokerResponse(

@@ -213,6 +213,7 @@ impl Guard<'_> {
             "readiness": observed.state,
             "readiness_ms": ready_ms,
             "selected_dwell_ms": dwell,
+            "dwell_overshoot_ms": 0,
         });
         for (key, duration) in [
             ("dwell_ms", dwell),
@@ -221,12 +222,10 @@ impl Guard<'_> {
         ] {
             let elapsed = self.pause(duration).await?;
             trace[key] = json!(elapsed);
+            if key == "dwell_ms" {
+                trace["dwell_overshoot_ms"] = json!(elapsed.saturating_sub(duration));
+            }
             if duration != 0 {
-                // A late wake cannot be undone. Reject it before another page operation.
-                if key == "dwell_ms" && elapsed > duration.saturating_add(250) {
-                    self.pause(u64::from(spec.cooldown_ms)).await?;
-                    return Err(anyhow!(WaitFailure("dwell_overshoot")));
-                }
                 // Only the declared pauses suspend the shared readiness/probe budget.
                 deadline = deadline.saturating_add(elapsed);
                 let current = self.probe(&payload, deadline).await?;

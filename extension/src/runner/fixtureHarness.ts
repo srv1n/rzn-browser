@@ -17,7 +17,9 @@ export function fixtureConsumer(steps: string[] = [], invocations: string[] = []
     return new Response(bytes, { headers: {'Content-Type': 'application/wasm'} });
   });
   return createWholeJobConsumer(async message => {
+    if (message.cmd === 'session_open') return { success: true, result: { session_id: 'fixture-session' } };
     if (message.cmd === 'session_close') return {ok: true};
+    if (message.cmd === 'get_dom_snapshot') return { success: true, dom_hash: 'fixture-dom' };
     if (message.cmd !== 'execute_step') throw new Error(message.cmd);
     const step = message.payload.step;
     const kind = step.type ?? step.kind;
