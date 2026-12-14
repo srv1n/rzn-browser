@@ -1,5 +1,6 @@
-//! Manifest parameter substitution: `{name}` placeholders in step inputs, with script fields
-//! escaped as JS string fragments.
+//! Manifest parameter substitution: `{name}` placeholders in step data. Canonical script
+//! source is literal; pass values through script `args` or `__rzn_params`. The legacy flat
+//! step shape still supports its old string interpolation and is not the catalog job format.
 
 use serde_json::{Map, Value};
 use std::collections::HashMap;
@@ -27,10 +28,35 @@ fn substitute_value(value: &mut Value, params: &HashMap<String, String>, is_scri
         Value::Object(map) => {
             let is_script_step = is_script_step(map);
             for (key, value) in map.iter_mut() {
+                if key == "action" {
+                    if let Some(action) = value.as_object_mut() {
+                        if action.get("kind").is_some_and(Value::is_string) {
+                            substitute_action(action, params);
+                            continue;
+                        }
+                    }
+                }
                 substitute_value(value, params, is_script_step && key == "script");
             }
         }
         Value::Null | Value::Bool(_) | Value::Number(_) => {}
+    }
+}
+
+fn substitute_action(action: &mut Map<String, Value>, params: &HashMap<String, String>) {
+    for (key, value) in action {
+        match (key.as_str(), value) {
+            ("inputs" | "options", Value::Object(fields)) => {
+                for (key, value) in fields {
+                    // Both maps can supply the executor's script. The catalog hash binds
+                    // the script text; parameters belong in the executor's data fields.
+                    if key != "script" {
+                        substitute_value(value, params, false);
+                    }
+                }
+            }
+            (_, value) => substitute_value(value, params, false),
+        }
     }
 }
 
@@ -133,6 +159,31 @@ mod tests {
     use super::apply_parameters;
     use serde_json::json;
     use std::collections::HashMap;
+
+    #[test]
+    fn canonical_script_source_is_literal_but_arguments_receive_parameters() {
+        let script = "const handle = String(arg0); return `/${handle}/`;";
+        let option_script = "return ['{handle}', arg0];";
+        let workflow = json!({"steps": [
+            {"action": {"kind": "execute_javascript", "inputs": {
+                "script": script, "args": ["{handle}"]
+            }}},
+            {"action": {"kind": "eval_main_world", "options": {
+                "script": option_script, "args": ["{handle}"]
+            }}}
+        ]});
+        let handle = "reader_42";
+        let params = HashMap::from([("handle".to_owned(), handle.to_owned())]);
+
+        let applied = apply_parameters(workflow, &params);
+
+        let inputs = &applied["steps"][0]["action"]["inputs"];
+        assert_eq!(inputs["script"], script);
+        assert_eq!(inputs["args"], json!([handle]));
+        let options = &applied["steps"][1]["action"]["options"];
+        assert_eq!(options["script"], option_script);
+        assert_eq!(options["args"], json!([handle]));
+    }
 
     #[test]
     fn substitute_injects_safe_params_for_script_steps() {
