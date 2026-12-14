@@ -52,45 +52,34 @@ Parameter kinds:
 Mark secret inputs as sensitive. Do not write secret values to the file or a
 log.
 
-### Browse like one person
+### Work tabs and navigation on the whole-job branch
 
-The CLI queues every manifest run by its `system`. Runs for one site execute one
-at a time across processes, and each starts as soon as the previous one ends.
-Eight parallel `capterra search` calls run one after another, not at once.
-CLI runs for different sites can overlap in separate session tabs. Claims using
-an explicit `--tab-ref` share a lane and queue when the ref matches. Workflows
-that use the active tab without an explicit ref, workflows that switch tabs,
-and legacy in-process/fleet runs retain exclusive supervisor access. A
-conflicting run waits with a `[queue]` message. `status.snapshot.active_runs` reports all active runs; `now_running`
-keeps reporting the oldest for existing clients. When several runs are active,
-`runs.cancel` requires a `run_id`.
+The extension queues work by site, across accounts and callers. A Reddit job
+can overlap a LinkedIn job. Two Reddit jobs wait their turn. A live interactive
+session holds the same site slot as a workflow.
 
-- Each run reuses the site's parked tab, which stays open between runs and
-  comes to the front when the run starts. The exceptions are workflows with `requires_existing_session` (they bind the
-  user's active tab) and workflows with `open_new_tab`, `switch_to_tab`, or
-  `close_current_tab` steps.
-- If a step throws an error that contains `site_challenge`, the site pauses for
-  15 minutes. Later runs fail fast and do not reload the challenge page.
-- The state lives in `<app base>/site-queue/<system>.json`. Delete that file to
-  clear a pause early.
+For an ordinary job, start with an explicit navigation. No policy file is
+required. A response capture may precede the navigation: the extension arms it
+on a new owned blank tab before loading the page. No active personal tab is
+used to stage capture. The selected work tab lives in a separate unfocused
+window. Open, switch and close operations are confined to the job's tabs.
+A local caller may lend an exact tab with `--tab-ref`; the runner does not
+close it. Local `--keep-tab-open` hands the result tab to the user. Cloud
+jobs cannot borrow a tab or require an existing personal session.
 
-The extension applies two rules to every workflow, so a plain
-`navigate_to_url` already browses like a person:
+Clean tabs can be parked for up to five minutes, with at most three idle.
+After worker restart the browser must still prove the tab, window, exact URL
+and ownership token. An uncertain tab is left alone. A managed script can
+trigger same-origin navigation: the worker checks the committed document and
+the prior session token before continuing. It does not repeat the script.
 
-- When the tab already shows the same site, `navigate_to_url` pauses for about
-  a second and navigates from inside the page (`location.assign`). The request
-  carries the site's referrer, like a click, instead of looking like a fresh
-  address-bar visit. The first visit to a site, a different site, or a
-  fragment-only change uses a normal browser navigation.
-- After `navigate_to_url` and `wait_for_navigation`, the extension checks the
-  page for a bot check (Cloudflare, DataDome, PerimeterX, Amazon or Google
-  captcha pages, and "verify you are human" walls). A check that clears itself
-  within about 8 seconds passes. A wall that stays fails the step with
-  `SITE_CHALLENGE` / `site_challenge`, which pauses the site.
-
-The steps set the rest of the pace. Click a link on the current page when the
-flow follows one. Scroll (`scroll_window_to`) and pause (`wait_for_timeout`)
-before you extract from a page a person would read.
+Only Reddit and LinkedIn currently package a Home reset. To opt in, put
+`site` and `home` in `workflows/<system>/policies/work-tab.json`. The
+Home object names an exact `url`, a `linkSelector`, a `readySelector`
+and optionally a `label`. The control must be unique, visible, enabled and
+point to the expected same-origin destination. The runner rechecks ownership,
+account and readiness. Other sites have no inferred Home link. The fixture
+checks do not establish that these selectors match a live signed-in page.
 
 ### Read what the page already loaded
 
