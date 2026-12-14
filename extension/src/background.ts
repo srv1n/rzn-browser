@@ -25,15 +25,13 @@ import { tabNavigationChanged, type TabNavigationState } from './tabNavigation';
 import { RZN_BUILD_SIGNATURE, RZN_EXTENSION_TARGET, RZN_PAGE_TEST_BRIDGE_ENABLED, RZN_STANDALONE_FIXTURE } from './buildInfo';
 import { createLocalJobConsumer } from './runner/localConsumer';
 import { resolveWholeJob, runWholeJob } from './runner/jobConsumer';
+import { createAgentSessions } from './runner/agentSessions';
 import { brokerStepFunction as wholeJobSteps, type BrokerSessionLifetime } from './runner';
-import { createWholeJobConsumer, validateWholeJob } from '../tests/fixtures/pinnedConsumer';
 declare const __RZN_OFFLINE_FIXTURE__: boolean;
-declare const __RZN_WHOLE_JOB_DEMO__: boolean;
 declare const __RZN_DOCUMENT_CAPTURE__: boolean;
-const wholeJobDemo = typeof __RZN_WHOLE_JOB_DEMO__ !== 'undefined' && __RZN_WHOLE_JOB_DEMO__;
-const documentCaptureDemo = wholeJobDemo && typeof __RZN_DOCUMENT_CAPTURE__ !== 'undefined' && __RZN_DOCUMENT_CAPTURE__;
+// Vite sets this only when both the test bridge and document experiment are enabled.
 import { captureOwnedFetch, waitInOwnedDocument } from './runner/documentCapture';
-const isolatedFixture = wholeJobDemo || (typeof __RZN_OFFLINE_FIXTURE__ !== 'undefined' && __RZN_OFFLINE_FIXTURE__);
+const isolatedFixture = (typeof __RZN_OFFLINE_FIXTURE__ !== 'undefined' && __RZN_OFFLINE_FIXTURE__);
 import { installOwnedWorkflowTabs } from './runner/ownedTabBrowser';
 import { installRunnerSpike, loadRunner, type ManagedTabGuard } from './runner'; // BFL-T-0033 extension-runner spike
 import { openGrantedFiles } from './fleet/files';
@@ -43,7 +41,6 @@ import { installSelfReload } from './fleet/self_reload'; // BFL-T-0049 reloads i
 import { installUpdater } from './fleet/updater'; // BFL-T-0052 writes newer releases into its own folder
 import { installExternalVersionReply } from './fleet/external'; // BFL-T-0053 join page asks the version
 import { BROKER_MISSING_RETRY_MS } from './fleet/gate'; // BFL-T-0034/0035/0040 the extension's own fleet client
-import { normalizeCloudServerUrl } from './cloudTransport';
 import {handleFleetRunNotice,installFleetNotificationClickHandler} from './ui/notifications';
 import { FleetWindowRegistry } from './ui/fleetWindow';
 import { badgeForState } from './ui/badge';
@@ -438,7 +435,7 @@ async function recomputeCircuitBreakers() {
 setInterval(recomputeCircuitBreakers, 60_000);
 
 // Single canonical native host name (keep in sync with rznapp + setup.sh).
-const BROKER_HOST_CANDIDATES = [isolatedFixture ? 'com.rzn.browser.whole_job_demo' : 'com.rzn.browser.broker'] as const;
+const BROKER_HOST_CANDIDATES = ['com.rzn.browser.broker'] as const;
 let brokerHostIndex = 0;
 let brokerHostInUse: string | null = null;
 
@@ -568,33 +565,14 @@ const EXTENSION_WORKER_BOOT_ID =
   typeof crypto?.randomUUID === 'function'
     ? `extension-worker-${crypto.randomUUID()}`
     : `extension-worker-${Date.now()}-${Math.random().toString(36).slice(2, 10)}`;
-const CLOUD_ACTOR_CONFIG_CONTRACT = 'rzn.cloud.actor_config';
 const RZN_BRIDGE_PROTOCOL_LEVEL = 9;
-const CLOUD_UI_NATIVE_TIMEOUT_MS = 10_000;
-const CLOUD_UI_PAIRING_TTL_SECS = 600;
+const NATIVE_CONTROL_TIMEOUT_MS = 10_000;
 type NativeControlCallback = {
   responseCmd?: string;
   nativePortEpoch: number;
   resolve: (message: BrokerMessage) => void;
   reject: (error: Error) => void;
   timeoutId: number;
-};
-type CloudActorStatus = {
-  supported: boolean;
-  actor_mode: string;
-  config_path: string;
-  configured: boolean;
-  connected: boolean;
-  actor_id?: string;
-  workspace_id?: string;
-  server_url?: string;
-  websocket_url?: string;
-  paired_at_ms?: number;
-  connect_timeout_ms?: number;
-  request_timeout_ms?: number;
-  last_connected_at_ms?: number;
-  last_ready_at_ms?: number;
-  last_error?: string;
 };
 const nativeControlCallbacks = new Map<string, NativeControlCallback>();
 const timedOutNativeControlRequests = new Set<string>();
@@ -675,8 +653,8 @@ async function callNativeHostControl(
   const requestPort = nativePort;
   const requestNativePortEpoch = nativePortEpoch;
 
-  const reqId = `cloud-ui-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
-  const timeoutMs = Math.max(1000, options?.timeoutMs ?? CLOUD_UI_NATIVE_TIMEOUT_MS);
+  const reqId = `native-control-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
+  const timeoutMs = Math.max(1000, options?.timeoutMs ?? NATIVE_CONTROL_TIMEOUT_MS);
   return await new Promise<BrokerMessage>((resolve, reject) => {
     const timeoutId = setTimeout(() => {
       nativeControlCallbacks.delete(reqId);
@@ -2642,7 +2620,7 @@ function withContentScriptCommand(message: any): any {
 
 // Ensure content script is ready with handshake
 async function ensureContentReady(tabId: number, injectPath = 'contentScript.js', timeoutMs = 5000): Promise<void> {
-  if (documentCaptureDemo) throw new Error('The isolated document experiment does not install a content bridge.');
+  if (__RZN_DOCUMENT_CAPTURE__) throw new Error('The isolated document experiment does not install a content bridge.');
   // 1) Ensure URL is http(s)
   const tab = await chrome.tabs.get(tabId);
   const url = tab.url || tab.pendingUrl || '';
@@ -2876,7 +2854,7 @@ function messageTimeoutForStep(step: any): number {
 }
 
 async function ensureEvalBridgeReady(tabId: number, timeoutMs = 8000): Promise<void> {
-  if (documentCaptureDemo) throw new Error('The isolated document experiment does not install an eval bridge.');
+  if (__RZN_DOCUMENT_CAPTURE__) throw new Error('The isolated document experiment does not install an eval bridge.');
   let url = '';
   try {
     const tab = await chrome.tabs.get(tabId);
@@ -3578,6 +3556,7 @@ async function runScriptingEval(
 async function runCdpEval(
   sender: chrome.runtime.MessageSender | undefined,
   message: any,
+  guard?: ManagedTabGuard,
 ): Promise<{
   success: true;
   execution_backend: string;
@@ -3594,10 +3573,26 @@ async function runCdpEval(
     throw new Error('No target tab available for CDP eval');
   }
 
-  await ensureEvalBridgeReady(tabId);
+  const verifyTarget = async () => {
+    if (!guard) return;
+    guard.assertCurrent();
+    const frame = await chrome.webNavigation.getFrame({tabId, frameId:0});
+    if (tabId !== guard.tabId || frame?.documentId !== guard.documentId) {
+      throw new Error('Owned document changed before debugger operation');
+    }
+    guard.assertCurrent();
+  };
+  if (guard) await verifyTarget();
+  else await ensureEvalBridgeReady(tabId);
+  let attached = false;
+  let evalResult: any;
+  const wantsReturn = message?.return_value !== false;
+  try {
 
   await withCdpLock(tabId, async () => {
+    await verifyTarget();
     await frameRouter.attachToTab(tabId);
+    attached = true;
     setCdpLeaseExpiration(tabId, Date.now() + 15_000);
   });
 
@@ -3614,7 +3609,6 @@ async function runCdpEval(
     message?.params && typeof message.params === 'object' && !Array.isArray(message.params)
       ? message.params
       : {};
-  const wantsReturn = message?.return_value !== false;
   const body = buildScriptEvalBody(script);
   const expression = `(async () => {
     const __args = ${JSON.stringify(args)};
@@ -3705,13 +3699,12 @@ async function runCdpEval(
     }
   })()`;
 
-  let evalResult: any;
-  try {
     evalResult = await withCdpLock(tabId, async () => {
       const stepTimeoutMs = Number(message?.timeout_ms);
       const cdpTimeout = Number.isFinite(stepTimeoutMs) && stepTimeoutMs > 0
         ? Math.max(30000, Math.min(stepTimeoutMs + 5000, 600000))
         : 30000;
+      await verifyTarget();
       return await cdpClient.evaluate(
         target,
         expression,
@@ -3730,7 +3723,7 @@ async function runCdpEval(
     }
     throw error;
   } finally {
-    await forceDetachCDP(tabId).catch(() => {
+    if (attached) await forceDetachCDP(tabId).catch(() => {
       console.warn(`Failed to detach CDP from tab ${tabId} after eval`);
     });
   }
@@ -4315,6 +4308,7 @@ function handleNativePortDisconnect(
   console.log('Native host disconnected:', errorMessage);
   logWarn('Native host disconnected', { error: errorMessage, host: brokerHostInUse });
   const disconnectedEpoch = portEpoch;
+  void agentSessions?.stopOwner(String(disconnectedEpoch)).catch(() => logWarn('Agent session cleanup failed'));
   nativePortEpoch += 1;
   lastNativePortDisconnectReason = errorMessage || 'Native host disconnected';
   cancelBrokerLeasesForNativePortEpoch(disconnectedEpoch, errorMessage || 'Native host disconnected');
@@ -4353,7 +4347,7 @@ function handleNativePortDisconnect(
 
 // Connect to native messaging host
 function connectToNative(): void {
-  if (RZN_STANDALONE_FIXTURE || (wholeJobDemo && fixturePortHeldOffline)) return;
+  if (RZN_STANDALONE_FIXTURE || (RZN_PAGE_TEST_BRIDGE_ENABLED && fixturePortHeldOffline)) return;
   initializeBrowserInstanceId();
   const connectNative = chrome.runtime?.connectNative;
   if (typeof connectNative !== 'function') {
@@ -4432,6 +4426,21 @@ function connectToNative(): void {
           port.postMessage(refusal);
           return;
         }
+        if (message.payload?.agent_session === true) {
+          const answer = (result: object) => {
+            if (nativePort === port && nativePortEpoch === portEpoch) {
+              port.postMessage({...result, req_id:message.req_id, task_id:message.task_id});
+            }
+          };
+          if (!agentSessions) {
+            answer({success:false, error_code:'session_lost', error_msg:'Agent sessions unavailable'});
+            return;
+          }
+          void agentSessions.handle(brokerDispatchCommandName(message), message.payload,
+            brokerMessageWatchdogMs(message), String(portEpoch)).then(answer, () =>
+              answer({success:false, error_code:'session_lost', error_msg:'Open a new agent session'}));
+          return;
+        }
         if (typeof message.cmd === 'string' && message.cmd.startsWith('job_')) {
           const response = {cmd: message.cmd + '_response', req_id: message.req_id};
           const {requester, ...body} = message.payload ?? {};
@@ -4464,46 +4473,6 @@ function connectToNative(): void {
             result => send({success: true, result}),
             () => send({success: false, error_code: 'invalid_job'}),
           );
-          return;
-        }
-        if (wholeJobDemo && message.cmd?.startsWith('demo_job_')) {
-          // Keep the native bridge free for cancellation and status during a run.
-          // The supervisor derives the requester from the pairing, never the job.
-          const {job, requester, deadline_ms, job_id} = message.payload ?? {};
-          const submit = message.cmd === 'demo_job_submit';
-          const jobId = submit ? job?.job_id : job_id;
-          const response = {cmd: message.cmd + '_response', req_id: message.req_id};
-          if (typeof requester !== 'string' || !/^desktop:[a-f0-9]{64}$/.test(requester)
-              || (submit && typeof job?.workflow_id !== 'string')
-              || typeof jobId !== 'string' || !jobId.trim() || jobId.length > 256) {
-            port.postMessage({...response, success: false, error_msg: 'Invalid paired request'});
-            return;
-          }
-          const frame = {jobId, requestId: String(message.req_id), portEpoch, replied: false};
-          if (submit) {
-            if (demoFrames.length >= 128) demoFrames.shift();
-            demoFrames.push(frame);
-          }
-          const queue = fleet.queue;
-          if (!queue) {
-            port.postMessage({...response, success: false, error_msg: 'Queue unavailable'});
-            return;
-          }
-          const entry = submit
-            ? queue.submit(
-              {requester, jobId, site: job.workflow_id.split('/')[0], account: 'guest', payload: job, deadlineMs: deadline_ms},
-              (remaining, cancelled) => consumeWholeJob!(job, 'local', remaining, cancelled, requester),
-            )
-            : message.cmd === 'demo_job_status' ? queue.status(requester, jobId)
-            : message.cmd === 'demo_job_cancel' ? queue.cancel(requester, jobId) : null;
-          const result = entry?.result ?? entry ?? {job_id: jobId, status: 'not_found'};
-          port.postMessage({...response, success: true, result});
-          frame.replied = true;
-          return;
-        }
-        if (wholeJobDemo && !isBrokerControlPlaneMessage(message)) {
-          if (['execute_step', 'execute_workflow', 'execute_task'].includes(brokerDispatchCommandName(message))) nativeStepAttempts.push(String(message.req_id ?? message.task_id));
-          port.postMessage({req_id: message.req_id, success: false, error_code: 'whole_job_required'});
           return;
         }
         if(message.cmd==='fleet_run_notice'){void handleFleetRunNotice(message.payload as any);return;}
@@ -4773,6 +4742,7 @@ async function handleBrokerMessage(
     );
   }
   const setSessionWorkflowTabId = (tabId: number | undefined) => {
+    if (managedTab && tabId !== managedTab.tabId) throw createMissingWorkflowTabError(workflowSessionId, 'owned tab changed');
     assertBrokerLeaseCurrent(brokerLease, 'before workflow tab id commit');
     workflowTabId = tabId;
     setWorkflowTabId(workflowSessionId, tabId);
@@ -5151,7 +5121,7 @@ async function handleBrokerMessage(
       let tabId: number | undefined;
       const step = message.payload?.step;
       const stepType = typeof step?.type === 'string' ? step.type : '';
-      if (documentCaptureDemo) {
+      if (__RZN_DOCUMENT_CAPTURE__) {
         const ids = { req_id: isOrchestratorFormat ? undefined : requestId, task_id: isOrchestratorFormat ? requestId : undefined };
         if (stepType === 'capture_responses' || step?.captured_responses === true) {
           sendResponseToBroker({ ...ids, success: false, error_code: 'CAPTURE_INCOMPLETE',
@@ -5541,9 +5511,9 @@ async function handleBrokerMessage(
       ) {
         try {
           const wantsCdpEval = shouldUseCdpEvalForStep(step);
-          if (managedTab && wantsCdpEval) throw new Error('A managed read cannot attach the debugger.');
+          if (managedTab && !managedTab.localWorkflow && wantsCdpEval) throw new Error('A managed read cannot attach the debugger.');
           const evalRunner = (options: any) => wantsCdpEval
-            ? runCdpEval(undefined, options)
+            ? runCdpEval(undefined, options, managedTab)
             : runScriptingEval(undefined, options, managedTab);
           // `captured_responses: true` hands the script what capture_responses kept.
           const params = step.captured_responses === true
@@ -7021,7 +6991,7 @@ if (chrome.runtime?.onInstalled?.addListener) {
     try {
       // A registration outlives a self-update, and its old v/<version>/ path goes away: register afresh.
       await chrome.scripting.unregisterContentScripts({ ids: ['rzn_main'] }).catch(() => undefined);
-      if (documentCaptureDemo) return;
+      if (__RZN_DOCUMENT_CAPTURE__) return;
       await chrome.scripting.registerContentScripts([{
         id: 'rzn_main',
         js: [assetPath('contentScript.js')],
@@ -7196,7 +7166,7 @@ if (RZN_PAGE_TEST_BRIDGE_ENABLED && !RZN_STANDALONE_FIXTURE) {
   (globalThis as any).__rznTestCallNativeHostControl = callNativeHostControl;
   (globalThis as any).__rznTestResetNativeConnection = (hold = false) => {
     // Hold an explicit disconnect across alarms until the test requests reconnect.
-    fixturePortHeldOffline = wholeJobDemo && hold;
+    fixturePortHeldOffline = RZN_PAGE_TEST_BRIDGE_ENABLED && hold;
     disconnectNativePort('native reconnect regression setup');
     nativeReconnectSlowMode = false;
     reconnectAttempts = 0;
@@ -7465,17 +7435,13 @@ if (!RZN_STANDALONE_FIXTURE) {
 }
 // The extension's own fleet account, check-in, server jobs and update notice (src/fleet/boot.ts).
 // No device token (signed out, or the browser is the helper's) means it never checks in.
-const invocationIds: string[] = [];
-const nativeStepAttempts: string[] = [];
-const demoFrames: {jobId: string; requestId: string; portEpoch: number; replied: boolean}[] = [];
-const ownedWorkflowTabs = wholeJobDemo ? installOwnedWorkflowTabs(waitForTabComplete) : undefined;
+const ownedWorkflowTabs = __RZN_DOCUMENT_CAPTURE__ ? installOwnedWorkflowTabs(waitForTabComplete) : undefined;
 // Worker-only fixture seam. No content listener, page message or fleet input
 // can supply a grant, register a site or request a new capture operation.
-if (documentCaptureDemo && ownedWorkflowTabs) {
+if (__RZN_DOCUMENT_CAPTURE__ && ownedWorkflowTabs) {
   (globalThis as any).__rznDocumentScope = { tabs: ownedWorkflowTabs, capture: captureOwnedFetch.bind(null, ownedWorkflowTabs) };
 }
-const consumeWholeJob = wholeJobDemo ? createWholeJobConsumer(dispatchBrokerMessageInWorker, id => { if (invocationIds.length >= 128) invocationIds.shift(); invocationIds.push(id); }, ownedWorkflowTabs) : null;
-if (wholeJobDemo) {
+if (RZN_PAGE_TEST_BRIDGE_ENABLED) {
   // Test worker only. Never a page message, personal poll, or claim-time fetch.
   (globalThis as any).__rznFixtureOpenFiles = openGrantedFiles;
   (globalThis as any).__rznFixtureCatalog = async (port: number, spki: number[]) => {
@@ -7491,42 +7457,12 @@ if (wholeJobDemo) {
       request: (path, init) => fetch('http://127.0.0.1:' + port + path, init),
     });
   };
-  (globalThis as any).__rznWholeJobFrames = demoFrames;
-  (globalThis as any).__rznWholeJobInvocations = invocationIds;
-  (globalThis as any).__rznWholeJobNativeStepAttempts = nativeStepAttempts;
 }
-// A demo worker serves one fixture device. Never send a held reply to a
-// different endpoint or credential after a storage change.
-let demoRecipient: { origin: string; authorization: string } | undefined;
 const productionTabs = !isolatedFixture && !RZN_STANDALONE_FIXTURE
   ? installOwnedWorkflowTabs(waitForTabComplete, {mode: 'production'}) : undefined;
 const fleet = installFleet({
   ownedTabs: productionTabs,
   localJobs: !!productionTabs,
-  ...(consumeWholeJob ? {
-    runJob: async () => { throw new Error('Demo accepts only complete pinned jobs'); },
-    wholeJob: (job, deadline, cancelled) => consumeWholeJob(job, 'fleet', deadline, cancelled, 'fixture-fleet'),
-    canGiveBack: async job => {
-      try {
-        await validateWholeJob(job, 'fleet');
-        return true;
-      } catch {
-        return false;
-      }
-    },
-    fetch: (input: RequestInfo | URL, init?: RequestInit) => {
-      const url = new URL(input instanceof Request ? input.url : String(input));
-      if (url.hostname !== '127.0.0.1' && url.hostname !== 'localhost') throw new Error('Demo fleet requires loopback');
-      if (url.pathname !== '/v1/fleet/poll' && !/^\/v1\/fleet\/jobs\/[^/]+\/result$/.test(url.pathname)) throw new Error('Demo fleet permits only poll and result delivery');
-      const authorization = new Headers(init?.headers).get('authorization');
-      if (!authorization || init?.method !== 'POST') throw new Error('Expected authenticated fixture POST');
-      if (!demoRecipient && url.pathname === '/v1/fleet/poll') demoRecipient = { origin: url.origin, authorization };
-      if (demoRecipient?.origin !== url.origin || demoRecipient.authorization !== authorization) {
-        throw new Error('Fixture recipient changed');
-      }
-      return fetch(input, {...init, redirect: 'error'});
-    },
-  } : {}),
   dispatch: RZN_STANDALONE_FIXTURE ? undefined : dispatchBrokerMessageInWorker,
   abortSession: abortInWorkerJobSession,
   brokerConnected: nativeHostConfirmed,
@@ -7540,6 +7476,10 @@ let cachedQueueId: string | undefined;
 const queueIdentityReady = !isolatedFixture && fleet.queue
   ? fleet.queue.queueId().then(id => { cachedQueueId = id; }).catch(() => {})
   : Promise.resolve();
+const agentSessions = productionTabs && fleet.queue ? createAgentSessions({
+  queue: fleet.queue, tabs: productionTabs, enabled: () => fleet.localEnabled(),
+  dispatch: dispatchBrokerMessageInWorker, abortSession: abortInWorkerJobSession,
+}) : null;
 const localJobBridges = new Map<string, string>();
 const localJobs = !isolatedFixture && fleet.queue ? createLocalJobConsumer({
   queue: fleet.queue,
@@ -7584,7 +7524,7 @@ if (RZN_PAGE_TEST_BRIDGE_ENABLED && !RZN_STANDALONE_FIXTURE) {
   (globalThis as any).__rznUpdater = updater; // dev builds: tests run an update check
   (globalThis as any).__rznNativeHostConfirmed = nativeHostConfirmed;
   // A standalone WASM step must survive unrelated native reconnects.
-  if (!wholeJobDemo) installRunnerSpike(dispatchBrokerMessageInWorker);
+  installRunnerSpike(dispatchBrokerMessageInWorker);
 }
 
 // Add workflow execution handler
@@ -7658,6 +7598,7 @@ async function executeWorkflow(
   // 3) As a last resort, create/use an active tab depending on step type
   let workflowTabId: number | undefined = undefined;
   const setSessionWorkflowTabId = (tabId: number | undefined) => {
+    if (managedTab && tabId !== managedTab.tabId) throw createMissingWorkflowTabError(workflowSessionId, 'owned tab changed');
     assertBrokerLeaseCurrent(brokerLease, 'before workflow tab id commit');
     workflowTabId = tabId;
     setWorkflowTabId(workflowSessionId, tabId);
@@ -8819,172 +8760,6 @@ async function executeWorkflow(
   }
 }
 
-async function fetchCloudJson<T>(input: string, init?: RequestInit): Promise<T> {
-  const controller = new AbortController();
-  const timeoutId = setTimeout(() => controller.abort(), 10_000);
-  if (init?.signal) init.signal.addEventListener('abort', () => controller.abort(), { once: true });
-  try {
-  const response = await fetch(input, {
-    ...init,
-    signal: controller.signal,
-    headers: {
-      'content-type': 'application/json',
-      ...(init?.headers || {}),
-    },
-  });
-  const json = await response.json().catch(() => ({}));
-  if (!response.ok) {
-    throw new Error((json as any)?.error || `Cloud request failed (${response.status})`);
-  }
-  return json as T;
-  } finally {
-    clearTimeout(timeoutId);
-  }
-}
-
-async function getCloudActorStatus(): Promise<CloudActorStatus | null> {
-  const response = await callNativeHostControl('cloud_get_status', {}, {
-    timeoutMs: CLOUD_UI_NATIVE_TIMEOUT_MS,
-  });
-  if (!response.success) {
-    throw new Error(response.error_msg || response.error || 'Failed to load cloud actor status');
-  }
-  return (response.result || null) as CloudActorStatus | null;
-}
-
-async function getCloudUiState(): Promise<any> {
-  let status: CloudActorStatus | null = null;
-  let error: string | undefined;
-  try {
-    status = await getCloudActorStatus();
-  } catch (nativeError: any) {
-    error = nativeError?.message || String(nativeError);
-  }
-
-  return {
-    success: true,
-    nativeHostConnected: nativeHostConfirmed(),
-    nativeHostName: brokerHostInUse,
-    cloudStatus: status,
-    error,
-  };
-}
-
-async function issueCloudPairingCode(payload: any): Promise<any> {
-  const serverUrl = normalizeCloudServerUrl(String(payload?.serverUrl || payload?.server_url || ''));
-  const workspaceId = String(payload?.workspaceId || payload?.workspace_id || 'default').trim() || 'default';
-  const ttlSecs = Math.max(60, Number(payload?.ttlSecs ?? payload?.ttl_secs ?? CLOUD_UI_PAIRING_TTL_SECS));
-  return await fetchCloudJson(`${serverUrl}/v1/pairing-codes`, {
-    method: 'POST',
-    body: JSON.stringify({
-      workspace_id: workspaceId,
-      ttl_secs: ttlSecs,
-    }),
-  });
-}
-
-async function pairCloudActorFromUi(payload: any): Promise<any> {
-  const serverUrl = normalizeCloudServerUrl(String(payload?.serverUrl || payload?.server_url || ''));
-  const actorId = String(payload?.actorId || payload?.actor_id || '').trim();
-  const pairingCode = String(payload?.pairingCode || payload?.pairing_code || '').trim();
-  if (!actorId) {
-    throw new Error('actor_id is required');
-  }
-  if (!pairingCode) {
-    throw new Error('pairing_code is required');
-  }
-
-  const redeemed = await fetchCloudJson<any>(`${serverUrl}/v1/pair/redeem`, {
-    method: 'POST',
-    body: JSON.stringify({
-      pairing_code: pairingCode,
-      actor_id: actorId,
-    }),
-  });
-
-  const controlResponse = await callNativeHostControl(
-    'cloud_set_config',
-    {
-      config: {
-        version: CLOUD_ACTOR_CONFIG_CONTRACT,
-        actor_id: redeemed.actor_id,
-        workspace_id: redeemed.workspace_id,
-        actor_token: redeemed.actor_token,
-        server_url: redeemed.server_url,
-        websocket_url: redeemed.websocket_url,
-        paired_at_ms: redeemed.paired_at_ms,
-        connect_timeout_ms: 15_000,
-        request_timeout_ms: 45_000,
-      },
-    },
-    { timeoutMs: CLOUD_UI_NATIVE_TIMEOUT_MS }
-  );
-  if (!controlResponse.success) {
-    throw new Error(controlResponse.error_msg || controlResponse.error || 'Failed to apply cloud actor config');
-  }
-
-  return {
-    pairing: redeemed,
-    cloudStatus: controlResponse.result,
-  };
-}
-
-async function clearCloudActorFromUi(): Promise<any> {
-  const response = await callNativeHostControl('cloud_clear_config', {}, {
-    timeoutMs: CLOUD_UI_NATIVE_TIMEOUT_MS,
-  });
-  if (!response.success) {
-    throw new Error(response.error_msg || response.error || 'Failed to clear cloud actor config');
-  }
-  return {
-    cloudStatus: response.result || null,
-  };
-}
-
-async function runCloudBrowserCommandFromUi(payload: any): Promise<any> {
-  const serverUrl = normalizeCloudServerUrl(String(payload?.serverUrl || payload?.server_url || ''));
-  const actorId = String(payload?.actorId || payload?.actor_id || '').trim();
-  const cmd = String(payload?.command?.cmd || payload?.cmd || '').trim();
-  const sessionId = String(payload?.sessionId || payload?.session_id || '').trim();
-  const timeoutMs = Math.max(1_000, Number(payload?.timeoutMs ?? payload?.timeout_ms ?? 45_000));
-
-  if (!serverUrl) {
-    throw new Error('server_url is required');
-  }
-  if (!actorId) {
-    throw new Error('actor_id is required');
-  }
-  if (!cmd) {
-    throw new Error('command.cmd is required');
-  }
-
-  let commandPayload = payload?.command?.payload ?? payload?.commandPayload ?? payload?.command_payload;
-  if (typeof commandPayload === 'string') {
-    const trimmed = commandPayload.trim();
-    commandPayload = trimmed ? JSON.parse(trimmed) : undefined;
-  }
-
-  let commandData = payload?.command?.data ?? payload?.commandData ?? payload?.command_data;
-  if (typeof commandData === 'string') {
-    const trimmed = commandData.trim();
-    commandData = trimmed ? JSON.parse(trimmed) : undefined;
-  }
-
-  return await fetchCloudJson(`${serverUrl}/v1/commands/browser`, {
-    method: 'POST',
-    body: JSON.stringify({
-      actor_id: actorId,
-      session_id: sessionId || undefined,
-      timeout_ms: timeoutMs,
-      command: {
-        cmd,
-        payload: commandPayload,
-        data: commandData,
-      },
-    }),
-  });
-}
-
 function runtimeSenderSummary(sender: chrome.runtime.MessageSender): Record<string, any> {
   return {
     id: sender.id || null,
@@ -9057,7 +8832,7 @@ function isWorkflowSessionTab(tabId: number): boolean {
 // Where each tab's current navigation started, so a redirect to another site is seen.
 const captureNavigationStart = new Map<number, string>();
 async function capturePageLoad(details: { tabId: number; frameId: number; url: string }, from?: string, rendered?: boolean): Promise<void> {
-  if (documentCaptureDemo) return;
+  if (__RZN_DOCUMENT_CAPTURE__) return;
   if (details.frameId !== 0 || !/^https?:/.test(details.url)) return;
   await captureSites.refresh();
   await onPageLoaded({ tabId: details.tabId, frameId: 0, url: details.url, from, rendered }, {
@@ -9130,16 +8905,40 @@ if (guardListener(chrome.runtime?.onMessage, 'chrome.runtime.onMessage')) {
     if (!requirePopupSender(message.cmd, sender, sendResponse)) return false;
     const method = message.payload?.method || '<missing>';
     const timeoutMs = method === 'diagnostics.export' ? 65_000 : method === 'logs.tail' ? 35_000 : 12_000;
-    (async()=>{try{const response:any=await callNativeHostControl('supervisor_rpc',message.payload||{}, {timeoutMs});if(method==='status.snapshot')void updateAutomationBadge(response.result);if(method==='settings.set'&&response?.success!==false){captureSites.changed();void captureSites.refresh();}sendResponse(response);}catch(error:any){void updateAutomationBadge(null);sendResponse({success:false,error_code:'SUPERVISOR_UNREACHABLE',transport_error:true,error:`${method}: ${error?.message||String(error)}`});}})();
+    void (async () => {
+      try {
+        const runId = message.payload?.params?.run_id;
+        if (method === 'runs.cancel' && agentSessions?.list().some(session => session.id === runId)) {
+          sendResponse({success:true, result:{ok:await agentSessions.stop(runId), run_id:runId}});
+          return;
+        }
+        const response:any = await callNativeHostControl('supervisor_rpc', message.payload || {}, {timeoutMs});
+        if ((method === 'status.snapshot' || method === 'runs.list') && response?.result) {
+          const sessions = (agentSessions?.list() ?? []).map(session => ({
+            run_id:session.id, workflow_id:'Agent session', origin:'agent', site:session.site,
+            started_at:session.started_at_ms, status:session.status,
+          }));
+          response.result.agent_sessions = sessions;
+          if (method === 'status.snapshot') {
+            response.result.now_running ??= sessions[0] ?? null;
+            void updateAutomationBadge(response.result);
+          }
+        }
+        if (method === 'settings.set' && response?.success !== false) {
+          captureSites.changed();
+          void captureSites.refresh();
+        }
+        sendResponse(response);
+      } catch (error:any) {
+        void updateAutomationBadge(null);
+        sendResponse({success:false, error_code:'SUPERVISOR_UNREACHABLE', transport_error:true,
+          error:method + ': ' + String(error?.message || error)});
+      }
+    })();
     return true;
   }
   // Forward content logs into native logger and console
   if (message && message.type === 'CONTENT_LOG') {
-    // Page-controlled diagnostic values are outside the demo result grant.
-    if (wholeJobDemo) {
-      sendResponse({ok: true});
-      return true;
-    }
     try {
       const lvl = message.level || 'info';
       const msg = message.message || '';
@@ -9178,70 +8977,6 @@ if (guardListener(chrome.runtime?.onMessage, 'chrome.runtime.onMessage')) {
     } catch (e: any) {
       sendResponse({ ok: false, error: e?.message || String(e) });
     }
-    return true;
-  }
-
-  if (message?.cmd === 'cloud_ui_get_state') {
-    if (!requirePopupSender(message.cmd, sender, sendResponse)) return false;
-    (async () => {
-      try {
-        sendResponse(await getCloudUiState());
-      } catch (error: any) {
-        sendResponse({ success: false, error: error?.message || String(error) });
-      }
-    })();
-    return true;
-  }
-
-  if (message?.cmd === 'cloud_ui_issue_pairing_code') {
-    if (!requirePopupSender(message.cmd, sender, sendResponse)) return false;
-    (async () => {
-      try {
-        const pairing = await issueCloudPairingCode(message.payload || {});
-        sendResponse({ success: true, pairing });
-      } catch (error: any) {
-        sendResponse({ success: false, error: error?.message || String(error) });
-      }
-    })();
-    return true;
-  }
-
-  if (message?.cmd === 'cloud_ui_pair_actor') {
-    if (!requirePopupSender(message.cmd, sender, sendResponse)) return false;
-    (async () => {
-      try {
-        const result = await pairCloudActorFromUi(message.payload || {});
-        sendResponse({ success: true, ...result });
-      } catch (error: any) {
-        sendResponse({ success: false, error: error?.message || String(error) });
-      }
-    })();
-    return true;
-  }
-
-  if (message?.cmd === 'cloud_ui_disconnect_actor') {
-    if (!requirePopupSender(message.cmd, sender, sendResponse)) return false;
-    (async () => {
-      try {
-        const result = await clearCloudActorFromUi();
-        sendResponse({ success: true, ...result });
-      } catch (error: any) {
-        sendResponse({ success: false, error: error?.message || String(error) });
-      }
-    })();
-    return true;
-  }
-
-  if (message?.cmd === 'cloud_ui_run_remote_command') {
-    if (!requirePopupSender(message.cmd, sender, sendResponse)) return false;
-    (async () => {
-      try {
-        const result = await runCloudBrowserCommandFromUi(message.payload || {});
-        sendResponse({ success: true, result });
-      } catch (error: any) {
-        sendResponse({ success: false, error: error?.message || String(error) });
-      }
-    })();
     return true;
   }
 

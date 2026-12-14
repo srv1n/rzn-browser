@@ -64,7 +64,8 @@ export async function mountActivity(root: HTMLElement, call: RpcClient = standal
   }
   let selected = view.workflows[0]?.workflow_id ?? '';
   root.innerHTML = `<section><header class="page-head"><h1>Activity</h1><p class="lede">What RZN ran in this browser, newest first. This browser keeps up to 200 summaries for seven days.</p></header>
-${view.scoped ? '<button data-clear-history>Clear local history</button> <span role="status" data-clear-result></span><p class="muted small">Only summaries for this account will be cleared. Pending deliveries are unaffected.</p>' : testCard(view, selected)}
+${view.scoped ? '<button data-clear-history>Clear local history</button> <span role="status" data-clear-result></span><p class="muted small">Only summaries for this account will be cleared. Pending deliveries are unaffected.</p>' : ''}
+${testCard(view, selected)}
 <div class="section-heading"><h2>Recent</h2><span class="section-count" data-activity-count>${view.entries.length}</span></div>
 <div data-activity-list>${activityTable(view.entries)}</div></section>`;
 

@@ -4,10 +4,6 @@ import { DashboardRoute, dot, duration, esc, isPaused, relativeTime, RpcClient, 
 type Run = { run_id: string; workflow_id: string; origin: string; status: string; started_at: number; ended_at?: number; failing_step_index?: number; error_class?: string; fingerprint?: string; error_message?: string };
 type MountOptions = { navigate: (hash: string) => void; files?: FileStore };
 const pageSize = 50;
-declare const __RZN_WHOLE_JOB_DEMO__: boolean;
-// The demo has no file grant. A matching run id is not authority to list
-// artifacts left by a comparison build in the same extension origin.
-const demo = typeof __RZN_WHOLE_JOB_DEMO__ !== 'undefined' && __RZN_WHOLE_JOB_DEMO__;
 const fileStore = createFileStore();
 const size = (bytes: number) => bytes < 1024 ? `${bytes} B` : bytes < 1048576 ? `${(bytes / 1024).toFixed(1)} KB` : `${(bytes / 1048576).toFixed(1)} MB`;
 
@@ -39,13 +35,16 @@ export async function mountRuns(root: HTMLElement, call: RpcClient, route: Dashb
       call<any>('runs.list', { limit: pageSize, offset: page * pageSize, ...(workflow && { workflow_id: workflow }), ...(status && { status }), ...(origin && { origin }) }),
       call<any>('workflows.health', {}).catch(() => ({ workflows: [] })),
     ]);
+    const sessions = (listed.agent_sessions ?? []).map((session: any) =>
+      `<p>Agent session · ${esc(session.site || 'Waiting for a site')} · ${esc(session.status)}
+        <button data-stop-agent="${esc(session.run_id)}">Stop</button></p>`).join('');
     const runs: Run[] = listed.runs || [];
     const visible = runs.filter(run => `${run.workflow_id} ${run.origin} ${run.status} ${run.run_id}`.toLowerCase().includes(text.toLowerCase()));
     const workflows = [...new Set([...(health.workflows || []).map((item: any) => item.workflow_id), ...runs.map(run => run.workflow_id)])].sort();
     const statuses = [...new Set(runs.map(run => run.status))].sort();
     const origins = [...new Set(runs.map(run => originLabel(run.origin)))].sort();
     const total = Number(listed.total || 0);
-    root.innerHTML = `<section><header class="page-header"><div><h1>Runs</h1><p>Recent activity in this browser, including remote tasks.</p></div></header><div class="filters">
+    root.innerHTML = `<section><header class="page-header"><div><h1>Runs</h1><p>Recent activity in this browser, including remote tasks.</p></div></header>${sessions}<div class="filters">
       <label class="control"><span>Workflow</span><select data-filter="workflow">${option('', workflow)}${workflows.map(value => option(value, workflow)).join('')}</select></label>
       <label class="control"><span>Status</span><select data-filter="status">${option('', status)}${statuses.map(value => option(value, status)).join('')}</select></label>
       <label class="control"><span>Origin</span><select data-filter="origin">${option('', origin)}${origins.map(value => option(value, origin)).join('')}</select></label>
@@ -53,6 +52,13 @@ export async function mountRuns(root: HTMLElement, call: RpcClient, route: Dashb
     </div>
     ${total === 0 ? '<div class="empty"><p>No runs yet.</p><a href="#workflows">Run a workflow</a></div>' : `<div class="table-wrap"><table><thead><tr><th>Status</th><th>Workflow</th><th>Origin</th><th>Started</th><th>Duration</th><th>Failing step</th></tr></thead><tbody>${visible.map(run => `<tr data-run="${esc(run.run_id)}"><td><span class="status">${dot(run.status)} ${esc(run.status)}</span></td><td>${esc(run.workflow_id)}</td><td><span class="chip">${esc(originLabel(run.origin))}</span></td><td>${relativeTime(run.started_at)}</td><td>${duration(run.started_at, run.ended_at)}</td><td>${run.status === 'failed' ? esc(run.failing_step_index ?? '—') : '—'}</td></tr>`).join('')}</tbody></table></div>`}
     <nav class="pagination"><button data-page="prev" ${page === 0 ? 'disabled' : ''}>Previous</button><span>Page ${page + 1} of ${Math.max(1, Math.ceil(total / pageSize))}</span><button data-page="next" ${(page + 1) * pageSize >= total ? 'disabled' : ''}>Next</button></nav></section>`;
+    root.querySelectorAll<HTMLButtonElement>('[data-stop-agent]').forEach(button => {
+      button.addEventListener('click', async () => {
+        button.disabled = true;
+        try { await call('runs.cancel', {run_id:button.dataset.stopAgent}); await render(); }
+        catch { button.disabled = false; button.textContent = 'Retry stop'; }
+      });
+    });
     root.querySelectorAll<HTMLSelectElement>('select[data-filter]').forEach(select => select.addEventListener('change', () => {
       if (select.dataset.filter === 'workflow') workflow = select.value;
       if (select.dataset.filter === 'status') status = select.value;
@@ -79,14 +85,14 @@ async function mountDetail(root: HTMLElement, call: RpcClient, id: string, optio
   if (!response.ok) { root.innerHTML = `<section class="empty"><h1>Run not found</h1><p>${esc(response.error)}</p></section>`; return; }
   const record: Run = response.record;
   const result = response.result || {};
-  const context = demo ? {capture_unavailable: 'No capture grant for this run.'} : await call<any>('runs.get_failure_context', { run_id: decoded }).catch(() => ({ capture_unavailable: 'Failure context could not be loaded.' }));
+  const context = await call<any>('runs.get_failure_context', { run_id: decoded }).catch(() => ({ capture_unavailable: 'Failure context could not be loaded.' }));
   const firstSeen = record.fingerprint && (history.runs || []).filter((run: Run) => run.fingerprint === record.fingerprint).sort((a: Run, b: Run) => a.started_at - b.started_at)[0]?.started_at;
   const available = (workflows.workflows || []).some((workflow: any) => workflow.workflow_id === record.workflow_id);
   const disabled = isPaused(snapshot) || !available;
   const disabledReason = isPaused(snapshot) ? 'Automation is paused.' : 'This workflow is no longer available.';
   const steps = result.steps || [];
   const store = options.files ?? fileStore;
-  const files = demo ? [] : await store.list(decoded).catch(() => []);
+  const files = await store.list(decoded).catch(() => []);
   root.innerHTML = `<section><a href="#runs">← All runs</a><header class="page-header"><div><h1>Run ${esc(decoded)}</h1><p>Execution detail and captured failure context.</p></div></header>
     <div class="run-meta">${dot(record.status)} ${esc(record.workflow_id)} <span class="chip">${esc(originLabel(record.origin))}</span></div>
     <h2>Steps</h2><ol class="timeline">${steps.map((step: any, index: number) => `<li class="${index === record.failing_step_index ? 'failed-step' : ''}">${dot(step.status)} <b>${esc(step.step_id || `Step ${index + 1}`)}</b> <small>${esc(step.duration_ms != null ? `${step.duration_ms}ms` : step.duration || '')}</small></li>`).join('') || '<li>No step timeline recorded.</li>'}</ol>

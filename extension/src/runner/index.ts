@@ -21,7 +21,7 @@ export const RUNNER_SPIKE_MESSAGE = 'rzn_runner_spike_run';
 export const RUNNER_LOAD_FAILED = 'RUNNER_WASM_LOAD_FAILED';
 
 /** The background's broker dispatcher: handles one broker message and resolves with its response. */
-export type ManagedTabGuard = { tabId: number; documentId: string; assertCurrent: () => void };
+export type ManagedTabGuard = { localWorkflow?: boolean; tabId: number; documentId: string; assertCurrent: () => void };
 export interface BrokerSessionLifetime {
   readonly id: string;
   current(): boolean;
@@ -268,7 +268,7 @@ export function brokerStepFunction(
             const nav = await managed.tabs.navigate(sessionId, step.url, timeoutMs);
             return { success: true, result: nav.skipped ? { skipped: true, reason: 'verified_owned_document', url: nav.url } : true, current_url: nav.url, current_tab_id: nav.tabId };
           }
-          const executeOwned = (guard: ManagedTabGuard) => call('execute_step', { ...payload, use_current_tab: false, current_tab_id: guard.tabId, tab_ref_target: true }, sessionId, guard);
+          const executeOwned = (guard: ManagedTabGuard) => call('execute_step', { ...payload, use_current_tab: false, current_tab_id: guard.tabId, tab_ref_target: true }, sessionId, { ...guard, localWorkflow: owned?.source === 'local' });
           if (owned && step.type === 'request_user_intervention' && ['ask','prompt','ask_user'].includes(step.approval_mode ?? 'ask_user')) {
             payload = {...payload, step: {...step, timeout_ms: Math.min(timeoutMs, step.timeout_ms ?? timeoutMs)}};
             return managed.tabs.withUserIntervention(sessionId, executeOwned);

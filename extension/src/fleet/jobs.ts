@@ -1,21 +1,20 @@
-import { failureMessage } from './activity';
 // Server jobs in the extension (BFL-T-0036; backend docs/plans/browser-fleet/extension-runner.md
 // sections 3.3 and 3.4). Mirrors the helper's `supervisor_fleet.rs`: one job at a time, the same
 // `FleetResultPost`, the same outcomes.
 //
 // - On an assignment the job is recorded in `chrome.storage.session` before anything runs, then
-//   its manifest is loaded from the catalog store (or fetched by its exact hash) and run through
-//   the WASM runner with the job's params (`expect_account` rides in the params; the runner checks
+//   the shared consumer loads its exact catalog revision and queues it for the WASM runner
+//   with the job's params (`expect_account` rides in the params; the runner checks
 //   it). The check-in is not held while the job runs.
 // - The result is kept in session storage until the server takes it. It is posted at once and
-//   again after each check-in while its lease lasts; a 409 means the claim is gone: dropped.
+//   again after each check-in while its lease lasts. Expiry and rejection are visible in Activity.
 // - A worker that starts with a job on record and no run of its own posts the result the helper
 //   posts after a restart: aborted, class `browser_unavailable`, so the server requeues it unspent.
 // - While a job runs, a cheap extension call every 20 s keeps the worker awake.
 
 import type { CatalogStorage, KeyValueStore, ManifestFetcher } from './catalog';
 import { manifestContentHash } from './catalog';
-import { SERVER_HOLD_FALLBACK_MS, serverHolder, waitForGate, type JobGate, type Reservation } from './gate';
+import { serverHolder, type JobGate } from './gate';
 import type { SiteQueue } from './queue';
 import { MAX_PENDING_RESULT_MS, MAX_RESULT_BYTES } from './resultPrivacy';
 import {
@@ -40,7 +39,11 @@ const MAX_HELD_RESULTS = 8;
 // are occupied. The 8 MiB queue journal shares storage.session with these.
 const MAX_RECEIPT_BYTES = 64 * 1024;
 type DeliveryOutcome = 'delivered' | 'delivery_pending' | 'delivery_expired' | 'delivery_revoked' | 'delivery_refused' | 'delivery_quota';
-interface HeldResult extends FleetResultPost { recipient?: string }
+interface HeldResult extends FleetResultPost {
+  recipient?: string;
+  /** A compact failure report; delivery does not change the original Activity outcome. */
+  failure_receipt?: true;
+}
 
 /** What `chrome.storage.session` holds while a job runs. */
 export interface JobRecord {
@@ -63,34 +66,19 @@ export interface JobOutcome {
   recipient?: string;
 }
 
-export interface RunJobOptions {
-  runId: string;
-  workflowHash: string;
-  deadlineMs: number;
-  isCancelled: () => boolean;
-}
-
 export interface JobRunnerDeps {
   /** `chrome.storage.session`: survives a worker restart, not a browser restart. */
   session: KeyValueStore;
-  serverUrl: () => Promise<string>;
-  getDeviceToken: () => Promise<string | null>;
-  getFixtureRecipient?: () => Promise<{origin: string; token: string} | null>;
-  /** The manifest the server dispatched (exact hash); throws when it cannot be had. */
-  loadManifest: (workflowId: string, workflowHash: string) => Promise<unknown>;
-  wholeJob?: (job: FleetJobAssignment, deadlineMs: number, cancelled: () => boolean, recipient?: string) => Promise<{run_result: RunResultLike; workflow_hash: string; result_hash: string}>;
-  /** Runs the manifest through the runner; rejects when the manifest does not load. */
-  run: (manifest: unknown, params: Record<string, unknown>, options: RunJobOptions) => Promise<RunResultLike>;
+  getCredentials: () => Promise<{origin: string; token: string} | null>;
+  /** Resolve the exact catalog revision and submit it to the shared job consumer. */
+  wholeJob: (job: FleetJobAssignment, deadlineMs: number, cancelled: () => boolean, recipient: string) => Promise<{run_result: RunResultLike}>;
   keepalive?: () => unknown;
   /** A finished job's site and status, for the three-failures-in-a-row notice (notify.ts) and the Activity page (activity.ts). */
   onResult?: (workflowId: string, status: FleetJobTerminalStatus, detail: JobOutcome) => unknown;
   onDelivery?: (post: HeldResult, outcome: DeliveryOutcome) => unknown;
-  /** One job at a time with local runs (gate.ts): a job waits for a local run inside its deadline. */
+  /** Clears the previous worker’s interrupted hold during recovery. */
   gate?: JobGate;
   queue?: SiteQueue;
-  sharedQueue?: boolean;
-  /** Only a known packaged read may be returned unspent after a poll race. */
-  canGiveBack?: (job: FleetJobAssignment) => Promise<boolean>;
   fetch?: typeof fetch;
   now?: () => number;
   log?: (message: string) => void;
@@ -101,7 +89,7 @@ export interface JobRunner {
   onAssignments(jobs: FleetJobAssignment[], pollRecipient?: string): Promise<void>;
   onCancellations(jobIds: string[]): void | Promise<void>;
   activeJobIds(recipient?: string): string[];
-  /** Cancel fixture work and erase undelivered payloads when the account goes away. */
+  /** Cancel fleet work and erase undelivered payloads when the account goes away. */
   revoke(): Promise<void>;
   isRunning(): boolean;
   /** Worker start: an orphaned job record becomes an interrupted result; held results are posted. */
@@ -149,13 +137,11 @@ export function createJobRunner(deps: JobRunnerDeps): JobRunner {
   async function store(post: HeldResult, signal: AbortSignal, receipt = false) {
     return serialized(held => {
       if (signal.aborted) return false;
-      if (deps.wholeJob && !Object.prototype.hasOwnProperty.call(held, heldKey(post))
+      if (!Object.prototype.hasOwnProperty.call(held, heldKey(post))
         && Object.keys(held).length >= MAX_HELD_RESULTS * (receipt ? 2 : 1)) return false;
-      if (deps.wholeJob) {
-        const candidate = {...held, [heldKey(post)]: post};
-        const limit = MAX_RESULT_BYTES + (receipt ? MAX_RECEIPT_BYTES : 0);
-        if (new TextEncoder().encode(JSON.stringify(candidate)).byteLength > limit) return false;
-      }
+      const candidate = {...held, [heldKey(post)]: post};
+      const limit = MAX_RESULT_BYTES + (receipt ? MAX_RECEIPT_BYTES : 0);
+      if (new TextEncoder().encode(JSON.stringify(candidate)).byteLength > limit) return false;
       Object.defineProperty(held, heldKey(post), {value: post, enumerable: true, configurable: true, writable: true});
       return true;
     });
@@ -164,18 +150,15 @@ export function createJobRunner(deps: JobRunnerDeps): JobRunner {
   async function hold(result: HeldResult, signal: AbortSignal): Promise<HeldResult | undefined> {
     try {
       if (await store(result, signal)) return result;
-    } catch (error) {
-      if (!deps.sharedQueue) throw error;
-    }
+    } catch { /* Try the compact failure receipt even if storage failed. */ }
     if (signal.aborted) return;
     await delivery(result, 'delivery_quota');
-    if (!deps.sharedQueue) return;
-    // Report the failure without echoing the unholdable output or its digest.
+    // Report the failure without echoing the unholdable output.
     const {recipient, job_id, started_at_ms, finished_at_ms, lease_expires_at_ms} = result;
     const message = 'The browser could not retain the workflow result.';
     const run_result = failedResult(result.run_result.run_id, result.run_result.workflow_id, 'delivery_quota', message);
     const receipt: HeldResult = {recipient, job_id, started_at_ms, finished_at_ms, lease_expires_at_ms,
-      status: 'failed', run_result, error: message};
+      status: 'failed', run_result, error: message, failure_receipt: true};
     if (await store(receipt, signal, true).catch(() => false)) return receipt;
     // Even a storage failure must not suppress the attempt to notify the server.
     if (!signal.aborted && await post(receipt, signal) === 'delivery_pending') {
@@ -186,35 +169,31 @@ export function createJobRunner(deps: JobRunnerDeps): JobRunner {
   const hasResult = (record: JobRecord) =>
     serialized(held => Object.prototype.hasOwnProperty.call(held, heldKey(record)), false);
 
-  async function credentials() {
-    if (deps.getFixtureRecipient) return deps.getFixtureRecipient();
-    const token = await deps.getDeviceToken();
-    const origin = (await deps.serverUrl()).replace(/\/+$/, '');
-    return token && origin ? {origin, token} : null;
-  }
   async function recipient() {
-    const to = await credentials();
+    const to = await deps.getCredentials();
     return to ? fixtureRecipientBinding(to.origin, to.token) : undefined;
   }
 
   async function post(result: HeldResult, signal: AbortSignal): Promise<DeliveryOutcome> {
-    const to = await credentials();
-    if (!to) return deps.wholeJob ? 'delivery_revoked' : 'delivery_pending';
+    const to = await deps.getCredentials();
+    if (!to) return 'delivery_revoked';
     const {origin, token} = to;
-    if (deps.wholeJob && (!result.recipient || result.recipient !== await fixtureRecipientBinding(origin, token))) {
+    if (!result.recipient || result.recipient !== await fixtureRecipientBinding(origin, token)) {
       return 'delivery_revoked';
     }
     if (signal.aborted) return 'delivery_revoked';
-    if (deps.wholeJob && expired(result)) return 'delivery_expired';
+    if (expired(result)) return 'delivery_expired';
     const body = {...result};
     delete body.recipient;
+    delete body.failure_receipt;
     let response: Response;
     try {
-      response = await doFetch(`${origin}/v1/fleet/jobs/${encodeURIComponent(result.job_id)}/result`, {
+      response = await doFetch(`${origin.replace(/\/+$/, '')}/v1/fleet/jobs/${encodeURIComponent(result.job_id)}/result`, {
         method: 'POST',
-        signal: deps.wholeJob ? AbortSignal.any([signal, AbortSignal.timeout(Math.max(1,
+        redirect: 'error',
+        signal: AbortSignal.any([signal, AbortSignal.timeout(Math.max(1,
           Math.min(10_000, (result.lease_expires_at_ms ?? Infinity) - now(),
-            (result.finished_at_ms ?? 0) + MAX_PENDING_RESULT_MS - now())))]) : signal,
+            (result.finished_at_ms ?? 0) + MAX_PENDING_RESULT_MS - now())))]),
         headers: { authorization: `Bearer ${token}`, 'content-type': 'application/json' },
         body: JSON.stringify(body),
       });
@@ -222,7 +201,7 @@ export function createJobRunner(deps: JobRunnerDeps): JobRunner {
       return 'delivery_pending';
     }
     if (response.ok) return 'delivered';
-    if (deps.wholeJob && (response.status === 401 || response.status === 403)) return 'delivery_revoked';
+    if (response.status === 401 || response.status === 403) return 'delivery_revoked';
     if (response.status === 409) {
       log('fleet result refused (HTTP 409)');
       return 'delivery_refused';
@@ -232,18 +211,18 @@ export function createJobRunner(deps: JobRunnerDeps): JobRunner {
 
   const expired = (result: HeldResult) =>
     now() >= Math.min(result.lease_expires_at_ms ?? (result.finished_at_ms ?? 0) + UNLEASED_RESULT_TTL_MS,
-      deps.wholeJob ? (result.finished_at_ms ?? 0) + MAX_PENDING_RESULT_MS : Infinity);
+      (result.finished_at_ms ?? 0) + MAX_PENDING_RESULT_MS);
 
   async function offer(result: HeldResult, signal: AbortSignal, key = heldKey(result)) {
     if (signal.aborted) return;
-    const outcome = expired(result) ? 'delivery_expired' : await post(result, signal);
+    let outcome = expired(result) ? 'delivery_expired' : await post(result, signal);
     if (signal.aborted) return;
-    if (outcome === 'delivery_pending' && expired(result)) return;
+    if (outcome === 'delivery_pending' && expired(result)) outcome = 'delivery_expired';
     if (outcome !== 'delivery_pending') await serialized(held => {
       if (!signal.aborted) delete held[key];
     });
     // Acknowledging the failure receipt did not deliver the original output.
-    if (deps.wholeJob && (result.run_result.error as {code?: string} | undefined)?.code !== 'delivery_quota') {
+    if (!result.failure_receipt) {
       await delivery(result, outcome);
     }
   }
@@ -263,88 +242,35 @@ export function createJobRunner(deps: JobRunnerDeps): JobRunner {
     return flushing;
   }
 
-  async function execute(job: FleetJobAssignment, state: Slot, reservation?: Reservation) {
+  async function execute(job: FleetJobAssignment, state: Slot) {
     const record = state.record;
     const runId = `fleet-${job.job_id}`;
     const timer = deps.keepalive ? setInterval(() => void deps.keepalive?.(), KEEPALIVE_MS) : undefined;
-    let result: RunResultLike;
-    let digests: {workflow_hash: string; result_hash: string} | undefined;
-    const holder = serverHolder(job.job_id);
     const deadlineSecs = job.execution_deadline_seconds && job.execution_deadline_seconds > 0 ? job.execution_deadline_seconds : DEFAULT_JOB_DEADLINE_SECS;
-    const executionEnd = record.started_at_ms + deadlineSecs * 1000;
-    const deadlineAt = deps.wholeJob ? Math.min(executionEnd, record.lease_expires_at_ms ?? Infinity) : executionEnd;
-    const site = deps.wholeJob && !deps.sharedQueue ? job.workflow_id.split('/')[0] : '';
-    const cancelled = () => state.cancelled || now() >= deadlineAt || (!!reservation && !reservation.current())
-      || !!site && !!deps.queue?.paused(site);
+    const deadlineAt = Math.min(record.started_at_ms + deadlineSecs * 1000, record.lease_expires_at_ms ?? Infinity);
+    const cancelled = () => state.cancelled || state.signal.aborted || now() >= deadlineAt;
+    let result: RunResultLike;
     try {
-      if (deps.gate && !reservation && !deps.sharedQueue) {
-        const holdUntil = record.lease_expires_at_ms ?? record.started_at_ms + SERVER_HOLD_FALLBACK_MS;
-        // A local run holding the browser makes the job wait inside its deadline, as the helper does.
-        if (!(await waitForGate(deps.gate, holder, holdUntil, deadlineAt, () => state.cancelled, now))) {
-          throw state.cancelled
-            ? new EarlyFailure('cancelled while waiting for the browser')
-            : new WaitedOut();
-        }
+      if (!record.recipient || record.recipient !== await recipient() || state.signal.aborted) {
+        throw new Error('device changed before execution');
       }
-      if (deps.wholeJob) {
-        if (site && deps.queue?.paused(site)) throw new EarlyFailure('site paused before execution');
-        if (cancelled()) throw new WaitedOut();
-        if (record.recipient !== await recipient() || state.signal.aborted) throw new EarlyFailure('device changed before execution');
-        const budget = Math.max(1, deadlineAt - now());
-        const terminal = deps.sharedQueue
-          ? await deps.wholeJob(job, budget, cancelled, record.recipient)
-          : await deps.wholeJob(job, budget, cancelled);
-        result = terminal.run_result;
-        if (site && !state.cancelled && deps.queue?.paused(site)) throw new EarlyFailure('site paused during execution');
-        if (cancelled() && !state.cancelled) throw new WaitedOut();
-        if (site && !state.cancelled) deps.queue?.observe(site, result);
-        digests = {workflow_hash: terminal.workflow_hash, result_hash: terminal.result_hash};
-      } else {
-        let manifest: unknown;
-        try {
-          manifest = await deps.loadManifest(job.workflow_id, job.workflow_hash);
-        } catch (error) {
-          throw new EarlyFailure(`workflow cache/fetch failed: ${messageOf(error)}`);
-        }
-        try {
-          result = await deps.run(manifest, paramsObject(job.params), {
-            runId,
-            workflowHash: job.workflow_hash,
-            deadlineMs: Math.max(1, deadlineAt - now()),
-            isCancelled: () => state.cancelled,
-          });
-        } catch (error) {
-          throw new EarlyFailure(`workflow load failed: ${messageOf(error)}`);
-        }
-      }
+      if (now() >= deadlineAt) throw new Error('execution deadline exceeded');
+      const terminal = await deps.wholeJob(job, deadlineAt - now(), cancelled, record.recipient);
+      result = terminal.run_result;
     } catch (error) {
-      result =
-        error instanceof WaitedOut || (deps.sharedQueue && now() >= deadlineAt)
-          ? { ...failedResult(runId, job.workflow_id, 'execution_deadline_exceeded', 'execution deadline exceeded'), status: 'timed_out' }
-          : failedResult(runId, job.workflow_id, 'fleet_execution_error', error instanceof EarlyFailure ? error.message : messageOf(error));
+      result = now() >= deadlineAt
+        ? { ...failedResult(runId, job.workflow_id, 'execution_deadline_exceeded', 'execution deadline exceeded'), status: 'timed_out' }
+        : failedResult(runId, job.workflow_id, 'fleet_execution_error', messageOf(error));
     } finally {
       if (timer !== undefined) clearInterval(timer);
-      if (reservation) reservation.release();
-      else if (!deps.sharedQueue) deps.gate?.release(holder);
-      // A recovered assignment may fail validation before its waiting entry
-      // can be reattached. Never leave that entry blocking the rest of the site.
-      else if (record.recipient && deps.queue?.waitingFleet('fleet:' + record.recipient, record.job_id)) {
+      // Revalidation can fail before a restored waiting entry is reattached.
+      if (record.recipient && deps.queue?.waitingFleet('fleet:' + record.recipient, record.job_id)) {
         await deps.queue.cancelFleet('fleet:' + record.recipient, record.job_id);
       }
     }
     if (state.signal.aborted) return;
-    if (deps.wholeJob && (!digests || state.cancelled)) {
-      if (state.cancelled) result = failedResult(runId, job.workflow_id, 'cancelled', 'Workflow was cancelled');
-      result = { ...result, run_id: job.job_id, workflow_id: job.workflow_id };
-      if (result.error && typeof result.error === 'object') {
-        const failure = result.error as {message?: string};
-        result.error = {...failure, message: failureMessage(failure.message, undefined)};
-      }
-      if (state.cancelled) result.status = 'cancelled';
-      digests = {
-        workflow_hash: job.workflow_hash,
-        result_hash: 'sha256:' + await manifestContentHash({status: result.status, output: result.output ?? null, error: result.error ?? null}),
-      };
+    if (state.cancelled && result.status !== 'cancelled') {
+      result = {...failedResult(runId, job.workflow_id, 'cancelled', 'Workflow was cancelled'), status: 'cancelled'};
     }
     if (result.status !== 'succeeded' && !result.failure_summary) {
       const error = result.error as { code?: string; message?: string } | undefined;
@@ -358,7 +284,6 @@ export function createJobRunner(deps: JobRunnerDeps): JobRunner {
       log('fleet result hook failed');
     }
     const finished: HeldResult = {
-      ...digests,
       ...(record.recipient ? {recipient: record.recipient} : {}),
       job_id: job.job_id,
       status,
@@ -376,8 +301,8 @@ export function createJobRunner(deps: JobRunnerDeps): JobRunner {
     if (stored) await offer(stored, state.signal);
   }
 
-  function launch(job: FleetJobAssignment, slot: Slot, reservation?: Reservation) {
-    slot.done = execute(job, slot, reservation).catch(() => {
+  function launch(job: FleetJobAssignment, slot: Slot) {
+    slot.done = execute(job, slot).catch(() => {
       log('fleet job ended without a result');
     }).finally(() => { if (current === slot) current = null; });
   }
@@ -385,7 +310,7 @@ export function createJobRunner(deps: JobRunnerDeps): JobRunner {
   async function cancelSlot(slot: Slot) {
     slot.cancelled = true;
     const {recipient, job_id} = slot.record;
-    if (deps.sharedQueue && recipient) await deps.queue?.cancelFleet('fleet:' + recipient, job_id);
+    if (recipient) await deps.queue?.cancelFleet('fleet:' + recipient, job_id);
   }
 
   return {
@@ -393,50 +318,27 @@ export function createJobRunner(deps: JobRunnerDeps): JobRunner {
       const {signal} = device;
       const job = jobs[0];
       if (!job) return;
-      if (deps.wholeJob && deps.gate) {
-        await deps.gate.ready;
-        await deps.queue?.ready;
-      }
-      if (current?.record.job_id === job.job_id) return;
-      if (current && !deps.wholeJob) return;
+      await deps.gate?.ready;
+      await deps.queue?.ready;
+      if (current || typeof job.workflow_id !== 'string' || !job.job_id) return;
+      const lease = job.lease_expires_at_ms;
+      if (lease === undefined || !Number.isSafeInteger(lease) || lease <= now()) return;
+      const {lane, single_delivery, execution_deadline_seconds, priority, contract} = job;
       const record: JobRecord = {
         job_id: job.job_id,
         workflow_id: job.workflow_id,
         workflow_hash: job.workflow_hash,
-        lease_expires_at_ms: job.lease_expires_at_ms && job.lease_expires_at_ms > 0 ? job.lease_expires_at_ms : null,
+        lease_expires_at_ms: lease,
         started_at_ms: now(),
+        assignment: {lane, single_delivery, execution_deadline_seconds, priority, contract},
       };
-      let reservation: Reservation | undefined;
-      if (deps.wholeJob) {
-        // The pinned demo accepts only repeatable reads; the catalog consumer
-        // also handles production single-delivery assignments.
-        if ((!deps.sharedQueue && job.single_delivery) || record.lease_expires_at_ms === null || !Number.isSafeInteger(record.lease_expires_at_ms) || record.lease_expires_at_ms <= now()
-          || typeof job.workflow_id !== 'string' || !job.job_id) return;
-        if (deps.sharedQueue) {
-          const {lane, single_delivery, execution_deadline_seconds, priority, contract} = job;
-          record.assignment = {lane, single_delivery, execution_deadline_seconds, priority, contract};
-        }
-        const check = offerChecks.then(recipient);
-        offerChecks = check.catch(() => undefined);
-        const live = await check;
-        if (!live || (pollRecipient !== undefined && pollRecipient !== live)) return;
-        record.recipient = pollRecipient ?? live;
-        // The held reply owns this job until delivery completes. Only the
-        // single-flight flush retries it, even across a worker restart.
-        if (await hasResult(record) || signal.aborted) return;
-        const site = deps.sharedQueue ? '' : job.workflow_id.split('/')[0];
-        if (!deps.sharedQueue && !current && (!deps.queue || deps.queue.available(site))) {
-          reservation = deps.gate?.reserve(serverHolder(job.job_id), record.lease_expires_at_ms, deps.queue ? site : undefined) ?? undefined;
-        }
-        if (current || (!deps.sharedQueue && deps.gate && !reservation)) {
-          if (current?.record.job_id === job.job_id) return;
-          if (await deps.canGiveBack?.(job)) {
-            const reply = await interruptedPost(record, now(), 'reservation_unavailable');
-            if (!expired(reply)) await post(reply, signal);
-          }
-          return;
-        }
-      }
+      const check = offerChecks.then(recipient);
+      offerChecks = check.catch(() => undefined);
+      const live = await check;
+      if (!live || (pollRecipient !== undefined && pollRecipient !== live)) return;
+      record.recipient = live;
+      // A held reply owns this job until delivery completes, even across a restart.
+      if (await hasResult(record) || signal.aborted || current) return;
       // Claim synchronously before awaiting storage, otherwise two concurrent
       // offers can both observe an empty slot and overwrite one another.
       const slot = { record, signal, cancelled: false, done: Promise.resolve() };
@@ -444,22 +346,21 @@ export function createJobRunner(deps: JobRunnerDeps): JobRunner {
       try {
         await deps.session.set(JOB_RECORD_KEY, record);
       } catch (error) {
-        reservation?.release();
-        current = null;
+        if (current === slot) current = null;
         throw error;
       }
-      launch(job, slot, reservation);
+      launch(job, slot);
     },
     onCancellations(jobIds) {
       if (current && jobIds.includes(current.record.job_id)) return cancelSlot(current);
     },
-    activeJobIds: scope => current && !current.signal.aborted && (!deps.wholeJob || !scope || current.record.recipient === scope)
+    activeJobIds: scope => current && !current.signal.aborted && (!scope || current.record.recipient === scope)
       ? [current.record.job_id] : [],
     async revoke() {
       device.abort();
       device = new AbortController();
       if (current) await cancelSlot(current);
-      if (deps.sharedQueue) await deps.queue?.pruneFleet();
+      await deps.queue?.pruneFleet();
       const [removed] = await Promise.all([
         serialized(held => {
           const removed = Object.values(held);
@@ -468,22 +369,22 @@ export function createJobRunner(deps: JobRunnerDeps): JobRunner {
         }),
         deps.session.set(JOB_RECORD_KEY, null),
       ]);
-      for (const result of removed) await delivery(result, 'delivery_revoked');
+      for (const result of removed) if (!result.failure_receipt) await delivery(result, 'delivery_revoked');
     },
     isRunning: () => current !== null,
     async recover() {
       const {signal} = device;
-      if (deps.sharedQueue) await deps.queue?.ready;
+      await deps.queue?.ready;
       const record = await deps.session.get<JobRecord | null>(JOB_RECORD_KEY);
       const owner = record?.recipient && 'fleet:' + record.recipient;
-      if (deps.sharedQueue) await deps.queue?.pruneFleet(owner, record?.job_id);
+      await deps.queue?.pruneFleet(owner, record?.job_id);
       if (record && !current) {
         await deps.gate?.ready;
         deps.gate?.release(serverHolder(record.job_id));
         // A crash after hold() and before clearing the active record must not
         // replace an already finished payload with a retryable abort.
         const held = await hasResult(record);
-        const waiting = deps.sharedQueue && owner && deps.queue?.waitingFleet(owner, record.job_id);
+        const waiting = owner && deps.queue?.waitingFleet(owner, record.job_id);
         if (waiting && owner) {
           const lease = record.lease_expires_at_ms;
           if (!held && record.assignment && lease && lease > now() && waiting.workflow_id === record.workflow_id
@@ -503,7 +404,7 @@ export function createJobRunner(deps: JobRunnerDeps): JobRunner {
         if (!held && !signal.aborted) {
           // A cancel or deadline may have committed just before the worker
           // stopped, while the result POST had not yet been put on disk.
-          const status = deps.sharedQueue && owner && !waiting
+          const status = owner && !waiting
             ? deps.queue?.status(owner, record.job_id)?.status : undefined;
           if (status === 'cancelled' || status === 'expired') {
             const cancelled = status === 'cancelled';
@@ -533,7 +434,7 @@ export function createJobRunner(deps: JobRunnerDeps): JobRunner {
         }
         return expiredPosts;
       });
-      for (const post of removed) await delivery(post, 'delivery_expired');
+      for (const post of removed) if (!post.failure_receipt) await delivery(post, 'delivery_expired');
     },
     async idle() {
       await current?.done;
@@ -567,8 +468,8 @@ export async function loadJobManifest(
 }
 
 /** The helper's `aborted_post` after a restart: aborted, `browser_unavailable`, given back unspent. */
-export async function interruptedPost(record: JobRecord, at: number, code: 'extension_restarted' | 'reservation_unavailable' = 'extension_restarted'): Promise<HeldResult> {
-  const message = code === 'extension_restarted' ? 'extension restarted mid-run' : 'browser reservation unavailable before start';
+export async function interruptedPost(record: JobRecord, at: number): Promise<HeldResult> {
+  const message = 'extension restarted mid-run';
   return {
     ...(record.recipient ? {recipient: record.recipient} : {}),
     job_id: record.job_id,
@@ -578,7 +479,7 @@ export async function interruptedPost(record: JobRecord, at: number, code: 'exte
       run_id: `fleet-abort-${record.job_id}`,
       workflow_id: record.workflow_id,
       status: 'failed',
-      error: { code, message },
+      error: { code: 'extension_restarted', message },
       failure_summary: {
         error_class: BROWSER_UNAVAILABLE,
         failing_step_index: null,
@@ -657,14 +558,6 @@ async function failureSummary(workflowHash: string, step: number | null, code: s
   };
 }
 
-function paramsObject(params: unknown): Record<string, unknown> {
-  return params && typeof params === 'object' && !Array.isArray(params) ? (params as Record<string, unknown>) : {};
-}
-
 function messageOf(error: unknown): string {
   return error instanceof Error ? error.message : String(error);
 }
-
-class EarlyFailure extends Error {}
-class WaitedOut extends Error {}
-

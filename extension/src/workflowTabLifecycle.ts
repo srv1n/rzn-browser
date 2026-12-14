@@ -431,6 +431,38 @@ export class OwnedWorkflowTabs {
     }
   }
 
+  /** The caller already holds both site slots. Keep the same tab and verify
+   * the old document before authorizing the exact new address. */
+  async navigateAgent(sessionId: string, rawUrl: string, timeoutMs: number) {
+    const run = this.runs.get(sessionId);
+    const tab = run?.tab;
+    const policy = defaultWorkTabPolicy(new URL(rawUrl).origin);
+    const target = approvedWorkStart(rawUrl, policy);
+    if (!run || !tab) throw tabUnavailable();
+    if (policy.site === run.scope.policy.site) return this.navigate(sessionId, target, timeoutMs);
+    const guard = await this.verifyCurrent(run, tab, false);
+    guard.assertCurrent();
+    tab.policy = policy;
+    run.scope = { ...run.scope, system: undefined, policy };
+    try {
+      const page = await this.transition(run, tab, target, timeoutMs);
+      return { tabId: tab.id, url: page.url, reused: false, skipped: false };
+    } catch (error) {
+      if (!run.closed && !run.isCancelled()) this.relinquish(tab.id);
+      throw error;
+    }
+  }
+
+  /** Drop only in-memory authority after the caller fenced and drained work.
+   * A tab that could not be confirmed owned is left in the browser. */
+  forgetAgent(sessionId: string): void {
+    const run = this.runs.get(sessionId);
+    if (!run) return;
+    run.closed = true;
+    for (const tab of run.members) this.relinquish(tab.id);
+    this.runs.delete(sessionId);
+  }
+
   private async create(run: ManagedRun, url: string, timeoutMs: number): Promise<OwnedTab> {
     this.assertRun(run);
     const events = new Set<number>();

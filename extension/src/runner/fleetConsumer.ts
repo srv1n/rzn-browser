@@ -20,13 +20,13 @@ const assignment = z.object({
 }).strict();
 
 interface FleetConsumerDeps {
-  queue?: import('../fleet/queue').SiteQueue;
+  queue: import('../fleet/queue').SiteQueue;
   catalog: CatalogStorage;
   fetchManifest: ManifestFetcher;
   /** Supplies the transport's browser broker only after validating source, revision and scope. */
   stepFor(resolved: ResolvedWholeJob): AbortableStepFunction;
   now?: () => number;
-  projectResult?(result: JobRunResult, source: 'local' | 'cloud'): JobRunResult;
+  run?: typeof runWithStep;
 }
 
 export type FleetWholeJobResult = JobResult & { run_result: JobRunResult & RunResultLike };
@@ -69,12 +69,13 @@ function fleetStep(step: StepFunction): StepFunction {
 export function createFleetConsumer(deps: FleetConsumerDeps) {
   const now = deps.now ?? Date.now;
   const lookup = (id: string, hash: string) => loadJobManifest(deps.catalog, deps.fetchManifest, id, hash);
-  return async (raw: unknown, deadlineMs: number, isCancelled: () => boolean, recipient?: string): Promise<FleetWholeJobResult> => {
+  return async (raw: unknown, deadlineMs: number, isCancelled: () => boolean, recipient: string): Promise<FleetWholeJobResult> => {
     const parsed = assignment.safeParse(raw);
     if (!parsed.success) throw new JobConsumerError('invalid_job');
     const { job_id, workflow_id, workflow_hash, params, lease_expires_at_ms, lane } = parsed.data;
     if (lane !== 'mine') throw new JobConsumerError('outside_grant');
-    const saved = recipient ? deps.queue?.waitingFleet('fleet:' + recipient, job_id) : undefined;
+    if (!recipient) throw new JobConsumerError('outside_grant');
+    const saved = deps.queue.waitingFleet('fleet:' + recipient, job_id);
     const deadlineAt = saved?.options.deadline_ms ?? now() + deadlineMs;
     if (!Number.isSafeInteger(deadlineMs) || !Number.isSafeInteger(deadlineAt) || deadlineMs <= 0 || lease_expires_at_ms === undefined) {
       throw new JobConsumerError('execution_deadline_exceeded');
@@ -91,16 +92,13 @@ export function createFleetConsumer(deps: FleetConsumerDeps) {
       const result = await runWholeJob(current, {
         step: fleetStep(handler),
         now,
-        projectResult: deps.projectResult,
         // Keep the production fleet RunResult identity. Job IDs are still unchanged in the session.
         run: (manifest, params, options, step, onEvent) =>
-          runWithStep(manifest, params, { ...options, runId: `fleet-${job_id}` }, step, onEvent),
+          (deps.run ?? runWithStep)(manifest, params, { ...options, runId: `fleet-${job_id}` }, step, onEvent),
       });
       return { ...result, run_result: { ...result.run_result } };
     };
     const queue = deps.queue;
-    if (!queue) return execute(isCancelled);
-    if (!recipient) throw new JobConsumerError('outside_grant');
     // Derive the site only from the verified manifest. A workflow ID is not a site lock.
     return new Promise<FleetWholeJobResult>((resolve, reject) => {
       const finish = (reply: import('../fleet/queue').QueueReply) => {

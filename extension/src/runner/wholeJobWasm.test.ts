@@ -18,13 +18,9 @@ it('runs the same pinned listing through WASM for both sources with browser step
   const job = {workflow_id: 'reddit/listing', workflow_hash: REVIEWED_DIGEST, params: {subreddit: 'NewParents', limit: 25}};
   const local = await consume({...job, job_id: 'local-1'}, 'local');
   expect(local.run_result, JSON.stringify(local)).toMatchObject({status:'succeeded', output: fixtureOutput});
-  const fallback = vi.fn(async () => { throw new Error('unexpected fallback'); });
   const fleet = createJobRunner({
     session: new MemoryKeyValueStore(),
-    serverUrl: async () => url,
-    getDeviceToken,
-    loadManifest: fallback,
-    run: fallback,
+    getCredentials: async () => ({origin: url, token: await getDeviceToken()}),
     wholeJob: (assignment, deadline, cancelled) => consume(assignment, 'fleet', deadline, cancelled),
     fetch: net,
   });
@@ -41,11 +37,10 @@ it('runs the same pinned listing through WASM for both sources with browser step
   expect(server.results).toEqual([{
     path: '/v1/fleet/jobs/remote-2/result', auth: 'Bearer fld_test',
     body: expect.objectContaining({
-      job_id: 'remote-2', result_hash: local.result_hash, workflow_hash: REVIEWED_DIGEST,
+      job_id: 'remote-2',
       run_result: expect.objectContaining({run_id: 'remote-2', status: 'succeeded', output: fixtureOutput}),
     }),
   }]);
-  expect(fallback).not.toHaveBeenCalled();
   expect(invocations).toEqual(['local-1', 'remote-2']);
   const sequence = ['navigate_to_url', 'wait_for_element', 'execute_javascript'];
   expect(steps).toEqual([...sequence, ...sequence]);

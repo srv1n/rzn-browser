@@ -10,7 +10,6 @@ afterEach(() => vi.unstubAllGlobals());
 const job = {job_id: 'paired-result', workflow_id: 'reddit/listing', workflow_hash: REVIEWED_DIGEST,
   params: {subreddit: 'NewParents'}};
 const lease = (now: number) => ({...job, lane: 'mine' as const, lease_expires_at_ms: now + 10_000});
-const unexpected = async () => { throw new Error('unexpected fallback'); };
 
 it('project_only_granted_fields: both transports receive only reviewed fields from the WASM result', async () => {
   const pageText = 'unrelated-page-sentinel-2944';
@@ -29,8 +28,7 @@ it('project_only_granted_fields: both transports receive only reviewed fields fr
   const consume = fixtureConsumer([], [], raw);
   const fetch = vi.fn(async () => new Response(null, {status: 200}));
   const fleet = createJobRunner({
-    session: new MemoryKeyValueStore(), serverUrl: async () => 'http://127.0.0.1:1',
-    getDeviceToken: async () => fakeCredential, loadManifest: unexpected, run: unexpected,
+    session: new MemoryKeyValueStore(), getCredentials: async () => ({origin: 'http://127.0.0.1:1', token: fakeCredential}),
     wholeJob: (assignment, deadline, cancelled) => consume(assignment, 'fleet', deadline, cancelled), fetch,
   });
   const local = await consume({...job, job_id: 'local-only'}, 'local');
@@ -44,7 +42,7 @@ it('project_only_granted_fields: both transports receive only reviewed fields fr
   expect(url).toBe('http://127.0.0.1:1/v1/fleet/jobs/paired-result/result');
   expect(new Headers(request.headers).get('authorization')).toBe(`Bearer ${fakeCredential}`);
   expect(JSON.parse(String(request.body))).toMatchObject({
-    job_id: job.job_id, result_hash: local.result_hash, workflow_hash: REVIEWED_DIGEST,
+    job_id: job.job_id,
     run_result: {...local.run_result, run_id: job.job_id},
   });
   expect(request.body).not.toContain(pageText);
@@ -59,8 +57,7 @@ it('retention_and_revoke: a held payload expires at its lease or stays unavailab
   let token = 'first-device';
   const onDelivery = vi.fn();
   const makeRunner = () => createJobRunner({
-    session, serverUrl: async () => 'http://127.0.0.1:1', getDeviceToken: async () => token,
-    loadManifest: unexpected, run: unexpected, now: () => now, onDelivery, fetch,
+    session, getCredentials: async () => ({origin: 'http://127.0.0.1:1', token}), now: () => now, onDelivery, fetch,
     wholeJob: (assignment, deadline, cancelled) => consume(assignment, 'fleet', deadline, cancelled),
   });
   async function hold(id: string) {

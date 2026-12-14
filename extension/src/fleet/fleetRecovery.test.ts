@@ -47,7 +47,6 @@ async function fixture() {
       return Response.json({}, {status: response});
     },
     jobDispatch: vi.fn(),
-    runJob: async () => { throw new Error('unexpected legacy execution'); },
   });
   return {session, catalog, job, owner, posts, boot, respond: (status: number) => {response = status;}};
 }
@@ -136,4 +135,20 @@ it('undeliverable_result_is_visible: a compact failure survives offline retry wi
   expect(posts).toHaveLength(2);
   expect(posts[1]).toEqual(posts[0]);
   expect(await session.get(PENDING_RESULTS_KEY)).toEqual({});
+});
+
+it('still reports a delivery failure when session storage rejects the compact receipt', async () => {
+  const {boot, job, posts, session} = await fixture();
+  const set = session.set.bind(session);
+  vi.spyOn(session, 'set').mockImplementation(async (key, value) => {
+    if (key === PENDING_RESULTS_KEY) throw new Error('storage quota exceeded');
+    await set(key, value);
+  });
+  const worker = boot();
+  await worker.jobs!.onAssignments([job]);
+  await worker.jobs!.idle();
+  expect(posts).toMatchObject([{job_id: 'cloud', status: 'failed', run_result: {error: {code: 'delivery_quota'}}}]);
+  expect(posts[0].run_result).not.toHaveProperty('output');
+  const activity = await worker.handleMessage({method: 'account.activity'}, {});
+  expect(activity.result.entries[0]).toMatchObject({id: 'cloud', delivery: 'delivery_quota'});
 });

@@ -30,6 +30,7 @@ function background() {
     logInfo: vi.fn(),
     logWarn: vi.fn(),
     chrome: { tabs: { sendMessage: vi.fn() } },
+    agentSessions: null,
     brokerRequestLeasesById: leases,
     inWorkerBrokerLifetimes: new WeakMap(),
     getWorkflowTabId: () => undefined,

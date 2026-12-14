@@ -39,7 +39,7 @@ export interface QueueReply {
   result?: unknown;
 }
 
-type Run = (remainingMs: number, isCancelled: () => boolean) => Promise<unknown>;
+type Run = (remainingMs: number, isCancelled: () => boolean, reservation: Reservation) => Promise<unknown>;
 export interface QueueExecution {
   run: Run;
   onTerminal?: QueueRequest['onTerminal'];
@@ -207,7 +207,7 @@ export function createSiteQueue(
       }
       entry.reply = {job_id: entry.reply.job_id, status: 'running'};
       entry.started = true;
-      const result = await entry.execution!.run(entry.deadline - now(), cancelled);
+      const result = await entry.execution!.run(entry.deadline - now(), cancelled, lease);
       if (now() >= entry.deadline) finish(entry, {status: 'expired'});
       else if (cancelled()) finish(entry, {status: 'failed', error_code: 'reservation_lost'});
       else {
@@ -464,6 +464,14 @@ export function createSiteQueue(
 
   return {
     ready, submit, submitDurable, submitFleet, waitingFleet, updatePauses, observe, status, cancel,
+    position(requester: string, jobId: string): number | undefined {
+      pump();
+      const entry = records.get(key(requester, jobId));
+      if (!entry || entry.forgetAt !== undefined) return;
+      if (active.get(entry.site) === entry) return 0;
+      const index = waiting.get(entry.site)?.indexOf(entry) ?? -1;
+      return index < 0 ? undefined : index + 1;
+    },
     async cancelFleet(requester: string, jobId: string) {
       if (!isFleet(requester)) return;
       // Cancellation can race a still-hashing admission.

@@ -159,18 +159,20 @@ describe('server jobs', () => {
     await catalog.putWorkflow({ workflow_id: 'reddit/listing', content_hash: hash, manifest });
     let release!: () => void;
     const gate = new Promise<void>((resolve) => (release = resolve));
-    const runJob = vi.fn(async (_m: unknown, _p: unknown, o: any) => {
+    const wholeJob = vi.fn(async (assignment: {job_id: string}) => {
       await gate;
-      return { version: 'rzn.run_result', run_id: o.runId, workflow_id: 'reddit/listing', status: 'succeeded' };
+      return {run_result: {version: 'rzn.run_result', run_id: 'fleet-' + assignment.job_id, workflow_id: 'reddit/listing', status: 'succeeded'}};
     });
     const kv = new MemoryKeyValueStore();
     const boot = createFleetBoot({
       account: fakeAccount().api, kv, session: new MemoryKeyValueStore(), catalog,
-      extensionVersion: '0.1.6', alarms: fakeAlarms().api, fetch: fetchFn, now: () => 1_000_000, runJob,
+      extensionVersion: '0.1.6', alarms: fakeAlarms().api, fetch: fetchFn, now: () => 1_000_000, wholeJob,
     });
     await boot.start();
     expect(calls[0].body.max_jobs).toBe(1);
-    expect(runJob).toHaveBeenCalledWith(manifest, { limit: 5 }, expect.objectContaining({ runId: 'fleet-job_9' }));
+    await vi.waitFor(() => expect(wholeJob).toHaveBeenCalledWith(
+      expect.objectContaining({job_id: 'job_9', workflow_hash: hash, params: {limit: 5}}),
+      600_000, expect.any(Function), expect.any(String)));
     await boot.handleAlarm({ name: CHECK_IN_ALARM });
     const second = calls.filter((c) => c.path === '/v1/fleet/poll')[1].body;
     expect(second).toMatchObject({ max_jobs: 0, active_job_ids: ['job_9'] });
@@ -189,7 +191,7 @@ describe('server jobs', () => {
 });
 
 /** A boot with a runner, a scripted poll and a catalog holding the whoami workflows. */
-async function jobBoot(extra: Partial<FleetBootDeps> = {}, runJob: FleetBootDeps['runJob'] = async () => ({ version: 'rzn.run_result', run_id: 'r', workflow_id: 'w', status: 'succeeded' })) {
+async function jobBoot(extra: Partial<FleetBootDeps> = {}, runActivityJob: FleetBootDeps['runActivityJob'] = async () => ({ version: 'rzn.run_result', run_id: 'r', workflow_id: 'w', status: 'succeeded' })) {
   const bodies: any[] = [];
   const catalog = new MemoryCatalogStorage();
   for (const site of ['x', 'reddit', 'linkedin']) {
@@ -202,7 +204,7 @@ async function jobBoot(extra: Partial<FleetBootDeps> = {}, runJob: FleetBootDeps
   const kv = new MemoryKeyValueStore();
   const boot = createFleetBoot({
     account: fakeAccount().api, kv, session: new MemoryKeyValueStore(), catalog,
-    extensionVersion: '0.1.6', alarms: fakeAlarms().api, fetch: fetchFn, runJob, ...extra,
+    extensionVersion: '0.1.6', alarms: fakeAlarms().api, fetch: fetchFn, runActivityJob, wholeJob: async () => {throw new Error('unexpected cloud job')}, ...extra,
   });
   return { boot, bodies, kv, catalog };
 }
@@ -248,7 +250,7 @@ it('cloud_needs_explicit_switch and source_guards_independent: ignore unsolicite
   } finally { release(); vi.unstubAllGlobals(); }
 });
 
-it('a restored server hold alone does not stall default polls, but a local run blocks claims', async () => {
+it('restored exclusive holds and legacy local steps block claims while held', async () => {
   const session = new MemoryKeyValueStore();
   await session.set(GATE_KEY, {holder: serverHolder('interrupted'), until_ms: Date.now() + 600_000});
   const {boot, bodies} = await jobBoot({session});
@@ -257,7 +259,7 @@ it('a restored server hold alone does not stall default polls, but a local run b
   boot.gate.release(serverHolder('interrupted'));
   gateLocalStep(boot.gate, 'cli', Date.now());
   await boot.client.checkIn();
-  expect(bodies.map(body => body.max_jobs)).toEqual([1, 0]);
+  expect(bodies.map(body => body.max_jobs)).toEqual([0, 0]);
 });
 
 describe('added accounts', () => {

@@ -1,6 +1,5 @@
 import { describe, expect, it } from 'vitest';
 import { MemoryKeyValueStore } from './catalog';
-import type { FleetResultPost, RunResultLike } from './contract';
 import {
   BROKER_MISSING_RETRY_MS,
   BUSY_FLEET_JOB,
@@ -14,7 +13,7 @@ import {
   noteBrokerMissing,
   serverHolder,
 } from './gate';
-import { createJobRunner, JOB_RECORD_KEY } from './jobs';
+import { createJobRunner, fixtureRecipientBinding, JOB_RECORD_KEY } from './jobs';
 import { createFleetBoot } from './boot';
 import { MemoryCatalogStorage } from './catalog';
 
@@ -22,33 +21,6 @@ function clock(t = 1_000_000) {
   const c = { t, now: () => c.t };
   return c;
 }
-
-/** A job runner on a shared gate whose run waits until released, logging what holds the browser. */
-function runnerWithGate(session: MemoryKeyValueStore, gate: ReturnType<typeof createJobGate>, timeline: string[]) {
-  let release!: () => void;
-  const finished = new Promise<void>((resolve) => (release = resolve));
-  const posts: FleetResultPost[] = [];
-  const runner = createJobRunner({
-    session,
-    gate,
-    serverUrl: async () => 'https://fleet.example.test',
-    getDeviceToken: async () => 'fld',
-    loadManifest: async () => ({}),
-    run: async (_m, _p, o): Promise<RunResultLike> => {
-      timeline.push(`job start (gate: ${gate.current()?.holder})`);
-      await finished;
-      timeline.push('job end');
-      return { version: 'rzn.run_result', run_id: o.runId, workflow_id: 'w', status: 'succeeded' };
-    },
-    fetch: (async (_url: unknown, init?: RequestInit) => {
-      posts.push(JSON.parse(String(init?.body)));
-      return new Response('{}', { status: 200 });
-    }) as typeof fetch,
-  });
-  return { runner, release, posts };
-}
-
-const job = (id: string, extra = {}) => ({ job_id: id, workflow_id: 'w', workflow_hash: 'h', params: {}, lease_expires_at_ms: Date.now() + 60_000, execution_deadline_seconds: 30, ...extra });
 
 describe('A1: a local run and a server job never overlap; both complete', () => {
   it('a local step is refused with BROWSER_BUSY_FLEET_JOB and the remaining time while a job runs', async () => {
@@ -62,47 +34,6 @@ describe('A1: a local run and a server job never overlap; both complete', () => 
     gate.release(serverHolder('job_1'));
     expect(gateLocalStep(gate, 'cli-session', c.t)).toBeNull();
     expect(gate.current()).toEqual({ holder: localHolder('cli-session'), until_ms: c.t + LOCAL_HOLD_MS });
-  });
-
-  it('a job claimed while a local run holds the browser waits for it, then runs; the local run is never interrupted', async () => {
-    const session = new MemoryKeyValueStore();
-    const gate = createJobGate(session);
-    await gate.ready;
-    const timeline: string[] = [];
-    expect(gateLocalStep(gate, 'cli', Date.now())).toBeNull();
-    timeline.push('local start');
-    const { runner, release, posts } = runnerWithGate(session, gate, timeline);
-    await runner.onAssignments([job('job_1')]);
-    await new Promise((r) => setTimeout(r, 700));
-    expect(timeline).toEqual(['local start']);
-    // A later local step of the same run still goes ahead.
-    expect(gateLocalStep(gate, 'cli', Date.now())).toBeNull();
-    gate.release(localHolder('cli'));
-    timeline.push('local end');
-    await new Promise((r) => setTimeout(r, 700));
-    expect(timeline).toEqual(['local start', 'local end', 'job start (gate: server:job_1)']);
-    // While the job runs a new local run is refused.
-    expect(gateLocalStep(gate, 'cli-2', Date.now())?.error_code).toBe(BUSY_FLEET_JOB);
-    release();
-    await runner.idle();
-    expect(posts.map((p) => p.status)).toEqual(['succeeded']);
-    expect(gate.current()).toBeNull();
-    expect(gateLocalStep(gate, 'cli-2', Date.now())).toBeNull();
-  });
-
-  it('a local run that outlasts the job deadline ends the job timed out, without running it', async () => {
-    const session = new MemoryKeyValueStore();
-    const gate = createJobGate(session);
-    await gate.ready;
-    gateLocalStep(gate, 'cli', Date.now());
-    const timeline: string[] = [];
-    const { runner, posts } = runnerWithGate(session, gate, timeline);
-    await runner.onAssignments([job('job_t', { execution_deadline_seconds: 1 })]);
-    await runner.idle();
-    expect(timeline).toEqual([]);
-    expect(posts[0]).toMatchObject({ status: 'timed_out', error: 'execution deadline exceeded' });
-    expect(posts[0].run_result.error).toEqual({ code: 'execution_deadline_exceeded', message: 'execution deadline exceeded' });
-    expect(gate.current()?.holder).toBe(localHolder('cli'));
   });
 
   it('while a local run holds the browser the check-in asks for no job and reports busy', async () => {
@@ -123,7 +54,7 @@ describe('A1: a local run and a server job never overlap; both complete', () => 
         bodies.push(JSON.parse(String(init?.body)));
         return new Response(JSON.stringify({ device_status: 'active' }), { status: 200 });
       }) as typeof fetch,
-      runJob: async () => ({ version: 'rzn.run_result', run_id: 'r', workflow_id: 'w', status: 'succeeded' }),
+      wholeJob: async () => {throw new Error('unexpected cloud job')},
     });
     await boot.start();
     expect(bodies[0].max_jobs).toBe(1);
@@ -192,11 +123,11 @@ describe('A4: a dropped broker or a restarted worker never holds the gate past t
     const gate = createJobGate(session);
     await gate.ready;
     gate.acquire(serverHolder('job_1'), Date.now() + 600_000);
-    await session.set(JOB_RECORD_KEY, { job_id: 'job_1', workflow_id: 'w', workflow_hash: 'h', lease_expires_at_ms: Date.now() + 600_000, started_at_ms: Date.now() });
+    await session.set(JOB_RECORD_KEY, { job_id: 'job_1', workflow_id: 'w', workflow_hash: 'h', lease_expires_at_ms: Date.now() + 600_000, started_at_ms: Date.now(), recipient: await fixtureRecipientBinding('https://f', 'fld')});
     const restarted = createJobGate(session);
     const runner = createJobRunner({
-      session, gate: restarted, serverUrl: async () => 'https://f', getDeviceToken: async () => 'fld',
-      loadManifest: async () => ({}), run: async () => ({ version: '', run_id: '', workflow_id: '', status: 'succeeded' }),
+      session, gate: restarted, getCredentials: async () => ({origin: 'https://f', token: 'fld'}),
+      wholeJob: async () => {throw new Error('unexpected cloud job')},
       fetch: (async () => new Response('{}', { status: 200 })) as typeof fetch,
     });
     await runner.recover();

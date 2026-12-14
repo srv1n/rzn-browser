@@ -199,11 +199,10 @@ it('any_workflow_cloud_job: fake fleet resolves exact revisions and receives the
   const serverUrl = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
   const getDeviceToken = async () => 'fld_wasm_fixture';
   const catalog = new MemoryCatalogStorage();
-  const noFallback = async (): Promise<never> => { throw new Error('Legacy runner executed'); };
   const failures: unknown[] = [];
   const fleet = createJobRunner({
-    session: new MemoryKeyValueStore(), serverUrl: async () => serverUrl, getDeviceToken,
-    fetch: networkFetch, loadManifest: noFallback, run: noFallback,
+    session: new MemoryKeyValueStore(), getCredentials: async () => ({origin: serverUrl, token: await getDeviceToken()}),
+    fetch: networkFetch,
     async wholeJob(assignment, deadlineMs, isCancelled) {
       try {
         const matched = jobs.find(({ job }) => job.job_id === assignment.job_id);
@@ -238,8 +237,7 @@ it('any_workflow_cloud_job: fake fleet resolves exact revisions and receives the
   expect(delivered).toHaveLength(jobs.length);
   for (const [index, { fixture, job }] of jobs.entries()) {
     const result = delivered[index];
-    expect(result).toMatchObject({ job_id: job.job_id, workflow_hash: job.workflow_hash, run_result: { status: 'succeeded' } });
+    expect(result).toMatchObject({ job_id: job.job_id, run_result: { status: 'succeeded' } });
     expect(result.run_result.output).toEqual(fixture.golden);
-    expect(result.result_hash).toBe(await manifestContentHash(result.run_result));
   }
 }, 20_000);

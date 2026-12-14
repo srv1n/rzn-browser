@@ -1,9 +1,7 @@
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import { createFleetBoot } from './boot';
 import { MemoryCatalogStorage, MemoryKeyValueStore, saveSitePauses } from './catalog';
-import type { FleetJobAssignment, FleetResultPost } from './contract';
 import { createJobGate, localHolder } from './gate';
-import { JOB_RECORD_KEY } from './jobs';
 import { CHALLENGE_COOLDOWN_MS, createSiteQueue, MAX_QUEUE_WAIT_MS, QUEUE_ABORT_GRACE_MS, QUEUE_LIMIT } from './queue';
 import { QUEUE_JOURNAL_KEY, type QueueJournal } from './queueJournal';
 
@@ -164,14 +162,9 @@ it('challenge_and_pause_respected: keeps a challenge cooldown across restart and
   expect(run).toHaveBeenCalledOnce();
 });
 
-it('site_queue_and_poll_race: a lost slot gives back a safe read; concurrent offers reserve once before storage', async () => {
+it('advertises capacity until the shared queue is full and resumes after a local slot opens', async () => {
   const session = new MemoryKeyValueStore();
-  const parallel = deferred(), polling = deferred(), reply = deferred(), local = deferred(), remote = deferred();
   const capacities: number[] = [];
-  const posts: FleetResultPost[] = [];
-  const job = (job_id: string): FleetJobAssignment => ({job_id, workflow_id: 'fixture/list', workflow_hash: 'h',
-    lane: 'mine', params: {}, lease_expires_at_ms: Date.now() + 30_000});
-  const runs: string[] = [];
   const boot = createFleetBoot({
     session, kv: new MemoryKeyValueStore(), catalog: new MemoryCatalogStorage(), extensionVersion: 'test',
     account: {
@@ -179,61 +172,24 @@ it('site_queue_and_poll_race: a lost slot gives back a safe read; concurrent off
       forgetDevice: async () => undefined,
       handleMessage: async () => ({success: true}),
     },
-    runJob: async () => { throw new Error('unexpected fallback'); },
-    wholeJob: async assignment => {
-      runs.push(assignment.job_id);
-      if (assignment.job_id === 'parallel') await parallel.promise; else await remote.promise;
-      return {workflow_hash: 'h', result_hash: 'r', run_result: {
-        version: 'rzn.run_result', run_id: assignment.job_id, workflow_id: assignment.workflow_id, status: 'succeeded',
-      }};
+    wholeJob: async () => { throw new Error('unexpected assignment'); },
+    fetch: async (_url, init) => {
+      capacities.push(JSON.parse(String(init?.body)).max_jobs);
+      return Response.json({device_status: 'active'});
     },
-    canGiveBack: async assignment => assignment.workflow_id === 'fixture/list' && !assignment.single_delivery,
-    fetch: (async (url: string, init: RequestInit) => {
-      const body = JSON.parse(String(init.body));
-      if (url.endsWith('/poll')) {
-        capacities.push(body.max_jobs);
-        polling.resolve();
-        await reply.promise;
-        return Response.json({device_status: 'active', jobs: capacities.length === 1 ? [job('lost')] : []});
-      }
-      posts.push(body);
-      return Response.json({});
-    }) as typeof fetch,
   });
-  const poll = boot.client.checkIn();
-  await polling.promise;
-  expect(boot.queue!.submit(request('cli', 'fixture'), () => local.promise).status).toBe('running');
-  reply.resolve();
-  await poll;
-  expect(posts[0]).toMatchObject({job_id: 'lost', status: 'aborted',
-    run_result: {failure_summary: {error_class: 'browser_unavailable'}}});
-  expect(boot.gate.current()?.holder).toBe(localHolder('queue'));
+  const queue = boot.queue!;
+  await queue.ready;
   await boot.client.checkIn();
-  expect(await session.get(JOB_RECORD_KEY)).toBeUndefined();
-  expect(capacities).toEqual([1, 1]);
-  await boot.jobs!.onAssignments([{...job('parallel'), workflow_id: 'other/list'}]);
-  await vi.waitFor(() => expect(runs).toEqual(['parallel']));
-  expect(boot.queue!.status('paired', 'cli')?.status).toBe('running');
+  const hold = deferred();
+  for (let i = 0; i < QUEUE_LIMIT; i++) {
+    expect(queue.submit(request('local-' + i, 'site-' + i), () => hold.promise).status).toMatch(/running|queued/);
+  }
   await boot.client.checkIn();
-  expect(capacities).toEqual([1, 1, 0]);
-  parallel.resolve();
-  await boot.jobs!.idle();
-  expect(posts.at(-1)).toMatchObject({job_id: 'parallel', status: 'succeeded'});
-  expect(boot.queue!.status('paired', 'cli')?.status).toBe('running');
-  expect(await session.get(JOB_RECORD_KEY)).toBeNull();
-  local.resolve();
+  hold.resolve();
   await vi.advanceTimersByTimeAsync(0);
-  await boot.jobs!.onAssignments([{...job('write'), single_delivery: true}]);
-  expect(await session.get(JOB_RECORD_KEY)).toBeNull();
-  expect(runs).toEqual(['parallel']);
-  await Promise.all([boot.jobs!.onAssignments([job('one')]), boot.jobs!.onAssignments([job('two')])]);
-  expect(boot.gate.current()?.holder).toBe('server:one');
-  expect(await session.get(JOB_RECORD_KEY)).toMatchObject({job_id: 'one'});
-  expect(runs).toEqual(['parallel', 'one']);
-  remote.resolve();
-  await boot.jobs!.idle();
-  expect(posts.map(post => [post.job_id, post.status])).toEqual([['lost', 'aborted'], ['parallel', 'succeeded'], ['two', 'aborted'], ['one', 'succeeded']]);
-  expect(boot.gate.current()).toBeNull();
+  await boot.client.checkIn();
+  expect(capacities).toEqual([1, 0, 1]);
 });
 
 it('queued_local_waits_no_busy: Reddit and LinkedIn overlap, Reddit aliases never overlap', async () => {
