@@ -1,4 +1,4 @@
-use crate::log_buffer::LogBuffer;
+use crate::log_buffer::{LogBuffer, LogEntry};
 use crate::run_store::{RunListFilter, RunRecord, RunStore};
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
@@ -278,13 +278,186 @@ fn run_snapshot(r: &RunningRun) -> Value {
         "elapsed_ms":r.started.elapsed().as_millis() as u64
     })
 }
-fn diagnostic_id(value: &str) -> Option<&str> {
-    (!value.is_empty()
-        && value.len() <= 128
-        && value
-            .bytes()
-            .all(|c| c.is_ascii_alphanumeric() || b"-_./:".contains(&c)))
-    .then_some(value)
+const REDACTED: &str = "[REDACTED]";
+
+#[derive(Default)]
+pub(crate) struct DiagnosticScrubber {
+    tokens: Vec<String>,
+}
+
+impl DiagnosticScrubber {
+    /// Remember the current local credentials so even an unlabeled copy of one is scrubbed.
+    pub(crate) fn open(base: &Path) -> Self {
+        let config = std::env::var_os("RZN_FLEET_CONFIG_PATH")
+            .filter(|path| !path.is_empty())
+            .map(PathBuf::from)
+            .unwrap_or_else(|| base.join("fleet_config.json"));
+        let mut tokens = Vec::new();
+        for path in [config.with_file_name("account.json"), config] {
+            if let Some(value) = fs::read(path)
+                .ok()
+                .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok())
+            {
+                for device in std::iter::once(&value).chain(
+                    value["browsers"]
+                        .as_object()
+                        .into_iter()
+                        .flat_map(|map| map.values()),
+                ) {
+                    for key in ["device_token", "access_token", "refresh_token"] {
+                        if let Some(token) = device[key].as_str().filter(|s| !s.is_empty()) {
+                            tokens.push(token.to_string());
+                        }
+                    }
+                }
+            }
+        }
+        // Match a longer credential first if one credential is a prefix of another.
+        tokens.sort_unstable_by_key(|token| std::cmp::Reverse(token.len()));
+        Self { tokens }
+    }
+
+    fn text(&self, text: &str) -> String {
+        let lower = text.to_ascii_lowercase();
+        let mut out = String::with_capacity(text.len());
+        let mut copied = 0;
+        let mut cursor = 0;
+        while cursor < text.len() {
+            let rest = &text[cursor..];
+            // Fields in prose, HTTP headers, JSON/debug output and URL query strings.
+            if cursor == 0 || !is_field_char(lower.as_bytes()[cursor - 1]) {
+                if let Some((start, end)) = credential_field(&lower[cursor..], rest) {
+                    out.push_str(&text[copied..cursor + start]);
+                    out.push_str(REDACTED);
+                    cursor += end;
+                    copied = cursor;
+                    continue;
+                }
+            }
+            let known = self
+                .tokens
+                .iter()
+                .find(|token| rest.starts_with(token.as_str()));
+            let raw = if cursor == 0 || !is_field_char(lower.as_bytes()[cursor - 1]) {
+                raw_token_len(rest)
+            } else {
+                0
+            };
+            let len = known.map_or(raw, |token| raw.max(token.len()));
+            if len > 0 {
+                out.push_str(&text[copied..cursor]);
+                out.push_str(REDACTED);
+                cursor += len;
+                copied = cursor;
+            } else {
+                cursor += rest.chars().next().unwrap().len_utf8();
+            }
+        }
+        out.push_str(&text[copied..]);
+        out
+    }
+}
+
+fn is_field_char(c: u8) -> bool {
+    c.is_ascii_alphanumeric() || b"_-".contains(&c)
+}
+
+fn token_word(value: &str) -> &str {
+    value
+        .split(|c: char| c.is_whitespace() || "\"'\\,;:&?#(){}[]<>".contains(c))
+        .next()
+        .unwrap_or("")
+        .trim_end_matches('.')
+}
+
+fn raw_token_len(value: &str) -> usize {
+    if value.starts_with("fld_") {
+        return value.bytes().take_while(|&c| is_field_char(c)).count();
+    }
+    if value.starts_with("eyJ") {
+        let token = token_word(value);
+        // Signed access tokens are three base64url segments.
+        let mut segments = token.split('.');
+        if segments
+            .by_ref()
+            .take(3)
+            .filter(|part| !part.is_empty() && part.bytes().all(is_field_char))
+            .count()
+            == 3
+            && segments.next().is_none()
+        {
+            return token.len();
+        }
+    }
+    0
+}
+
+/// Return the range of a credential's value, leaving the field label and quotes intact.
+fn credential_field(lower: &str, text: &str) -> Option<(usize, usize)> {
+    const TOKEN_FIELDS: &[&str] = &[
+        "device_token",
+        "device-token",
+        "devicetoken",
+        "access_token",
+        "access-token",
+        "accesstoken",
+        "refresh_token",
+        "refresh-token",
+        "refreshtoken",
+    ];
+    const HEADER_FIELDS: &[&str] = &[
+        "authorization",
+        "proxy-authorization",
+        "cookie",
+        "set-cookie",
+    ];
+    let Some(&field) = TOKEN_FIELDS
+        .iter()
+        .chain(HEADER_FIELDS)
+        .find(|&&field| lower.starts_with(field))
+    else {
+        let tail = lower.strip_prefix("bearer")?;
+        let value = tail.trim_start_matches([' ', '\t']);
+        let start = text.len() - value.len();
+        let len = token_word(&text[start..]).len();
+        return (start > "bearer".len() && len > 0).then_some((start, start + len));
+    };
+    let rest = &text[field.len()..];
+    let rest = ["\\\"", "\\'", "\"", "'"]
+        .into_iter()
+        .find_map(|quote| rest.strip_prefix(quote))
+        .unwrap_or(rest)
+        .trim_start_matches([' ', '\t']);
+    let value = rest
+        .strip_prefix(['=', ':'])?
+        .trim_start_matches([' ', '\t']);
+    let start = text.len() - value.len();
+    if let Some((quote, inner)) = ["\\\"", "\\'", "\"", "'"]
+        .into_iter()
+        .find_map(|quote| value.strip_prefix(quote).map(|inner| (quote, inner)))
+    {
+        let end = inner
+            .match_indices(quote)
+            .find(|&(index, _)| {
+                inner.as_bytes()[..index]
+                    .iter()
+                    .rev()
+                    .take_while(|&&c| c == b'\\')
+                    .count()
+                    % 2
+                    == 0
+            })
+            .map_or(inner.len(), |(index, _)| index);
+        let start = start + quote.len();
+        return (end > 0).then_some((start, start + end));
+    }
+    let len = if HEADER_FIELDS.contains(&field) {
+        // An unquoted header has no delimiter between cookie pairs or auth parameters.
+        value.lines().next().map_or(0, str::len)
+    } else {
+        token_word(value).len()
+    };
+    (len > 0).then_some((start, start + len))
 }
 
 fn allowed_status<'a>(value: &'a Value, allowed: &[&str]) -> Option<&'a str> {
@@ -294,23 +467,27 @@ fn allowed_status<'a>(value: &'a Value, allowed: &[&str]) -> Option<&'a str> {
 /// Project each browser and each journal row explicitly. The underlying RPC may
 /// carry errors or newer fields derived from a connection, so do not forward them.
 pub(crate) fn fleet_status_view(value: &Value) -> Value {
+    scrubbed_fleet_status(value, &DiagnosticScrubber::default())
+}
+
+pub(crate) fn scrubbed_fleet_status(value: &Value, scrubber: &DiagnosticScrubber) -> Value {
     if !value.is_object() {
         return Value::Null;
     }
-    let mut out = fleet_loop_view(value);
+    let mut out = fleet_loop_view(value, scrubber);
     if let Some(browsers) = value["browsers"].as_object() {
         let safe = browsers
             .iter()
             .take(50)
-            .filter(|(id, status)| diagnostic_id(id).is_some() && status.is_object())
-            .map(|(id, status)| (id.clone(), fleet_loop_view(status)))
+            .filter(|(_, status)| status.is_object())
+            .map(|(id, status)| (scrubber.text(id), fleet_loop_view(status, scrubber)))
             .collect::<serde_json::Map<_, _>>();
         out["browsers"] = Value::Object(safe);
     }
     out
 }
 
-fn fleet_loop_view(value: &Value) -> Value {
+fn fleet_loop_view(value: &Value, scrubber: &DiagnosticScrubber) -> Value {
     let mut out = json!({});
     if let Some(state) = allowed_status(
         &value["state"],
@@ -329,33 +506,21 @@ fn fleet_loop_view(value: &Value) -> Value {
     if let Some(available) = value["available"].as_bool() {
         out["available"] = json!(available);
     }
-    if let Some(reason) = allowed_status(
-        &value["reason"],
-        &[
-            "device revoked",
-            "fleet loop crashed",
-            "fleet not enrolled",
-            "supervisor did not respond",
-            "loop state unavailable (supervisor lacks fleet mode)",
-            "loop state unavailable (supervisor not running)",
-        ],
-    ) {
-        out["reason"] = json!(reason);
-    }
-    if let Some(reason) = value["reason"].as_str().and_then(fleet_event) {
-        out["reason"] = json!(reason);
+    if let Some(reason) = value["reason"].as_str() {
+        out["reason"] = json!(scrubber.text(reason));
     }
     if let Some(ms) = value["last_poll_ms"].as_i64() {
         out["last_poll_ms"] = json!(ms);
     }
-    if let Some(id) = value["active_job_id"].as_str().and_then(diagnostic_id) {
-        out["active_job_id"] = json!(id);
+    if let Some(id) = value["active_job_id"].as_str() {
+        out["active_job_id"] = json!(scrubber.text(id));
     }
     if let Some(walls) = value["login_walls"].as_array() {
         out["login_walls"] = json!(walls
             .iter()
             .take(50)
-            .filter_map(|v| v.as_str().and_then(diagnostic_id))
+            .filter_map(Value::as_str)
+            .map(|wall| scrubber.text(wall))
             .collect::<Vec<_>>());
     }
     if let Some(entries) = value["journal_tail"].as_array() {
@@ -367,7 +532,7 @@ fn fleet_loop_view(value: &Value) -> Value {
                     &entry["state"],
                     &["accepted", "running", "finished", "posted"],
                 )?;
-                let job_id = entry["job_id"].as_str().and_then(diagnostic_id)?;
+                let job_id = scrubber.text(entry["job_id"].as_str()?);
                 let ts_ms = entry["ts_ms"].as_i64()?;
                 Some(json!({"job_id":job_id,"state":state,"ts_ms":ts_ms}))
             })
@@ -376,11 +541,11 @@ fn fleet_loop_view(value: &Value) -> Value {
     out
 }
 
-fn run_status_view(row: &RunRecord) -> Value {
+fn run_status_view(row: &RunRecord, scrubber: &DiagnosticScrubber) -> Value {
     json!({
-        "run_id": diagnostic_id(&row.run_id).unwrap_or(""),
-        "workflow_id": diagnostic_id(&row.workflow_id).unwrap_or(""),
-        "origin": diagnostic_id(&row.origin).unwrap_or(""),
+        "run_id": scrubber.text(&row.run_id),
+        "workflow_id": scrubber.text(&row.workflow_id),
+        "origin": scrubber.text(&row.origin),
         "status": row.status,
         "started_at": row.started_at,
         "ended_at": row.ended_at,
@@ -396,11 +561,24 @@ pub fn status_snapshot(
     extension: bool,
     fleet: Value,
 ) -> Result<Value> {
+    let scrubber =
+        DiagnosticScrubber::open(control.path.parent().unwrap_or_else(|| Path::new(".")));
     let (recent, flagged) = control.snapshot_cache.lock().unwrap().clone();
-    let recent: Vec<_> = recent.iter().map(run_status_view).collect();
-    let fleet = fleet_status_view(&fleet);
+    let recent: Vec<_> = recent
+        .iter()
+        .map(|row| run_status_view(row, &scrubber))
+        .collect();
+    let fleet = scrubbed_fleet_status(&fleet, &scrubber);
+    let scrub_run = |mut run: Value| {
+        for key in ["run_id", "workflow_id", "origin"] {
+            if let Some(text) = run[key].as_str() {
+                run[key] = json!(scrubber.text(text));
+            }
+        }
+        run
+    };
     Ok(
-        json!({"supervisor_version":env!("CARGO_PKG_VERSION"),"native_host_connected":native,"extension_connected":extension,"paused":control.paused(),"now_running":control.now_running(),"active_runs":control.active_runs(),"fleet":fleet,"recent_runs":recent,"flagged_workflows":flagged}),
+        json!({"supervisor_version":env!("CARGO_PKG_VERSION"),"native_host_connected":native,"extension_connected":extension,"paused":control.paused(),"now_running":scrub_run(control.now_running()),"active_runs":control.active_runs().into_iter().map(scrub_run).collect::<Vec<_>>(),"fleet":fleet,"recent_runs":recent,"flagged_workflows":flagged}),
     )
 }
 pub fn failure_context(base: &Path, run_id: &str) -> Result<Value> {
@@ -423,29 +601,21 @@ pub fn failure_context(base: &Path, run_id: &str) -> Result<Value> {
         Err(e) => Err(e.into()),
     }
 }
-fn fleet_event(message: &str) -> Option<&'static str> {
-    match message {
-        "device revoked" => Some("device revoked"),
-        "fleet loop crashed" => Some("fleet loop crashed"),
-        s if s.starts_with("fleet loop crashed:") => Some("fleet loop crashed"),
-        _ => None,
+pub(crate) fn diagnostic_logs(
+    mut entries: Vec<LogEntry>,
+    scrubber: &DiagnosticScrubber,
+) -> Vec<LogEntry> {
+    for entry in &mut entries {
+        entry.level = scrubber.text(&entry.level);
+        entry.component = scrubber.text(&entry.component);
+        entry.run_id = entry.run_id.as_deref().map(|id| scrubber.text(id));
+        entry.message = scrubber.text(&entry.message);
     }
-}
-
-pub(crate) fn diagnostic_logs(entries: Vec<crate::log_buffer::LogEntry>) -> Vec<Value> {
-    entries.into_iter().map(|entry| {
-        json!({
-            "ts": entry.ts,
-            "level": match entry.level.as_str() {
-                "error" | "warn" | "info" | "debug" | "trace" => entry.level.as_str(),
-                _ => "unknown",
-            },
-            "message": fleet_event(&entry.message).unwrap_or("details withheld"),
-        })
-    }).collect()
+    entries
 }
 
 pub fn export_diagnostics(base: &Path, store: &RunStore, logs: &LogBuffer) -> Result<Value> {
+    let scrubber = DiagnosticScrubber::open(base);
     let dir = base.join("diagnostics");
     fs::create_dir_all(&dir)?;
     let path = dir.join(format!("{}.zip", chrono::Utc::now().timestamp_millis()));
@@ -459,16 +629,11 @@ pub fn export_diagnostics(base: &Path, store: &RunStore, logs: &LogBuffer) -> Re
     })?;
     let rows: Vec<_> = runs
         .iter()
-        .map(|row| {
-            json!({
-                "status": row.status, "started_at": row.started_at, "ended_at": row.ended_at,
-                "step_count": row.step_count, "failing_step_index": row.failing_step_index
-            })
-        })
+        .map(|row| run_status_view(row, &scrubber))
         .collect();
     zip.start_file("runs/index.json", opt)?;
     zip.write_all(&serde_json::to_vec(&rows)?)?;
-    let entries = diagnostic_logs(logs.tail(500, None, None, None));
+    let entries = diagnostic_logs(logs.tail(500, None, None, None), &scrubber);
     zip.start_file("logs.json", opt)?;
     zip.write_all(&serde_json::to_vec(&entries)?)?;
     zip.start_file("versions.json", opt)?;
@@ -720,10 +885,10 @@ mod tests {
         assert!(!control.cancel_requested_for("run-1"));
     }
 
-    #[test]
-    fn nested_credentials_redacted_in_status_and_uncompressed_support_members() {
-        use crate::log_buffer::LogEntry;
+    #[tokio::test]
+    async fn diagnostics_keep_text_and_scrub_secrets() {
         use crate::run_store::AppendRun;
+        use crate::supervisor::{SupervisorConfig, SupervisorState};
         use rzn_contracts::workflow::{RunError, RunResult, RunStatus, RUN_RESULT_CONTRACT};
 
         let base = temp();
@@ -733,6 +898,15 @@ mod tests {
             br#"{"browsers":{"fixture-browser":{"device_token":"candidate-device-token"}}}"#,
         )
         .unwrap();
+        let message = concat!(
+            "Fleet request timed out for candidate-device-token (fld_old-device-token) ",
+            "access_token=candidate-access-token; retrying after refresh_token=candidate-refresh-token.\n",
+            "Authorization: Bearer candidate-auth-token\n",
+            "Cookie: session=candidate-cookie-value; session2=candidate-second-cookie\n",
+            r#"response = {"deviceToken":"candidate-json-token","cookie":"id=candidate-json-cookie"}"#,
+            "\n", r#"debug = {\"access_token\":\"candidate-escaped-token\"}"#,
+            "\n", "retry ended with eyJheader.payload.signature",
+        );
         let result = RunResult {
             version: RUN_RESULT_CONTRACT.into(),
             run_id: "fixture-run".into(),
@@ -762,11 +936,13 @@ mod tests {
                 result: &result,
             })
             .unwrap();
-        let control = SupervisorControl::open(&base);
-        control.refresh_snapshot_cache(&store).unwrap();
-        let status = status_snapshot(&store, &control, true, true, json!({
+        let supervisor = SupervisorState::new(SupervisorConfig {
+            app_base: Some(base.clone()),
+        });
+        supervisor.control.refresh_snapshot_cache(&store).unwrap();
+        let status = status_snapshot(&store, &supervisor.control, true, true, json!({
             "state": "polling",
-            "browsers": {"fixture-browser": {"state": "crashed", "reason": "candidate-device-token",
+            "browsers": {"fixture-browser": {"state": "crashed", "reason": message,
                 "device_token": "candidate-device-token", "raw": "candidate-unrelated-page",
                 "journal_tail": [{"job_id":"fixture-job", "state":"posted", "ts_ms":3, "token":"candidate-device-token"}]
             }}
@@ -776,45 +952,75 @@ mod tests {
             "crashed"
         );
         assert_eq!(status["recent_runs"][0]["status"], "failed");
-        control.logs.push(LogEntry {
+        assert_eq!(status["recent_runs"][0]["run_id"], "fixture-run");
+        assert_eq!(status["recent_runs"][0]["workflow_id"], "reddit/listing");
+        let reason = status["fleet"]["browsers"]["fixture-browser"]["reason"]
+            .as_str()
+            .unwrap();
+        assert!(reason.starts_with("Fleet request timed out for [REDACTED]"));
+        assert!(reason.contains("retrying after"));
+        assert!(reason.ends_with("retry ended with [REDACTED]"));
+        supervisor.control.logs.push(LogEntry {
             ts: 1,
             level: "warn".into(),
             component: "runtime".into(),
             run_id: Some("fixture-run".into()),
-            message: "candidate-device-token candidate-form-value".into(),
+            message: message.into(),
         });
-        for reason in ["device revoked", "fleet loop crashed: candidate-device-token"] {
-            let projected = fleet_status_view(&json!({"reason": reason}));
-            assert_eq!(projected["reason"], reason.split(':').next().unwrap());
-            control.logs.push(LogEntry {
-                ts: 2,
-                level: "error".into(),
-                component: "fleet".into(),
-                run_id: None,
-                message: reason.into(),
-            });
-        }
-        let tail = json!(diagnostic_logs(control.logs.tail(10, None, None, None))).to_string();
-        assert!(tail.contains("device revoked") && tail.contains("fleet loop crashed"));
-        assert!(!tail.contains("candidate-"));
-        let output = export_diagnostics(&base, &store, &control.logs).unwrap();
+        supervisor.control.logs.push(LogEntry {
+            ts: 2,
+            level: "error".into(),
+            component: "fleet".into(),
+            run_id: None,
+            message: "device revoked".into(),
+        });
+        let tail = supervisor
+            .dispatch("logs.tail", json!({"run_id": "fixture-run"}))
+            .await
+            .unwrap();
+        assert_eq!(
+            tail["entries"],
+            json!([{
+                "ts": 1, "level": "warn", "component": "runtime", "run_id": "fixture-run", "message": reason
+            }])
+        );
+        let output = supervisor
+            .dispatch("diagnostics.export", json!({}))
+            .await
+            .unwrap();
         let file = fs::File::open(output["path"].as_str().unwrap()).unwrap();
         let mut archive = zip::ZipArchive::new(file).unwrap();
-        let mut names = Vec::new();
-        let mut text = status.to_string();
+        let mut members = BTreeMap::new();
         for i in 0..archive.len() {
             let mut entry = archive.by_index(i).unwrap();
-            names.push(entry.name().to_owned());
+            let mut text = String::new();
             entry.read_to_string(&mut text).unwrap();
+            members.insert(entry.name().to_owned(), text);
         }
-        assert_eq!(names, ["runs/index.json", "logs.json", "versions.json"]);
-        assert!(text.contains("warn"));
-        for sensitive in [
-            "candidate-device-token",
-            "candidate-form-value",
-            "candidate-unrelated-page",
-        ] {
-            assert!(!text.contains(sensitive));
+        assert_eq!(
+            members.keys().map(String::as_str).collect::<Vec<_>>(),
+            ["logs.json", "runs/index.json", "versions.json"]
+        );
+        let rows: Value = serde_json::from_str(&members["runs/index.json"]).unwrap();
+        assert_eq!(rows[0]["run_id"], "fixture-run");
+        assert_eq!(rows[0]["workflow_id"], "reddit/listing");
+        let exported: Value = serde_json::from_str(&members["logs.json"]).unwrap();
+        assert_eq!(exported[0]["message"], "device revoked");
+        assert_eq!(exported[0]["run_id"], Value::Null);
+        assert_eq!(exported[1], tail["entries"][0]);
+        let status_text = status.to_string();
+        let tail_text = tail.to_string();
+        for text in members.values().chain([&status_text, &tail_text]) {
+            for secret in [
+                "candidate-",
+                "fld_old-device-token",
+                "eyJheader.payload.signature",
+            ] {
+                assert!(
+                    !text.contains(secret),
+                    "credential or excluded payload in {text}"
+                );
+            }
         }
     }
 

@@ -13,12 +13,35 @@ const listing = {
 };
 
 describe('activity', () => {
-  it('a failed run keeps its class and step; a succeeded one its item count', () => {
+  it('activity_keeps_failure_message', async () => {
+    const kv = new MemoryKeyValueStore();
+    const activity = createActivity(kv, () => 2_010);
     const failed = activityEntry('job', 'job_1', 'reddit/listing', 'failed', 10, 2_010, {
       version: 'v', run_id: 'r', workflow_id: 'x', status: 'failed',
-      failure_summary: { error_class: 'selector_not_found', failing_step_index: 1, message: 'private form sentinel' },
+      failure_summary: { error_class: 'selector_not_found', failing_step_index: 1, message: [
+        'No posts found for request fld_device_secret',
+        '{"access_token":"access-secret","refresh_token":"refresh-secret"}',
+        'Authorization: Basic authorization-secret',
+        'Cookie: session=cookie-secret; another=other-cookie-secret',
+      ].join('\n') },
     });
-    expect(failed).toMatchObject({ workflow_id: 'reddit/listing', error_class: 'selector_not_found', failing_step: 1, message: 'Page element not found', items: null });
+    const message = [
+      'No posts found for request [redacted]',
+      '{"access_token":"[redacted]","refresh_token":"[redacted]"}',
+      'Authorization: [redacted]',
+      'Cookie: [redacted]',
+    ].join('\n');
+    await activity.record(failed);
+    expect(await kv.get(ACTIVITY_KEY)).toEqual([{...failed, message}]);
+    expect(await activity.list()).toEqual([{...failed, message}]);
+    expect(failed).toMatchObject({ workflow_id: 'reddit/listing', error_class: 'selector_not_found', failing_step: 1, message, items: null });
+
+    const capped = activityEntry('test', 't', 'w', 'failed', 0, 1, { version: 'v', run_id: 'r', workflow_id: 'w', status: 'failed',
+      error: { message: `${'🧭'.repeat(499)} fld_very_private` } });
+    expect(capped.message).toBe(`${'🧭'.repeat(499)} `);
+  });
+
+  it('a succeeded run keeps the item count', () => {
     const ok = activityEntry('test', 't', 'reddit/listing', 'succeeded', 0, 1, { version: 'v', run_id: 'r', workflow_id: 'x', status: 'succeeded', output: { posts: [1, 2, 3], next: 'c' } });
     expect(ok).toMatchObject({ error_class: null, message: null, items: 3 });
     expect(itemCount([1])).toBe(1);
@@ -27,11 +50,16 @@ describe('activity', () => {
 
   it('projects a legacy failure without rewriting its stored message', async () => {
     const kv = new MemoryKeyValueStore();
-    const rows = [{id: 'j', workflow_id: 'w', status: 'failed', finished_at_ms: 42,
-      error_class: 'timeout', message: 'private form sentinel'}];
-    await kv.set(ACTIVITY_KEY, rows);
-    expect((await createActivity(kv, () => 43).list())[0].message).toBe('timeout');
-    expect(await kv.get(ACTIVITY_KEY)).toEqual(rows);
+    const now = ACTIVITY_TTL_MS + 43;
+    const row = {id: 'j', workflow_id: 'w', status: 'failed', finished_at_ms: now - 1,
+      error_class: 'timeout', message: 'Navigation timed out\nCookie: session=private form sentinel'};
+    const activity = createActivity(kv, () => now);
+    await kv.set(ACTIVITY_KEY, [row, {...row, id: 'expired', finished_at_ms: 43}]);
+    expect((await activity.list())[0].message).toBe('Navigation timed out\nCookie: [redacted]');
+    expect(await kv.get(ACTIVITY_KEY)).toEqual([row]);
+    const stored = await kv.get(ACTIVITY_KEY);
+    await activity.list();
+    expect(await kv.get(ACTIVITY_KEY)).toBe(stored);
   });
 
   it('keeps the newest entries first, capped', async () => {

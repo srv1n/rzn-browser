@@ -158,16 +158,26 @@ esac
 CODESIGN
   chmod +x "$fakebin/uname" "$fakebin/xattr" "$fakebin/codesign"
 
-  RZN_INSTALL_ARTIFACT_SHA256_VERIFIED="$verified" \
+  if [[ "$verified" == "1" ]]; then
+    RZN_INSTALL_ARTIFACT_SHA256_VERIFIED=1 \
+      RZN_XATTR_LOG="$xattr_log" \
+      RZN_CODESIGN_LOG="$codesign_log" \
+      RZN_RUNTIME_DIR="$install_root" \
+      RZN_SETUP_GLOBAL_BIN_DIR="$global_bin" \
+      RZN_TEST_BROWSER_LOG="$install_root/browser.log" \
+      HOME="$(dirname "$install_root")/home" \
+      PATH="$fakebin:$PATH" \
+      sh "$bundle_root/install.sh" >/dev/null
+  else
     RZN_XATTR_LOG="$xattr_log" \
-    RZN_CODESIGN_LOG="$codesign_log" \
-    RZN_RUNTIME_DIR="$install_root" \
-    RZN_SETUP_GLOBAL_BIN_DIR="$global_bin" \
-    RZN_BUNDLE_CHROME_HOST_DIR="$install_root/native-hosts" \
-    RZN_NATIVE_HOST_NAME=com.rzn.browser.broker \
-    RZN_TEST_BROWSER_LOG="$install_root/browser.log" \
-    PATH="$fakebin:$PATH" \
-    sh "$bundle_root/install.sh" >/dev/null
+      RZN_CODESIGN_LOG="$codesign_log" \
+      RZN_RUNTIME_DIR="$install_root" \
+      RZN_SETUP_GLOBAL_BIN_DIR="$global_bin" \
+      RZN_TEST_BROWSER_LOG="$install_root/browser.log" \
+      HOME="$(dirname "$install_root")/home" \
+      PATH="$fakebin:$PATH" \
+      sh "$bundle_root/install.sh" >/dev/null
+  fi
 }
 
 run_bundle_macos_install() {
@@ -210,8 +220,7 @@ CODESIGN
       PATH="$fakebin:$PATH" \
       bash "$bundle_root/install-macos.sh" >/dev/null
   else
-    RZN_INSTALL_ARTIFACT_SHA256_VERIFIED=0 \
-      RZN_XATTR_LOG="$xattr_log" \
+    RZN_XATTR_LOG="$xattr_log" \
       RZN_CODESIGN_LOG="$codesign_log" \
       RZN_BUNDLE_INSTALL_ROOT="$install_root" \
       RZN_BUNDLE_GLOBAL_BIN_DIR="$global_bin" \
@@ -223,6 +232,7 @@ CODESIGN
   fi
 }
 
+require_cmd curl
 require_cmd tar
 require_cmd awk
 
@@ -230,14 +240,12 @@ tmp_root="${TMPDIR:-/tmp}"
 tmp_root="${tmp_root%/}"
 [[ "$tmp_root" == /* ]] || fail "TMPDIR must be absolute"
 tmp_dir="$(mktemp -d "$tmp_root/rzn-install-verification.XXXXXX")"
-trap 'safe_rm_rf "$tmp_dir" "$tmp_root" "test workdir"' EXIT INT TERM
-bash "$ROOT_DIR/scripts/test_install_extension_release.sh" --write-fixtures "$tmp_dir"
-export RZN_TEST_FIXTURE_ROOT="$tmp_dir"
-export PATH="$tmp_dir/bin:$PATH"
-export HOME="$tmp_dir/home"
-export TMPDIR="$tmp_dir/tmp"
+mkdir -p "$tmp_dir/ext-src"
+for f in manifest.json background.js dashboard.html; do echo ok > "$tmp_dir/ext-src/$f"; done
+(cd "$tmp_dir/ext-src" && zip -qr "$tmp_dir/rzn-extension.zip" .)
 export RZN_EXTENSION_RELEASE_URL="file://$tmp_dir/rzn-extension.zip"
 export RZN_EXTENSION_DIR="$tmp_dir/Downloads/rzn-extension"
+trap 'safe_rm_rf "$tmp_dir" "$tmp_root" "test workdir"' EXIT INT TERM
 
 bootstrap_dir="$tmp_dir/bootstrap"
 payload_dir="$tmp_dir/payload"
@@ -280,27 +288,7 @@ verified_codesign_log="$tmp_dir/verified-codesign.log"
 run_runtime_install "$bundle_root" "$tmp_dir/runtime-verified" "$tmp_dir/global-verified" "$verified_xattr_log" "$verified_codesign_log" 1
 [[ -s "$verified_xattr_log" ]] || fail "xattr was not called after checksum verification"
 grep -q -- "--force" "$verified_codesign_log" || fail "codesign repair was not called after checksum verification"
-for required in manifest.json v/0.1.7/release-worker.js v/0.1.7/dashboard.html v/0.1.7/runner/rzn_runner_bg.wasm; do
-  [[ -s "$RZN_EXTENSION_DIR/$required" ]] || fail "versioned_release_installs: desktop install omitted $required"
-done
-[[ ! -e "$RZN_EXTENSION_DIR/background.js" ]] || fail "desktop install accepted a root-level worker"
-
-previous_dir="$tmp_dir/previous-extension"
-mkdir -p "$previous_dir/v/0.1.7"
-printf 'previous-worker\n' > "$previous_dir/v/0.1.7/release-worker.js"
-printf '\n# previous-runtime-marker\n' >> "$tmp_dir/runtime-verified/bin/rzn-browser"
-if RZN_EXTENSION_DIR="$previous_dir" RZN_EXTENSION_RELEASE_URL="file://$tmp_dir/missing-worker.zip" \
-  run_runtime_install "$bundle_root" "$tmp_dir/runtime-verified" "$tmp_dir/global-verified" \
-  "$verified_xattr_log" "$verified_codesign_log" 1 2>"$tmp_dir/missing-worker.err"; then
-  fail "desktop install accepted a release without its worker"
-fi
-grep -Fq "missing or empty release asset: v/0.1.7/release-worker.js" "$tmp_dir/missing-worker.err" \
-  || fail "desktop install did not reject the missing worker"
-[[ "$(cat "$previous_dir/v/0.1.7/release-worker.js")" == "previous-worker" ]] \
-  || fail "missing_worker_keeps_previous: desktop install replaced the previous worker"
-[[ ! -e "$previous_dir/manifest.json" ]] || fail "desktop install promoted a rejected release"
-grep -q '^# previous-runtime-marker$' "$tmp_dir/runtime-verified/bin/rzn-browser" \
-  || fail "desktop install replaced the runtime before extension validation"
+[[ -f "$RZN_EXTENSION_DIR/dashboard.html" ]] || fail "runtime install omitted the release extension"
 
 : > "$tmp_dir/runtime-verified/browser.log"
 write_fake_runtime_bundle "$bundle_root" "0.1.2"

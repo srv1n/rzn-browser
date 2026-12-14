@@ -2367,7 +2367,19 @@ impl SupervisorState {
             "cloud.set_config" => self.cloud_set_config(params).await,
             "cloud.clear_config" => self.cloud_clear_config().await,
             // FLA-T-0003, BFL-T-0027: fleet loops (one per browser) and the Account page.
+            "fleet.status" => Ok(crate::supervisor_control::scrubbed_fleet_status(
+                &crate::supervisor_fleet::fleet_status_rpc(&params),
+                &crate::supervisor_control::DiagnosticScrubber::open(&self.paths.app_base),
+            )),
             m if m.starts_with("fleet.") => Box::pin(crate::supervisor_fleet::fleet_rpc(m, &params)).await,
+            "account.status" => {
+                let mut status = Box::pin(crate::fleet_cli::signin::account_rpc(method, &params)).await?;
+                status["fleet"] = crate::supervisor_control::scrubbed_fleet_status(
+                    &status["fleet"],
+                    &crate::supervisor_control::DiagnosticScrubber::open(&self.paths.app_base),
+                );
+                Ok(status)
+            }
             m if m.starts_with("account.") => Box::pin(crate::fleet_cli::signin::account_rpc(m, &params)).await,
             "runs.list" => {
                 let filter: RunListFilter =
@@ -2484,9 +2496,17 @@ impl SupervisorState {
                 self.control.refresh_snapshot_cache(&self.run_store)?;
                 Ok(json!({"ok": true}))
             }
-            "logs.tail" => Ok(
-                json!({"entries":crate::supervisor_control::diagnostic_logs(self.control.logs.tail(params.get("limit").and_then(Value::as_u64).unwrap_or(100) as usize,params.get("level").and_then(Value::as_str),params.get("component").and_then(Value::as_str),params.get("run_id").and_then(Value::as_str)))}),
-            ),
+            "logs.tail" => {
+                let entries = self.control.logs.tail(
+                    params.get("limit").and_then(Value::as_u64).unwrap_or(100) as usize,
+                    params.get("level").and_then(Value::as_str),
+                    params.get("component").and_then(Value::as_str),
+                    params.get("run_id").and_then(Value::as_str),
+                );
+                let scrubber =
+                    crate::supervisor_control::DiagnosticScrubber::open(&self.paths.app_base);
+                Ok(json!({"entries": crate::supervisor_control::diagnostic_logs(entries, &scrubber)}))
+            }
             "diagnostics.export" => crate::supervisor_control::export_diagnostics(
                 &self.paths.app_base,
                 &self.run_store,
