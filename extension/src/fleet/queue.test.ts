@@ -20,7 +20,7 @@ function deferred() {
   return {promise, resolve};
 }
 
-it('queued_local_waits_no_busy: FIFO per site, fair rotation, a paused site skips its turn', async () => {
+it('one_job_per_site_fair_order: independent sites advance while a paused site waits', async () => {
   const kv = new MemoryKeyValueStore();
   await saveSitePauses(kv, [{system: 'Paused', reason: 'site_challenge', until_ms: Date.now() + 500}]);
   const queue = createSiteQueue(createJobGate(kv), kv);
@@ -35,12 +35,12 @@ it('queued_local_waits_no_busy: FIFO per site, fair rotation, a paused site skip
   expect(submit('p1', 'paused').status).toBe('queued');
   await queue.ready;
   expect(submit('a1', 'a').status).toBe('running');
-  for (const id of ['a2', 'a3', 'b1', 'b2', 'c1']) expect(submit(id, id[0]).status).toBe('queued');
+  for (const id of ['a2', 'a3', 'b1', 'b2', 'c1']) expect(submit(id, id[0]).status).toBe(id.endsWith('1') ? 'running' : 'queued');
   await vi.advanceTimersByTimeAsync(100);
-  expect(timeline).toEqual(['a1:60000']);
+  expect(timeline).toEqual(['a1:60000', 'b1:60000', 'c1:60000', 'b2:60000']);
   first.resolve();
   await vi.advanceTimersByTimeAsync(0);
-  expect(timeline).toEqual(['a1:60000', 'b1:59900', 'c1:59900', 'a2:59900', 'b2:59900', 'a3:59900']);
+  expect(timeline).toEqual(['a1:60000', 'b1:60000', 'c1:60000', 'b2:60000', 'a2:59900', 'a3:59900']);
   await vi.advanceTimersByTimeAsync(400);
   expect(timeline[timeline.length - 1]).toBe('p1:59500');
 });
@@ -191,7 +191,7 @@ it('site_queue_and_poll_race: a lost slot gives back a safe read; concurrent off
   });
   const poll = boot.client.checkIn();
   await polling.promise;
-  expect(boot.queue!.submit(request('cli'), () => local.promise).status).toBe('running');
+  expect(boot.queue!.submit(request('cli', 'fixture'), () => local.promise).status).toBe('running');
   reply.resolve();
   await poll;
   expect(posts[0]).toMatchObject({job_id: 'lost', status: 'aborted',
@@ -213,4 +213,27 @@ it('site_queue_and_poll_race: a lost slot gives back a safe read; concurrent off
   await boot.jobs!.idle();
   expect(posts.map(post => [post.job_id, post.status])).toEqual([['lost', 'aborted'], ['two', 'aborted'], ['one', 'succeeded']]);
   expect(boot.gate.current()).toBeNull();
+});
+
+it('queued_local_waits_no_busy: Reddit and LinkedIn overlap, Reddit aliases never overlap', async () => {
+  const kv = new MemoryKeyValueStore();
+  const gate = createJobGate(kv);
+  const queue = createSiteQueue(gate, kv);
+  await queue.ready;
+  const first = deferred(), second = deferred();
+  const order: string[] = [];
+  queue.submit(request('r1', 'reddit'), async () => { order.push('r1'); await first.promise; });
+  queue.submit(request('r2', 'https://old.reddit.com/r/test'), async () => { order.push('r2'); });
+  queue.submit(request('l1', 'linkedin'), async () => { order.push('l1'); await second.promise; });
+  await vi.advanceTimersByTimeAsync(1);
+  expect(order).toEqual(['r1', 'l1']);
+  expect(gate.reserve('server:other', Date.now() + 100, 'www.reddit.com')).toBeNull();
+  expect(queue.status('paired', 'r2')?.status).toBe('queued');
+  first.resolve();
+  await vi.advanceTimersByTimeAsync(1);
+  expect(order).toEqual(['r1', 'l1', 'r2']);
+  expect(queue.status('paired', 'l1')?.status).toBe('running');
+  second.resolve();
+  await vi.advanceTimersByTimeAsync(1);
+  expect(queue.available()).toBe(true);
 });

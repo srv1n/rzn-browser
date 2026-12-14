@@ -367,7 +367,7 @@ export function createJobRunner(deps: JobRunnerDeps): JobRunner {
         if (await hasResult(record) || signal.aborted) return;
         const site = job.workflow_id.split('/')[0];
         if (!current && (!deps.queue || deps.queue.available(site))) {
-          reservation = deps.gate?.reserve(serverHolder(job.job_id), record.lease_expires_at_ms) ?? undefined;
+          reservation = deps.gate?.reserve(serverHolder(job.job_id), record.lease_expires_at_ms, deps.queue ? site : undefined) ?? undefined;
         }
         if (current || (deps.gate && !reservation)) {
           if (current?.record.job_id === job.job_id) return;

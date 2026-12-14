@@ -1,7 +1,6 @@
-// One job at a time across server jobs and local runs (BFL-T-0037; backend
-// docs/plans/browser-fleet/extension-runner.md section 3.1).
-//
-// The gate has one holder: `server:<job_id>` (a fleet job this extension claimed) or
+// Whole jobs reserve independent site slots. Legacy unscoped runs require exclusive access.
+// The lease and session-storage rules below describe the legacy hold only.
+// The legacy gate has one holder: `server:<job_id>` (a fleet job this extension claimed) or
 // `local:<session_id>` (a run the CLI or desktop app drives over the native broker). Every hold
 // has a lease; a holder that vanishes (a dropped broker, a dead worker) frees the gate when its
 // lease ends, never later. The hold is mirrored to `chrome.storage.session`, so a restarted worker
@@ -14,6 +13,7 @@
 //
 // Also here: the slow retry of a native host that is not installed (standalone browsers).
 
+import { createSiteSlots } from './siteSlots';
 import type { KeyValueStore } from './catalog';
 
 export const GATE_KEY = 'fleet.gate';
@@ -46,7 +46,8 @@ export interface JobGate {
   ready: Promise<void>;
   /** The live hold, or null. An expired hold is dropped here. */
   current(): GateHold | null;
-  reserve(holder: string, untilMs: number): Reservation | null;
+  reserve(holder: string, untilMs: number, site?: string): Reservation | null;
+  available(site?: string): boolean;
   /** Take or renew the gate for `holder` until `untilMs`; refused while someone else holds it. */
   acquire(holder: string, untilMs: number): AcquireResult;
   /** Free the gate if `holder` holds it. */
@@ -54,6 +55,10 @@ export interface JobGate {
 }
 
 export function createJobGate(kv: KeyValueStore, now: () => number = Date.now): JobGate {
+  // Unscoped legacy operations require the entire profile. Scoped jobs
+  // share the profile but keep their own site until execution settles.
+  const slots = createSiteSlots(now);
+  const scoped = new Set<GateHold>();
   let hold: GateHold | null = null;
   let reserved: GateHold | null = null;
   // A write issued before the record is read must not be overwritten by it.
@@ -79,13 +84,32 @@ export function createJobGate(kv: KeyValueStore, now: () => number = Date.now): 
       reserved = null;
       persist();
     }
-    return hold;
+    return hold ?? scoped.values().next().value ?? null;
   }
 
   return {
     ready,
     current,
-    reserve(holder, untilMs) {
+    available(site) {
+      current();
+      return !hold && slots.available(site);
+    },
+    reserve(holder, untilMs, site) {
+      if (site !== undefined) {
+        current();
+        if (hold || !Number.isSafeInteger(untilMs) || untilMs <= now()) return null;
+        const slot = slots.tryAcquire(site, untilMs);
+        if (!slot) return null;
+        const token = {holder, until_ms: untilMs};
+        scoped.add(token);
+        return {
+          current: () => slot.current(),
+          release() {
+            scoped.delete(token);
+            slot.release();
+          },
+        };
+      }
       if (current() || !Number.isSafeInteger(untilMs) || untilMs <= now()) return null;
       const token = { holder, until_ms: untilMs };
       reserved = hold = token;
@@ -101,7 +125,7 @@ export function createJobGate(kv: KeyValueStore, now: () => number = Date.now): 
     },
     acquire(holder, untilMs) {
       const live = current();
-      if (live && (reserved || live.holder !== holder)) {
+      if (live && (scoped.size || reserved || live.holder !== holder)) {
         return { ok: false, held_by: live.holder, remaining_ms: Math.max(0, live.until_ms - now()) };
       }
       hold = { holder, until_ms: untilMs };
@@ -109,7 +133,7 @@ export function createJobGate(kv: KeyValueStore, now: () => number = Date.now): 
       return { ok: true };
     },
     release(holder) {
-      if (current()?.holder !== holder || reserved) return;
+      if (scoped.size || current()?.holder !== holder || reserved) return;
       hold = null;
       persist();
     },

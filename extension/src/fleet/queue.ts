@@ -1,6 +1,7 @@
 // One in-memory local queue per extension worker. A reconnect on the same pairing
 // sees its own pending work and recent replies. A worker restart is a new attempt
 // boundary: no persisted executable closures, payloads or local outputs.
+import { normalizeSiteKey } from './siteSlots';
 import { activeSitePauses, type KeyValueStore } from './catalog';
 import type { FleetSitePause, RunResultLike } from './contract';
 import { localHolder, type JobGate, type Reservation } from './gate';
@@ -41,7 +42,7 @@ interface Entry {
 }
 
 const key = (requester: string, jobId: string) => JSON.stringify([requester, jobId]);
-const siteKey = (site: string) => site.trim().toLowerCase();
+const siteKey = (site: string) => normalizeSiteKey(site) ?? '';
 
 // Inputs arrive as JSON. Sort keys so a reconnect may reserialize the same object.
 function fingerprint(site: string, account: string, payload: unknown): string {
@@ -54,7 +55,7 @@ function fingerprint(site: string, account: string, payload: unknown): string {
 export function createSiteQueue(gate: JobGate, kv: KeyValueStore, now = Date.now) {
   const records = new Map<string, Entry>();
   const waiting = new Map<string, Entry[]>();
-  let active: Entry | undefined;
+  const active = new Map<string, Entry>();
   let timer: ReturnType<typeof setTimeout> | undefined;
   let initialized = false;
   let unavailable = false;
@@ -92,7 +93,7 @@ export function createSiteQueue(gate: JobGate, kv: KeyValueStore, now = Date.now
   }
 
   async function run(entry: Entry, lease: Reservation) {
-    const cancelled = () => active !== entry || entry.forgetAt !== undefined || !lease.current()
+    const cancelled = () => active.get(entry.site) !== entry || entry.forgetAt !== undefined || !lease.current()
       || now() >= entry.deadline || unavailable || pausedUntil(entry.site) > now();
     try {
       const result = cancelled() ? undefined : await entry.run!(entry.deadline - now(), cancelled);
@@ -104,8 +105,8 @@ export function createSiteQueue(gate: JobGate, kv: KeyValueStore, now = Date.now
       finish(entry, now() >= entry.deadline ? {status: 'expired'} : {status: 'failed', error_code: 'runner_failed'});
     } finally {
       lease.release();
-      if (active !== entry) return;
-      active = undefined;
+      if (active.get(entry.site) !== entry) return;
+      active.delete(entry.site);
       // Round robin among sites. Keep arrival order within a site (including each account).
       const rest = waiting.get(entry.site);
       if (rest) {
@@ -125,26 +126,26 @@ export function createSiteQueue(gate: JobGate, kv: KeyValueStore, now = Date.now
     for (const [id, entry] of records) {
       if (entry.deadline <= at) finish(entry, {status: 'expired'});
       if (unavailable) finish(entry, {status: 'failed', error_code: 'queue_unavailable'});
-      if (entry.forgetAt !== undefined && entry.forgetAt <= at && active !== entry) records.delete(id);
+      if (entry.forgetAt !== undefined && entry.forgetAt <= at && active.get(entry.site) !== entry) records.delete(id);
       else if (entry.forgetAt === undefined) wake = Math.min(wake, entry.deadline);
-      else if (active !== entry) wake = Math.min(wake, entry.forgetAt);
+      else if (active.get(entry.site) !== entry) wake = Math.min(wake, entry.forgetAt);
     }
 
     for (const [site, line] of waiting) {
       const pending = line.filter(e => e.forgetAt === undefined);
       if (!pending.length) { waiting.delete(site); continue; }
       waiting.set(site, pending);
-      if (!initialized || active) continue;
+      if (!initialized || active.has(site)) continue;
       const until = pausedUntil(site);
       if (until > at) { wake = Math.min(wake, until); continue; }
       const entry = pending[0];
-      const lease = gate.reserve(localHolder('queue'), entry.deadline);
+      const lease = gate.reserve(localHolder('queue'), entry.deadline, site);
       if (!lease) {
         // An external holder (e.g. a fleet job) may release before its lease ends.
         wake = Math.min(wake, at + 250);
         continue;
       }
-      active = entry;
+      active.set(site, entry);
       pending.shift();
       if (!pending.length) waiting.delete(site);
       entry.reply = {job_id: entry.reply.job_id, status: 'running'};
@@ -209,7 +210,7 @@ export function createSiteQueue(gate: JobGate, kv: KeyValueStore, now = Date.now
     },
     available(site?: string): boolean {
       pump();
-      return initialized && !unavailable && !active && !gate.current()
+      return initialized && !unavailable && (!site ? active.size === 0 : !active.has(siteKey(site))) && gate.available(site)
         && (!site || pausedUntil(siteKey(site)) <= now());
     },
   };
