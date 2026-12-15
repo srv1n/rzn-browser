@@ -477,7 +477,7 @@ export class FrameRouter {
         break;
         
       case 'Page.frameDetached':
-        this.handleFrameDetached(params);
+        this.handleFrameDetached(params, source.sessionId);
         break;
     }
   }
@@ -536,7 +536,7 @@ export class FrameRouter {
     console.log(`[FrameRouter] Target detached: ${targetId || 'unknown'} (session ${sessionId})`);
     
     // Remove from target sessions
-    if (targetId) {
+    if (targetId && this.targetSessions.get(targetId) === sessionId) {
       this.targetSessions.delete(targetId);
     }
     this.sessions.delete(sessionId);
@@ -601,8 +601,11 @@ export class FrameRouter {
   /**
    * Handle Page.frameDetached
    */
-  private handleFrameDetached(params: any): void {
+  private handleFrameDetached(params: any, sourceSession?: string): void {
     const { frameId } = params;
+    // During a process swap the new renderer can report its context before
+    // the old renderer reports losing the frame. Only drop the old mapping.
+    if (params.reason === 'swap' && this.frameToSession.get(frameId) !== sourceSession) return;
     
     console.log(`[FrameRouter] Frame detached: ${frameId}`);
     this.routes.delete(frameId);
