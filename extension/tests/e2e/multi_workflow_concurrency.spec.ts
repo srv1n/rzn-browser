@@ -1,3 +1,4 @@
+import { wakeBackground } from '../fixtures/wake-background';
 import { chromium, test, expect, type BrowserContext, type Worker } from '@playwright/test';
 import fs from 'fs';
 import http from 'http';
@@ -25,27 +26,14 @@ function startServer(html: string): Promise<{ url: string; close: () => Promise<
   });
 }
 
-function findBackgroundWorker(context: BrowserContext): Worker | undefined {
-  return context.serviceWorkers().find(w => w.url().includes('/background.js'));
-}
-
 async function waitForBackgroundHelper(
   context: BrowserContext,
   helperName: string,
   timeout = 30000,
 ): Promise<Worker> {
-  let worker = findBackgroundWorker(context);
-  if (!worker) {
-    try {
-      worker = await context.waitForEvent('serviceworker', { timeout });
-    } catch {
-      worker = undefined;
-    }
-  }
-
+  let worker = await wakeBackground(context);
   await expect.poll(async () => {
-    worker = worker || findBackgroundWorker(context);
-    if (!worker) return false;
+    worker = context.serviceWorkers().filter(w => w.url().endsWith('/background.js')).at(-1) ?? worker;
     try {
       return await worker.evaluate(
         name => typeof (globalThis as any)[name] === 'function',
