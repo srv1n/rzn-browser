@@ -331,6 +331,7 @@ impl FleetDelivery {
 /// Immutable server-issued binding. The operation identifies the exact approved
 /// workflow revision, account, action, target and payload. A lease is not an ID.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(deny_unknown_fields)]
 pub struct FleetWriteIntent {
     pub tenant_id: String,
@@ -344,6 +345,7 @@ pub struct FleetWriteIntent {
 /// Persist before acknowledging. An exact retry gets the same receipt ID,
 /// never a new permission to act.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(deny_unknown_fields)]
 pub struct FleetWriteIntentAck {
     pub intent: FleetWriteIntent,
@@ -353,6 +355,7 @@ pub struct FleetWriteIntentAck {
 
 /// Identity and digest of the separately verified result. No raw output here.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(deny_unknown_fields)]
 pub struct FleetWriteReceipt {
     pub intent: FleetWriteIntent,
