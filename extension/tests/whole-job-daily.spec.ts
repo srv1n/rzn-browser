@@ -201,6 +201,10 @@ async function runCase(stack: Stack, site: Site, item: DailyCase, entry: Catalog
     const artifactPath = shots[0].path;
     const png = await fileBelow(stack.dir, artifactPath);
     expect(png.subarray(0, 8).toString('hex')).toBe('89504e470d0a1a0a');
+    // Only isolated loopback fixtures are captured here. Preserve both sides
+    // beyond profile teardown so a byte mismatch can be diagnosed.
+    await test.info().attach(side + '-' + png.readUInt32BE(16) + 'x' + png.readUInt32BE(20) + '.png',
+      { body: png, contentType: 'image/png' });
     const copy = await fileBelow(stack.dir, outputFile);
     expect(hash(copy)).toBe(hash(png));
     files = { 'screenshot.png': hash(png), 'requested.png': hash(copy) };
