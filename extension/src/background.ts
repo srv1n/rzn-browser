@@ -3927,25 +3927,33 @@ async function captureScreenshotForTab(
     return withCdpLock(tabId, async () => {
       // Chrome's debugger infobar can shrink the content area on attach.
       // Preserve the viewport the requester saw, including its bottom edge.
-      const before = await chrome.tabs.get(tabId);
-      if (!before.width || !before.height) throw new Error('Missing screenshot viewport dimensions');
+      const size = await chrome.tabs.get(tabId);
       const [viewport] = await chrome.scripting.executeScript({
-        target: {tabId, frameIds: [0]}, func: () => ({x: window.scrollX, y: window.scrollY}),
+        target: {tabId, frameIds: [0]},
+        func: () => devicePixelRatio,
       });
-      const beforeScroll = viewport?.result;
-      if (!beforeScroll) throw new Error('Missing screenshot viewport position');
+      const dpr = viewport?.result;
+      if (!size.width || !size.height || !dpr) throw new Error('Missing screenshot viewport dimensions');
       const id = 'viewport-' + crypto.randomUUID();
       const handle = await cdpSessionManager.acquire(id, tabId);
+      let overridden = false;
       try {
+        // A clip taller than the painted surface can tile its first rows at
+        // the bottom. Restore the original CSS viewport before capturing the
+        // surface itself. Do not change the scroll position or activate a tab.
+        await handle.sendCommand('Emulation.setDeviceMetricsOverride', {
+          width: size.width, height: size.height, deviceScaleFactor: dpr, mobile: false,
+        });
+        overridden = true;
         const format = normalizeScreenshotFormat(opts.format);
         const shot: any = await handle.sendCommand('Page.captureScreenshot', {
-          format, fromSurface: true, captureBeyondViewport: true,
-          clip: {x: beforeScroll.x, y: beforeScroll.y, width: before.width, height: before.height, scale: 1},
+          format, fromSurface: true, captureBeyondViewport: false,
           ...(format === 'jpeg' && {quality: clampScreenshotQuality(opts.quality)}),
         });
         if (!shot?.data) throw new Error('Chrome returned an empty screenshot');
         return 'data:image/' + format + ';base64,' + shot.data;
       } finally {
+        if (overridden) await handle.sendCommand('Emulation.clearDeviceMetricsOverride').catch(() => {});
         await cdpSessionManager.releaseSession(id);
       }
     });
