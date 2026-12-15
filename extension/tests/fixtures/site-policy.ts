@@ -79,12 +79,14 @@ export async function withSitePolicyFixture(
     });
     await context.route('**/*', route => new URL(route.request().url()).origin === origin ? route.continue() : route.abort());
     const worker = await wakeBackground(context);
-    await expect.poll(async () => worker.evaluate(() => ({
+    await expect.poll(async () => worker.evaluate(async () => ({
       bridge: typeof (globalThis as any).__rznTestHandleBrokerMessage,
-      demo: Array.isArray((globalThis as any).__rznWholeJobInvocations),
-      updaterDisabled: (globalThis as any).__rznUpdater === null,
-    })), { timeout: 10_000, message: 'load the unpublished demo build with its test bridge enabled' })
-      .toEqual({ bridge: 'function', demo: true, updaterDisabled: true });
+      consumer: typeof (globalThis as any).__rznTestJob,
+      demo: typeof (globalThis as any).__rznWholeJobInvocations,
+      updaterDisabled: (globalThis as any).__rznUpdater === null ||
+        await (globalThis as any).__rznUpdater?.check() === 'disabled',
+    })), { timeout: 10_000, message: 'verify the test bridge, whole-job consumer and disabled updater' })
+      .toEqual({ bridge: 'function', consumer: 'function', demo: 'undefined', updaterDisabled: true });
     await worker.evaluate(() => {
       const g = globalThis as any;
       g.__sitePolicyDebuggerAttempts = 0;

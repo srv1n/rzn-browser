@@ -666,7 +666,7 @@ test.describe('Multi-workflow concurrency e2e', () => {
 
     const worker = await waitForBackgroundHelper(context, '__rznTestRunWorkflowSteps');
 
-    const jobStates = await worker.evaluate(async ({ baseUrl }) => {
+    const { bindings, jobStates } = await worker.evaluate(async ({ baseUrl }) => {
       const runSteps = (globalThis as any).__rznTestRunWorkflowSteps;
       if (typeof runSteps !== 'function') {
         throw new Error('Missing __rznTestRunWorkflowSteps');
@@ -717,16 +717,20 @@ test.describe('Multi-workflow concurrency e2e', () => {
         });
       }
 
-      return states;
+      const getSession = (globalThis as any).__rznTestGetWorkflowSession;
+      return {
+        bindings: [getSession('session-a')?.workflowTabId, getSession('session-b')?.workflowTabId],
+        jobStates: states,
+      };
     }, { baseUrl: srv.url });
 
-    const bySearch = new Map<string, string>();
-    for (const item of jobStates) {
-      bySearch.set(item.search, item.value);
-    }
-
-    expect(bySearch.get('?job=a')).toBe('SessionA');
-    expect(bySearch.get('?job=b')).toBe('SessionB');
+    expect(bindings, 'each workflow should bind a dedicated tab').toEqual([expect.any(Number), expect.any(Number)]);
+    expect(bindings[0]).not.toBe(bindings[1]);
+    expect(jobStates).toHaveLength(2);
+    expect(jobStates).toEqual(expect.arrayContaining([
+      { search: '?job=a', value: 'SessionA', tabId: bindings[0] },
+      { search: '?job=b', value: 'SessionB', tabId: bindings[1] },
+    ]));
 
     await context.close();
     await srv.close();
@@ -794,10 +798,11 @@ test.describe('Multi-workflow concurrency e2e', () => {
       return { enableA, enableB, contextA, contextB };
     }, { baseUrl: srv.url });
 
-    expect(responses.enableA?.success).toBeTruthy();
-    expect(responses.enableB?.success).toBeTruthy();
-    expect(responses.contextA?.success).toBeTruthy();
-    expect(responses.contextB?.success).toBeTruthy();
+    expect(responses.enableA, 'enable debug for cdp-a').toMatchObject({ success: true, result: { tab_id: expect.any(Number) } });
+    expect(responses.enableB, 'enable debug for cdp-b').toMatchObject({ success: true, result: { tab_id: expect.any(Number) } });
+    expect(responses.enableA.result.tab_id).not.toBe(responses.enableB.result.tab_id);
+    expect(responses.contextA, 'read CDP context for cdp-a').toMatchObject({ success: true });
+    expect(responses.contextB, 'read CDP context for cdp-b').toMatchObject({ success: true });
     expect(responses.contextA?.result).toBeTruthy();
     expect(responses.contextB?.result).toBeTruthy();
 

@@ -31,7 +31,7 @@ function readFixture(name: string): string {
 test.describe('Observe → Extract → Act → Extract (local fixtures)', () => {
   test('search-like page: observe list, extract rows, click open, extract detail', async () => {
     const extensionPath = path.resolve(__dirname, '../../dist/chrome');
-    const userDataDir = path.resolve(__dirname, '../../.pw-user-data');
+    const userDataDir = ''; // Playwright owns a fresh temporary profile for this test.
 
     const context = await chromium.launchPersistentContext(userDataDir, {
       headless: process.env.RZN_PW_HEADFUL !== '1',
@@ -120,7 +120,7 @@ test.describe('Observe → Extract → Act → Extract (local fixtures)', () => 
 
   test('nested table: extraction plan list mode parses rows', async () => {
     const extensionPath = path.resolve(__dirname, '../../dist/chrome');
-    const userDataDir = path.resolve(__dirname, '../../.pw-user-data');
+    const userDataDir = ''; // Playwright owns a fresh temporary profile for this test.
 
     const context = await chromium.launchPersistentContext(userDataDir, {
       headless: process.env.RZN_PW_HEADFUL !== '1',

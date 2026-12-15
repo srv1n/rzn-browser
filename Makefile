@@ -188,6 +188,10 @@ test-ext-e2e-run:
 # Convenience target: build extension and run e2e
 test-ext-e2e: export RZN_PAGE_TEST_BRIDGE_ENABLED := 1
 test-ext-e2e: export RZN_E2E_NATIVE_JOBS := 1
+# A separately built base stack enables the actual side-by-side comparisons.
+ifneq ($(strip $(RZN_BASE_BROWSER_BIN)),)
+test-ext-e2e: export RZN_E2E_PARITY := 1
+endif
 test-ext-e2e: build-rust build-ext test-ext-e2e-install test-ext-e2e-run
 	@echo "✅ Extension e2e complete"
 

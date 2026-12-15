@@ -1,12 +1,29 @@
-import { chromium, test, expect } from '@playwright/test';
+import { chromium, test, expect, type Page, type Worker } from '@playwright/test';
 import fs from 'fs';
 import http from 'http';
 import path from 'path';
 import { fileURLToPath } from 'url';
+import { wakeBackground } from '../fixtures/wake-background';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 const CONTENT_SCRIPT_PROTOCOL_PATTERN = /^rzn-cs-\d{4}-\d{2}-\d{2}-\d+$/;
+
+async function activateFixtureTab(page: Page, worker: Worker) {
+  // First install opens the account dashboard and can take focus from the fixture.
+  const dashboard = new URL('dashboard.html#account', worker.url()).href;
+  await expect.poll(() => worker.evaluate(async url => {
+    const tabs = globalThis.chrome?.tabs;
+    return typeof tabs?.query === 'function' && (await tabs.query({})).some(tab => tab.url === url);
+  }, dashboard), { timeout: 10000 }).toBe(true);
+  await page.bringToFront();
+  await expect.poll(() => worker.evaluate(async () => {
+    const tabs = globalThis.chrome?.tabs;
+    if (typeof tabs?.query !== 'function') return undefined;
+    const [tab] = await tabs.query({ active: true, lastFocusedWindow: true });
+    return tab?.url;
+  })).toBe(page.url());
+}
 
 function startServer(html: string): Promise<{ url: string; close: () => Promise<void> }> {
   return new Promise((resolve) => {
@@ -237,7 +254,7 @@ const SHADOW_TEXTAREA_HTML = `
 test.describe('Enhanced actions e2e', () => {
   test('fill_input_field appends when clear_first is false and emits typing events', async () => {
     const extensionPath = path.resolve(__dirname, '../../dist/chrome');
-    const userDataDir = path.resolve(__dirname, '../../.pw-user-data');
+    const userDataDir = ''; // Playwright owns a fresh temporary profile for this test.
 
     const context = await chromium.launchPersistentContext(userDataDir, {
       headless: process.env.RZN_PW_HEADFUL !== '1',
@@ -348,7 +365,7 @@ test.describe('Enhanced actions e2e', () => {
 
   test('click/fill/press/wait/scroll/extract work via enhanced handlers', async () => {
     const extensionPath = path.resolve(__dirname, '../../dist/chrome');
-    const userDataDir = path.resolve(__dirname, '../../.pw-user-data');
+    const userDataDir = ''; // Playwright owns a fresh temporary profile for this test.
 
     const context = await chromium.launchPersistentContext(userDataDir, {
       headless: process.env.RZN_PW_HEADFUL !== '1',
@@ -453,7 +470,7 @@ test.describe('Enhanced actions e2e', () => {
 
   test('take_screenshot returns a data URL', async () => {
     const extensionPath = path.resolve(__dirname, '../../dist/chrome');
-    const userDataDir = path.resolve(__dirname, '../../.pw-user-data');
+    const userDataDir = ''; // Playwright owns a fresh temporary profile for this test.
 
     const context = await chromium.launchPersistentContext(userDataDir, {
       headless: process.env.RZN_PW_HEADFUL !== '1',
@@ -622,12 +639,9 @@ test.describe('Enhanced actions e2e', () => {
       ],
     });
 
-    const page = await context.newPage();
-    await page.goto('https://example.com');
+    await context.newPage();
 
-    const worker =
-      context.serviceWorkers().find(w => w.url().includes('background')) ||
-      (await context.waitForEvent('serviceworker'));
+    const worker = await wakeBackground(context);
 
     await expect.poll(async () => {
       return worker.evaluate(() => typeof (globalThis as any).__rznTestRunWorkflowSteps === 'function');
@@ -672,13 +686,10 @@ test.describe('Enhanced actions e2e', () => {
       ],
     });
 
-    const page = await context.newPage();
-    await page.goto('https://example.com');
-
     const srv = await startServer(DEBUG_HTML);
-    const worker =
-      context.serviceWorkers().find(w => w.url().includes('background')) ||
-      (await context.waitForEvent('serviceworker'));
+    const page = await context.newPage();
+    await page.goto(new URL('/bootstrap', srv.url).href);
+    const worker = await wakeBackground(context);
 
     await expect.poll(async () => {
       return worker.evaluate(() => typeof chrome.tabs?.query === 'function');
@@ -732,7 +743,7 @@ test.describe('Enhanced actions e2e', () => {
     }, { url: srv.url });
 
     expect(observed.ok).toBeTruthy();
-    expect(observed.url).toContain('127.0.0.1');
+    expect(observed.url).toBe(srv.url);
     expect(observed.handshake?.protocol_version).toMatch(CONTENT_SCRIPT_PROTOCOL_PATTERN);
     expect(observed.execute?.result?.result).toBe('RZN Debug Tools Fixture');
     expect(observed.title).toBe('RZN Debug Tools Fixture');
@@ -759,32 +770,27 @@ test.describe('Enhanced actions e2e', () => {
     const srv = await startServer(DEBUG_HTML);
     await page.goto(srv.url);
 
-    const worker =
-      context.serviceWorkers().find(w => w.url().includes('background')) ||
-      (await context.waitForEvent('serviceworker'));
+    const worker = await wakeBackground(context);
 
     const expectedTitle = await page.title();
-
-    await expect.poll(async () => {
-      return worker.evaluate(() => typeof chrome.tabs?.query === 'function');
-    }, { timeout: 5000 }).toBeTruthy();
 
     let observed: any = null;
     await expect
       .poll(async () => {
-        observed = await worker.evaluate(async ({ expectedTitle, protocolPattern }) => {
+        observed = await worker.evaluate(async ({ expectedTitle, fixtureUrl, protocolPattern }) => {
           const delay = (ms: number) => new Promise(resolve => setTimeout(resolve, ms));
           const contentScriptProtocolPattern = new RegExp(protocolPattern);
-          if (typeof chrome.tabs?.query !== 'function') {
+          const tabs = globalThis.chrome?.tabs;
+          if (typeof tabs?.query !== 'function') {
             return { ok: false, reason: 'tabs-api-unavailable' };
           }
-          const [tab] = await chrome.tabs.query({ active: true, currentWindow: true });
-          if (!tab?.id) return { ok: false, reason: 'no-active-tab' };
+          const tab = (await tabs.query({})).find(tab => tab.url === fixtureUrl);
+          if (!tab?.id) return { ok: false, reason: 'fixture-tab-unavailable' };
 
           let handshake: any = null;
           for (let i = 0; i < 10; i += 1) {
             try {
-              handshake = await chrome.tabs.sendMessage(tab.id, { cmd: 'rzn_handshake' });
+              handshake = await tabs.sendMessage(tab.id, { cmd: 'rzn_handshake' });
               break;
             } catch {
               await delay(150);
@@ -795,7 +801,7 @@ test.describe('Enhanced actions e2e', () => {
             return { ok: false, reason: 'handshake-failed', handshake };
           }
 
-          const execute = await chrome.tabs.sendMessage(tab.id, {
+          const execute = await tabs.sendMessage(tab.id, {
             cmd: 'rzn_execute_step',
             req_id: 'pw-versioned-execute-step',
             payload: {
@@ -806,7 +812,7 @@ test.describe('Enhanced actions e2e', () => {
             },
           });
 
-          const domSnapshot = await chrome.tabs.sendMessage(tab.id, {
+          const domSnapshot = await tabs.sendMessage(tab.id, {
             cmd: 'rzn_get_dom_snapshot',
             req_id: 'pw-versioned-dom-snapshot',
             payload: {
@@ -828,10 +834,10 @@ test.describe('Enhanced actions e2e', () => {
             execute,
             domSnapshot,
           };
-        }, { expectedTitle, protocolPattern: CONTENT_SCRIPT_PROTOCOL_PATTERN.source });
-        return observed?.ok === true;
+        }, { expectedTitle, fixtureUrl: srv.url, protocolPattern: CONTENT_SCRIPT_PROTOCOL_PATTERN.source });
+        return observed;
       }, { timeout: 10000 })
-      .toBeTruthy();
+      .toMatchObject({ ok: true });
 
     expect(observed.handshake?.protocol_version).toMatch(CONTENT_SCRIPT_PROTOCOL_PATTERN);
     expect(observed.execute?.result?.result).toBe(expectedTitle);
@@ -860,22 +866,13 @@ test.describe('Enhanced actions e2e', () => {
     const srv = await startServer(DEBUG_HTML);
     await page.goto(srv.url);
 
-    const worker =
-      context.serviceWorkers().find(w => w.url().includes('background')) ||
-      (await context.waitForEvent('serviceworker'));
+    const worker = await wakeBackground(context);
 
     const expectedTitle = await page.title();
 
-    await expect.poll(async () => {
-      return worker.evaluate(() => typeof chrome.tabs?.query === 'function');
-    }, { timeout: 5000 }).toBeTruthy();
+    await activateFixtureTab(page, worker);
 
     const resp = await worker.evaluate(async () => {
-      const [tab] = await chrome.tabs.query({ active: true, currentWindow: true });
-      if (!tab?.id) {
-        return { success: false, error: 'no-active-tab' };
-      }
-
       // @ts-ignore
       const defaultEval = await globalThis.__rznTestHandleBrokerMessage({
         cmd: 'execute_step',
@@ -887,7 +884,7 @@ test.describe('Enhanced actions e2e', () => {
             script: 'document.title',
           },
         },
-      }, tab.id);
+      });
 
       // @ts-ignore
       const conditionalFalseEval = await globalThis.__rznTestHandleBrokerMessage({
@@ -902,7 +899,7 @@ test.describe('Enhanced actions e2e', () => {
             use_cdp_eval_when_arg_truthy: 0,
           },
         },
-      }, tab.id);
+      });
 
       // @ts-ignore
       const conditionalTrueEval = await globalThis.__rznTestHandleBrokerMessage({
@@ -917,7 +914,7 @@ test.describe('Enhanced actions e2e', () => {
             use_cdp_eval_when_arg_truthy: 0,
           },
         },
-      }, tab.id);
+      });
 
       return { defaultEval, conditionalFalseEval, conditionalTrueEval };
     });
@@ -952,11 +949,9 @@ test.describe('Enhanced actions e2e', () => {
 
     const page = await context.newPage();
     const srv = await startServer(DEBUG_HTML);
-    await page.goto('https://example.com');
+    await page.goto(new URL('/bootstrap', srv.url).href);
 
-    const worker =
-      context.serviceWorkers().find(w => w.url().includes('background')) ||
-      (await context.waitForEvent('serviceworker'));
+    const worker = await wakeBackground(context);
 
     await expect.poll(async () => {
       return worker.evaluate(() => typeof chrome.tabs?.query === 'function');
@@ -993,7 +988,7 @@ test.describe('Enhanced actions e2e', () => {
     }, { url: srv.url });
 
     expect(resp.openResp?.success).toBeTruthy();
-    expect(resp.openResp?.current_url).toContain('127.0.0.1');
+    expect(resp.openResp?.current_url).toBe(srv.url);
     expect(resp.openResp?.current_tab_id).toBeTruthy();
     expect(resp.evalResp?.success).toBeTruthy();
     expect(resp.evalResp?.result?.success).toBeTruthy();
@@ -1022,22 +1017,13 @@ test.describe('Enhanced actions e2e', () => {
     const srv = await startServer(DEBUG_HTML);
     await page.goto(srv.url);
 
-    const worker =
-      context.serviceWorkers().find(w => w.url().includes('background')) ||
-      (await context.waitForEvent('serviceworker'));
+    const worker = await wakeBackground(context);
 
     const expectedTitle = await page.title();
 
-    await expect.poll(async () => {
-      return worker.evaluate(() => typeof chrome.tabs?.query === 'function');
-    }, { timeout: 5000 }).toBeTruthy();
+    await activateFixtureTab(page, worker);
 
     const resp = await worker.evaluate(async () => {
-      const [tab] = await chrome.tabs.query({ active: true, currentWindow: true });
-      if (!tab?.id) {
-        return { success: false, error: 'no-active-tab' };
-      }
-
       // @ts-ignore
       return await globalThis.__rznTestHandleBrokerMessage({
         cmd: 'eval_with_cdp',
@@ -1047,10 +1033,10 @@ test.describe('Enhanced actions e2e', () => {
           world: 'main',
           return_value: true,
         },
-      }, tab.id);
+      });
     });
 
-    expect(resp.success).toBeTruthy();
+    expect(resp.success, JSON.stringify(resp)).toBeTruthy();
     expect(resp.result?.success).toBeTruthy();
     expect(resp.result?.result).toBe(expectedTitle);
     expect(resp.result?.execution_backend).toBe('cdp_runtime_evaluate');
@@ -1077,21 +1063,12 @@ test.describe('Enhanced actions e2e', () => {
     const srv = await startServer(TRUST_BOUNDARY_HTML);
     await page.goto(srv.url);
 
-    const worker =
-      context.serviceWorkers().find(w => w.url().includes('background')) ||
-      (await context.waitForEvent('serviceworker'));
+    const worker = await wakeBackground(context);
 
-    await expect.poll(async () => {
-      return worker.evaluate(() => typeof chrome.tabs?.query === 'function');
-    }, { timeout: 5000 }).toBeTruthy();
+    await activateFixtureTab(page, worker);
 
     const fixturePath = path.resolve(__dirname, '../../../test/fixtures/upload_test.txt');
     const resp = await worker.evaluate(async ({ fixturePath }) => {
-      const [tab] = await chrome.tabs.query({ active: true, currentWindow: true });
-      if (!tab?.id) {
-        return { success: false, error: 'no-active-tab' };
-      }
-
       const send = async (req_id: string, step: any) => {
         // @ts-ignore
         return await globalThis.__rznTestHandleBrokerMessage({
@@ -1101,7 +1078,7 @@ test.describe('Enhanced actions e2e', () => {
             use_current_tab: true,
             step,
           },
-        }, tab.id);
+        });
       };
 
       const jsClick = await send('pw-js-click', { type: 'click_element', selector: '#jsClick' });
@@ -1113,7 +1090,7 @@ test.describe('Enhanced actions e2e', () => {
       return { jsClick, cdpClick, domType, cdpType, upload };
     }, { fixturePath });
 
-    expect(resp.jsClick?.success).toBeTruthy();
+    expect(resp.jsClick?.success, JSON.stringify(resp.jsClick)).toBeTruthy();
     expect(resp.cdpClick?.success).toBeTruthy();
     expect(resp.cdpClick?.result?.action).toBe('click_element_cdp');
     expect(resp.domType?.success).toBeTruthy();
@@ -1164,9 +1141,7 @@ test.describe('Enhanced actions e2e', () => {
     const srv = await startServer(DEBUG_HTML);
     await page.goto(srv.url);
 
-    const worker =
-      context.serviceWorkers().find(w => w.url().includes('background')) ||
-      (await context.waitForEvent('serviceworker'));
+    const worker = await wakeBackground(context);
 
     await expect.poll(async () => {
       return worker.evaluate(() => typeof chrome.tabs?.query === 'function');
@@ -1238,9 +1213,7 @@ test.describe('Enhanced actions e2e', () => {
     const srv = await startServer(DEBUG_HTML);
     await page.goto(srv.url);
 
-    const worker =
-      context.serviceWorkers().find(w => w.url().includes('background')) ||
-      (await context.waitForEvent('serviceworker'));
+    const worker = await wakeBackground(context);
 
     await expect.poll(async () => {
       return worker.evaluate(() => typeof chrome.tabs?.query === 'function');
@@ -1286,22 +1259,12 @@ test.describe('Enhanced actions e2e', () => {
     const srv = await startServer(DEBUG_HTML);
     await page.goto(srv.url);
 
-    const worker =
-      context.serviceWorkers().find(w => w.url().includes('background')) ||
-      (await context.waitForEvent('serviceworker'));
-
-    await expect.poll(async () => {
-      return worker.evaluate(() => typeof chrome.tabs?.query === 'function');
-    }, { timeout: 5000 }).toBeTruthy();
+    const worker = await wakeBackground(context);
+    await activateFixtureTab(page, worker);
 
     const expectedTitle = await page.title();
 
     const resp = await worker.evaluate(async () => {
-      const [activeTab] = await chrome.tabs.query({ active: true, currentWindow: true });
-      if (!activeTab?.id) {
-        return { success: false, error: 'no-active-tab' };
-      }
-
       // @ts-ignore
       return await globalThis.__rznTestHandleBrokerMessage({
         cmd: 'eval_with_cdp',
@@ -1316,10 +1279,11 @@ test.describe('Enhanced actions e2e', () => {
       });
     });
 
-    expect(resp.success).toBeTruthy();
+    expect(resp.success, JSON.stringify(resp)).toBeTruthy();
     expect(resp.result?.success).toBeTruthy();
     expect(resp.result?.result).toBe(expectedTitle);
     expect(resp.current_tab_id).toBeTruthy();
+    expect(resp.current_url).toBe(srv.url);
 
     await context.close();
     await srv.close();
@@ -1327,7 +1291,7 @@ test.describe('Enhanced actions e2e', () => {
 
   test('wait_for_element respects timeout_ms in standard handler', async () => {
     const extensionPath = path.resolve(__dirname, '../../dist/chrome');
-    const userDataDir = path.resolve(__dirname, '../../.pw-user-data');
+    const userDataDir = ''; // Playwright owns a fresh temporary profile for this test.
 
     const context = await chromium.launchPersistentContext(userDataDir, {
       headless: process.env.RZN_PW_HEADFUL !== '1',

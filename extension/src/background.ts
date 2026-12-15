@@ -7617,6 +7617,7 @@ async function executeWorkflow(
   // 2) Fall back to the extension's cached global workflow tab id
   // 3) As a last resort, create/use an active tab depending on step type
   let workflowTabId: number | undefined = undefined;
+  const managedTab = brokerLease ? managedBrokerTabGuards.get(brokerLease) : undefined;
   const setSessionWorkflowTabId = (tabId: number | undefined) => {
     if (managedTab && tabId !== managedTab.tabId) throw createMissingWorkflowTabError(workflowSessionId, 'owned tab changed');
     assertBrokerLeaseCurrent(brokerLease, 'before workflow tab id commit');

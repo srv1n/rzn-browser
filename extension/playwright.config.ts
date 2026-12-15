@@ -12,6 +12,9 @@ export default defineConfig({
   testDir: 'tests',
   // tests/e2e, plus the specs kept directly under tests/ (x-capture-no-debugger.spec.ts and others).
   testMatch: ['e2e/**/*.spec.ts', '*.spec.ts'],
+  // Physical sleep is a separate release check. Its manual opt-in must
+  // never be implied by a normal unattended Playwright invocation.
+  testIgnore: process.env.RZN_E2E_MAC_SLEEP === '1' ? [] : ['**/whole-job-suspend.spec.ts'],
   timeout: 60_000,
   retries: 0,
   fullyParallel: true,

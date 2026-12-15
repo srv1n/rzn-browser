@@ -47,7 +47,7 @@ const TEST_HTML = `
 test.describe('Extraction - Basic single-layer list', () => {
   test('extract_structured_data returns array of objects', async () => {
     const extensionPath = path.resolve(__dirname, '../../dist/chrome');
-    const userDataDir = path.resolve(__dirname, '../../.pw-user-data');
+    const userDataDir = ''; // Playwright owns a fresh temporary profile for this test.
 
     const context = await chromium.launchPersistentContext(userDataDir, {
       headless: process.env.RZN_PW_HEADFUL !== '1',
