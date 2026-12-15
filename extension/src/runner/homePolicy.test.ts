@@ -66,6 +66,19 @@ describe('packaged Home policy', () => {
 });
 
 describe('Home control in a synthetic DOM', () => {
+  it('checks ownership again at click time, including revoked or inaccessible storage', () => {
+    const link = new Link();
+    syntheticDocument([link]);
+    const click = { url: source, account: 'guest', inactiveVerified: true, token: 'owned' };
+    const getItem = vi.fn().mockReturnValueOnce(null).mockReturnValueOnce('replacement')
+      .mockImplementationOnce(() => { throw new Error('unavailable'); }).mockReturnValueOnce('owned');
+    vi.stubGlobal('sessionStorage', { getItem });
+    for (let i = 0; i < 3; i++) expect(inspectWorkPage(policy, click).homeClicked).toBe(false);
+    expect(link.click).not.toHaveBeenCalled();
+    expect(inspectWorkPage(policy, click).homeClicked).toBe(true);
+    expect(link.click).toHaveBeenCalledOnce();
+  });
+
   it('clicks one eligible control and does not claim Home is ready while still on the source', () => {
     const link = new Link();
     const wrong = new Link(`${site}/jobs/`);

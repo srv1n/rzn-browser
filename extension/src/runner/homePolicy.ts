@@ -45,7 +45,7 @@ export function isHomeDestination(url: string, home: HomePolicy): boolean {
 // serializes this function without its module scope. With a Home request,
 // inspect again in the same task as the click so drafts and account changes
 // cannot appear between the DOM check and navigation.
-export function inspectWorkPage(policy: WorkTabPolicy, click?: { url: string; account: string; inactiveVerified?: boolean }) {
+export function inspectWorkPage(policy: WorkTabPolicy, click?: { url: string; account: string; inactiveVerified?: boolean; token?: string }) {
   const accountLink = document.querySelector<HTMLAnchorElement>(policy.accountSelector);
   let account: string | null = null;
   if (accountLink) {
@@ -100,6 +100,13 @@ export function inspectWorkPage(policy: WorkTabPolicy, click?: { url: string; ac
     return !home.label || (el.getAttribute('aria-label') ?? el.innerText).trim().replace(/\s+/g, ' ') === home.label;
   });
   if (links.length !== 1) return state;
+  // Trusted focus/input can revoke ownership after the worker's last check.
+  // Keep the check and click in a single synchronous document task.
+  if (click.token !== undefined) {
+    try {
+      if (!click.token || sessionStorage.getItem('__rzn_owned_work_tab_v1') !== click.token) return state;
+    } catch { return state; }
+  }
   links[0].click();
   return { ...state, homeClicked: true };
 }

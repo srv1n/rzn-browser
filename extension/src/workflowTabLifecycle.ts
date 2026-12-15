@@ -102,7 +102,7 @@ export interface WorkTabPage {
 export interface OwnedTabBrowser {
   create(url: string): Promise<{ id?: number; windowId?: number }>;
   check(tabId: number, windowId: number, url: string, policy: WorkTabPolicy, token?: string): Promise<WorkTabPage | null>;
-  clickHome?(tabId: number, windowId: number, page: WorkTabPage, policy: WorkTabPolicy, assertOwned: () => void): Promise<(WorkTabPage & { homeClicked: boolean }) | null>;
+  clickHome?(tabId: number, windowId: number, page: WorkTabPage, policy: WorkTabPolicy, assertOwned: () => void, token?: string): Promise<(WorkTabPage & { homeClicked: boolean }) | null>;
   mark?(tabId: number, windowId: number, page: WorkTabPage, token: string, assertOwned: () => void): Promise<boolean>;
   setAutomatedInput?(id: number, page: WorkTabPage, token: string, active: boolean): Promise<boolean>;
   surface?(tabId: number, windowId: number, page: WorkTabPage, token: string, assertOwned: () => void): Promise<() => Promise<void>>;
@@ -637,7 +637,7 @@ export class OwnedWorkflowTabs {
 
     tab.expectedUrl = home.url;
     tab.transitioning = true;
-    const clicked = await this.browser.clickHome?.(tab.id, tab.windowId, page, tab.policy, assertOwned);
+    const clicked = await this.browser.clickHome?.(tab.id, tab.windowId, page, tab.policy, assertOwned, tab.token);
     assertOwned();
     if (!clicked || clicked.url !== page.url || clicked.documentId !== page.documentId) throw homeUnverified();
     this.verifyPage(clicked, run);

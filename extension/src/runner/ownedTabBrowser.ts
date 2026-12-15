@@ -139,7 +139,8 @@ export function installOwnedWorkflowTabs(
       loadParked: async () => (await store.get(PARKED_TABS_KEY))[PARKED_TABS_KEY],
       saveParked: async records => { await store.set({ [PARKED_TABS_KEY]: records }); },
     }),
-    clickHome: async (tabId, windowId, page, policy, assertOwned) => {
+    clickHome: async (tabId, windowId, page, policy, assertOwned, token) => {
+      if (production && !token) return null;
       if ((await frameAt(tabId, page.url))?.documentId !== page.documentId || !await availableNow(tabId, windowId, page.url)) return null;
       // Page focus is emulated by automation clients even on background tabs.
       // The demo runs inactive tabs in a shared window. Production has already
@@ -154,7 +155,7 @@ export function installOwnedWorkflowTabs(
         func: inspectWorkPage,
         // Use an explicit string for the accountless case across the scripting
         // boundary, where null-valued object properties can be omitted.
-        args: [policy, { url: page.url, account: page.account ?? '', inactiveVerified: true }],
+        args: [policy, { url: page.url, account: page.account ?? '', inactiveVerified: true, ...(production && { token }) }],
       }).catch(() => []) as WorkPageInjection[];
       return main?.frameId === 0 && main.documentId === page.documentId && main.result
         ? { ...main.result, documentId: main.documentId } : null;
