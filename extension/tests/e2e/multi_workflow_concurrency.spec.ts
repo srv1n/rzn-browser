@@ -590,14 +590,31 @@ test.describe('Multi-workflow concurrency e2e', () => {
       const worker = await waitForBackgroundHelper(context, '__rznTestHandleBrokerMessageWithWatchdog');
       const result = await worker.evaluate(async () => {
         const handle = (globalThis as any).__rznTestHandleBrokerMessageWithWatchdog;
+        // This synthetic broker has no host. An unrelated reconnect would
+        // advance the native epoch and discard already queued messages.
+        (globalThis as any).__rznTestResetNativeConnection(true);
         const sessionId = 'session-close-queued-reuse';
         (globalThis as any).__rznTestLateMutationCount = 0;
+        // Hold just the synthetic mutation at its sleep point. Under load,
+        // a fixed 50 ms pause could expire before the broker acquired a lease.
+        const timer = globalThis.setTimeout;
+        let release!: () => void;
+        let entered!: () => void;
+        const paused = new Promise<void>(resolve => { entered = resolve; });
+        const marker = 397;
+        globalThis.setTimeout = ((callback: () => void, ms: number, ...args: unknown[]) => {
+          if (ms !== marker) return timer(callback, ms, ...args);
+          globalThis.setTimeout = timer;
+          release = () => callback();
+          entered();
+          return 0;
+        }) as typeof setTimeout;
         const staleRequest = handle({
           cmd: '__rzn_test_sleep_then_mutate',
           req_id: 'close-queued-stale-request',
-          payload: { session_id: sessionId, timeout_ms: 10_000, sleep_ms: 400 },
+          payload: { session_id: sessionId, timeout_ms: 10_000, sleep_ms: marker },
         }, sessionId);
-        await new Promise(resolve => setTimeout(resolve, 50));
+        await Promise.race([paused, staleRequest.then(() => { throw Error('Request ended before lease barrier'); })]);
         const completionOrder: string[] = [];
         const queuedBeforeClose = handle({
           cmd: '__rzn_test_sleep_then_mutate',
@@ -612,6 +629,7 @@ test.describe('Multi-workflow concurrency e2e', () => {
           req_id: 'close-queued-close',
           payload: { session_id: sessionId },
         }, sessionId);
+        release();
         const reusedAfterClose = handle({
           cmd: '__rzn_test_sleep_then_mutate',
           req_id: 'close-queued-reuse-after-close',
