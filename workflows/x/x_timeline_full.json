@@ -1,0 +1,1064 @@
+{
+  "schema_version": "rzn.workflow_manifest",
+  "id": "x/timeline_full",
+  "name": "X: Profile Timeline (deep)",
+  "version": "1.0.0",
+  "system": "x",
+  "capability": "x.profile.timeline_full",
+  "summary": "Read-only: scroll one X profile for about 30 screens and return every post seen, with text, time and engagement counts.",
+  "description": "Opens x.com/{handle} in the logged-in browser, reads the posts on screen, scrolls most of a screen, pauses, and repeats 30 times. Collects posts as they pass, because X keeps only about 15 in the page. Takes 2 to 4 minutes. Use x/profile_posts for the latest 20 posts as rzn.items/v2; use this for a longer stretch of one account.",
+  "params": {
+    "properties": {
+      "handle": {
+        "kind": "string",
+        "required": true,
+        "description": "X handle without the leading @."
+      }
+    },
+    "additional_params": false
+  },
+  "side_effects": [
+    {
+      "class": "auth",
+      "idempotency": "safe_retry",
+      "confirmation_required": false,
+      "scopes": [
+        "x.com"
+      ]
+    },
+    {
+      "class": "browser_state",
+      "idempotency": "safe_retry",
+      "confirmation_required": false,
+      "scopes": [
+        "x.com"
+      ]
+    },
+    {
+      "class": "read_only",
+      "idempotency": "safe_retry",
+      "confirmation_required": false,
+      "scopes": [
+        "x.com"
+      ]
+    }
+  ],
+  "runtime": {
+    "actor": "supervisor",
+    "requires_cdp": false,
+    "requires_existing_session": false,
+    "timeout_ms": 420000
+  },
+  "steps": [
+    {
+      "id": "s0",
+      "action": {
+        "kind": "navigate_to_url",
+        "inputs": {
+          "url": "https://x.com/{handle}"
+        },
+        "side_effects": [
+          "browser_state"
+        ]
+      },
+      "name": "Open the X profile",
+      "timeout_ms": 60000
+    },
+    {
+      "id": "s1",
+      "action": {
+        "kind": "wait_for_timeout",
+        "inputs": {},
+        "side_effects": [
+          "read_only"
+        ]
+      },
+      "name": "Allow the profile to hydrate",
+      "timeout_ms": 2200
+    },
+    {
+      "id": "s2",
+      "action": {
+        "kind": "dismiss_popups",
+        "inputs": {},
+        "side_effects": [
+          "browser_state"
+        ]
+      },
+      "name": "Dismiss popups if present"
+    },
+    {
+      "id": "s3",
+      "action": {
+        "kind": "wait_for_element",
+        "inputs": {},
+        "side_effects": [
+          "read_only"
+        ],
+        "target": {
+          "selector": "main article[data-testid='tweet'], main [data-testid='cellInnerDiv'] article, main article"
+        }
+      },
+      "name": "Wait for post cards",
+      "timeout_ms": 20000
+    },
+    {
+      "id": "r0",
+      "name": "Start a fresh collection",
+      "action": {
+        "kind": "execute_javascript",
+        "inputs": {
+          "world": "main",
+          "script": "window.__rznX = {}; return { ok: true };"
+        },
+        "side_effects": [
+          "read_only"
+        ]
+      }
+    },
+    {
+      "id": "c0",
+      "name": "Read what is on screen, then scroll (1)",
+      "action": {
+        "kind": "execute_javascript",
+        "inputs": {
+          "world": "main",
+          "script": "const __posts = (() => { const normalize = (value) => (value || '').replace(/\\u00a0/g, ' ').replace(/\\s+/g, ' ').trim(); const normalizeUrl = (raw) => { if (!raw) return ''; try { return new URL(raw, window.location.origin).toString(); } catch { return String(raw); } }; const getStatusUrl = (article) => { const links = Array.from(article.querySelectorAll(\"a[href*='/status/']\")).map((link) => normalizeUrl(link.getAttribute('href') || link.href)).filter(Boolean); return links[0] || ''; }; const textOf = (article) => normalize(Array.from(article.querySelectorAll(\"div[data-testid='tweetText'], div[lang]\")).map((node) => normalize(node.textContent)).filter(Boolean).join('\\n\\n')); const buttonText = (article, selector) => { const el = article.querySelector(selector); return el ? normalize(el.textContent) : null; }; const posts = []; const seen = new Set(); for (const article of Array.from(document.querySelectorAll(\"main article[data-testid='tweet'], main [data-testid='cellInnerDiv'] article, main article\"))) { const postUrl = getStatusUrl(article); if (!postUrl || seen.has(postUrl)) continue; seen.add(postUrl); posts.push({ post_url: postUrl, author: normalize(article.querySelector(\"div[data-testid='User-Name']\")?.textContent || ''), text: textOf(article), has_video: !!article.querySelector(\"video, [data-testid='videoPlayer'], [data-testid='videoComponent']\"), has_image: !!article.querySelector(\"[data-testid='tweetPhoto']\"), context: normalize(article.querySelector(\"[data-testid='socialContext']\")?.textContent || ''), promoted: /\\bAd\\b|Promoted/.test(normalize(article.querySelector(\"[data-testid='placementTracking'], div[dir='ltr'] > span\")?.textContent || '')), posted_at: article.querySelector('time')?.getAttribute('datetime') || null, reply_count: buttonText(article, \"button[data-testid='reply'], [data-testid='reply']\"), repost_count: buttonText(article, \"button[data-testid='retweet'], button[data-testid='unretweet'], [data-testid='retweet'], [data-testid='unretweet']\"), like_count: buttonText(article, \"button[data-testid='like'], button[data-testid='unlike'], [data-testid='like'], [data-testid='unlike']\"), view_count: buttonText(article, \"a[href*='/analytics']\"), counts_label: [...article.querySelectorAll(\"[aria-label]\")].map(e=>e.getAttribute(\"aria-label\")).filter(l=>/repl|like|repost|view|bookmark/i.test(l)).join(\" || \"), raw_text: (article.innerText||\"\").slice(0,1500), times: [...article.querySelectorAll(\"time,[datetime]\")].map(t=>t.getAttribute(\"datetime\")||t.innerText).join(\" \") }); if (posts.length >= 50) break; } return posts; })();\nconst got = window.__rznX || (window.__rznX = {});\nfor (const p of __posts) if (!got[p.post_url]) got[p.post_url] = p;\nwindow.scrollBy(0, window.innerHeight * (0.6 + Math.random() * 0.3));\nreturn { n: Object.keys(got).length };"
+        },
+        "side_effects": [
+          "read_only"
+        ]
+      },
+      "timeout_ms": 20000
+    },
+    {
+      "id": "w0",
+      "name": "Pause like a reader",
+      "action": {
+        "kind": "wait_for_timeout",
+        "inputs": {},
+        "side_effects": [
+          "read_only"
+        ]
+      },
+      "timeout_ms": 2600
+    },
+    {
+      "id": "c1",
+      "name": "Read what is on screen, then scroll (1)",
+      "action": {
+        "kind": "execute_javascript",
+        "inputs": {
+          "world": "main",
+          "script": "const __posts = (() => { const normalize = (value) => (value || '').replace(/\\u00a0/g, ' ').replace(/\\s+/g, ' ').trim(); const normalizeUrl = (raw) => { if (!raw) return ''; try { return new URL(raw, window.location.origin).toString(); } catch { return String(raw); } }; const getStatusUrl = (article) => { const links = Array.from(article.querySelectorAll(\"a[href*='/status/']\")).map((link) => normalizeUrl(link.getAttribute('href') || link.href)).filter(Boolean); return links[0] || ''; }; const textOf = (article) => normalize(Array.from(article.querySelectorAll(\"div[data-testid='tweetText'], div[lang]\")).map((node) => normalize(node.textContent)).filter(Boolean).join('\\n\\n')); const buttonText = (article, selector) => { const el = article.querySelector(selector); return el ? normalize(el.textContent) : null; }; const posts = []; const seen = new Set(); for (const article of Array.from(document.querySelectorAll(\"main article[data-testid='tweet'], main [data-testid='cellInnerDiv'] article, main article\"))) { const postUrl = getStatusUrl(article); if (!postUrl || seen.has(postUrl)) continue; seen.add(postUrl); posts.push({ post_url: postUrl, author: normalize(article.querySelector(\"div[data-testid='User-Name']\")?.textContent || ''), text: textOf(article), has_video: !!article.querySelector(\"video, [data-testid='videoPlayer'], [data-testid='videoComponent']\"), has_image: !!article.querySelector(\"[data-testid='tweetPhoto']\"), context: normalize(article.querySelector(\"[data-testid='socialContext']\")?.textContent || ''), promoted: /\\bAd\\b|Promoted/.test(normalize(article.querySelector(\"[data-testid='placementTracking'], div[dir='ltr'] > span\")?.textContent || '')), posted_at: article.querySelector('time')?.getAttribute('datetime') || null, reply_count: buttonText(article, \"button[data-testid='reply'], [data-testid='reply']\"), repost_count: buttonText(article, \"button[data-testid='retweet'], button[data-testid='unretweet'], [data-testid='retweet'], [data-testid='unretweet']\"), like_count: buttonText(article, \"button[data-testid='like'], button[data-testid='unlike'], [data-testid='like'], [data-testid='unlike']\"), view_count: buttonText(article, \"a[href*='/analytics']\"), counts_label: [...article.querySelectorAll(\"[aria-label]\")].map(e=>e.getAttribute(\"aria-label\")).filter(l=>/repl|like|repost|view|bookmark/i.test(l)).join(\" || \"), raw_text: (article.innerText||\"\").slice(0,1500), times: [...article.querySelectorAll(\"time,[datetime]\")].map(t=>t.getAttribute(\"datetime\")||t.innerText).join(\" \") }); if (posts.length >= 50) break; } return posts; })();\nconst got = window.__rznX || (window.__rznX = {});\nfor (const p of __posts) if (!got[p.post_url]) got[p.post_url] = p;\nwindow.scrollBy(0, window.innerHeight * (0.6 + Math.random() * 0.3));\nreturn { n: Object.keys(got).length };"
+        },
+        "side_effects": [
+          "read_only"
+        ]
+      },
+      "timeout_ms": 20000
+    },
+    {
+      "id": "w1",
+      "name": "Pause like a reader",
+      "action": {
+        "kind": "wait_for_timeout",
+        "inputs": {},
+        "side_effects": [
+          "read_only"
+        ]
+      },
+      "timeout_ms": 2600
+    },
+    {
+      "id": "c2",
+      "name": "Read what is on screen, then scroll (1)",
+      "action": {
+        "kind": "execute_javascript",
+        "inputs": {
+          "world": "main",
+          "script": "const __posts = (() => { const normalize = (value) => (value || '').replace(/\\u00a0/g, ' ').replace(/\\s+/g, ' ').trim(); const normalizeUrl = (raw) => { if (!raw) return ''; try { return new URL(raw, window.location.origin).toString(); } catch { return String(raw); } }; const getStatusUrl = (article) => { const links = Array.from(article.querySelectorAll(\"a[href*='/status/']\")).map((link) => normalizeUrl(link.getAttribute('href') || link.href)).filter(Boolean); return links[0] || ''; }; const textOf = (article) => normalize(Array.from(article.querySelectorAll(\"div[data-testid='tweetText'], div[lang]\")).map((node) => normalize(node.textContent)).filter(Boolean).join('\\n\\n')); const buttonText = (article, selector) => { const el = article.querySelector(selector); return el ? normalize(el.textContent) : null; }; const posts = []; const seen = new Set(); for (const article of Array.from(document.querySelectorAll(\"main article[data-testid='tweet'], main [data-testid='cellInnerDiv'] article, main article\"))) { const postUrl = getStatusUrl(article); if (!postUrl || seen.has(postUrl)) continue; seen.add(postUrl); posts.push({ post_url: postUrl, author: normalize(article.querySelector(\"div[data-testid='User-Name']\")?.textContent || ''), text: textOf(article), has_video: !!article.querySelector(\"video, [data-testid='videoPlayer'], [data-testid='videoComponent']\"), has_image: !!article.querySelector(\"[data-testid='tweetPhoto']\"), context: normalize(article.querySelector(\"[data-testid='socialContext']\")?.textContent || ''), promoted: /\\bAd\\b|Promoted/.test(normalize(article.querySelector(\"[data-testid='placementTracking'], div[dir='ltr'] > span\")?.textContent || '')), posted_at: article.querySelector('time')?.getAttribute('datetime') || null, reply_count: buttonText(article, \"button[data-testid='reply'], [data-testid='reply']\"), repost_count: buttonText(article, \"button[data-testid='retweet'], button[data-testid='unretweet'], [data-testid='retweet'], [data-testid='unretweet']\"), like_count: buttonText(article, \"button[data-testid='like'], button[data-testid='unlike'], [data-testid='like'], [data-testid='unlike']\"), view_count: buttonText(article, \"a[href*='/analytics']\"), counts_label: [...article.querySelectorAll(\"[aria-label]\")].map(e=>e.getAttribute(\"aria-label\")).filter(l=>/repl|like|repost|view|bookmark/i.test(l)).join(\" || \"), raw_text: (article.innerText||\"\").slice(0,1500), times: [...article.querySelectorAll(\"time,[datetime]\")].map(t=>t.getAttribute(\"datetime\")||t.innerText).join(\" \") }); if (posts.length >= 50) break; } return posts; })();\nconst got = window.__rznX || (window.__rznX = {});\nfor (const p of __posts) if (!got[p.post_url]) got[p.post_url] = p;\nwindow.scrollBy(0, window.innerHeight * (0.6 + Math.random() * 0.3));\nreturn { n: Object.keys(got).length };"
+        },
+        "side_effects": [
+          "read_only"
+        ]
+      },
+      "timeout_ms": 20000
+    },
+    {
+      "id": "w2",
+      "name": "Pause like a reader",
+      "action": {
+        "kind": "wait_for_timeout",
+        "inputs": {},
+        "side_effects": [
+          "read_only"
+        ]
+      },
+      "timeout_ms": 2600
+    },
+    {
+      "id": "c3",
+      "name": "Read what is on screen, then scroll (1)",
+      "action": {
+        "kind": "execute_javascript",
+        "inputs": {
+          "world": "main",
+          "script": "const __posts = (() => { const normalize = (value) => (value || '').replace(/\\u00a0/g, ' ').replace(/\\s+/g, ' ').trim(); const normalizeUrl = (raw) => { if (!raw) return ''; try { return new URL(raw, window.location.origin).toString(); } catch { return String(raw); } }; const getStatusUrl = (article) => { const links = Array.from(article.querySelectorAll(\"a[href*='/status/']\")).map((link) => normalizeUrl(link.getAttribute('href') || link.href)).filter(Boolean); return links[0] || ''; }; const textOf = (article) => normalize(Array.from(article.querySelectorAll(\"div[data-testid='tweetText'], div[lang]\")).map((node) => normalize(node.textContent)).filter(Boolean).join('\\n\\n')); const buttonText = (article, selector) => { const el = article.querySelector(selector); return el ? normalize(el.textContent) : null; }; const posts = []; const seen = new Set(); for (const article of Array.from(document.querySelectorAll(\"main article[data-testid='tweet'], main [data-testid='cellInnerDiv'] article, main article\"))) { const postUrl = getStatusUrl(article); if (!postUrl || seen.has(postUrl)) continue; seen.add(postUrl); posts.push({ post_url: postUrl, author: normalize(article.querySelector(\"div[data-testid='User-Name']\")?.textContent || ''), text: textOf(article), has_video: !!article.querySelector(\"video, [data-testid='videoPlayer'], [data-testid='videoComponent']\"), has_image: !!article.querySelector(\"[data-testid='tweetPhoto']\"), context: normalize(article.querySelector(\"[data-testid='socialContext']\")?.textContent || ''), promoted: /\\bAd\\b|Promoted/.test(normalize(article.querySelector(\"[data-testid='placementTracking'], div[dir='ltr'] > span\")?.textContent || '')), posted_at: article.querySelector('time')?.getAttribute('datetime') || null, reply_count: buttonText(article, \"button[data-testid='reply'], [data-testid='reply']\"), repost_count: buttonText(article, \"button[data-testid='retweet'], button[data-testid='unretweet'], [data-testid='retweet'], [data-testid='unretweet']\"), like_count: buttonText(article, \"button[data-testid='like'], button[data-testid='unlike'], [data-testid='like'], [data-testid='unlike']\"), view_count: buttonText(article, \"a[href*='/analytics']\"), counts_label: [...article.querySelectorAll(\"[aria-label]\")].map(e=>e.getAttribute(\"aria-label\")).filter(l=>/repl|like|repost|view|bookmark/i.test(l)).join(\" || \"), raw_text: (article.innerText||\"\").slice(0,1500), times: [...article.querySelectorAll(\"time,[datetime]\")].map(t=>t.getAttribute(\"datetime\")||t.innerText).join(\" \") }); if (posts.length >= 50) break; } return posts; })();\nconst got = window.__rznX || (window.__rznX = {});\nfor (const p of __posts) if (!got[p.post_url]) got[p.post_url] = p;\nwindow.scrollBy(0, window.innerHeight * (0.6 + Math.random() * 0.3));\nreturn { n: Object.keys(got).length };"
+        },
+        "side_effects": [
+          "read_only"
+        ]
+      },
+      "timeout_ms": 20000
+    },
+    {
+      "id": "w3",
+      "name": "Pause like a reader",
+      "action": {
+        "kind": "wait_for_timeout",
+        "inputs": {},
+        "side_effects": [
+          "read_only"
+        ]
+      },
+      "timeout_ms": 2600
+    },
+    {
+      "id": "c4",
+      "name": "Read what is on screen, then scroll (1)",
+      "action": {
+        "kind": "execute_javascript",
+        "inputs": {
+          "world": "main",
+          "script": "const __posts = (() => { const normalize = (value) => (value || '').replace(/\\u00a0/g, ' ').replace(/\\s+/g, ' ').trim(); const normalizeUrl = (raw) => { if (!raw) return ''; try { return new URL(raw, window.location.origin).toString(); } catch { return String(raw); } }; const getStatusUrl = (article) => { const links = Array.from(article.querySelectorAll(\"a[href*='/status/']\")).map((link) => normalizeUrl(link.getAttribute('href') || link.href)).filter(Boolean); return links[0] || ''; }; const textOf = (article) => normalize(Array.from(article.querySelectorAll(\"div[data-testid='tweetText'], div[lang]\")).map((node) => normalize(node.textContent)).filter(Boolean).join('\\n\\n')); const buttonText = (article, selector) => { const el = article.querySelector(selector); return el ? normalize(el.textContent) : null; }; const posts = []; const seen = new Set(); for (const article of Array.from(document.querySelectorAll(\"main article[data-testid='tweet'], main [data-testid='cellInnerDiv'] article, main article\"))) { const postUrl = getStatusUrl(article); if (!postUrl || seen.has(postUrl)) continue; seen.add(postUrl); posts.push({ post_url: postUrl, author: normalize(article.querySelector(\"div[data-testid='User-Name']\")?.textContent || ''), text: textOf(article), has_video: !!article.querySelector(\"video, [data-testid='videoPlayer'], [data-testid='videoComponent']\"), has_image: !!article.querySelector(\"[data-testid='tweetPhoto']\"), context: normalize(article.querySelector(\"[data-testid='socialContext']\")?.textContent || ''), promoted: /\\bAd\\b|Promoted/.test(normalize(article.querySelector(\"[data-testid='placementTracking'], div[dir='ltr'] > span\")?.textContent || '')), posted_at: article.querySelector('time')?.getAttribute('datetime') || null, reply_count: buttonText(article, \"button[data-testid='reply'], [data-testid='reply']\"), repost_count: buttonText(article, \"button[data-testid='retweet'], button[data-testid='unretweet'], [data-testid='retweet'], [data-testid='unretweet']\"), like_count: buttonText(article, \"button[data-testid='like'], button[data-testid='unlike'], [data-testid='like'], [data-testid='unlike']\"), view_count: buttonText(article, \"a[href*='/analytics']\"), counts_label: [...article.querySelectorAll(\"[aria-label]\")].map(e=>e.getAttribute(\"aria-label\")).filter(l=>/repl|like|repost|view|bookmark/i.test(l)).join(\" || \"), raw_text: (article.innerText||\"\").slice(0,1500), times: [...article.querySelectorAll(\"time,[datetime]\")].map(t=>t.getAttribute(\"datetime\")||t.innerText).join(\" \") }); if (posts.length >= 50) break; } return posts; })();\nconst got = window.__rznX || (window.__rznX = {});\nfor (const p of __posts) if (!got[p.post_url]) got[p.post_url] = p;\nwindow.scrollBy(0, window.innerHeight * (0.6 + Math.random() * 0.3));\nreturn { n: Object.keys(got).length };"
+        },
+        "side_effects": [
+          "read_only"
+        ]
+      },
+      "timeout_ms": 20000
+    },
+    {
+      "id": "w4",
+      "name": "Pause like a reader",
+      "action": {
+        "kind": "wait_for_timeout",
+        "inputs": {},
+        "side_effects": [
+          "read_only"
+        ]
+      },
+      "timeout_ms": 2600
+    },
+    {
+      "id": "c5",
+      "name": "Read what is on screen, then scroll (1)",
+      "action": {
+        "kind": "execute_javascript",
+        "inputs": {
+          "world": "main",
+          "script": "const __posts = (() => { const normalize = (value) => (value || '').replace(/\\u00a0/g, ' ').replace(/\\s+/g, ' ').trim(); const normalizeUrl = (raw) => { if (!raw) return ''; try { return new URL(raw, window.location.origin).toString(); } catch { return String(raw); } }; const getStatusUrl = (article) => { const links = Array.from(article.querySelectorAll(\"a[href*='/status/']\")).map((link) => normalizeUrl(link.getAttribute('href') || link.href)).filter(Boolean); return links[0] || ''; }; const textOf = (article) => normalize(Array.from(article.querySelectorAll(\"div[data-testid='tweetText'], div[lang]\")).map((node) => normalize(node.textContent)).filter(Boolean).join('\\n\\n')); const buttonText = (article, selector) => { const el = article.querySelector(selector); return el ? normalize(el.textContent) : null; }; const posts = []; const seen = new Set(); for (const article of Array.from(document.querySelectorAll(\"main article[data-testid='tweet'], main [data-testid='cellInnerDiv'] article, main article\"))) { const postUrl = getStatusUrl(article); if (!postUrl || seen.has(postUrl)) continue; seen.add(postUrl); posts.push({ post_url: postUrl, author: normalize(article.querySelector(\"div[data-testid='User-Name']\")?.textContent || ''), text: textOf(article), has_video: !!article.querySelector(\"video, [data-testid='videoPlayer'], [data-testid='videoComponent']\"), has_image: !!article.querySelector(\"[data-testid='tweetPhoto']\"), context: normalize(article.querySelector(\"[data-testid='socialContext']\")?.textContent || ''), promoted: /\\bAd\\b|Promoted/.test(normalize(article.querySelector(\"[data-testid='placementTracking'], div[dir='ltr'] > span\")?.textContent || '')), posted_at: article.querySelector('time')?.getAttribute('datetime') || null, reply_count: buttonText(article, \"button[data-testid='reply'], [data-testid='reply']\"), repost_count: buttonText(article, \"button[data-testid='retweet'], button[data-testid='unretweet'], [data-testid='retweet'], [data-testid='unretweet']\"), like_count: buttonText(article, \"button[data-testid='like'], button[data-testid='unlike'], [data-testid='like'], [data-testid='unlike']\"), view_count: buttonText(article, \"a[href*='/analytics']\"), counts_label: [...article.querySelectorAll(\"[aria-label]\")].map(e=>e.getAttribute(\"aria-label\")).filter(l=>/repl|like|repost|view|bookmark/i.test(l)).join(\" || \"), raw_text: (article.innerText||\"\").slice(0,1500), times: [...article.querySelectorAll(\"time,[datetime]\")].map(t=>t.getAttribute(\"datetime\")||t.innerText).join(\" \") }); if (posts.length >= 50) break; } return posts; })();\nconst got = window.__rznX || (window.__rznX = {});\nfor (const p of __posts) if (!got[p.post_url]) got[p.post_url] = p;\nwindow.scrollBy(0, window.innerHeight * (0.6 + Math.random() * 0.3));\nreturn { n: Object.keys(got).length };"
+        },
+        "side_effects": [
+          "read_only"
+        ]
+      },
+      "timeout_ms": 20000
+    },
+    {
+      "id": "w5",
+      "name": "Pause like a reader",
+      "action": {
+        "kind": "wait_for_timeout",
+        "inputs": {},
+        "side_effects": [
+          "read_only"
+        ]
+      },
+      "timeout_ms": 2600
+    },
+    {
+      "id": "c6",
+      "name": "Read what is on screen, then scroll (1)",
+      "action": {
+        "kind": "execute_javascript",
+        "inputs": {
+          "world": "main",
+          "script": "const __posts = (() => { const normalize = (value) => (value || '').replace(/\\u00a0/g, ' ').replace(/\\s+/g, ' ').trim(); const normalizeUrl = (raw) => { if (!raw) return ''; try { return new URL(raw, window.location.origin).toString(); } catch { return String(raw); } }; const getStatusUrl = (article) => { const links = Array.from(article.querySelectorAll(\"a[href*='/status/']\")).map((link) => normalizeUrl(link.getAttribute('href') || link.href)).filter(Boolean); return links[0] || ''; }; const textOf = (article) => normalize(Array.from(article.querySelectorAll(\"div[data-testid='tweetText'], div[lang]\")).map((node) => normalize(node.textContent)).filter(Boolean).join('\\n\\n')); const buttonText = (article, selector) => { const el = article.querySelector(selector); return el ? normalize(el.textContent) : null; }; const posts = []; const seen = new Set(); for (const article of Array.from(document.querySelectorAll(\"main article[data-testid='tweet'], main [data-testid='cellInnerDiv'] article, main article\"))) { const postUrl = getStatusUrl(article); if (!postUrl || seen.has(postUrl)) continue; seen.add(postUrl); posts.push({ post_url: postUrl, author: normalize(article.querySelector(\"div[data-testid='User-Name']\")?.textContent || ''), text: textOf(article), has_video: !!article.querySelector(\"video, [data-testid='videoPlayer'], [data-testid='videoComponent']\"), has_image: !!article.querySelector(\"[data-testid='tweetPhoto']\"), context: normalize(article.querySelector(\"[data-testid='socialContext']\")?.textContent || ''), promoted: /\\bAd\\b|Promoted/.test(normalize(article.querySelector(\"[data-testid='placementTracking'], div[dir='ltr'] > span\")?.textContent || '')), posted_at: article.querySelector('time')?.getAttribute('datetime') || null, reply_count: buttonText(article, \"button[data-testid='reply'], [data-testid='reply']\"), repost_count: buttonText(article, \"button[data-testid='retweet'], button[data-testid='unretweet'], [data-testid='retweet'], [data-testid='unretweet']\"), like_count: buttonText(article, \"button[data-testid='like'], button[data-testid='unlike'], [data-testid='like'], [data-testid='unlike']\"), view_count: buttonText(article, \"a[href*='/analytics']\"), counts_label: [...article.querySelectorAll(\"[aria-label]\")].map(e=>e.getAttribute(\"aria-label\")).filter(l=>/repl|like|repost|view|bookmark/i.test(l)).join(\" || \"), raw_text: (article.innerText||\"\").slice(0,1500), times: [...article.querySelectorAll(\"time,[datetime]\")].map(t=>t.getAttribute(\"datetime\")||t.innerText).join(\" \") }); if (posts.length >= 50) break; } return posts; })();\nconst got = window.__rznX || (window.__rznX = {});\nfor (const p of __posts) if (!got[p.post_url]) got[p.post_url] = p;\nwindow.scrollBy(0, window.innerHeight * (0.6 + Math.random() * 0.3));\nreturn { n: Object.keys(got).length };"
+        },
+        "side_effects": [
+          "read_only"
+        ]
+      },
+      "timeout_ms": 20000
+    },
+    {
+      "id": "w6",
+      "name": "Pause like a reader",
+      "action": {
+        "kind": "wait_for_timeout",
+        "inputs": {},
+        "side_effects": [
+          "read_only"
+        ]
+      },
+      "timeout_ms": 2600
+    },
+    {
+      "id": "c7",
+      "name": "Read what is on screen, then scroll (1)",
+      "action": {
+        "kind": "execute_javascript",
+        "inputs": {
+          "world": "main",
+          "script": "const __posts = (() => { const normalize = (value) => (value || '').replace(/\\u00a0/g, ' ').replace(/\\s+/g, ' ').trim(); const normalizeUrl = (raw) => { if (!raw) return ''; try { return new URL(raw, window.location.origin).toString(); } catch { return String(raw); } }; const getStatusUrl = (article) => { const links = Array.from(article.querySelectorAll(\"a[href*='/status/']\")).map((link) => normalizeUrl(link.getAttribute('href') || link.href)).filter(Boolean); return links[0] || ''; }; const textOf = (article) => normalize(Array.from(article.querySelectorAll(\"div[data-testid='tweetText'], div[lang]\")).map((node) => normalize(node.textContent)).filter(Boolean).join('\\n\\n')); const buttonText = (article, selector) => { const el = article.querySelector(selector); return el ? normalize(el.textContent) : null; }; const posts = []; const seen = new Set(); for (const article of Array.from(document.querySelectorAll(\"main article[data-testid='tweet'], main [data-testid='cellInnerDiv'] article, main article\"))) { const postUrl = getStatusUrl(article); if (!postUrl || seen.has(postUrl)) continue; seen.add(postUrl); posts.push({ post_url: postUrl, author: normalize(article.querySelector(\"div[data-testid='User-Name']\")?.textContent || ''), text: textOf(article), has_video: !!article.querySelector(\"video, [data-testid='videoPlayer'], [data-testid='videoComponent']\"), has_image: !!article.querySelector(\"[data-testid='tweetPhoto']\"), context: normalize(article.querySelector(\"[data-testid='socialContext']\")?.textContent || ''), promoted: /\\bAd\\b|Promoted/.test(normalize(article.querySelector(\"[data-testid='placementTracking'], div[dir='ltr'] > span\")?.textContent || '')), posted_at: article.querySelector('time')?.getAttribute('datetime') || null, reply_count: buttonText(article, \"button[data-testid='reply'], [data-testid='reply']\"), repost_count: buttonText(article, \"button[data-testid='retweet'], button[data-testid='unretweet'], [data-testid='retweet'], [data-testid='unretweet']\"), like_count: buttonText(article, \"button[data-testid='like'], button[data-testid='unlike'], [data-testid='like'], [data-testid='unlike']\"), view_count: buttonText(article, \"a[href*='/analytics']\"), counts_label: [...article.querySelectorAll(\"[aria-label]\")].map(e=>e.getAttribute(\"aria-label\")).filter(l=>/repl|like|repost|view|bookmark/i.test(l)).join(\" || \"), raw_text: (article.innerText||\"\").slice(0,1500), times: [...article.querySelectorAll(\"time,[datetime]\")].map(t=>t.getAttribute(\"datetime\")||t.innerText).join(\" \") }); if (posts.length >= 50) break; } return posts; })();\nconst got = window.__rznX || (window.__rznX = {});\nfor (const p of __posts) if (!got[p.post_url]) got[p.post_url] = p;\nwindow.scrollBy(0, window.innerHeight * (0.6 + Math.random() * 0.3));\nreturn { n: Object.keys(got).length };"
+        },
+        "side_effects": [
+          "read_only"
+        ]
+      },
+      "timeout_ms": 20000
+    },
+    {
+      "id": "w7",
+      "name": "Pause like a reader",
+      "action": {
+        "kind": "wait_for_timeout",
+        "inputs": {},
+        "side_effects": [
+          "read_only"
+        ]
+      },
+      "timeout_ms": 2600
+    },
+    {
+      "id": "c8",
+      "name": "Read what is on screen, then scroll (1)",
+      "action": {
+        "kind": "execute_javascript",
+        "inputs": {
+          "world": "main",
+          "script": "const __posts = (() => { const normalize = (value) => (value || '').replace(/\\u00a0/g, ' ').replace(/\\s+/g, ' ').trim(); const normalizeUrl = (raw) => { if (!raw) return ''; try { return new URL(raw, window.location.origin).toString(); } catch { return String(raw); } }; const getStatusUrl = (article) => { const links = Array.from(article.querySelectorAll(\"a[href*='/status/']\")).map((link) => normalizeUrl(link.getAttribute('href') || link.href)).filter(Boolean); return links[0] || ''; }; const textOf = (article) => normalize(Array.from(article.querySelectorAll(\"div[data-testid='tweetText'], div[lang]\")).map((node) => normalize(node.textContent)).filter(Boolean).join('\\n\\n')); const buttonText = (article, selector) => { const el = article.querySelector(selector); return el ? normalize(el.textContent) : null; }; const posts = []; const seen = new Set(); for (const article of Array.from(document.querySelectorAll(\"main article[data-testid='tweet'], main [data-testid='cellInnerDiv'] article, main article\"))) { const postUrl = getStatusUrl(article); if (!postUrl || seen.has(postUrl)) continue; seen.add(postUrl); posts.push({ post_url: postUrl, author: normalize(article.querySelector(\"div[data-testid='User-Name']\")?.textContent || ''), text: textOf(article), has_video: !!article.querySelector(\"video, [data-testid='videoPlayer'], [data-testid='videoComponent']\"), has_image: !!article.querySelector(\"[data-testid='tweetPhoto']\"), context: normalize(article.querySelector(\"[data-testid='socialContext']\")?.textContent || ''), promoted: /\\bAd\\b|Promoted/.test(normalize(article.querySelector(\"[data-testid='placementTracking'], div[dir='ltr'] > span\")?.textContent || '')), posted_at: article.querySelector('time')?.getAttribute('datetime') || null, reply_count: buttonText(article, \"button[data-testid='reply'], [data-testid='reply']\"), repost_count: buttonText(article, \"button[data-testid='retweet'], button[data-testid='unretweet'], [data-testid='retweet'], [data-testid='unretweet']\"), like_count: buttonText(article, \"button[data-testid='like'], button[data-testid='unlike'], [data-testid='like'], [data-testid='unlike']\"), view_count: buttonText(article, \"a[href*='/analytics']\"), counts_label: [...article.querySelectorAll(\"[aria-label]\")].map(e=>e.getAttribute(\"aria-label\")).filter(l=>/repl|like|repost|view|bookmark/i.test(l)).join(\" || \"), raw_text: (article.innerText||\"\").slice(0,1500), times: [...article.querySelectorAll(\"time,[datetime]\")].map(t=>t.getAttribute(\"datetime\")||t.innerText).join(\" \") }); if (posts.length >= 50) break; } return posts; })();\nconst got = window.__rznX || (window.__rznX = {});\nfor (const p of __posts) if (!got[p.post_url]) got[p.post_url] = p;\nwindow.scrollBy(0, window.innerHeight * (0.6 + Math.random() * 0.3));\nreturn { n: Object.keys(got).length };"
+        },
+        "side_effects": [
+          "read_only"
+        ]
+      },
+      "timeout_ms": 20000
+    },
+    {
+      "id": "w8",
+      "name": "Pause like a reader",
+      "action": {
+        "kind": "wait_for_timeout",
+        "inputs": {},
+        "side_effects": [
+          "read_only"
+        ]
+      },
+      "timeout_ms": 2600
+    },
+    {
+      "id": "c9",
+      "name": "Read what is on screen, then scroll (1)",
+      "action": {
+        "kind": "execute_javascript",
+        "inputs": {
+          "world": "main",
+          "script": "const __posts = (() => { const normalize = (value) => (value || '').replace(/\\u00a0/g, ' ').replace(/\\s+/g, ' ').trim(); const normalizeUrl = (raw) => { if (!raw) return ''; try { return new URL(raw, window.location.origin).toString(); } catch { return String(raw); } }; const getStatusUrl = (article) => { const links = Array.from(article.querySelectorAll(\"a[href*='/status/']\")).map((link) => normalizeUrl(link.getAttribute('href') || link.href)).filter(Boolean); return links[0] || ''; }; const textOf = (article) => normalize(Array.from(article.querySelectorAll(\"div[data-testid='tweetText'], div[lang]\")).map((node) => normalize(node.textContent)).filter(Boolean).join('\\n\\n')); const buttonText = (article, selector) => { const el = article.querySelector(selector); return el ? normalize(el.textContent) : null; }; const posts = []; const seen = new Set(); for (const article of Array.from(document.querySelectorAll(\"main article[data-testid='tweet'], main [data-testid='cellInnerDiv'] article, main article\"))) { const postUrl = getStatusUrl(article); if (!postUrl || seen.has(postUrl)) continue; seen.add(postUrl); posts.push({ post_url: postUrl, author: normalize(article.querySelector(\"div[data-testid='User-Name']\")?.textContent || ''), text: textOf(article), has_video: !!article.querySelector(\"video, [data-testid='videoPlayer'], [data-testid='videoComponent']\"), has_image: !!article.querySelector(\"[data-testid='tweetPhoto']\"), context: normalize(article.querySelector(\"[data-testid='socialContext']\")?.textContent || ''), promoted: /\\bAd\\b|Promoted/.test(normalize(article.querySelector(\"[data-testid='placementTracking'], div[dir='ltr'] > span\")?.textContent || '')), posted_at: article.querySelector('time')?.getAttribute('datetime') || null, reply_count: buttonText(article, \"button[data-testid='reply'], [data-testid='reply']\"), repost_count: buttonText(article, \"button[data-testid='retweet'], button[data-testid='unretweet'], [data-testid='retweet'], [data-testid='unretweet']\"), like_count: buttonText(article, \"button[data-testid='like'], button[data-testid='unlike'], [data-testid='like'], [data-testid='unlike']\"), view_count: buttonText(article, \"a[href*='/analytics']\"), counts_label: [...article.querySelectorAll(\"[aria-label]\")].map(e=>e.getAttribute(\"aria-label\")).filter(l=>/repl|like|repost|view|bookmark/i.test(l)).join(\" || \"), raw_text: (article.innerText||\"\").slice(0,1500), times: [...article.querySelectorAll(\"time,[datetime]\")].map(t=>t.getAttribute(\"datetime\")||t.innerText).join(\" \") }); if (posts.length >= 50) break; } return posts; })();\nconst got = window.__rznX || (window.__rznX = {});\nfor (const p of __posts) if (!got[p.post_url]) got[p.post_url] = p;\nwindow.scrollBy(0, window.innerHeight * (0.6 + Math.random() * 0.3));\nreturn { n: Object.keys(got).length };"
+        },
+        "side_effects": [
+          "read_only"
+        ]
+      },
+      "timeout_ms": 20000
+    },
+    {
+      "id": "w9",
+      "name": "Pause like a reader",
+      "action": {
+        "kind": "wait_for_timeout",
+        "inputs": {},
+        "side_effects": [
+          "read_only"
+        ]
+      },
+      "timeout_ms": 2600
+    },
+    {
+      "id": "c10",
+      "name": "Read what is on screen, then scroll (1)",
+      "action": {
+        "kind": "execute_javascript",
+        "inputs": {
+          "world": "main",
+          "script": "const __posts = (() => { const normalize = (value) => (value || '').replace(/\\u00a0/g, ' ').replace(/\\s+/g, ' ').trim(); const normalizeUrl = (raw) => { if (!raw) return ''; try { return new URL(raw, window.location.origin).toString(); } catch { return String(raw); } }; const getStatusUrl = (article) => { const links = Array.from(article.querySelectorAll(\"a[href*='/status/']\")).map((link) => normalizeUrl(link.getAttribute('href') || link.href)).filter(Boolean); return links[0] || ''; }; const textOf = (article) => normalize(Array.from(article.querySelectorAll(\"div[data-testid='tweetText'], div[lang]\")).map((node) => normalize(node.textContent)).filter(Boolean).join('\\n\\n')); const buttonText = (article, selector) => { const el = article.querySelector(selector); return el ? normalize(el.textContent) : null; }; const posts = []; const seen = new Set(); for (const article of Array.from(document.querySelectorAll(\"main article[data-testid='tweet'], main [data-testid='cellInnerDiv'] article, main article\"))) { const postUrl = getStatusUrl(article); if (!postUrl || seen.has(postUrl)) continue; seen.add(postUrl); posts.push({ post_url: postUrl, author: normalize(article.querySelector(\"div[data-testid='User-Name']\")?.textContent || ''), text: textOf(article), has_video: !!article.querySelector(\"video, [data-testid='videoPlayer'], [data-testid='videoComponent']\"), has_image: !!article.querySelector(\"[data-testid='tweetPhoto']\"), context: normalize(article.querySelector(\"[data-testid='socialContext']\")?.textContent || ''), promoted: /\\bAd\\b|Promoted/.test(normalize(article.querySelector(\"[data-testid='placementTracking'], div[dir='ltr'] > span\")?.textContent || '')), posted_at: article.querySelector('time')?.getAttribute('datetime') || null, reply_count: buttonText(article, \"button[data-testid='reply'], [data-testid='reply']\"), repost_count: buttonText(article, \"button[data-testid='retweet'], button[data-testid='unretweet'], [data-testid='retweet'], [data-testid='unretweet']\"), like_count: buttonText(article, \"button[data-testid='like'], button[data-testid='unlike'], [data-testid='like'], [data-testid='unlike']\"), view_count: buttonText(article, \"a[href*='/analytics']\"), counts_label: [...article.querySelectorAll(\"[aria-label]\")].map(e=>e.getAttribute(\"aria-label\")).filter(l=>/repl|like|repost|view|bookmark/i.test(l)).join(\" || \"), raw_text: (article.innerText||\"\").slice(0,1500), times: [...article.querySelectorAll(\"time,[datetime]\")].map(t=>t.getAttribute(\"datetime\")||t.innerText).join(\" \") }); if (posts.length >= 50) break; } return posts; })();\nconst got = window.__rznX || (window.__rznX = {});\nfor (const p of __posts) if (!got[p.post_url]) got[p.post_url] = p;\nwindow.scrollBy(0, window.innerHeight * (0.6 + Math.random() * 0.3));\nreturn { n: Object.keys(got).length };"
+        },
+        "side_effects": [
+          "read_only"
+        ]
+      },
+      "timeout_ms": 20000
+    },
+    {
+      "id": "w10",
+      "name": "Pause like a reader",
+      "action": {
+        "kind": "wait_for_timeout",
+        "inputs": {},
+        "side_effects": [
+          "read_only"
+        ]
+      },
+      "timeout_ms": 2600
+    },
+    {
+      "id": "c11",
+      "name": "Read what is on screen, then scroll (1)",
+      "action": {
+        "kind": "execute_javascript",
+        "inputs": {
+          "world": "main",
+          "script": "const __posts = (() => { const normalize = (value) => (value || '').replace(/\\u00a0/g, ' ').replace(/\\s+/g, ' ').trim(); const normalizeUrl = (raw) => { if (!raw) return ''; try { return new URL(raw, window.location.origin).toString(); } catch { return String(raw); } }; const getStatusUrl = (article) => { const links = Array.from(article.querySelectorAll(\"a[href*='/status/']\")).map((link) => normalizeUrl(link.getAttribute('href') || link.href)).filter(Boolean); return links[0] || ''; }; const textOf = (article) => normalize(Array.from(article.querySelectorAll(\"div[data-testid='tweetText'], div[lang]\")).map((node) => normalize(node.textContent)).filter(Boolean).join('\\n\\n')); const buttonText = (article, selector) => { const el = article.querySelector(selector); return el ? normalize(el.textContent) : null; }; const posts = []; const seen = new Set(); for (const article of Array.from(document.querySelectorAll(\"main article[data-testid='tweet'], main [data-testid='cellInnerDiv'] article, main article\"))) { const postUrl = getStatusUrl(article); if (!postUrl || seen.has(postUrl)) continue; seen.add(postUrl); posts.push({ post_url: postUrl, author: normalize(article.querySelector(\"div[data-testid='User-Name']\")?.textContent || ''), text: textOf(article), has_video: !!article.querySelector(\"video, [data-testid='videoPlayer'], [data-testid='videoComponent']\"), has_image: !!article.querySelector(\"[data-testid='tweetPhoto']\"), context: normalize(article.querySelector(\"[data-testid='socialContext']\")?.textContent || ''), promoted: /\\bAd\\b|Promoted/.test(normalize(article.querySelector(\"[data-testid='placementTracking'], div[dir='ltr'] > span\")?.textContent || '')), posted_at: article.querySelector('time')?.getAttribute('datetime') || null, reply_count: buttonText(article, \"button[data-testid='reply'], [data-testid='reply']\"), repost_count: buttonText(article, \"button[data-testid='retweet'], button[data-testid='unretweet'], [data-testid='retweet'], [data-testid='unretweet']\"), like_count: buttonText(article, \"button[data-testid='like'], button[data-testid='unlike'], [data-testid='like'], [data-testid='unlike']\"), view_count: buttonText(article, \"a[href*='/analytics']\"), counts_label: [...article.querySelectorAll(\"[aria-label]\")].map(e=>e.getAttribute(\"aria-label\")).filter(l=>/repl|like|repost|view|bookmark/i.test(l)).join(\" || \"), raw_text: (article.innerText||\"\").slice(0,1500), times: [...article.querySelectorAll(\"time,[datetime]\")].map(t=>t.getAttribute(\"datetime\")||t.innerText).join(\" \") }); if (posts.length >= 50) break; } return posts; })();\nconst got = window.__rznX || (window.__rznX = {});\nfor (const p of __posts) if (!got[p.post_url]) got[p.post_url] = p;\nwindow.scrollBy(0, window.innerHeight * (0.6 + Math.random() * 0.3));\nreturn { n: Object.keys(got).length };"
+        },
+        "side_effects": [
+          "read_only"
+        ]
+      },
+      "timeout_ms": 20000
+    },
+    {
+      "id": "w11",
+      "name": "Pause like a reader",
+      "action": {
+        "kind": "wait_for_timeout",
+        "inputs": {},
+        "side_effects": [
+          "read_only"
+        ]
+      },
+      "timeout_ms": 2600
+    },
+    {
+      "id": "c12",
+      "name": "Read what is on screen, then scroll (1)",
+      "action": {
+        "kind": "execute_javascript",
+        "inputs": {
+          "world": "main",
+          "script": "const __posts = (() => { const normalize = (value) => (value || '').replace(/\\u00a0/g, ' ').replace(/\\s+/g, ' ').trim(); const normalizeUrl = (raw) => { if (!raw) return ''; try { return new URL(raw, window.location.origin).toString(); } catch { return String(raw); } }; const getStatusUrl = (article) => { const links = Array.from(article.querySelectorAll(\"a[href*='/status/']\")).map((link) => normalizeUrl(link.getAttribute('href') || link.href)).filter(Boolean); return links[0] || ''; }; const textOf = (article) => normalize(Array.from(article.querySelectorAll(\"div[data-testid='tweetText'], div[lang]\")).map((node) => normalize(node.textContent)).filter(Boolean).join('\\n\\n')); const buttonText = (article, selector) => { const el = article.querySelector(selector); return el ? normalize(el.textContent) : null; }; const posts = []; const seen = new Set(); for (const article of Array.from(document.querySelectorAll(\"main article[data-testid='tweet'], main [data-testid='cellInnerDiv'] article, main article\"))) { const postUrl = getStatusUrl(article); if (!postUrl || seen.has(postUrl)) continue; seen.add(postUrl); posts.push({ post_url: postUrl, author: normalize(article.querySelector(\"div[data-testid='User-Name']\")?.textContent || ''), text: textOf(article), has_video: !!article.querySelector(\"video, [data-testid='videoPlayer'], [data-testid='videoComponent']\"), has_image: !!article.querySelector(\"[data-testid='tweetPhoto']\"), context: normalize(article.querySelector(\"[data-testid='socialContext']\")?.textContent || ''), promoted: /\\bAd\\b|Promoted/.test(normalize(article.querySelector(\"[data-testid='placementTracking'], div[dir='ltr'] > span\")?.textContent || '')), posted_at: article.querySelector('time')?.getAttribute('datetime') || null, reply_count: buttonText(article, \"button[data-testid='reply'], [data-testid='reply']\"), repost_count: buttonText(article, \"button[data-testid='retweet'], button[data-testid='unretweet'], [data-testid='retweet'], [data-testid='unretweet']\"), like_count: buttonText(article, \"button[data-testid='like'], button[data-testid='unlike'], [data-testid='like'], [data-testid='unlike']\"), view_count: buttonText(article, \"a[href*='/analytics']\"), counts_label: [...article.querySelectorAll(\"[aria-label]\")].map(e=>e.getAttribute(\"aria-label\")).filter(l=>/repl|like|repost|view|bookmark/i.test(l)).join(\" || \"), raw_text: (article.innerText||\"\").slice(0,1500), times: [...article.querySelectorAll(\"time,[datetime]\")].map(t=>t.getAttribute(\"datetime\")||t.innerText).join(\" \") }); if (posts.length >= 50) break; } return posts; })();\nconst got = window.__rznX || (window.__rznX = {});\nfor (const p of __posts) if (!got[p.post_url]) got[p.post_url] = p;\nwindow.scrollBy(0, window.innerHeight * (0.6 + Math.random() * 0.3));\nreturn { n: Object.keys(got).length };"
+        },
+        "side_effects": [
+          "read_only"
+        ]
+      },
+      "timeout_ms": 20000
+    },
+    {
+      "id": "w12",
+      "name": "Pause like a reader",
+      "action": {
+        "kind": "wait_for_timeout",
+        "inputs": {},
+        "side_effects": [
+          "read_only"
+        ]
+      },
+      "timeout_ms": 2600
+    },
+    {
+      "id": "c13",
+      "name": "Read what is on screen, then scroll (1)",
+      "action": {
+        "kind": "execute_javascript",
+        "inputs": {
+          "world": "main",
+          "script": "const __posts = (() => { const normalize = (value) => (value || '').replace(/\\u00a0/g, ' ').replace(/\\s+/g, ' ').trim(); const normalizeUrl = (raw) => { if (!raw) return ''; try { return new URL(raw, window.location.origin).toString(); } catch { return String(raw); } }; const getStatusUrl = (article) => { const links = Array.from(article.querySelectorAll(\"a[href*='/status/']\")).map((link) => normalizeUrl(link.getAttribute('href') || link.href)).filter(Boolean); return links[0] || ''; }; const textOf = (article) => normalize(Array.from(article.querySelectorAll(\"div[data-testid='tweetText'], div[lang]\")).map((node) => normalize(node.textContent)).filter(Boolean).join('\\n\\n')); const buttonText = (article, selector) => { const el = article.querySelector(selector); return el ? normalize(el.textContent) : null; }; const posts = []; const seen = new Set(); for (const article of Array.from(document.querySelectorAll(\"main article[data-testid='tweet'], main [data-testid='cellInnerDiv'] article, main article\"))) { const postUrl = getStatusUrl(article); if (!postUrl || seen.has(postUrl)) continue; seen.add(postUrl); posts.push({ post_url: postUrl, author: normalize(article.querySelector(\"div[data-testid='User-Name']\")?.textContent || ''), text: textOf(article), has_video: !!article.querySelector(\"video, [data-testid='videoPlayer'], [data-testid='videoComponent']\"), has_image: !!article.querySelector(\"[data-testid='tweetPhoto']\"), context: normalize(article.querySelector(\"[data-testid='socialContext']\")?.textContent || ''), promoted: /\\bAd\\b|Promoted/.test(normalize(article.querySelector(\"[data-testid='placementTracking'], div[dir='ltr'] > span\")?.textContent || '')), posted_at: article.querySelector('time')?.getAttribute('datetime') || null, reply_count: buttonText(article, \"button[data-testid='reply'], [data-testid='reply']\"), repost_count: buttonText(article, \"button[data-testid='retweet'], button[data-testid='unretweet'], [data-testid='retweet'], [data-testid='unretweet']\"), like_count: buttonText(article, \"button[data-testid='like'], button[data-testid='unlike'], [data-testid='like'], [data-testid='unlike']\"), view_count: buttonText(article, \"a[href*='/analytics']\"), counts_label: [...article.querySelectorAll(\"[aria-label]\")].map(e=>e.getAttribute(\"aria-label\")).filter(l=>/repl|like|repost|view|bookmark/i.test(l)).join(\" || \"), raw_text: (article.innerText||\"\").slice(0,1500), times: [...article.querySelectorAll(\"time,[datetime]\")].map(t=>t.getAttribute(\"datetime\")||t.innerText).join(\" \") }); if (posts.length >= 50) break; } return posts; })();\nconst got = window.__rznX || (window.__rznX = {});\nfor (const p of __posts) if (!got[p.post_url]) got[p.post_url] = p;\nwindow.scrollBy(0, window.innerHeight * (0.6 + Math.random() * 0.3));\nreturn { n: Object.keys(got).length };"
+        },
+        "side_effects": [
+          "read_only"
+        ]
+      },
+      "timeout_ms": 20000
+    },
+    {
+      "id": "w13",
+      "name": "Pause like a reader",
+      "action": {
+        "kind": "wait_for_timeout",
+        "inputs": {},
+        "side_effects": [
+          "read_only"
+        ]
+      },
+      "timeout_ms": 2600
+    },
+    {
+      "id": "c14",
+      "name": "Read what is on screen, then scroll (1)",
+      "action": {
+        "kind": "execute_javascript",
+        "inputs": {
+          "world": "main",
+          "script": "const __posts = (() => { const normalize = (value) => (value || '').replace(/\\u00a0/g, ' ').replace(/\\s+/g, ' ').trim(); const normalizeUrl = (raw) => { if (!raw) return ''; try { return new URL(raw, window.location.origin).toString(); } catch { return String(raw); } }; const getStatusUrl = (article) => { const links = Array.from(article.querySelectorAll(\"a[href*='/status/']\")).map((link) => normalizeUrl(link.getAttribute('href') || link.href)).filter(Boolean); return links[0] || ''; }; const textOf = (article) => normalize(Array.from(article.querySelectorAll(\"div[data-testid='tweetText'], div[lang]\")).map((node) => normalize(node.textContent)).filter(Boolean).join('\\n\\n')); const buttonText = (article, selector) => { const el = article.querySelector(selector); return el ? normalize(el.textContent) : null; }; const posts = []; const seen = new Set(); for (const article of Array.from(document.querySelectorAll(\"main article[data-testid='tweet'], main [data-testid='cellInnerDiv'] article, main article\"))) { const postUrl = getStatusUrl(article); if (!postUrl || seen.has(postUrl)) continue; seen.add(postUrl); posts.push({ post_url: postUrl, author: normalize(article.querySelector(\"div[data-testid='User-Name']\")?.textContent || ''), text: textOf(article), has_video: !!article.querySelector(\"video, [data-testid='videoPlayer'], [data-testid='videoComponent']\"), has_image: !!article.querySelector(\"[data-testid='tweetPhoto']\"), context: normalize(article.querySelector(\"[data-testid='socialContext']\")?.textContent || ''), promoted: /\\bAd\\b|Promoted/.test(normalize(article.querySelector(\"[data-testid='placementTracking'], div[dir='ltr'] > span\")?.textContent || '')), posted_at: article.querySelector('time')?.getAttribute('datetime') || null, reply_count: buttonText(article, \"button[data-testid='reply'], [data-testid='reply']\"), repost_count: buttonText(article, \"button[data-testid='retweet'], button[data-testid='unretweet'], [data-testid='retweet'], [data-testid='unretweet']\"), like_count: buttonText(article, \"button[data-testid='like'], button[data-testid='unlike'], [data-testid='like'], [data-testid='unlike']\"), view_count: buttonText(article, \"a[href*='/analytics']\"), counts_label: [...article.querySelectorAll(\"[aria-label]\")].map(e=>e.getAttribute(\"aria-label\")).filter(l=>/repl|like|repost|view|bookmark/i.test(l)).join(\" || \"), raw_text: (article.innerText||\"\").slice(0,1500), times: [...article.querySelectorAll(\"time,[datetime]\")].map(t=>t.getAttribute(\"datetime\")||t.innerText).join(\" \") }); if (posts.length >= 50) break; } return posts; })();\nconst got = window.__rznX || (window.__rznX = {});\nfor (const p of __posts) if (!got[p.post_url]) got[p.post_url] = p;\nwindow.scrollBy(0, window.innerHeight * (0.6 + Math.random() * 0.3));\nreturn { n: Object.keys(got).length };"
+        },
+        "side_effects": [
+          "read_only"
+        ]
+      },
+      "timeout_ms": 20000
+    },
+    {
+      "id": "w14",
+      "name": "Pause like a reader",
+      "action": {
+        "kind": "wait_for_timeout",
+        "inputs": {},
+        "side_effects": [
+          "read_only"
+        ]
+      },
+      "timeout_ms": 2600
+    },
+    {
+      "id": "c15",
+      "name": "Read what is on screen, then scroll (1)",
+      "action": {
+        "kind": "execute_javascript",
+        "inputs": {
+          "world": "main",
+          "script": "const __posts = (() => { const normalize = (value) => (value || '').replace(/\\u00a0/g, ' ').replace(/\\s+/g, ' ').trim(); const normalizeUrl = (raw) => { if (!raw) return ''; try { return new URL(raw, window.location.origin).toString(); } catch { return String(raw); } }; const getStatusUrl = (article) => { const links = Array.from(article.querySelectorAll(\"a[href*='/status/']\")).map((link) => normalizeUrl(link.getAttribute('href') || link.href)).filter(Boolean); return links[0] || ''; }; const textOf = (article) => normalize(Array.from(article.querySelectorAll(\"div[data-testid='tweetText'], div[lang]\")).map((node) => normalize(node.textContent)).filter(Boolean).join('\\n\\n')); const buttonText = (article, selector) => { const el = article.querySelector(selector); return el ? normalize(el.textContent) : null; }; const posts = []; const seen = new Set(); for (const article of Array.from(document.querySelectorAll(\"main article[data-testid='tweet'], main [data-testid='cellInnerDiv'] article, main article\"))) { const postUrl = getStatusUrl(article); if (!postUrl || seen.has(postUrl)) continue; seen.add(postUrl); posts.push({ post_url: postUrl, author: normalize(article.querySelector(\"div[data-testid='User-Name']\")?.textContent || ''), text: textOf(article), has_video: !!article.querySelector(\"video, [data-testid='videoPlayer'], [data-testid='videoComponent']\"), has_image: !!article.querySelector(\"[data-testid='tweetPhoto']\"), context: normalize(article.querySelector(\"[data-testid='socialContext']\")?.textContent || ''), promoted: /\\bAd\\b|Promoted/.test(normalize(article.querySelector(\"[data-testid='placementTracking'], div[dir='ltr'] > span\")?.textContent || '')), posted_at: article.querySelector('time')?.getAttribute('datetime') || null, reply_count: buttonText(article, \"button[data-testid='reply'], [data-testid='reply']\"), repost_count: buttonText(article, \"button[data-testid='retweet'], button[data-testid='unretweet'], [data-testid='retweet'], [data-testid='unretweet']\"), like_count: buttonText(article, \"button[data-testid='like'], button[data-testid='unlike'], [data-testid='like'], [data-testid='unlike']\"), view_count: buttonText(article, \"a[href*='/analytics']\"), counts_label: [...article.querySelectorAll(\"[aria-label]\")].map(e=>e.getAttribute(\"aria-label\")).filter(l=>/repl|like|repost|view|bookmark/i.test(l)).join(\" || \"), raw_text: (article.innerText||\"\").slice(0,1500), times: [...article.querySelectorAll(\"time,[datetime]\")].map(t=>t.getAttribute(\"datetime\")||t.innerText).join(\" \") }); if (posts.length >= 50) break; } return posts; })();\nconst got = window.__rznX || (window.__rznX = {});\nfor (const p of __posts) if (!got[p.post_url]) got[p.post_url] = p;\nwindow.scrollBy(0, window.innerHeight * (0.6 + Math.random() * 0.3));\nreturn { n: Object.keys(got).length };"
+        },
+        "side_effects": [
+          "read_only"
+        ]
+      },
+      "timeout_ms": 20000
+    },
+    {
+      "id": "w15",
+      "name": "Pause like a reader",
+      "action": {
+        "kind": "wait_for_timeout",
+        "inputs": {},
+        "side_effects": [
+          "read_only"
+        ]
+      },
+      "timeout_ms": 2600
+    },
+    {
+      "id": "c16",
+      "name": "Read what is on screen, then scroll (1)",
+      "action": {
+        "kind": "execute_javascript",
+        "inputs": {
+          "world": "main",
+          "script": "const __posts = (() => { const normalize = (value) => (value || '').replace(/\\u00a0/g, ' ').replace(/\\s+/g, ' ').trim(); const normalizeUrl = (raw) => { if (!raw) return ''; try { return new URL(raw, window.location.origin).toString(); } catch { return String(raw); } }; const getStatusUrl = (article) => { const links = Array.from(article.querySelectorAll(\"a[href*='/status/']\")).map((link) => normalizeUrl(link.getAttribute('href') || link.href)).filter(Boolean); return links[0] || ''; }; const textOf = (article) => normalize(Array.from(article.querySelectorAll(\"div[data-testid='tweetText'], div[lang]\")).map((node) => normalize(node.textContent)).filter(Boolean).join('\\n\\n')); const buttonText = (article, selector) => { const el = article.querySelector(selector); return el ? normalize(el.textContent) : null; }; const posts = []; const seen = new Set(); for (const article of Array.from(document.querySelectorAll(\"main article[data-testid='tweet'], main [data-testid='cellInnerDiv'] article, main article\"))) { const postUrl = getStatusUrl(article); if (!postUrl || seen.has(postUrl)) continue; seen.add(postUrl); posts.push({ post_url: postUrl, author: normalize(article.querySelector(\"div[data-testid='User-Name']\")?.textContent || ''), text: textOf(article), has_video: !!article.querySelector(\"video, [data-testid='videoPlayer'], [data-testid='videoComponent']\"), has_image: !!article.querySelector(\"[data-testid='tweetPhoto']\"), context: normalize(article.querySelector(\"[data-testid='socialContext']\")?.textContent || ''), promoted: /\\bAd\\b|Promoted/.test(normalize(article.querySelector(\"[data-testid='placementTracking'], div[dir='ltr'] > span\")?.textContent || '')), posted_at: article.querySelector('time')?.getAttribute('datetime') || null, reply_count: buttonText(article, \"button[data-testid='reply'], [data-testid='reply']\"), repost_count: buttonText(article, \"button[data-testid='retweet'], button[data-testid='unretweet'], [data-testid='retweet'], [data-testid='unretweet']\"), like_count: buttonText(article, \"button[data-testid='like'], button[data-testid='unlike'], [data-testid='like'], [data-testid='unlike']\"), view_count: buttonText(article, \"a[href*='/analytics']\"), counts_label: [...article.querySelectorAll(\"[aria-label]\")].map(e=>e.getAttribute(\"aria-label\")).filter(l=>/repl|like|repost|view|bookmark/i.test(l)).join(\" || \"), raw_text: (article.innerText||\"\").slice(0,1500), times: [...article.querySelectorAll(\"time,[datetime]\")].map(t=>t.getAttribute(\"datetime\")||t.innerText).join(\" \") }); if (posts.length >= 50) break; } return posts; })();\nconst got = window.__rznX || (window.__rznX = {});\nfor (const p of __posts) if (!got[p.post_url]) got[p.post_url] = p;\nwindow.scrollBy(0, window.innerHeight * (0.6 + Math.random() * 0.3));\nreturn { n: Object.keys(got).length };"
+        },
+        "side_effects": [
+          "read_only"
+        ]
+      },
+      "timeout_ms": 20000
+    },
+    {
+      "id": "w16",
+      "name": "Pause like a reader",
+      "action": {
+        "kind": "wait_for_timeout",
+        "inputs": {},
+        "side_effects": [
+          "read_only"
+        ]
+      },
+      "timeout_ms": 2600
+    },
+    {
+      "id": "c17",
+      "name": "Read what is on screen, then scroll (1)",
+      "action": {
+        "kind": "execute_javascript",
+        "inputs": {
+          "world": "main",
+          "script": "const __posts = (() => { const normalize = (value) => (value || '').replace(/\\u00a0/g, ' ').replace(/\\s+/g, ' ').trim(); const normalizeUrl = (raw) => { if (!raw) return ''; try { return new URL(raw, window.location.origin).toString(); } catch { return String(raw); } }; const getStatusUrl = (article) => { const links = Array.from(article.querySelectorAll(\"a[href*='/status/']\")).map((link) => normalizeUrl(link.getAttribute('href') || link.href)).filter(Boolean); return links[0] || ''; }; const textOf = (article) => normalize(Array.from(article.querySelectorAll(\"div[data-testid='tweetText'], div[lang]\")).map((node) => normalize(node.textContent)).filter(Boolean).join('\\n\\n')); const buttonText = (article, selector) => { const el = article.querySelector(selector); return el ? normalize(el.textContent) : null; }; const posts = []; const seen = new Set(); for (const article of Array.from(document.querySelectorAll(\"main article[data-testid='tweet'], main [data-testid='cellInnerDiv'] article, main article\"))) { const postUrl = getStatusUrl(article); if (!postUrl || seen.has(postUrl)) continue; seen.add(postUrl); posts.push({ post_url: postUrl, author: normalize(article.querySelector(\"div[data-testid='User-Name']\")?.textContent || ''), text: textOf(article), has_video: !!article.querySelector(\"video, [data-testid='videoPlayer'], [data-testid='videoComponent']\"), has_image: !!article.querySelector(\"[data-testid='tweetPhoto']\"), context: normalize(article.querySelector(\"[data-testid='socialContext']\")?.textContent || ''), promoted: /\\bAd\\b|Promoted/.test(normalize(article.querySelector(\"[data-testid='placementTracking'], div[dir='ltr'] > span\")?.textContent || '')), posted_at: article.querySelector('time')?.getAttribute('datetime') || null, reply_count: buttonText(article, \"button[data-testid='reply'], [data-testid='reply']\"), repost_count: buttonText(article, \"button[data-testid='retweet'], button[data-testid='unretweet'], [data-testid='retweet'], [data-testid='unretweet']\"), like_count: buttonText(article, \"button[data-testid='like'], button[data-testid='unlike'], [data-testid='like'], [data-testid='unlike']\"), view_count: buttonText(article, \"a[href*='/analytics']\"), counts_label: [...article.querySelectorAll(\"[aria-label]\")].map(e=>e.getAttribute(\"aria-label\")).filter(l=>/repl|like|repost|view|bookmark/i.test(l)).join(\" || \"), raw_text: (article.innerText||\"\").slice(0,1500), times: [...article.querySelectorAll(\"time,[datetime]\")].map(t=>t.getAttribute(\"datetime\")||t.innerText).join(\" \") }); if (posts.length >= 50) break; } return posts; })();\nconst got = window.__rznX || (window.__rznX = {});\nfor (const p of __posts) if (!got[p.post_url]) got[p.post_url] = p;\nwindow.scrollBy(0, window.innerHeight * (0.6 + Math.random() * 0.3));\nreturn { n: Object.keys(got).length };"
+        },
+        "side_effects": [
+          "read_only"
+        ]
+      },
+      "timeout_ms": 20000
+    },
+    {
+      "id": "w17",
+      "name": "Pause like a reader",
+      "action": {
+        "kind": "wait_for_timeout",
+        "inputs": {},
+        "side_effects": [
+          "read_only"
+        ]
+      },
+      "timeout_ms": 2600
+    },
+    {
+      "id": "c18",
+      "name": "Read what is on screen, then scroll (1)",
+      "action": {
+        "kind": "execute_javascript",
+        "inputs": {
+          "world": "main",
+          "script": "const __posts = (() => { const normalize = (value) => (value || '').replace(/\\u00a0/g, ' ').replace(/\\s+/g, ' ').trim(); const normalizeUrl = (raw) => { if (!raw) return ''; try { return new URL(raw, window.location.origin).toString(); } catch { return String(raw); } }; const getStatusUrl = (article) => { const links = Array.from(article.querySelectorAll(\"a[href*='/status/']\")).map((link) => normalizeUrl(link.getAttribute('href') || link.href)).filter(Boolean); return links[0] || ''; }; const textOf = (article) => normalize(Array.from(article.querySelectorAll(\"div[data-testid='tweetText'], div[lang]\")).map((node) => normalize(node.textContent)).filter(Boolean).join('\\n\\n')); const buttonText = (article, selector) => { const el = article.querySelector(selector); return el ? normalize(el.textContent) : null; }; const posts = []; const seen = new Set(); for (const article of Array.from(document.querySelectorAll(\"main article[data-testid='tweet'], main [data-testid='cellInnerDiv'] article, main article\"))) { const postUrl = getStatusUrl(article); if (!postUrl || seen.has(postUrl)) continue; seen.add(postUrl); posts.push({ post_url: postUrl, author: normalize(article.querySelector(\"div[data-testid='User-Name']\")?.textContent || ''), text: textOf(article), has_video: !!article.querySelector(\"video, [data-testid='videoPlayer'], [data-testid='videoComponent']\"), has_image: !!article.querySelector(\"[data-testid='tweetPhoto']\"), context: normalize(article.querySelector(\"[data-testid='socialContext']\")?.textContent || ''), promoted: /\\bAd\\b|Promoted/.test(normalize(article.querySelector(\"[data-testid='placementTracking'], div[dir='ltr'] > span\")?.textContent || '')), posted_at: article.querySelector('time')?.getAttribute('datetime') || null, reply_count: buttonText(article, \"button[data-testid='reply'], [data-testid='reply']\"), repost_count: buttonText(article, \"button[data-testid='retweet'], button[data-testid='unretweet'], [data-testid='retweet'], [data-testid='unretweet']\"), like_count: buttonText(article, \"button[data-testid='like'], button[data-testid='unlike'], [data-testid='like'], [data-testid='unlike']\"), view_count: buttonText(article, \"a[href*='/analytics']\"), counts_label: [...article.querySelectorAll(\"[aria-label]\")].map(e=>e.getAttribute(\"aria-label\")).filter(l=>/repl|like|repost|view|bookmark/i.test(l)).join(\" || \"), raw_text: (article.innerText||\"\").slice(0,1500), times: [...article.querySelectorAll(\"time,[datetime]\")].map(t=>t.getAttribute(\"datetime\")||t.innerText).join(\" \") }); if (posts.length >= 50) break; } return posts; })();\nconst got = window.__rznX || (window.__rznX = {});\nfor (const p of __posts) if (!got[p.post_url]) got[p.post_url] = p;\nwindow.scrollBy(0, window.innerHeight * (0.6 + Math.random() * 0.3));\nreturn { n: Object.keys(got).length };"
+        },
+        "side_effects": [
+          "read_only"
+        ]
+      },
+      "timeout_ms": 20000
+    },
+    {
+      "id": "w18",
+      "name": "Pause like a reader",
+      "action": {
+        "kind": "wait_for_timeout",
+        "inputs": {},
+        "side_effects": [
+          "read_only"
+        ]
+      },
+      "timeout_ms": 2600
+    },
+    {
+      "id": "c19",
+      "name": "Read what is on screen, then scroll (1)",
+      "action": {
+        "kind": "execute_javascript",
+        "inputs": {
+          "world": "main",
+          "script": "const __posts = (() => { const normalize = (value) => (value || '').replace(/\\u00a0/g, ' ').replace(/\\s+/g, ' ').trim(); const normalizeUrl = (raw) => { if (!raw) return ''; try { return new URL(raw, window.location.origin).toString(); } catch { return String(raw); } }; const getStatusUrl = (article) => { const links = Array.from(article.querySelectorAll(\"a[href*='/status/']\")).map((link) => normalizeUrl(link.getAttribute('href') || link.href)).filter(Boolean); return links[0] || ''; }; const textOf = (article) => normalize(Array.from(article.querySelectorAll(\"div[data-testid='tweetText'], div[lang]\")).map((node) => normalize(node.textContent)).filter(Boolean).join('\\n\\n')); const buttonText = (article, selector) => { const el = article.querySelector(selector); return el ? normalize(el.textContent) : null; }; const posts = []; const seen = new Set(); for (const article of Array.from(document.querySelectorAll(\"main article[data-testid='tweet'], main [data-testid='cellInnerDiv'] article, main article\"))) { const postUrl = getStatusUrl(article); if (!postUrl || seen.has(postUrl)) continue; seen.add(postUrl); posts.push({ post_url: postUrl, author: normalize(article.querySelector(\"div[data-testid='User-Name']\")?.textContent || ''), text: textOf(article), has_video: !!article.querySelector(\"video, [data-testid='videoPlayer'], [data-testid='videoComponent']\"), has_image: !!article.querySelector(\"[data-testid='tweetPhoto']\"), context: normalize(article.querySelector(\"[data-testid='socialContext']\")?.textContent || ''), promoted: /\\bAd\\b|Promoted/.test(normalize(article.querySelector(\"[data-testid='placementTracking'], div[dir='ltr'] > span\")?.textContent || '')), posted_at: article.querySelector('time')?.getAttribute('datetime') || null, reply_count: buttonText(article, \"button[data-testid='reply'], [data-testid='reply']\"), repost_count: buttonText(article, \"button[data-testid='retweet'], button[data-testid='unretweet'], [data-testid='retweet'], [data-testid='unretweet']\"), like_count: buttonText(article, \"button[data-testid='like'], button[data-testid='unlike'], [data-testid='like'], [data-testid='unlike']\"), view_count: buttonText(article, \"a[href*='/analytics']\"), counts_label: [...article.querySelectorAll(\"[aria-label]\")].map(e=>e.getAttribute(\"aria-label\")).filter(l=>/repl|like|repost|view|bookmark/i.test(l)).join(\" || \"), raw_text: (article.innerText||\"\").slice(0,1500), times: [...article.querySelectorAll(\"time,[datetime]\")].map(t=>t.getAttribute(\"datetime\")||t.innerText).join(\" \") }); if (posts.length >= 50) break; } return posts; })();\nconst got = window.__rznX || (window.__rznX = {});\nfor (const p of __posts) if (!got[p.post_url]) got[p.post_url] = p;\nwindow.scrollBy(0, window.innerHeight * (0.6 + Math.random() * 0.3));\nreturn { n: Object.keys(got).length };"
+        },
+        "side_effects": [
+          "read_only"
+        ]
+      },
+      "timeout_ms": 20000
+    },
+    {
+      "id": "w19",
+      "name": "Pause like a reader",
+      "action": {
+        "kind": "wait_for_timeout",
+        "inputs": {},
+        "side_effects": [
+          "read_only"
+        ]
+      },
+      "timeout_ms": 2600
+    },
+    {
+      "id": "c20",
+      "name": "Read what is on screen, then scroll (1)",
+      "action": {
+        "kind": "execute_javascript",
+        "inputs": {
+          "world": "main",
+          "script": "const __posts = (() => { const normalize = (value) => (value || '').replace(/\\u00a0/g, ' ').replace(/\\s+/g, ' ').trim(); const normalizeUrl = (raw) => { if (!raw) return ''; try { return new URL(raw, window.location.origin).toString(); } catch { return String(raw); } }; const getStatusUrl = (article) => { const links = Array.from(article.querySelectorAll(\"a[href*='/status/']\")).map((link) => normalizeUrl(link.getAttribute('href') || link.href)).filter(Boolean); return links[0] || ''; }; const textOf = (article) => normalize(Array.from(article.querySelectorAll(\"div[data-testid='tweetText'], div[lang]\")).map((node) => normalize(node.textContent)).filter(Boolean).join('\\n\\n')); const buttonText = (article, selector) => { const el = article.querySelector(selector); return el ? normalize(el.textContent) : null; }; const posts = []; const seen = new Set(); for (const article of Array.from(document.querySelectorAll(\"main article[data-testid='tweet'], main [data-testid='cellInnerDiv'] article, main article\"))) { const postUrl = getStatusUrl(article); if (!postUrl || seen.has(postUrl)) continue; seen.add(postUrl); posts.push({ post_url: postUrl, author: normalize(article.querySelector(\"div[data-testid='User-Name']\")?.textContent || ''), text: textOf(article), has_video: !!article.querySelector(\"video, [data-testid='videoPlayer'], [data-testid='videoComponent']\"), has_image: !!article.querySelector(\"[data-testid='tweetPhoto']\"), context: normalize(article.querySelector(\"[data-testid='socialContext']\")?.textContent || ''), promoted: /\\bAd\\b|Promoted/.test(normalize(article.querySelector(\"[data-testid='placementTracking'], div[dir='ltr'] > span\")?.textContent || '')), posted_at: article.querySelector('time')?.getAttribute('datetime') || null, reply_count: buttonText(article, \"button[data-testid='reply'], [data-testid='reply']\"), repost_count: buttonText(article, \"button[data-testid='retweet'], button[data-testid='unretweet'], [data-testid='retweet'], [data-testid='unretweet']\"), like_count: buttonText(article, \"button[data-testid='like'], button[data-testid='unlike'], [data-testid='like'], [data-testid='unlike']\"), view_count: buttonText(article, \"a[href*='/analytics']\"), counts_label: [...article.querySelectorAll(\"[aria-label]\")].map(e=>e.getAttribute(\"aria-label\")).filter(l=>/repl|like|repost|view|bookmark/i.test(l)).join(\" || \"), raw_text: (article.innerText||\"\").slice(0,1500), times: [...article.querySelectorAll(\"time,[datetime]\")].map(t=>t.getAttribute(\"datetime\")||t.innerText).join(\" \") }); if (posts.length >= 50) break; } return posts; })();\nconst got = window.__rznX || (window.__rznX = {});\nfor (const p of __posts) if (!got[p.post_url]) got[p.post_url] = p;\nwindow.scrollBy(0, window.innerHeight * (0.6 + Math.random() * 0.3));\nreturn { n: Object.keys(got).length };"
+        },
+        "side_effects": [
+          "read_only"
+        ]
+      },
+      "timeout_ms": 20000
+    },
+    {
+      "id": "w20",
+      "name": "Pause like a reader",
+      "action": {
+        "kind": "wait_for_timeout",
+        "inputs": {},
+        "side_effects": [
+          "read_only"
+        ]
+      },
+      "timeout_ms": 2600
+    },
+    {
+      "id": "c21",
+      "name": "Read what is on screen, then scroll (1)",
+      "action": {
+        "kind": "execute_javascript",
+        "inputs": {
+          "world": "main",
+          "script": "const __posts = (() => { const normalize = (value) => (value || '').replace(/\\u00a0/g, ' ').replace(/\\s+/g, ' ').trim(); const normalizeUrl = (raw) => { if (!raw) return ''; try { return new URL(raw, window.location.origin).toString(); } catch { return String(raw); } }; const getStatusUrl = (article) => { const links = Array.from(article.querySelectorAll(\"a[href*='/status/']\")).map((link) => normalizeUrl(link.getAttribute('href') || link.href)).filter(Boolean); return links[0] || ''; }; const textOf = (article) => normalize(Array.from(article.querySelectorAll(\"div[data-testid='tweetText'], div[lang]\")).map((node) => normalize(node.textContent)).filter(Boolean).join('\\n\\n')); const buttonText = (article, selector) => { const el = article.querySelector(selector); return el ? normalize(el.textContent) : null; }; const posts = []; const seen = new Set(); for (const article of Array.from(document.querySelectorAll(\"main article[data-testid='tweet'], main [data-testid='cellInnerDiv'] article, main article\"))) { const postUrl = getStatusUrl(article); if (!postUrl || seen.has(postUrl)) continue; seen.add(postUrl); posts.push({ post_url: postUrl, author: normalize(article.querySelector(\"div[data-testid='User-Name']\")?.textContent || ''), text: textOf(article), has_video: !!article.querySelector(\"video, [data-testid='videoPlayer'], [data-testid='videoComponent']\"), has_image: !!article.querySelector(\"[data-testid='tweetPhoto']\"), context: normalize(article.querySelector(\"[data-testid='socialContext']\")?.textContent || ''), promoted: /\\bAd\\b|Promoted/.test(normalize(article.querySelector(\"[data-testid='placementTracking'], div[dir='ltr'] > span\")?.textContent || '')), posted_at: article.querySelector('time')?.getAttribute('datetime') || null, reply_count: buttonText(article, \"button[data-testid='reply'], [data-testid='reply']\"), repost_count: buttonText(article, \"button[data-testid='retweet'], button[data-testid='unretweet'], [data-testid='retweet'], [data-testid='unretweet']\"), like_count: buttonText(article, \"button[data-testid='like'], button[data-testid='unlike'], [data-testid='like'], [data-testid='unlike']\"), view_count: buttonText(article, \"a[href*='/analytics']\"), counts_label: [...article.querySelectorAll(\"[aria-label]\")].map(e=>e.getAttribute(\"aria-label\")).filter(l=>/repl|like|repost|view|bookmark/i.test(l)).join(\" || \"), raw_text: (article.innerText||\"\").slice(0,1500), times: [...article.querySelectorAll(\"time,[datetime]\")].map(t=>t.getAttribute(\"datetime\")||t.innerText).join(\" \") }); if (posts.length >= 50) break; } return posts; })();\nconst got = window.__rznX || (window.__rznX = {});\nfor (const p of __posts) if (!got[p.post_url]) got[p.post_url] = p;\nwindow.scrollBy(0, window.innerHeight * (0.6 + Math.random() * 0.3));\nreturn { n: Object.keys(got).length };"
+        },
+        "side_effects": [
+          "read_only"
+        ]
+      },
+      "timeout_ms": 20000
+    },
+    {
+      "id": "w21",
+      "name": "Pause like a reader",
+      "action": {
+        "kind": "wait_for_timeout",
+        "inputs": {},
+        "side_effects": [
+          "read_only"
+        ]
+      },
+      "timeout_ms": 2600
+    },
+    {
+      "id": "c22",
+      "name": "Read what is on screen, then scroll (1)",
+      "action": {
+        "kind": "execute_javascript",
+        "inputs": {
+          "world": "main",
+          "script": "const __posts = (() => { const normalize = (value) => (value || '').replace(/\\u00a0/g, ' ').replace(/\\s+/g, ' ').trim(); const normalizeUrl = (raw) => { if (!raw) return ''; try { return new URL(raw, window.location.origin).toString(); } catch { return String(raw); } }; const getStatusUrl = (article) => { const links = Array.from(article.querySelectorAll(\"a[href*='/status/']\")).map((link) => normalizeUrl(link.getAttribute('href') || link.href)).filter(Boolean); return links[0] || ''; }; const textOf = (article) => normalize(Array.from(article.querySelectorAll(\"div[data-testid='tweetText'], div[lang]\")).map((node) => normalize(node.textContent)).filter(Boolean).join('\\n\\n')); const buttonText = (article, selector) => { const el = article.querySelector(selector); return el ? normalize(el.textContent) : null; }; const posts = []; const seen = new Set(); for (const article of Array.from(document.querySelectorAll(\"main article[data-testid='tweet'], main [data-testid='cellInnerDiv'] article, main article\"))) { const postUrl = getStatusUrl(article); if (!postUrl || seen.has(postUrl)) continue; seen.add(postUrl); posts.push({ post_url: postUrl, author: normalize(article.querySelector(\"div[data-testid='User-Name']\")?.textContent || ''), text: textOf(article), has_video: !!article.querySelector(\"video, [data-testid='videoPlayer'], [data-testid='videoComponent']\"), has_image: !!article.querySelector(\"[data-testid='tweetPhoto']\"), context: normalize(article.querySelector(\"[data-testid='socialContext']\")?.textContent || ''), promoted: /\\bAd\\b|Promoted/.test(normalize(article.querySelector(\"[data-testid='placementTracking'], div[dir='ltr'] > span\")?.textContent || '')), posted_at: article.querySelector('time')?.getAttribute('datetime') || null, reply_count: buttonText(article, \"button[data-testid='reply'], [data-testid='reply']\"), repost_count: buttonText(article, \"button[data-testid='retweet'], button[data-testid='unretweet'], [data-testid='retweet'], [data-testid='unretweet']\"), like_count: buttonText(article, \"button[data-testid='like'], button[data-testid='unlike'], [data-testid='like'], [data-testid='unlike']\"), view_count: buttonText(article, \"a[href*='/analytics']\"), counts_label: [...article.querySelectorAll(\"[aria-label]\")].map(e=>e.getAttribute(\"aria-label\")).filter(l=>/repl|like|repost|view|bookmark/i.test(l)).join(\" || \"), raw_text: (article.innerText||\"\").slice(0,1500), times: [...article.querySelectorAll(\"time,[datetime]\")].map(t=>t.getAttribute(\"datetime\")||t.innerText).join(\" \") }); if (posts.length >= 50) break; } return posts; })();\nconst got = window.__rznX || (window.__rznX = {});\nfor (const p of __posts) if (!got[p.post_url]) got[p.post_url] = p;\nwindow.scrollBy(0, window.innerHeight * (0.6 + Math.random() * 0.3));\nreturn { n: Object.keys(got).length };"
+        },
+        "side_effects": [
+          "read_only"
+        ]
+      },
+      "timeout_ms": 20000
+    },
+    {
+      "id": "w22",
+      "name": "Pause like a reader",
+      "action": {
+        "kind": "wait_for_timeout",
+        "inputs": {},
+        "side_effects": [
+          "read_only"
+        ]
+      },
+      "timeout_ms": 2600
+    },
+    {
+      "id": "c23",
+      "name": "Read what is on screen, then scroll (1)",
+      "action": {
+        "kind": "execute_javascript",
+        "inputs": {
+          "world": "main",
+          "script": "const __posts = (() => { const normalize = (value) => (value || '').replace(/\\u00a0/g, ' ').replace(/\\s+/g, ' ').trim(); const normalizeUrl = (raw) => { if (!raw) return ''; try { return new URL(raw, window.location.origin).toString(); } catch { return String(raw); } }; const getStatusUrl = (article) => { const links = Array.from(article.querySelectorAll(\"a[href*='/status/']\")).map((link) => normalizeUrl(link.getAttribute('href') || link.href)).filter(Boolean); return links[0] || ''; }; const textOf = (article) => normalize(Array.from(article.querySelectorAll(\"div[data-testid='tweetText'], div[lang]\")).map((node) => normalize(node.textContent)).filter(Boolean).join('\\n\\n')); const buttonText = (article, selector) => { const el = article.querySelector(selector); return el ? normalize(el.textContent) : null; }; const posts = []; const seen = new Set(); for (const article of Array.from(document.querySelectorAll(\"main article[data-testid='tweet'], main [data-testid='cellInnerDiv'] article, main article\"))) { const postUrl = getStatusUrl(article); if (!postUrl || seen.has(postUrl)) continue; seen.add(postUrl); posts.push({ post_url: postUrl, author: normalize(article.querySelector(\"div[data-testid='User-Name']\")?.textContent || ''), text: textOf(article), has_video: !!article.querySelector(\"video, [data-testid='videoPlayer'], [data-testid='videoComponent']\"), has_image: !!article.querySelector(\"[data-testid='tweetPhoto']\"), context: normalize(article.querySelector(\"[data-testid='socialContext']\")?.textContent || ''), promoted: /\\bAd\\b|Promoted/.test(normalize(article.querySelector(\"[data-testid='placementTracking'], div[dir='ltr'] > span\")?.textContent || '')), posted_at: article.querySelector('time')?.getAttribute('datetime') || null, reply_count: buttonText(article, \"button[data-testid='reply'], [data-testid='reply']\"), repost_count: buttonText(article, \"button[data-testid='retweet'], button[data-testid='unretweet'], [data-testid='retweet'], [data-testid='unretweet']\"), like_count: buttonText(article, \"button[data-testid='like'], button[data-testid='unlike'], [data-testid='like'], [data-testid='unlike']\"), view_count: buttonText(article, \"a[href*='/analytics']\"), counts_label: [...article.querySelectorAll(\"[aria-label]\")].map(e=>e.getAttribute(\"aria-label\")).filter(l=>/repl|like|repost|view|bookmark/i.test(l)).join(\" || \"), raw_text: (article.innerText||\"\").slice(0,1500), times: [...article.querySelectorAll(\"time,[datetime]\")].map(t=>t.getAttribute(\"datetime\")||t.innerText).join(\" \") }); if (posts.length >= 50) break; } return posts; })();\nconst got = window.__rznX || (window.__rznX = {});\nfor (const p of __posts) if (!got[p.post_url]) got[p.post_url] = p;\nwindow.scrollBy(0, window.innerHeight * (0.6 + Math.random() * 0.3));\nreturn { n: Object.keys(got).length };"
+        },
+        "side_effects": [
+          "read_only"
+        ]
+      },
+      "timeout_ms": 20000
+    },
+    {
+      "id": "w23",
+      "name": "Pause like a reader",
+      "action": {
+        "kind": "wait_for_timeout",
+        "inputs": {},
+        "side_effects": [
+          "read_only"
+        ]
+      },
+      "timeout_ms": 2600
+    },
+    {
+      "id": "c24",
+      "name": "Read what is on screen, then scroll (1)",
+      "action": {
+        "kind": "execute_javascript",
+        "inputs": {
+          "world": "main",
+          "script": "const __posts = (() => { const normalize = (value) => (value || '').replace(/\\u00a0/g, ' ').replace(/\\s+/g, ' ').trim(); const normalizeUrl = (raw) => { if (!raw) return ''; try { return new URL(raw, window.location.origin).toString(); } catch { return String(raw); } }; const getStatusUrl = (article) => { const links = Array.from(article.querySelectorAll(\"a[href*='/status/']\")).map((link) => normalizeUrl(link.getAttribute('href') || link.href)).filter(Boolean); return links[0] || ''; }; const textOf = (article) => normalize(Array.from(article.querySelectorAll(\"div[data-testid='tweetText'], div[lang]\")).map((node) => normalize(node.textContent)).filter(Boolean).join('\\n\\n')); const buttonText = (article, selector) => { const el = article.querySelector(selector); return el ? normalize(el.textContent) : null; }; const posts = []; const seen = new Set(); for (const article of Array.from(document.querySelectorAll(\"main article[data-testid='tweet'], main [data-testid='cellInnerDiv'] article, main article\"))) { const postUrl = getStatusUrl(article); if (!postUrl || seen.has(postUrl)) continue; seen.add(postUrl); posts.push({ post_url: postUrl, author: normalize(article.querySelector(\"div[data-testid='User-Name']\")?.textContent || ''), text: textOf(article), has_video: !!article.querySelector(\"video, [data-testid='videoPlayer'], [data-testid='videoComponent']\"), has_image: !!article.querySelector(\"[data-testid='tweetPhoto']\"), context: normalize(article.querySelector(\"[data-testid='socialContext']\")?.textContent || ''), promoted: /\\bAd\\b|Promoted/.test(normalize(article.querySelector(\"[data-testid='placementTracking'], div[dir='ltr'] > span\")?.textContent || '')), posted_at: article.querySelector('time')?.getAttribute('datetime') || null, reply_count: buttonText(article, \"button[data-testid='reply'], [data-testid='reply']\"), repost_count: buttonText(article, \"button[data-testid='retweet'], button[data-testid='unretweet'], [data-testid='retweet'], [data-testid='unretweet']\"), like_count: buttonText(article, \"button[data-testid='like'], button[data-testid='unlike'], [data-testid='like'], [data-testid='unlike']\"), view_count: buttonText(article, \"a[href*='/analytics']\"), counts_label: [...article.querySelectorAll(\"[aria-label]\")].map(e=>e.getAttribute(\"aria-label\")).filter(l=>/repl|like|repost|view|bookmark/i.test(l)).join(\" || \"), raw_text: (article.innerText||\"\").slice(0,1500), times: [...article.querySelectorAll(\"time,[datetime]\")].map(t=>t.getAttribute(\"datetime\")||t.innerText).join(\" \") }); if (posts.length >= 50) break; } return posts; })();\nconst got = window.__rznX || (window.__rznX = {});\nfor (const p of __posts) if (!got[p.post_url]) got[p.post_url] = p;\nwindow.scrollBy(0, window.innerHeight * (0.6 + Math.random() * 0.3));\nreturn { n: Object.keys(got).length };"
+        },
+        "side_effects": [
+          "read_only"
+        ]
+      },
+      "timeout_ms": 20000
+    },
+    {
+      "id": "w24",
+      "name": "Pause like a reader",
+      "action": {
+        "kind": "wait_for_timeout",
+        "inputs": {},
+        "side_effects": [
+          "read_only"
+        ]
+      },
+      "timeout_ms": 2600
+    },
+    {
+      "id": "c25",
+      "name": "Read what is on screen, then scroll (1)",
+      "action": {
+        "kind": "execute_javascript",
+        "inputs": {
+          "world": "main",
+          "script": "const __posts = (() => { const normalize = (value) => (value || '').replace(/\\u00a0/g, ' ').replace(/\\s+/g, ' ').trim(); const normalizeUrl = (raw) => { if (!raw) return ''; try { return new URL(raw, window.location.origin).toString(); } catch { return String(raw); } }; const getStatusUrl = (article) => { const links = Array.from(article.querySelectorAll(\"a[href*='/status/']\")).map((link) => normalizeUrl(link.getAttribute('href') || link.href)).filter(Boolean); return links[0] || ''; }; const textOf = (article) => normalize(Array.from(article.querySelectorAll(\"div[data-testid='tweetText'], div[lang]\")).map((node) => normalize(node.textContent)).filter(Boolean).join('\\n\\n')); const buttonText = (article, selector) => { const el = article.querySelector(selector); return el ? normalize(el.textContent) : null; }; const posts = []; const seen = new Set(); for (const article of Array.from(document.querySelectorAll(\"main article[data-testid='tweet'], main [data-testid='cellInnerDiv'] article, main article\"))) { const postUrl = getStatusUrl(article); if (!postUrl || seen.has(postUrl)) continue; seen.add(postUrl); posts.push({ post_url: postUrl, author: normalize(article.querySelector(\"div[data-testid='User-Name']\")?.textContent || ''), text: textOf(article), has_video: !!article.querySelector(\"video, [data-testid='videoPlayer'], [data-testid='videoComponent']\"), has_image: !!article.querySelector(\"[data-testid='tweetPhoto']\"), context: normalize(article.querySelector(\"[data-testid='socialContext']\")?.textContent || ''), promoted: /\\bAd\\b|Promoted/.test(normalize(article.querySelector(\"[data-testid='placementTracking'], div[dir='ltr'] > span\")?.textContent || '')), posted_at: article.querySelector('time')?.getAttribute('datetime') || null, reply_count: buttonText(article, \"button[data-testid='reply'], [data-testid='reply']\"), repost_count: buttonText(article, \"button[data-testid='retweet'], button[data-testid='unretweet'], [data-testid='retweet'], [data-testid='unretweet']\"), like_count: buttonText(article, \"button[data-testid='like'], button[data-testid='unlike'], [data-testid='like'], [data-testid='unlike']\"), view_count: buttonText(article, \"a[href*='/analytics']\"), counts_label: [...article.querySelectorAll(\"[aria-label]\")].map(e=>e.getAttribute(\"aria-label\")).filter(l=>/repl|like|repost|view|bookmark/i.test(l)).join(\" || \"), raw_text: (article.innerText||\"\").slice(0,1500), times: [...article.querySelectorAll(\"time,[datetime]\")].map(t=>t.getAttribute(\"datetime\")||t.innerText).join(\" \") }); if (posts.length >= 50) break; } return posts; })();\nconst got = window.__rznX || (window.__rznX = {});\nfor (const p of __posts) if (!got[p.post_url]) got[p.post_url] = p;\nwindow.scrollBy(0, window.innerHeight * (0.6 + Math.random() * 0.3));\nreturn { n: Object.keys(got).length };"
+        },
+        "side_effects": [
+          "read_only"
+        ]
+      },
+      "timeout_ms": 20000
+    },
+    {
+      "id": "w25",
+      "name": "Pause like a reader",
+      "action": {
+        "kind": "wait_for_timeout",
+        "inputs": {},
+        "side_effects": [
+          "read_only"
+        ]
+      },
+      "timeout_ms": 2600
+    },
+    {
+      "id": "c26",
+      "name": "Read what is on screen, then scroll (1)",
+      "action": {
+        "kind": "execute_javascript",
+        "inputs": {
+          "world": "main",
+          "script": "const __posts = (() => { const normalize = (value) => (value || '').replace(/\\u00a0/g, ' ').replace(/\\s+/g, ' ').trim(); const normalizeUrl = (raw) => { if (!raw) return ''; try { return new URL(raw, window.location.origin).toString(); } catch { return String(raw); } }; const getStatusUrl = (article) => { const links = Array.from(article.querySelectorAll(\"a[href*='/status/']\")).map((link) => normalizeUrl(link.getAttribute('href') || link.href)).filter(Boolean); return links[0] || ''; }; const textOf = (article) => normalize(Array.from(article.querySelectorAll(\"div[data-testid='tweetText'], div[lang]\")).map((node) => normalize(node.textContent)).filter(Boolean).join('\\n\\n')); const buttonText = (article, selector) => { const el = article.querySelector(selector); return el ? normalize(el.textContent) : null; }; const posts = []; const seen = new Set(); for (const article of Array.from(document.querySelectorAll(\"main article[data-testid='tweet'], main [data-testid='cellInnerDiv'] article, main article\"))) { const postUrl = getStatusUrl(article); if (!postUrl || seen.has(postUrl)) continue; seen.add(postUrl); posts.push({ post_url: postUrl, author: normalize(article.querySelector(\"div[data-testid='User-Name']\")?.textContent || ''), text: textOf(article), has_video: !!article.querySelector(\"video, [data-testid='videoPlayer'], [data-testid='videoComponent']\"), has_image: !!article.querySelector(\"[data-testid='tweetPhoto']\"), context: normalize(article.querySelector(\"[data-testid='socialContext']\")?.textContent || ''), promoted: /\\bAd\\b|Promoted/.test(normalize(article.querySelector(\"[data-testid='placementTracking'], div[dir='ltr'] > span\")?.textContent || '')), posted_at: article.querySelector('time')?.getAttribute('datetime') || null, reply_count: buttonText(article, \"button[data-testid='reply'], [data-testid='reply']\"), repost_count: buttonText(article, \"button[data-testid='retweet'], button[data-testid='unretweet'], [data-testid='retweet'], [data-testid='unretweet']\"), like_count: buttonText(article, \"button[data-testid='like'], button[data-testid='unlike'], [data-testid='like'], [data-testid='unlike']\"), view_count: buttonText(article, \"a[href*='/analytics']\"), counts_label: [...article.querySelectorAll(\"[aria-label]\")].map(e=>e.getAttribute(\"aria-label\")).filter(l=>/repl|like|repost|view|bookmark/i.test(l)).join(\" || \"), raw_text: (article.innerText||\"\").slice(0,1500), times: [...article.querySelectorAll(\"time,[datetime]\")].map(t=>t.getAttribute(\"datetime\")||t.innerText).join(\" \") }); if (posts.length >= 50) break; } return posts; })();\nconst got = window.__rznX || (window.__rznX = {});\nfor (const p of __posts) if (!got[p.post_url]) got[p.post_url] = p;\nwindow.scrollBy(0, window.innerHeight * (0.6 + Math.random() * 0.3));\nreturn { n: Object.keys(got).length };"
+        },
+        "side_effects": [
+          "read_only"
+        ]
+      },
+      "timeout_ms": 20000
+    },
+    {
+      "id": "w26",
+      "name": "Pause like a reader",
+      "action": {
+        "kind": "wait_for_timeout",
+        "inputs": {},
+        "side_effects": [
+          "read_only"
+        ]
+      },
+      "timeout_ms": 2600
+    },
+    {
+      "id": "c27",
+      "name": "Read what is on screen, then scroll (1)",
+      "action": {
+        "kind": "execute_javascript",
+        "inputs": {
+          "world": "main",
+          "script": "const __posts = (() => { const normalize = (value) => (value || '').replace(/\\u00a0/g, ' ').replace(/\\s+/g, ' ').trim(); const normalizeUrl = (raw) => { if (!raw) return ''; try { return new URL(raw, window.location.origin).toString(); } catch { return String(raw); } }; const getStatusUrl = (article) => { const links = Array.from(article.querySelectorAll(\"a[href*='/status/']\")).map((link) => normalizeUrl(link.getAttribute('href') || link.href)).filter(Boolean); return links[0] || ''; }; const textOf = (article) => normalize(Array.from(article.querySelectorAll(\"div[data-testid='tweetText'], div[lang]\")).map((node) => normalize(node.textContent)).filter(Boolean).join('\\n\\n')); const buttonText = (article, selector) => { const el = article.querySelector(selector); return el ? normalize(el.textContent) : null; }; const posts = []; const seen = new Set(); for (const article of Array.from(document.querySelectorAll(\"main article[data-testid='tweet'], main [data-testid='cellInnerDiv'] article, main article\"))) { const postUrl = getStatusUrl(article); if (!postUrl || seen.has(postUrl)) continue; seen.add(postUrl); posts.push({ post_url: postUrl, author: normalize(article.querySelector(\"div[data-testid='User-Name']\")?.textContent || ''), text: textOf(article), has_video: !!article.querySelector(\"video, [data-testid='videoPlayer'], [data-testid='videoComponent']\"), has_image: !!article.querySelector(\"[data-testid='tweetPhoto']\"), context: normalize(article.querySelector(\"[data-testid='socialContext']\")?.textContent || ''), promoted: /\\bAd\\b|Promoted/.test(normalize(article.querySelector(\"[data-testid='placementTracking'], div[dir='ltr'] > span\")?.textContent || '')), posted_at: article.querySelector('time')?.getAttribute('datetime') || null, reply_count: buttonText(article, \"button[data-testid='reply'], [data-testid='reply']\"), repost_count: buttonText(article, \"button[data-testid='retweet'], button[data-testid='unretweet'], [data-testid='retweet'], [data-testid='unretweet']\"), like_count: buttonText(article, \"button[data-testid='like'], button[data-testid='unlike'], [data-testid='like'], [data-testid='unlike']\"), view_count: buttonText(article, \"a[href*='/analytics']\"), counts_label: [...article.querySelectorAll(\"[aria-label]\")].map(e=>e.getAttribute(\"aria-label\")).filter(l=>/repl|like|repost|view|bookmark/i.test(l)).join(\" || \"), raw_text: (article.innerText||\"\").slice(0,1500), times: [...article.querySelectorAll(\"time,[datetime]\")].map(t=>t.getAttribute(\"datetime\")||t.innerText).join(\" \") }); if (posts.length >= 50) break; } return posts; })();\nconst got = window.__rznX || (window.__rznX = {});\nfor (const p of __posts) if (!got[p.post_url]) got[p.post_url] = p;\nwindow.scrollBy(0, window.innerHeight * (0.6 + Math.random() * 0.3));\nreturn { n: Object.keys(got).length };"
+        },
+        "side_effects": [
+          "read_only"
+        ]
+      },
+      "timeout_ms": 20000
+    },
+    {
+      "id": "w27",
+      "name": "Pause like a reader",
+      "action": {
+        "kind": "wait_for_timeout",
+        "inputs": {},
+        "side_effects": [
+          "read_only"
+        ]
+      },
+      "timeout_ms": 2600
+    },
+    {
+      "id": "c28",
+      "name": "Read what is on screen, then scroll (1)",
+      "action": {
+        "kind": "execute_javascript",
+        "inputs": {
+          "world": "main",
+          "script": "const __posts = (() => { const normalize = (value) => (value || '').replace(/\\u00a0/g, ' ').replace(/\\s+/g, ' ').trim(); const normalizeUrl = (raw) => { if (!raw) return ''; try { return new URL(raw, window.location.origin).toString(); } catch { return String(raw); } }; const getStatusUrl = (article) => { const links = Array.from(article.querySelectorAll(\"a[href*='/status/']\")).map((link) => normalizeUrl(link.getAttribute('href') || link.href)).filter(Boolean); return links[0] || ''; }; const textOf = (article) => normalize(Array.from(article.querySelectorAll(\"div[data-testid='tweetText'], div[lang]\")).map((node) => normalize(node.textContent)).filter(Boolean).join('\\n\\n')); const buttonText = (article, selector) => { const el = article.querySelector(selector); return el ? normalize(el.textContent) : null; }; const posts = []; const seen = new Set(); for (const article of Array.from(document.querySelectorAll(\"main article[data-testid='tweet'], main [data-testid='cellInnerDiv'] article, main article\"))) { const postUrl = getStatusUrl(article); if (!postUrl || seen.has(postUrl)) continue; seen.add(postUrl); posts.push({ post_url: postUrl, author: normalize(article.querySelector(\"div[data-testid='User-Name']\")?.textContent || ''), text: textOf(article), has_video: !!article.querySelector(\"video, [data-testid='videoPlayer'], [data-testid='videoComponent']\"), has_image: !!article.querySelector(\"[data-testid='tweetPhoto']\"), context: normalize(article.querySelector(\"[data-testid='socialContext']\")?.textContent || ''), promoted: /\\bAd\\b|Promoted/.test(normalize(article.querySelector(\"[data-testid='placementTracking'], div[dir='ltr'] > span\")?.textContent || '')), posted_at: article.querySelector('time')?.getAttribute('datetime') || null, reply_count: buttonText(article, \"button[data-testid='reply'], [data-testid='reply']\"), repost_count: buttonText(article, \"button[data-testid='retweet'], button[data-testid='unretweet'], [data-testid='retweet'], [data-testid='unretweet']\"), like_count: buttonText(article, \"button[data-testid='like'], button[data-testid='unlike'], [data-testid='like'], [data-testid='unlike']\"), view_count: buttonText(article, \"a[href*='/analytics']\"), counts_label: [...article.querySelectorAll(\"[aria-label]\")].map(e=>e.getAttribute(\"aria-label\")).filter(l=>/repl|like|repost|view|bookmark/i.test(l)).join(\" || \"), raw_text: (article.innerText||\"\").slice(0,1500), times: [...article.querySelectorAll(\"time,[datetime]\")].map(t=>t.getAttribute(\"datetime\")||t.innerText).join(\" \") }); if (posts.length >= 50) break; } return posts; })();\nconst got = window.__rznX || (window.__rznX = {});\nfor (const p of __posts) if (!got[p.post_url]) got[p.post_url] = p;\nwindow.scrollBy(0, window.innerHeight * (0.6 + Math.random() * 0.3));\nreturn { n: Object.keys(got).length };"
+        },
+        "side_effects": [
+          "read_only"
+        ]
+      },
+      "timeout_ms": 20000
+    },
+    {
+      "id": "w28",
+      "name": "Pause like a reader",
+      "action": {
+        "kind": "wait_for_timeout",
+        "inputs": {},
+        "side_effects": [
+          "read_only"
+        ]
+      },
+      "timeout_ms": 2600
+    },
+    {
+      "id": "c29",
+      "name": "Read what is on screen, then scroll (1)",
+      "action": {
+        "kind": "execute_javascript",
+        "inputs": {
+          "world": "main",
+          "script": "const __posts = (() => { const normalize = (value) => (value || '').replace(/\\u00a0/g, ' ').replace(/\\s+/g, ' ').trim(); const normalizeUrl = (raw) => { if (!raw) return ''; try { return new URL(raw, window.location.origin).toString(); } catch { return String(raw); } }; const getStatusUrl = (article) => { const links = Array.from(article.querySelectorAll(\"a[href*='/status/']\")).map((link) => normalizeUrl(link.getAttribute('href') || link.href)).filter(Boolean); return links[0] || ''; }; const textOf = (article) => normalize(Array.from(article.querySelectorAll(\"div[data-testid='tweetText'], div[lang]\")).map((node) => normalize(node.textContent)).filter(Boolean).join('\\n\\n')); const buttonText = (article, selector) => { const el = article.querySelector(selector); return el ? normalize(el.textContent) : null; }; const posts = []; const seen = new Set(); for (const article of Array.from(document.querySelectorAll(\"main article[data-testid='tweet'], main [data-testid='cellInnerDiv'] article, main article\"))) { const postUrl = getStatusUrl(article); if (!postUrl || seen.has(postUrl)) continue; seen.add(postUrl); posts.push({ post_url: postUrl, author: normalize(article.querySelector(\"div[data-testid='User-Name']\")?.textContent || ''), text: textOf(article), has_video: !!article.querySelector(\"video, [data-testid='videoPlayer'], [data-testid='videoComponent']\"), has_image: !!article.querySelector(\"[data-testid='tweetPhoto']\"), context: normalize(article.querySelector(\"[data-testid='socialContext']\")?.textContent || ''), promoted: /\\bAd\\b|Promoted/.test(normalize(article.querySelector(\"[data-testid='placementTracking'], div[dir='ltr'] > span\")?.textContent || '')), posted_at: article.querySelector('time')?.getAttribute('datetime') || null, reply_count: buttonText(article, \"button[data-testid='reply'], [data-testid='reply']\"), repost_count: buttonText(article, \"button[data-testid='retweet'], button[data-testid='unretweet'], [data-testid='retweet'], [data-testid='unretweet']\"), like_count: buttonText(article, \"button[data-testid='like'], button[data-testid='unlike'], [data-testid='like'], [data-testid='unlike']\"), view_count: buttonText(article, \"a[href*='/analytics']\"), counts_label: [...article.querySelectorAll(\"[aria-label]\")].map(e=>e.getAttribute(\"aria-label\")).filter(l=>/repl|like|repost|view|bookmark/i.test(l)).join(\" || \"), raw_text: (article.innerText||\"\").slice(0,1500), times: [...article.querySelectorAll(\"time,[datetime]\")].map(t=>t.getAttribute(\"datetime\")||t.innerText).join(\" \") }); if (posts.length >= 50) break; } return posts; })();\nconst got = window.__rznX || (window.__rznX = {});\nfor (const p of __posts) if (!got[p.post_url]) got[p.post_url] = p;\nwindow.scrollBy(0, window.innerHeight * (0.6 + Math.random() * 0.3));\nreturn { n: Object.keys(got).length };"
+        },
+        "side_effects": [
+          "read_only"
+        ]
+      },
+      "timeout_ms": 20000
+    },
+    {
+      "id": "w29",
+      "name": "Pause like a reader",
+      "action": {
+        "kind": "wait_for_timeout",
+        "inputs": {},
+        "side_effects": [
+          "read_only"
+        ]
+      },
+      "timeout_ms": 2600
+    },
+    {
+      "id": "out",
+      "name": "Return the posts",
+      "action": {
+        "kind": "execute_javascript",
+        "inputs": {
+          "world": "main",
+          "script": "const got = Object.values(window.__rznX || {}); window.__rznX = {};\nreturn { state: got.length ? 'done' : 'no_posts', url: location.href, post_count: got.length, posts: got };"
+        },
+        "side_effects": [
+          "read_only"
+        ]
+      }
+    }
+  ],
+  "result": {
+    "contract": "none",
+    "artifact_policy": {
+      "prefer_downloads": false
+    },
+    "include_debug": false,
+    "output_schema": {
+      "type": "object",
+      "properties": {
+        "url": {
+          "type": "string"
+        },
+        "post_count": {
+          "type": "integer"
+        },
+        "posts": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "properties": {
+              "post_url": {
+                "type": "string"
+              },
+              "author": {
+                "type": "string"
+              },
+              "text": {
+                "type": "string"
+              },
+              "posted_at": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "reply_count": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "repost_count": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "like_count": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "view_count": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "has_video": {
+                "type": "boolean"
+              },
+              "has_image": {
+                "type": "boolean"
+              },
+              "context": {
+                "type": "string"
+              },
+              "promoted": {
+                "type": "boolean"
+              },
+              "counts_label": {
+                "type": "string"
+              },
+              "raw_text": {
+                "type": "string"
+              },
+              "times": {
+                "type": "string"
+              }
+            }
+          }
+        },
+        "state": {
+          "type": "string",
+          "enum": [
+            "done",
+            "no_posts"
+          ]
+        }
+      }
+    },
+    "output_selector": {
+      "step_id": "out",
+      "path": "$"
+    }
+  },
+  "help": {
+    "summary": "Read-only: scroll one X profile for about 30 screens and return every post seen, with text, time and engagement counts.",
+    "parameters": {
+      "handle": "X handle without the leading @."
+    },
+    "examples": [
+      {
+        "command": "rzn-browser run x timeline-full --param handle=\"cerebras\"",
+        "description": "Return the posts seen in about 30 screens of @cerebras."
+      }
+    ],
+    "returns": [
+      "{ state, url, post_count, posts[] }. state is no_posts when the profile rendered without any post.",
+      "counts_label holds X's own labels with exact counts, for example '12 replies, 30 reposts, 410 likes, 55 bookmarks'. Profile pages usually leave out views."
+    ],
+    "notes": [
+      "Requires a logged-in x.com session.",
+      "posts[] can include pinned posts, reposts and posts by other people: keep the ones whose post_url contains the handle.",
+      "posted_at can be null; the post id in post_url encodes the time: (id >> 22) + 1288834974657 is Unix milliseconds.",
+      "X stops rendering posts after many profiles in a row. Leave about 2 minutes between accounts and reuse one tab with --keep-tab-open and --tab-ref.",
+      "Read-only: never likes, follows or posts."
+    ]
+  }
+}
