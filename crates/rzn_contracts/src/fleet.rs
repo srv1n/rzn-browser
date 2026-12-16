@@ -46,6 +46,7 @@ fn default_lane() -> String {
 
 /// Request body for `POST /fleet/enroll` (redeem a one-time code for a device token).
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct FleetEnrollRequest {
     pub code: String,
     pub device_name: String,
@@ -58,6 +59,7 @@ pub struct FleetEnrollRequest {
 
 /// Response body for `POST /fleet/enroll` (issued device identity + poll cadence).
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct FleetEnrollResponse {
     pub device_id: String,
     pub device_token: String,
@@ -78,6 +80,7 @@ pub struct FleetEnrollResponse {
 
 /// Device health snapshot carried inside [`FleetPollRequest`] on `POST /fleet/poll`.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct DeviceHealth {
     #[serde(default)]
     pub browser_running: bool,
@@ -101,6 +104,7 @@ pub struct DeviceHealth {
 /// `account` is the bare lowercase handle: X screen name without `@`, Reddit username
 /// without `u/`, LinkedIn public profile slug.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct DeviceAccount {
     /// Site family: `x`, `reddit` or `linkedin`.
     pub system: String,
@@ -121,6 +125,7 @@ pub const BROWSER_UNAVAILABLE: &str = "browser_unavailable";
 
 /// Request body for `POST /fleet/poll` (device pulls work and reports health).
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct FleetPollRequest {
     pub health: DeviceHealth,
     #[serde(default)]
@@ -137,6 +142,7 @@ pub struct FleetPollRequest {
 
 /// A single job the control plane assigns to a device in a `POST /fleet/poll` response.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct FleetJobAssignment {
     pub job_id: String,
     pub workflow_id: String,
@@ -161,6 +167,7 @@ pub struct FleetJobAssignment {
 
 /// Response body for `POST /fleet/poll` (assignments, cancellations, device status).
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct FleetPollResponse {
     #[serde(default)]
     pub jobs: Vec<FleetJobAssignment>,
@@ -186,6 +193,7 @@ pub struct FleetPollResponse {
 
 /// A site paused on one device, carried in [`FleetPollResponse::sites_paused`].
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct FleetSitePause {
     pub system: String,
     /// End of the pause; `None` for a login wall, which lasts until the device reports it
@@ -198,6 +206,7 @@ pub struct FleetSitePause {
 
 /// Lifecycle status of a device, carried in poll responses and self views.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(rename_all = "lowercase")]
 pub enum FleetDeviceStatus {
     Active,
@@ -213,6 +222,7 @@ pub enum FleetDeviceStatus {
 /// The server sends more (each workflow's params, contract, side effects, and the families);
 /// the device reads only what it syncs by.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct FleetCatalog {
     pub catalog_hash: String,
     #[serde(default)]
@@ -221,6 +231,7 @@ pub struct FleetCatalog {
 
 /// One workflow of [`FleetCatalog`].
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct FleetCatalogEntry {
     pub workflow_id: String,
     pub content_hash: String,
@@ -238,6 +249,7 @@ pub struct FleetCatalogEntry {
 
 /// Response body for `GET /fleet/workflows/{id}` (workflow manifest by content hash).
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct FleetWorkflowFetchResponse {
     pub workflow_id: String,
     pub content_hash: String,
@@ -250,6 +262,7 @@ pub struct FleetWorkflowFetchResponse {
 
 /// Request body for `POST /fleet/results` (device posts a terminal run result).
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct FleetResultPost {
     pub job_id: String,
     pub status: FleetJobTerminalStatus,
@@ -270,6 +283,7 @@ pub struct FleetResultPost {
 
 /// Terminal outcome of a fleet job, carried in `POST /fleet/results`.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(rename_all = "snake_case")]
 pub enum FleetJobTerminalStatus {
     Succeeded,
@@ -281,6 +295,7 @@ pub enum FleetJobTerminalStatus {
 
 /// Response body for `POST /fleet/results` (server acknowledgement + dedupe signal).
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct FleetResultAck {
     #[serde(default)]
     pub ok: bool,
@@ -296,6 +311,7 @@ pub struct FleetResultAck {
 /// Request body for `POST /fleet/candidates`: a local fix of a catalog workflow, proposed as a
 /// repair candidate (`rzn-browser fleet propose <id>`).
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct FleetRepairCandidate {
     /// The catalog id (the manifest's `id`).
     pub workflow_id: String,
@@ -314,6 +330,7 @@ pub struct FleetRepairCandidate {
 
 /// Response body for `POST /fleet/candidates`.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct FleetRepairCandidateAck {
     pub candidate_id: String,
     pub content_hash: String,
@@ -383,6 +400,7 @@ fn short(value: &Value) -> String {
 
 /// Device self view returned to the CLI `fleet status` command.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct FleetDeviceSelf {
     pub device_id: String,
     pub name: String,
@@ -404,6 +422,7 @@ pub struct FleetDeviceSelf {
 
 /// Error envelope shared by every fleet endpoint. See [`error_codes`] for known `code`s.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct FleetError {
     pub code: String,
     pub message: String,
@@ -927,5 +946,24 @@ mod tests {
             catalog.workflows[0].paused_reason.as_deref(),
             Some("broken")
         );
+    }
+}
+
+#[cfg(all(test, feature = "schema"))]
+mod schema_tests {
+    use super::*;
+
+    fn assert_object_schema<T: schemars::JsonSchema>() {
+        let schema = serde_json::to_value(schemars::schema_for!(T)).unwrap_or_default();
+        assert_eq!(schema.get("type"), Some(&Value::from("object")), "{schema}");
+        assert!(schema.get("properties").is_some_and(Value::is_object), "{schema}");
+    }
+
+    #[test]
+    fn fleet_types_publish_object_schemas() {
+        assert_object_schema::<FleetPollRequest>();
+        assert_object_schema::<FleetPollResponse>();
+        assert_object_schema::<FleetResultPost>();
+        assert_object_schema::<FleetCatalog>();
     }
 }

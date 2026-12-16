@@ -10,6 +10,7 @@ pub const CLOUD_CONTRACT: &str = "rzn.cloud";
 /// Each field is optional at the capability level because a runtime can expose
 /// only the features that it supports.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Default)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct Capabilities {
     /// Deterministic DOM actor (extension/content-script) is available.
     #[serde(default)]
@@ -29,6 +30,7 @@ pub struct Capabilities {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct BrowserSnapshot {
     pub version: String,
     pub dom_hash: String,
@@ -41,6 +43,7 @@ pub struct BrowserSnapshot {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct SnapshotMetadata {
     pub timestamp: u64,
     pub url: String,
@@ -49,12 +52,14 @@ pub struct SnapshotMetadata {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct Viewport {
     pub width: u32,
     pub height: u32,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct BrowserElement {
     /// Stable element identifier within a snapshot (e.g. `elem_0`).
     pub encoded_id: String,
@@ -68,6 +73,7 @@ pub struct BrowserElement {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct SpatialInfo {
     pub x: i32,
     pub y: i32,
@@ -78,6 +84,7 @@ pub struct SpatialInfo {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct BrowserTarget {
     /// Prefer targeting by `encoded_id` derived from the latest `BrowserSnapshot`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -109,6 +116,7 @@ impl BrowserTarget {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(rename_all = "snake_case")]
 pub enum DebugMode {
     Enrichment,
@@ -116,6 +124,7 @@ pub enum DebugMode {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum BrowserAction {
     NavigateToUrl {
@@ -166,6 +175,7 @@ pub enum BrowserAction {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct BrowserActionResult {
     pub success: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -190,6 +200,7 @@ pub struct BrowserActionResult {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct TranscriptEntry {
     pub id: String,
     pub started_at_ms: u64,
@@ -199,12 +210,14 @@ pub struct TranscriptEntry {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Default)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct BrowserTranscript {
     pub version: String,
     pub entries: Vec<TranscriptEntry>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(rename_all = "snake_case")]
 pub enum CloudCommandKind {
     BrowserCommand,
@@ -214,6 +227,7 @@ pub enum CloudCommandKind {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct CloudBrowserCommand {
     pub cmd: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -223,6 +237,7 @@ pub struct CloudBrowserCommand {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct CloudCommandPayload {
     pub kind: CloudCommandKind,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -236,6 +251,7 @@ pub struct CloudCommandPayload {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct CloudCommandEnvelope {
     pub version: String,
     #[serde(rename = "type")]
@@ -256,6 +272,7 @@ pub struct CloudCommandEnvelope {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct CloudCommandAck {
     pub version: String,
     #[serde(rename = "type")]
@@ -271,6 +288,7 @@ pub struct CloudCommandAck {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct CloudCommandResult {
     pub version: String,
     #[serde(rename = "type")]
@@ -291,6 +309,7 @@ pub struct CloudCommandResult {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct ActorHello {
     pub version: String,
     #[serde(rename = "type")]
@@ -304,6 +323,7 @@ pub struct ActorHello {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct ActorReady {
     pub version: String,
     #[serde(rename = "type")]
