@@ -12,7 +12,7 @@
 // (manifest.json at the zip root) and `latest.json`. DRY_RUN=1 stops there and uploads nothing, and
 // allows a dirty tree (with a warning).
 //
-// Upload, to <bucket>/<prefix>/ through wrangler (Cloudflare R2), in this order:
+// Upload, to <bucket>/<prefix>/ through the Cloudflare CLI (`cf`, R2), in this order:
 //   files/v/<version>/<path> for every file, then rzn-extension.zip, then latest.json last,
 // so a reader never sees a list whose files are missing. A version already present is refused.
 //
@@ -198,11 +198,11 @@ export function contentTypeFor(key: string): string {
   return CONTENT_TYPES[ext] || 'application/octet-stream';
 }
 
-function put(key: string, file: string, cacheControl: string): void {
-  const type = contentTypeFor(key);
-  const r = Bun.spawnSync(['wrangler', 'r2', 'object', 'put', `${BUCKET}/${PREFIX}/${key}`, '--file', file,
-    '--remote', '--content-type', type, '--cache-control', cacheControl], { cwd: os.tmpdir(), stdout: 'pipe', stderr: 'pipe' });
-  if (r.exitCode !== 0) throw new Error(`upload of ${key} failed: ${r.stderr.toString().slice(-500)}`);
+// `cf r2 objects put` cannot set Cache-Control; files.rzn.ai answers `public, max-age=300` for every object.
+function put(key: string, file: string): void {
+  const r = Bun.spawnSync(['cf', 'r2', 'objects', 'put', `${PREFIX}/${key}`, '--bucket-name', BUCKET, '--file', file,
+    '--content-type', contentTypeFor(key)], { cwd: os.tmpdir(), stdout: 'pipe', stderr: 'pipe' });
+  if (r.exitCode !== 0) throw new Error(`upload of ${key} failed: ${(r.stderr.toString() + r.stdout.toString()).slice(-500)}`);
   console.log(`  put ${PREFIX}/${key}`);
 }
 
@@ -237,9 +237,9 @@ async function publish(): Promise<void> {
     return;
   }
 
-  for (const f of list.files) put(`files/v/${version}/${f.path}`, path.join(folder, f.path), 'public, max-age=31536000, immutable, no-transform');
-  put('rzn-extension.zip', zipPath, 'no-cache');
-  put('latest.json', latestPath, 'no-cache');
+  for (const f of list.files) put(`files/v/${version}/${f.path}`, path.join(folder, f.path));
+  put('rzn-extension.zip', zipPath);
+  put('latest.json', latestPath);
   console.log(`published ${PUBLIC_BASE}/latest.json`);
 }
 

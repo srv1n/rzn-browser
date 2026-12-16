@@ -12,7 +12,7 @@
 #   go into the release (extension/, crates/rzn_runner/). No change: nothing happens.
 # - Runs the extension unit tests first; a red run publishes nothing, notifies, and is not
 #   retried until main moves again.
-# - Signs with the copied release key (RZN_RELEASE_KEY) and uploads with this user's wrangler login.
+# - Signs with the copied release key (RZN_RELEASE_KEY) and uploads with this user's `cf` login (`cf auth login`).
 set -euo pipefail
 
 STATE="${RZN_AUTO_RELEASE_STATE:-$HOME/Library/Application Support/rzn-release}"
