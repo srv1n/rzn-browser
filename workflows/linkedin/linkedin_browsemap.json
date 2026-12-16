@@ -1,0 +1,190 @@
+{
+  "schema_version": "rzn.workflow_manifest",
+  "id": "linkedin/browsemap",
+  "name": "LinkedIn: Profile and Related People",
+  "version": "1.0.0",
+  "system": "linkedin",
+  "capability": "linkedin.browsemap",
+  "summary": "Read-only: open one LinkedIn profile and return its main sections plus the people LinkedIn recommends beside it, after clicking Show all.",
+  "description": "Opens /in/{slug}/, reads About, Experience, Education and Activity, clicks Show all on the sidebar list (More profiles for you, People also viewed), scrolls the dialog, returns names, headlines and profile URLs, then closes it. Use it to walk from one colleague to the next without people search.",
+  "params": {
+    "properties": {
+      "slug": {
+        "kind": "string",
+        "required": true,
+        "description": "Profile vanity slug, for example the last part of linkedin.com/in/<slug>/."
+      }
+    },
+    "additional_params": false
+  },
+  "side_effects": [
+    {
+      "class": "auth",
+      "idempotency": "safe_retry",
+      "confirmation_required": false,
+      "scopes": [
+        "linkedin.com"
+      ]
+    },
+    {
+      "class": "browser_state",
+      "idempotency": "safe_retry",
+      "confirmation_required": false,
+      "scopes": [
+        "linkedin.com"
+      ]
+    },
+    {
+      "class": "read_only",
+      "idempotency": "safe_retry",
+      "confirmation_required": false,
+      "scopes": [
+        "linkedin.com"
+      ]
+    }
+  ],
+  "runtime": {
+    "actor": "supervisor",
+    "requires_cdp": true,
+    "requires_existing_session": true,
+    "timeout_ms": 90000
+  },
+  "steps": [
+    {
+      "id": "s0",
+      "action": {
+        "kind": "navigate_to_url",
+        "inputs": {
+          "url": "https://www.linkedin.com/in/{slug}/"
+        },
+        "side_effects": [
+          "browser_state"
+        ]
+      },
+      "name": "Open",
+      "timeout_ms": 60000
+    },
+    {
+      "id": "s1",
+      "action": {
+        "kind": "wait_for_timeout",
+        "inputs": {},
+        "side_effects": [
+          "read_only"
+        ]
+      },
+      "name": "Allow the content to settle",
+      "timeout_ms": 6000
+    },
+    {
+      "id": "s3",
+      "action": {
+        "kind": "wait_for_element",
+        "inputs": {},
+        "side_effects": [
+          "read_only"
+        ],
+        "target": {
+          "selector": "main, body"
+        }
+      },
+      "name": "Wait for the profile",
+      "timeout_ms": 20000
+    },
+    {
+      "id": "s4",
+      "action": {
+        "kind": "execute_javascript",
+        "inputs": {
+          "world": "main",
+          "args": [],
+          "script": "\nconst wait=ms=>new Promise(r=>setTimeout(r,ms));\nconst main=document.querySelector('main');\nfor(let i=0;i<3;i++){window.scrollBy(0,innerHeight*0.8);await wait(1200+Math.random()*800);}\nconst secs=[...(main||document).querySelectorAll('section')];const pick=re=>secs.filter(x=>re.test((x.querySelector('h2')?.innerText||'').trim())).map(x=>x.innerText).join('\\n\\n');const profileText=[(secs[0]?.innerText||'').slice(0,1500),pick(/^About/),pick(/^Experience/),pick(/^Education/),pick(/^(Activity|Featured)/).slice(0,4000)].join('\\n\\n=====\\n\\n').slice(0,20000);\nconst parse=root=>[...root.querySelectorAll('a[href*=\"/in/\"]')].map(a=>{const li=a.closest('li')||a.parentElement;return {url:a.href.split('?')[0],text:(li?.innerText||a.innerText).replace(/\\n+/g,' | ').slice(0,300)}}).filter((x,i,arr)=>x.text.trim()&&arr.findIndex(y=>y.url===x.url)===i);\nconst RX=/More profiles for you|People also viewed|Explore more profiles|Others named|People you may know/i;let asides=[];for(let k=0;k<3&&!asides.length;k++){const hs=[...document.querySelectorAll('h2,h3,span,div')].filter(h=>h.children.length<=2&&RX.test((h.innerText||'').trim())&&(h.innerText||'').trim().length<40);for(const h of hs){let n=h;for(let u=0;u<6&&n;u++){n=n.parentElement;if(n&&[...n.querySelectorAll('a,button')].some(b=>/show all/i.test(b.innerText))&&n.querySelectorAll('a[href*=\"/in/\"]').length>=3){asides.push(n);break;}}if(asides.length)break;}if(!asides.length){window.scrollTo(0,document.body.scrollHeight*0.3*(k+1));await wait(2500);}}\nconst sidebar=asides.length?parse(asides[0]):[];\nlet clicked=false, dialog=[];\nconst btn=asides.length?[...asides[0].querySelectorAll('a,button')].find(b=>/show all/i.test(b.innerText)):null;\nif(btn){btn.scrollIntoView({block:'center'});await wait(900+Math.random()*600);btn.click();clicked=true;await wait(3500);\n const dlg=document.querySelector('[role=dialog],dialog,.artdeco-modal');\n if(dlg){const sc=dlg.querySelector('.artdeco-modal__content')||dlg;for(let i=0;i<4;i++){sc.scrollBy(0,600);await wait(1500+Math.random()*700);}\n  dialog=parse(dlg);const x=dlg.querySelector('button[aria-label*=\"Dismiss\"],button[aria-label*=\"Close\"]');if(x){await wait(800);x.click();}}}\nreturn {url:location.href,name:document.querySelector('h1')?.innerText||'',clicked,sidebar,dialog,profileText};\n",
+          "use_cdp_eval": true
+        },
+        "side_effects": [
+          "browser_state",
+          "read_only"
+        ]
+      },
+      "name": "Read profile, open Show all, collect people",
+      "timeout_ms": 60000
+    }
+  ],
+  "result": {
+    "contract": "none",
+    "artifact_policy": {
+      "prefer_downloads": false
+    },
+    "include_debug": false,
+    "output_schema": {
+      "type": "object",
+      "properties": {
+        "url": {
+          "type": "string"
+        },
+        "name": {
+          "type": "string"
+        },
+        "clicked": {
+          "type": "boolean"
+        },
+        "sidebar": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "properties": {
+              "url": {
+                "type": "string"
+              },
+              "text": {
+                "type": "string"
+              }
+            }
+          }
+        },
+        "dialog": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "properties": {
+              "url": {
+                "type": "string"
+              },
+              "text": {
+                "type": "string"
+              }
+            }
+          }
+        },
+        "profileText": {
+          "type": "string"
+        }
+      }
+    },
+    "output_selector": {
+      "step_id": "s4",
+      "path": "$"
+    }
+  },
+  "help": {
+    "summary": "Read-only: open one LinkedIn profile and return its main sections plus the people LinkedIn recommends beside it, after clicking Show all.",
+    "parameters": {
+      "slug": "Profile vanity slug (the last part of the /in/ URL)."
+    },
+    "examples": [
+      {
+        "command": "rzn-browser run linkedin browsemap --param slug=\"jay-klause-3a2a75419\"",
+        "description": "Read one profile and the people listed beside it."
+      }
+    ],
+    "returns": [
+      "{ url, name, clicked, sidebar[], dialog[], profileText }. Each person is { url, text }. clicked is false and dialog is empty when the profile has no Show all button."
+    ],
+    "notes": [
+      "Requires a logged-in linkedin.com session.",
+      "Reuse one tab with --keep-tab-open and --tab-ref. Leave 1 to 2 minutes between profiles and stay near 40 a day.",
+      "Stop for the day when profiles come back without Experience or a sidebar: LinkedIn is slowing the account down.",
+      "Read-only: never connects, follows or messages."
+    ]
+  }
+}

@@ -23,6 +23,7 @@ import {
   isActionResultFailure,
   normalizeActionResult,
 } from './actions/actionResult';
+import { describeDismissTarget, isDismissTarget } from './dismissTargets';
 
 // DOM snapshot storage for delta tracking
 let lastDOMSnapshot: ElementStub[] | null = null;
@@ -4229,17 +4230,7 @@ const actionHandlers = {
     const maxDismissals = Math.max(0, Math.min(20, Number(step.max_dismissals ?? 8) || 8));
     const maxRuntimeMs = Math.max(250, Math.min(10_000, Number(step.timeout_ms ?? step.timeoutMs ?? 2_500) || 2_500));
     const deadline = Date.now() + maxRuntimeMs;
-    const dismissSelectors = [
-      // Common dismiss buttons
-      'button[class*="close"]', 'button[class*="dismiss"]',
-      'button[class*="accept"]', 'button[class*="agree"]',
-      'button[class*="ok"]', 'button[class*="got it"]',
-      '[aria-label*="close"]', '[aria-label*="dismiss"]',
-      // Other close elements
-      'a[class*="close"]', 'span[class*="close"]',
-      // Custom selectors
-      ...(step.dismiss_selectors || [])
-    ];
+    const customSelectors: string[] = step.dismiss_selectors || [];
     
     let dismissed = 0;
     let capped = false;
@@ -4260,14 +4251,16 @@ const actionHandlers = {
       return !shouldStop();
     };
     
-    // Try selectors first
-    for (const selector of dismissSelectors) {
+    // Named dismiss buttons first, then the step's own selectors
+    for (const el of document.querySelectorAll('button, a[class], span[class], [aria-label]')) {
+      if (shouldStop()) break;
+      if (isDismissTarget(describeDismissTarget(el))) await tryClickDismiss(el);
+    }
+    for (const selector of customSelectors) {
       if (shouldStop()) break;
       try {
-        const elements = document.querySelectorAll(selector);
-        for (const el of elements) {
-          const shouldContinue = await tryClickDismiss(el);
-          if (!shouldContinue) break;
+        for (const el of document.querySelectorAll(selector)) {
+          if (!(await tryClickDismiss(el))) break;
         }
       } catch (e) {
         // Continue with next selector

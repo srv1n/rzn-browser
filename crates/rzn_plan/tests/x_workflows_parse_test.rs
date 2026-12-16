@@ -25,6 +25,7 @@ fn x_workflows_parse_as_workflow() {
         "workflows/x/x_reply_dm_thread.json",
         "workflows/x/x_search_posts.json",
         "workflows/x/x_profile_posts.json",
+        "workflows/x/x_timeline_full.json",
     ];
 
     for rel in workflows {
