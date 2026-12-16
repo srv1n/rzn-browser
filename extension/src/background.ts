@@ -49,7 +49,6 @@ import {
   activeLeaseExpirationsAfterStartup,
   cdpTargetTabIdsToDetachOnStartup,
   normalizePersistedCdpLeases,
-  splitCdpLeasesByExpiry,
   removePersistedCdpLeaseByTab,
   upsertPersistedCdpLease,
   type PersistedCdpLease,
@@ -152,27 +151,13 @@ function ensureCdpLeaseSweepAlarm(): void {
 }
 
 async function sweepPersistedCdpLeases(): Promise<void> {
-  const now = Date.now();
   const leases = await loadPersistedCdpLeases();
-  const { active, expired } = splitCdpLeasesByExpiry(leases, now);
-
-  for (const lease of active) {
-    const current = leaseExpirations.get(lease.tabId) ?? 0;
-    if (lease.expiresAtMs > current) {
-      leaseExpirations.set(lease.tabId, lease.expiresAtMs);
-      ensureLeaseTimer(lease.tabId);
-    }
-  }
-
-  for (const lease of expired) {
-    leaseExpirations.delete(lease.tabId);
-    await frameRouter.detachFromTab(lease.tabId).catch(() => {
-      console.warn(`[CDPLease] Failed to detach expired CDP lease for tab ${lease.tabId}`);
-    });
-  }
-
-  if (expired.length) {
-    await mutatePersistedCdpLeases((current) => splitCdpLeasesByExpiry(current, now).active);
+  // Treat storage as a recovery source, not permission to interrupt an
+  // in-flight command. Both restored and current leases use the same timer.
+  for (const { tabId, expiresAtMs } of leases) {
+    const current = leaseExpirations.get(tabId);
+    if (current === undefined || expiresAtMs > current) leaseExpirations.set(tabId, expiresAtMs);
+    ensureLeaseTimer(tabId);
   }
 }
 
@@ -202,8 +187,12 @@ async function reconcilePersistedCdpLeases(): Promise<void> {
   });
 
   for (const tabId of cdpTargetTabIdsToDetachOnStartup(targets, leases, now)) {
-    await chrome.debugger.detach({ tabId }).catch(() => {
-      console.warn(`[CDPLease] Failed to detach orphaned CDP target for tab ${tabId}`);
+    if (cdpLockQueues.has(tabId)) continue;
+    await withCdpLock(tabId, async () => {
+      if (leaseExpirations.has(tabId) || frameRouter.isAttachedToTab(tabId)) return;
+      await chrome.debugger.detach({ tabId }).catch(() => {
+        console.warn(`[CDPLease] Failed to detach orphaned CDP target for tab ${tabId}`);
+      });
     });
   }
 
@@ -224,6 +213,9 @@ function ensureLeaseTimer(tabId: TabId) {
 }
 
 async function maybeExpireCdpLease(tabId: TabId, intervalId: number): Promise<void> {
+  // Keep the timer armed while a command owns the tab. A queued expiry
+  // could itself time out before a long Runtime.evaluate finishes.
+  if (leaseTimers.get(tabId) !== intervalId || cdpLockQueues.has(tabId)) return;
   const exp = leaseExpirations.get(tabId) ?? 0;
   if (Date.now() <= exp) {
     return;
@@ -3584,25 +3576,8 @@ async function runCdpEval(
   };
   if (guard) await verifyTarget();
   else await ensureEvalBridgeReady(tabId);
-  let attached = false;
-  let evalResult: any;
   const wantsReturn = message?.return_value !== false;
-  try {
-
-  await withCdpLock(tabId, async () => {
-    await verifyTarget();
-    await frameRouter.attachToTab(tabId);
-    attached = true;
-    setCdpLeaseExpiration(tabId, Date.now() + 15_000);
-  });
-
   const { cdpClient } = await import('./cdp/cdpClient');
-  const sessions = frameRouter.getFrameSessionsForTab(tabId);
-  const target = sessions[0]?.target;
-  if (!target) {
-    throw new Error(`No CDP session available for tab ${tabId}`);
-  }
-
   const script = String(message?.script || '');
   const args = Array.isArray(message?.args) ? message.args : [];
   const params =
@@ -3699,7 +3674,13 @@ async function runCdpEval(
     }
   })()`;
 
-    evalResult = await withCdpLock(tabId, async () => {
+  const evalResult: any = await withCdpLock(tabId, async () => {
+    await verifyTarget();
+    await frameRouter.attachToTab(tabId);
+    try {
+      setCdpLeaseExpiration(tabId, Date.now() + 15_000);
+      const target = frameRouter.getFrameSessionsForTab(tabId)[0]?.target;
+      if (!target) throw new Error(`No CDP session available for tab ${tabId}`);
       const stepTimeoutMs = Number(message?.timeout_ms);
       const cdpTimeout = Number.isFinite(stepTimeoutMs) && stepTimeoutMs > 0
         ? Math.max(30000, Math.min(stepTimeoutMs + 5000, 600000))
@@ -3716,17 +3697,15 @@ async function runCdpEval(
           timeout: cdpTimeout,
         }
       );
-    });
-  } catch (error) {
-    if (isExecutionContextDestroyedError(error)) {
-      throw executionContextDestroyedError(error);
+    } catch (error) {
+      if (isExecutionContextDestroyedError(error)) throw executionContextDestroyedError(error);
+      throw error;
+    } finally {
+      await forceDetachCDP(tabId).catch(() => {
+        console.warn(`Failed to detach CDP from tab ${tabId} after eval`);
+      });
     }
-    throw error;
-  } finally {
-    if (attached) await forceDetachCDP(tabId).catch(() => {
-      console.warn(`Failed to detach CDP from tab ${tabId} after eval`);
-    });
-  }
+  });
 
   const errorDescription =
     evalResult?.exceptionDetails?.exception?.description ||

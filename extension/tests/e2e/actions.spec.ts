@@ -999,6 +999,53 @@ test.describe('Enhanced actions e2e', () => {
     await srv.close();
   });
 
+  test('the persisted lease alarm cannot detach a running CDP evaluation', async () => {
+    const extensionPath = path.resolve(__dirname, '../../dist/chrome');
+    const context = await chromium.launchPersistentContext('', {
+      channel: 'chromium', headless: true,
+      args: [`--disable-extensions-except=${extensionPath}`, `--load-extension=${extensionPath}`],
+    });
+    const srv = await startServer(DEBUG_HTML);
+    try {
+      const page = await context.newPage();
+      await page.goto(srv.url);
+      const worker = await wakeBackground(context);
+      await activateFixtureTab(page, worker);
+      const result = worker.evaluate(async () => {
+        (globalThis as any).__rznTestResetNativeConnection(true);
+        return (globalThis as any).__rznTestHandleBrokerMessage({
+          cmd: 'eval_with_cdp', req_id: 'eval-through-sweep',
+          payload: { world: 'main', return_value: true, timeout_ms: 35000,
+            script: 'document.body.dataset.running = "yes"; await new Promise(r => window.addEventListener("finish-eval", r, {once:true})); return document.title;' },
+        });
+      });
+      await page.waitForSelector('body[data-running=yes]');
+      // Fire the real alarm after the actual 15-second lease, while the
+      // renderer is still waiting. Do not mock the debugger or the clock.
+      await worker.evaluate(async () => {
+        const leases = (await chrome.storage.session.get('rzn_cdp_leases')).rzn_cdp_leases;
+        if (leases?.length !== 1) throw Error('Expected the live evaluation lease');
+        const name = 'rzn-cdp-lease-sweep';
+        await new Promise<void>(resolve => {
+          const fired = (alarm: chrome.alarms.Alarm) => {
+            if (alarm.name !== name) return;
+            chrome.alarms.onAlarm.removeListener(fired);
+            resolve();
+          };
+          chrome.alarms.onAlarm.addListener(fired);
+          chrome.alarms.create(name, { when: leases[0].expiresAtMs + 500 });
+        });
+      });
+      await page.evaluate(() => window.dispatchEvent(new Event('finish-eval')));
+      expect(await result).toMatchObject({success:true, result:{success:true, result:await page.title()}});
+      await expect.poll(() => worker.evaluate(async () =>
+        (await chrome.storage.session.get('rzn_cdp_leases')).rzn_cdp_leases ?? [])).toEqual([]);
+    } finally {
+      await context.close();
+      await srv.close();
+    }
+  });
+
   test('broker-style eval_with_cdp returns scalar results without content-script execute_step', async () => {
     const extensionPath = path.resolve(__dirname, '../../dist/chrome');
     const userDataDir = path.resolve(__dirname, '../../.pw-user-data-broker-eval-cdp');

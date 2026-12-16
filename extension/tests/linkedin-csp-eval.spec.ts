@@ -104,7 +104,7 @@ test.describe('legacy workflow comparison', () => {
     expect(opened?.success, JSON.stringify(opened)).toBe(true);
 
     const steps = linkedinScriptSteps();
-    expect(steps.length).toBe(27);
+    expect(steps.length).toBe(28);
     const errors = new Map<string, string>();
     for (const s of steps) {
       const reply = await send({ type: 'execute_javascript', world: 'main', script: s.script, args: [], timeout_ms: 10_000 });
