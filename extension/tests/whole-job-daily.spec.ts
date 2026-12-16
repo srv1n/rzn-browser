@@ -98,8 +98,8 @@ test('catalog_inventory: candidate loads, hashes and validates built-in and user
   const report = testInfo.outputPath('catalog-inventory.md');
   await fs.writeFile(report, columns.join('\n') + '\n');
   await testInfo.attach('catalog-inventory.md', { path: report, contentType: 'text/markdown' });
-  expect(rows.filter(row => row.source === 'built_in')).toHaveLength(117);
-  expect(rows.filter(row => row.source === 'user')).toHaveLength(29);
+  expect(rows.filter(row => row.source === 'built_in')).toHaveLength(119);
+  expect(rows.filter(row => row.source === 'user')).toHaveLength(32);
   expect(rows.filter(row => row.status === 'unsupported')).toEqual([]);
 });
 
