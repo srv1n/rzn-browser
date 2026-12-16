@@ -77,17 +77,6 @@
       "timeout_ms": 2200
     },
     {
-      "id": "s2",
-      "action": {
-        "kind": "dismiss_popups",
-        "inputs": {},
-        "side_effects": [
-          "browser_state"
-        ]
-      },
-      "name": "Dismiss popups if present"
-    },
-    {
       "id": "s3",
       "action": {
         "kind": "wait_for_element",
