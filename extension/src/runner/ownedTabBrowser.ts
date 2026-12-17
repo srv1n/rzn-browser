@@ -49,15 +49,16 @@ function pageOwnership(expectedUrl: string, token: string, action: 'verify' | 'm
 
 export function installOwnedWorkflowTabs(
   wait: (tabId: number, timeoutMs: number) => Promise<void>,
-  options: { mode: 'production' | 'demo' } = { mode: 'demo' },
+  options: { mode: 'production' | 'shared' | 'demo' } = { mode: 'demo' },
 ): OwnedWorkflowTabs {
-  const production = options.mode === 'production';
-  const store = production ? chrome.storage?.session : undefined;
+  const production = options.mode !== 'demo';
+  const dedicated = options.mode === 'production';
+  const store = dedicated ? chrome.storage?.session : undefined;
   const surfaced = new Set<number>();
   const availableNow = async (tabId: number, windowId: number, url: string, rechecking = false) => {
     const tab = await chrome.tabs.get(tabId);
-    if (!available(tab, windowId, url, production, rechecking)) return false;
-    if (!production) return true;
+    if (!available(tab, windowId, url, dedicated, rechecking)) return false;
+    if (!dedicated) return true;
     const window = await chrome.windows.get(windowId, { populate: true });
     return (!window.focused || surfaced.has(windowId)) && window.state !== 'minimized' &&
       window.tabs?.length === 1 && window.tabs[0].id === tabId && available(window.tabs[0], windowId, url, true, rechecking);
@@ -75,7 +76,12 @@ export function installOwnedWorkflowTabs(
     return main?.frameId === 0 && main.documentId === documentId && main.result === true;
   };
   const tabs = new OwnedWorkflowTabs({
-    create: production ? async url => {
+    closeAfterRun: options.mode === 'shared',
+    create: options.mode === 'shared' ? async url => {
+      const target = await chrome.windows.getLastFocused({ windowTypes: ['normal'] });
+      if (target.id == null || target.incognito || target.state === 'minimized') return {};
+      return chrome.tabs.create({ windowId: target.id, active: false, url });
+    } : dedicated ? async url => {
       const window = await chrome.windows.create({ url, focused: false, type: 'normal' });
       const tab = window?.tabs?.[0];
       if (!tab || window.tabs?.length !== 1 || window.focused || !tab.active) return {};
@@ -109,6 +115,8 @@ export function installOwnedWorkflowTabs(
         return await tokenMatches(tabId, page.documentId, page.url, token, 'mark') &&
           await availableNow(tabId, windowId, page.url) && (await frameAt(tabId, page.url))?.documentId === page.documentId;
       },
+    }),
+    ...(dedicated && {
       surface: async (tabId, windowId, page, token, assertOwned) => {
         const unavailable = () => new WorkTabError('WORK_TAB_INTERVENTION_UNAVAILABLE', 'The owned work window could not be brought forward.');
         if (surfaced.has(windowId) || !await availableNow(tabId, windowId, page.url)) throw unavailable();
@@ -147,9 +155,7 @@ export function installOwnedWorkflowTabs(
       if (production && !token) return null;
       if ((await frameAt(tabId, page.url))?.documentId !== page.documentId || !await availableNow(tabId, windowId, page.url)) return null;
       // Page focus is emulated by automation clients even on background tabs.
-      // The demo runs inactive tabs in a shared window. Production has already
-      // verified the selected tab is alone in its own unfocused work window.
-      if (!production) {
+      if (!dedicated) {
         const selected = await chrome.tabs.query({ active: true, windowId });
         if (selected.length !== 1 || selected[0].id === undefined || selected[0].id === tabId) return null;
       }
@@ -170,8 +176,8 @@ export function installOwnedWorkflowTabs(
     abortClose: async (tabId, windowId, stillOwned) => {
       try {
         const tab = await chrome.tabs.get(tabId);
-        if (tab.windowId !== windowId || tab.active !== production) return false;
-        if (production) {
+        if (tab.windowId !== windowId || tab.active !== dedicated) return false;
+        if (dedicated) {
           const window = await chrome.windows.get(windowId, { populate: true });
           if (window.focused || window.state === 'minimized' ||
               window.tabs?.length !== 1 || window.tabs[0].id !== tabId) return false;
@@ -187,10 +193,10 @@ export function installOwnedWorkflowTabs(
   });
 
   chrome.tabs.onActivated.addListener(({ tabId, windowId }) => {
-    if (production) tabs.selectionChanged(windowId, tabId);
+    if (dedicated) tabs.selectionChanged(windowId, tabId);
     else tabs.relinquish(tabId);
   });
-  if (production) {
+  if (dedicated) {
     chrome.windows.onFocusChanged.addListener(windowId => { if (windowId >= 0 && !surfaced.has(windowId)) tabs.relinquishWindow(windowId); });
     chrome.windows.onRemoved.addListener(windowId => tabs.relinquishWindow(windowId));
     chrome.tabs.onCreated.addListener(tab => { if (tab.id !== undefined) tabs.selectionChanged(tab.windowId, tab.id); });
@@ -219,6 +225,6 @@ export function installOwnedWorkflowTabs(
     if (alarm.name === SWEEP_ALARM) void tabs.sweep().catch(() => {});
   });
   void chrome.alarms.create(SWEEP_ALARM, { periodInMinutes: 1 });
-  if (production) void tabs.sweep().catch(() => {});
+  if (dedicated) void tabs.sweep().catch(() => {});
   return tabs;
 }

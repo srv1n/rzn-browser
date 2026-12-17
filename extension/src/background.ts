@@ -7466,10 +7466,13 @@ if (RZN_PAGE_TEST_BRIDGE_ENABLED) {
     });
   };
 }
+const sharedTabs = !isolatedFixture && !RZN_STANDALONE_FIXTURE
+  ? installOwnedWorkflowTabs(waitForTabComplete, {mode: 'shared'}) : undefined;
+// Only an explicit intervention needs a separately surfaceable window.
 const productionTabs = !isolatedFixture && !RZN_STANDALONE_FIXTURE
   ? installOwnedWorkflowTabs(waitForTabComplete, {mode: 'production'}) : undefined;
 const fleet = installFleet({
-  ownedTabs: productionTabs,
+  ownedTabs: sharedTabs,
   localJobs: !!productionTabs,
   dispatch: RZN_STANDALONE_FIXTURE ? undefined : dispatchBrokerMessageInWorker,
   abortSession: abortInWorkerJobSession,
@@ -7485,7 +7488,7 @@ const queueIdentityReady = !isolatedFixture && fleet.queue
   ? fleet.queue.queueId().then(id => { cachedQueueId = id; }).catch(() => {})
   : Promise.resolve();
 const agentSessions = productionTabs && fleet.queue ? createAgentSessions({
-  queue: fleet.queue, tabs: productionTabs, enabled: () => fleet.localEnabled(),
+  queue: fleet.queue, tabs: sharedTabs!, enabled: () => fleet.localEnabled(),
   dispatch: dispatchBrokerMessageInWorker, abortSession: abortInWorkerJobSession,
 }) : null;
 const localJobBridges = new Map<string, string>();
@@ -7496,8 +7499,10 @@ const localJobs = !isolatedFixture && fleet.queue ? createLocalJobConsumer({
     nativePort?.postMessage({cmd: 'job_message', payload: {requester, message}});
   },
   step: (resolved, requester) => wholeJobSteps(dispatchBrokerMessageInWorker, resolved.isCancelled, undefined,
-    productionTabs && !resolved.job.options.tab_ref ? {
-      tabs: productionTabs, requester, source: 'local', site: resolved.site,
+    sharedTabs && !resolved.job.options.tab_ref ? {
+      tabs: Array.isArray(resolved.manifest.steps) && resolved.manifest.steps.some(step =>
+        (step as any)?.action?.kind === 'request_user_intervention') ? productionTabs! : sharedTabs,
+      requester, source: 'local', site: resolved.site,
       workflowHash: resolved.job.workflow_hash, account: resolved.account,
       handOff: resolved.job.options.keep_tab_open,
     } : undefined, abortInWorkerJobSession, () => ({

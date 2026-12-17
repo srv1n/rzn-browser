@@ -100,6 +100,7 @@ export interface WorkTabPage {
 }
 
 export interface OwnedTabBrowser {
+  readonly closeAfterRun?: boolean;
   create(url: string): Promise<{ id?: number; windowId?: number }>;
   check(tabId: number, windowId: number, url: string, policy: WorkTabPolicy, token?: string): Promise<WorkTabPage | null>;
   clickHome?(tabId: number, windowId: number, page: WorkTabPage, policy: WorkTabPolicy, assertOwned: () => void, token?: string): Promise<(WorkTabPage & { homeClicked: boolean }) | null>;
@@ -894,7 +895,7 @@ export class OwnedWorkflowTabs {
       this.relinquish(tab.id);
       return;
     }
-    if (keepTab && page.ready && page.url !== 'about:blank' && run.key && !run.isCancelled()) {
+    if (!this.browser.closeAfterRun && keepTab && page.ready && page.url !== 'about:blank' && run.key && !run.isCancelled()) {
       const previous = this.parked.get(run.key);
       tab.parkedAt = this.now();
       tab.owner = undefined;

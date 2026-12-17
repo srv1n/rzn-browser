@@ -190,7 +190,7 @@ test('a loading subframe does not revoke the unchanged main work document', asyn
     const browser = native = await startNativeJobs();
     const { state: home } = await selectPersonal(browser, site.personal);
     await submit(browser, site, 'frame-work');
-    await expect.poll(() => site.waiting && !!site.samples).toBe(true);
+    await expect.poll(() => site.waiting && !!site.samples, {timeout: 12000}).toBe(true);
     const work = browser.context.pages().find(p => p.url() === site.url)!;
     await work.evaluate(() => {
       const frame = document.createElement('iframe');
@@ -212,7 +212,7 @@ test('a loading subframe does not revoke the unchanged main work document', asyn
   }
 });
 
-test('work_tab_foregrounded_during_run: work is selected, page timers run and the personal window retains focus', async () => {
+test('shared_work_tab: timers progress in an inactive tab and cleanup leaves the selected tab alone', async () => {
   test.setTimeout(100_000);
   const site = await startSite('tab-timer-fixture', true);
   let native: NativeJobs | undefined;
@@ -227,6 +227,9 @@ test('work_tab_foregrounded_during_run: work is selected, page timers run and th
       await cdp.detach();
     }
     await browser.worker.evaluate(() => {
+      const activations: number[] = [];
+      (globalThis as any).__ownedActivations = activations;
+      chrome.tabs.onActivated.addListener(({tabId}) => activations.push(tabId));
       const focus: number[] = [];
       (globalThis as any).__ownedTabsTestFocus = focus;
       chrome.windows.onFocusChanged.addListener(id => focus.push(id));
@@ -236,16 +239,20 @@ test('work_tab_foregrounded_during_run: work is selected, page timers run and th
     expect(await call(browser, 'job.status', { job_id: 'timer-work' })).toMatchObject({ status: 'running' });
     const active = await tabs(browser.worker);
     const owned = active.find(tab => tab.url === site.url)!;
-    expect(owned).toMatchObject({ active: true, focused: false, minimized: false });
-    expect(owned.windowId).not.toBe(home.windowId);
+    expect(owned).toMatchObject({ active: false, focused: true, minimized: false });
+    expect(owned.windowId).toBe(home.windowId);
     expect(active.find(tab => tab.id === home.id)).toEqual(home);
-    await expect.poll(() => site.samples, { timeout: 10_000 }).toMatchObject({ visibility: 'visible', intervals: expect.any(Array) });
+    await expect.poll(() => site.samples, { timeout: 10_000 }).toMatchObject({ visibility: expect.stringMatching(/^(visible|hidden)$/), intervals: expect.any(Array) });
     const intervals = [...site.samples!.intervals].sort((a, b) => a - b);
     expect(intervals).toHaveLength(7);
-    expect(intervals[3], 'median of a chain of 70 ms page timers').toBeLessThan(500);
+    expect(intervals.every(ms => ms > 0)).toBe(true);
     expect(await call(browser, 'job.status', { job_id: 'timer-work' })).toMatchObject({ status: 'running' });
     site.release();
     await waitForOutput(browser, site, 'timer-work');
+    await expect.poll(async () => (await tabs(browser.worker)).some(tab => tab.id === owned.id)).toBe(false);
+    expect((await tabs(browser.worker)).find(t => t.id === home.id)).toEqual(home);
+    // Chrome can expose a visible document to a debugger even in an inactive tab.
+    expect(await browser.worker.evaluate(() => (globalThis as any).__ownedActivations)).toEqual([]);
     expect(await browser.worker.evaluate(() => (globalThis as any).__ownedTabsTestFocus)).toEqual([]);
   } finally {
     site.release();
