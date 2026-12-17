@@ -17,6 +17,12 @@ page(`<html><body>${nav}<main><aside><div class="feed-identity-module">
 </div></aside><div class="feed-shared-update-v2"><a href="/in/someone-else/">Someone</a></div></main></body></html>`, 'https://www.linkedin.com/feed/');
 assert.deepEqual(await runStep(wf, 's3'), { account: 'jane-doe-12ab34' });
 
+// Current feed: an unrelated post can precede the signed-in identity card.
+page(`<html><body><main><article><a href="/in/other/">Other</a></article>
+<div componentkey="feedIdentityModuleComponentRef"><div><a href="/in/Self-Test/">Me</a></div></div>
+</main></body></html>`, 'https://www.linkedin.com/feed/');
+assert.deepEqual(await runStep(wf, 's3'), { account: 'self-test' });
+
 // 2. No rail card: the Me record the page ships in a <code> block.
 const me = JSON.stringify({ data: { $type: 'com.linkedin.voyager.common.Me', '*miniProfile': 'urn:li:fs_miniProfile:ME' },
   included: [{ entityUrn: 'urn:li:fs_miniProfile:OTHER', publicIdentifier: 'not-me' }, { entityUrn: 'urn:li:fs_miniProfile:ME', publicIdentifier: 'j-doe' }] });
