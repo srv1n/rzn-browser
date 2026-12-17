@@ -18,7 +18,8 @@ function release(version: string, extra: Record<string, string> = {}) {
   const files: Record<string, Uint8Array> = {
     'manifest.json': enc(JSON.stringify({ version, background: { service_worker: `v/${version}/background.js` } })),
     [`v/${version}/background.js`]: enc(`self.v = '${version}';`),
-    [`v/${version}/runner/r.wasm`]: enc('wasm'),
+    [`v/${version}/runner/whole-jobs-v1.json`]: enc('{}'),
+    [`v/${version}/runner/rzn_runner_bg.wasm`]: enc('wasm'),
   };
   for (const [p, body] of Object.entries(extra)) files[p] = enc(body);
   const list = signReleaseList(version, Object.entries(files).map(([path, b]) => ({ path, sha256: sha(b), bytes: b.length })), PEM);
@@ -76,6 +77,18 @@ function make(opts: { served?: ReturnType<typeof release>; list?: unknown; wayA?
 }
 
 describe('A1: a newer signed release is written, manifest.json last', () => {
+  it.each(['whole-jobs-v1.json', 'rzn_runner_bg.wasm'])('keeps the worker when a signed update lacks %s', async missing => {
+    const served = release(NEW, { [`v/${NEW}/runner/whole-jobs-v2.json`]: '{}' });
+    served.list = signReleaseList(NEW, served.list.files.filter(f => !f.path.endsWith('/' + missing)), PEM);
+    const t = make({ served });
+    const before = new Map(t.disk);
+    expect(await t.updater.check()).toBe('incompatible');
+    expect(t.disk).toEqual(before);
+    expect(t.fetch).toHaveBeenCalledTimes(1);
+    expect(t.written).not.toHaveBeenCalled();
+    expect(t.notifyManual).not.toHaveBeenCalled();
+  });
+
   it('writes every file under v/<version>/, checks each, then the manifest', async () => {
     const t = make();
     expect(await t.updater.check()).toBe('written');
@@ -85,7 +98,7 @@ describe('A1: a newer signed release is written, manifest.json last', () => {
     expect(t.hidden).toEqual([true, false]);
     const record = (await t.kv.get<UpdaterRecord>(UPDATER_KEY))!;
     expect(record.probe).toEqual({ version: OLD, ok: true });
-    expect(record.downloads?.[NEW]).toHaveLength(2); // the two v/ files; manifest.json's entry is dropped
+    expect(record.downloads?.[NEW]).toHaveLength(3); // the three v/ files; manifest.json's entry is dropped
     expect(t.forgotten).toHaveLength(1);
     expect(t.removed).toEqual([1]); // the probe file
     expect([...t.disk.keys()].some((p) => p.includes('probe-'))).toBe(false);
@@ -110,7 +123,7 @@ describe('A2: a bad signature or a bad hash leaves the running version untouched
   });
 
   it('a file that does not match its hash stops before manifest.json', async () => {
-    const t = make({ corrupt: `v/${NEW}/runner/r.wasm` });
+    const t = make({ corrupt: `v/${NEW}/runner/rzn_runner_bg.wasm` });
     expect(await t.updater.check()).toBe('manual');
     expect(t.disk.get('manifest.json')).toEqual(enc(JSON.stringify({ version: OLD })));
     expect(t.written).not.toHaveBeenCalled();
@@ -133,7 +146,7 @@ describe('A2: a bad signature or a bad hash leaves the running version untouched
   });
 
   it('a retry after a partial write keeps the files that landed', async () => {
-    const t = make({ failWrite: `v/${NEW}/runner/r.wasm` });
+    const t = make({ failWrite: `v/${NEW}/runner/rzn_runner_bg.wasm` });
     expect(await t.updater.check()).toBe('manual');
     expect(t.disk.has(`v/${NEW}/background.js`)).toBe(true);
     expect(t.disk.get('manifest.json')).toEqual(enc(JSON.stringify({ version: OLD })));

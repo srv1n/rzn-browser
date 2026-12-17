@@ -164,6 +164,8 @@ describe('manifest generation', () => {
     const distSourceDir = path.join(tmp, 'dist-source');
     const distRootDir = path.join(tmp, 'output');
     await fs.mkdir(path.join(distSourceDir, 'assets'), { recursive: true });
+    await fs.mkdir(path.join(distSourceDir, 'runner'), { recursive: true });
+    await fs.writeFile(path.join(distSourceDir, 'runner/rzn_runner_bg.wasm'), 'wasm');
     await fs.writeFile(path.join(distSourceDir, 'background.js'), '// built background');
     await fs.writeFile(path.join(distSourceDir, 'assets', 'popup.js'), '// built popup');
 
@@ -184,6 +186,9 @@ describe('manifest generation', () => {
       expect(metadata.extension_origin).toBe(RZN_DEV_EXTENSION_ORIGIN);
       expect(metadata.native_host_name).toBe(RZN_NATIVE_HOST_NAME);
       expect(metadata.build_signature).toEqual(expect.any(String));
+      if (target === 'chrome') {
+        await expect(fs.readFile(path.join(distRootDir, target, 'runner/whole-jobs-v1.json'), 'utf8')).resolves.toBe('{}');
+      }
       await expect(
         fs.readFile(path.join(distRootDir, target, 'background.js'), 'utf8')
       ).resolves.toBe('// built background');
@@ -197,6 +202,8 @@ describe('manifest generation', () => {
     const tmp = await fs.mkdtemp(path.join(os.tmpdir(), 'rzn-manifest-nested-'));
     const distSourceDir = path.join(tmp, 'dist-source');
     await fs.mkdir(distSourceDir, { recursive: true });
+    await fs.mkdir(path.join(distSourceDir, 'runner'), { recursive: true });
+    await fs.writeFile(path.join(distSourceDir, 'runner/rzn_runner_bg.wasm'), 'wasm');
     await fs.writeFile(path.join(distSourceDir, 'background.js'), '// built background');
 
     await buildFor('chrome', {
@@ -219,6 +226,8 @@ describe('manifest generation', () => {
       path.join(repoRoot, 'extension', 'src', 'manifest.base.json')
     )).version;
     await fs.mkdir(distSourceDir, { recursive: true });
+    await fs.mkdir(path.join(distSourceDir, 'runner'), { recursive: true });
+    await fs.writeFile(path.join(distSourceDir, 'runner/rzn_runner_bg.wasm'), 'wasm');
     await fs.writeFile(path.join(distSourceDir, 'background.js'), '// built background');
 
     await buildFor('chrome', {

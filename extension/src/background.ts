@@ -38,6 +38,7 @@ import { openGrantedFiles } from './fleet/files';
 import { createPublicCatalog, idbCatalogStorage } from './fleet/catalog';
 import { installFleet, UPDATE_BADGE } from './fleet/boot';
 import { installSelfReload } from './fleet/self_reload'; // BFL-T-0049 reloads itself when the version on disk changes
+import { WHOLE_JOBS_VERSION } from './wholeJobProtocol';
 import { installUpdater } from './fleet/updater'; // BFL-T-0052 writes newer releases into its own folder
 import { installExternalVersionReply } from './fleet/external'; // BFL-T-0053 join page asks the version
 import { BROKER_MISSING_RETRY_MS } from './fleet/gate'; // BFL-T-0034/0035/0040 the extension's own fleet client
@@ -4628,7 +4629,7 @@ async function handleBrokerMessage(
         bridge_contract_version: RZN_BRIDGE_PROTOCOL_LEVEL,
         extension_worker_boot_id: EXTENSION_WORKER_BOOT_ID,
         extension_queue_id: cachedQueueId,
-        whole_jobs: localJobs ? 1 : undefined,
+        whole_jobs: localJobs ? WHOLE_JOBS_VERSION : undefined,
         ...extensionRuntimePingMetadata(),
         browser_instance_id: getCachedBrowserInstanceId(),
         supervisor_boot_id: message.rzn_bridge?.supervisor_boot_id || null,

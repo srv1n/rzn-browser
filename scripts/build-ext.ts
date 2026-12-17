@@ -1,4 +1,5 @@
 import { promises as fs } from 'fs';
+import { WHOLE_JOBS_MARKER } from '../extension/src/wholeJobProtocol';
 import crypto from 'node:crypto';
 import path from 'path';
 import { fixtureBuildSettings } from '../extension/fixtureBuild';
@@ -159,6 +160,10 @@ export async function buildFor(browser: ExtensionBuildTarget, options: BuildOpti
   await fs.mkdir(distDir, { recursive: true });
   if (options.copyFiles !== false) {
     await copyBuiltFiles(browser, options);
+    if (!variant && browser === 'chrome') {
+      await fs.access(path.join(distDir, 'runner/rzn_runner_bg.wasm'));
+      await fs.writeFile(path.join(distDir, WHOLE_JOBS_MARKER), '{}');
+    }
   }
   // Isolated fixtures use separate extension identities; omit production install metadata.
   if (!variant) {
