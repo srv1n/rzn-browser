@@ -8,7 +8,7 @@ export async function wakeBackground(context: BrowserContext): Promise<Worker> {
   const worker = current() ?? await context.waitForEvent('serviceworker', matches);
   const page = await context.newPage();
   try {
-    await page.goto(new URL('manifest.json', worker.url()).href);
+    await page.goto(new URL('/manifest.json', worker.url()).href);
     await page.evaluate(async () => {
       await chrome.runtime.sendMessage({ cmd: 'fleet_account', method: 'account.status' });
     });

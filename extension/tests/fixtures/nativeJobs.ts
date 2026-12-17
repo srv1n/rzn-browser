@@ -174,12 +174,21 @@ export async function startNativeJobs({ normalBackgroundScheduling = false, loop
     expect(await worker.evaluate(() => ({
       testBridge: typeof (globalThis as any).__rznTestGetNativeConnectionState,
       demo: typeof (globalThis as any).__rznWholeJobInvocations,
-    }))).toEqual({testBridge: 'function', demo: 'undefined'});
+    }))).toEqual({testBridge: process.env.RZN_EXPECT_RELEASE === '1' ? 'undefined' : 'function', demo: 'undefined'});
     let target: JobTarget | undefined;
     await expect.poll(async () => {
       const launched = await fs.stat(marker).then(() => true, () => false);
-      const confirmed = await worker.evaluate(() => (globalThis as any).__rznNativeHostConfirmed());
-      if (!launched || !confirmed) return false;
+      if (!launched) return false;
+      const confirmed = process.env.RZN_EXPECT_RELEASE === '1'
+        ? await command(['supervisor', 'call', 'runtime.ensure_ready', '--app-base', appBase, '--json',
+            '--params', '{"whole_jobs":1}'], {timeoutMs: 5000}).then(reply => {
+            if (reply.code !== 0) return false;
+            const result = JSON.parse(reply.stdout);
+            const probe = (result.readiness ?? result).native_host_bridge?.probe;
+            return probe?.target_match_ok === true && probe.response?.result?.whole_jobs === 1;
+          })
+        : await worker.evaluate(() => (globalThis as any).__rznNativeHostConfirmed());
+      if (!confirmed) return false;
       const reply = await command(['browser', 'targets', '--app-base', appBase, '--json'], {timeoutMs: 3000});
       if (reply.code !== 0) return false;
       const targets: JobTarget[] = JSON.parse(reply.stdout).targets;

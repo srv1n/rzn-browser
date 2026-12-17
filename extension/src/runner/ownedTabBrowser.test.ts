@@ -97,3 +97,19 @@ it('temporarily surfaces the owned window for intervention and returns focus aft
   expect(f.windows.get(1)?.focused).toBe(true);
   await expect(tabs.current('work')).resolves.toMatchObject({ tabId: 2 });
 });
+
+it.each(['pending navigation', 'missing token', 'focused window'])('rejects a loading tab with %s', async reason => {
+  const f = fakeBrowser();
+  const tabs = installOwnedWorkflowTabs(async () => {}, { mode: 'production' });
+  tabs.open('work', scope, () => false);
+  await tabs.navigate('work', url, 100);
+  const window = f.windows.get(2)!;
+  const tab = window.tabs[0];
+  tab.status = 'loading';
+  if (reason === 'pending navigation') Object.assign(tab, { pendingUrl: url });
+  if (reason === 'missing token') f.tokens.delete(2);
+  if (reason === 'focused window') window.focused = true;
+  await expect(tabs.forWorkflowStep('work', 500)).rejects.toMatchObject({ code: 'WORK_TAB_UNAVAILABLE' });
+  await tabs.finish('work', false);
+  expect(f.remove).not.toHaveBeenCalled();
+});

@@ -183,6 +183,35 @@ async function restartWorker(native: NativeJobs) {
   expect(native.target.bridge_id).not.toBe(before.bridge_id);
 }
 
+test('a loading subframe does not revoke the unchanged main work document', async () => {
+  const site = await startSite('tab-frame-fixture', true);
+  let native: NativeJobs | undefined;
+  try {
+    const browser = native = await startNativeJobs();
+    const { state: home } = await selectPersonal(browser, site.personal);
+    await submit(browser, site, 'frame-work');
+    await expect.poll(() => site.waiting && !!site.samples).toBe(true);
+    const work = browser.context.pages().find(p => p.url() === site.url)!;
+    await work.evaluate(() => {
+      const frame = document.createElement('iframe');
+      frame.src = '/hold';
+      document.body.append(frame);
+    });
+    await expect.poll(() => browser.worker.evaluate(async url =>
+      (await chrome.tabs.query({})).find(t => t.url === url)?.status, site.url)).toBe('loading');
+    await work.evaluate(() => {
+      const ready = document.createElement('div');
+      ready.id = 'released';
+      document.body.append(ready);
+    });
+    await waitForOutput(browser, site, 'frame-work');
+    expect((await tabs(browser.worker)).find(t => t.id === home.id)).toEqual(home);
+  } finally {
+    site.release();
+    try { await native?.close(); } finally { await site.close(); }
+  }
+});
+
 test('work_tab_foregrounded_during_run: work is selected, page timers run and the personal window retains focus', async () => {
   test.setTimeout(100_000);
   const site = await startSite('tab-timer-fixture', true);

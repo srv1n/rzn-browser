@@ -5,10 +5,11 @@ import { inspectWorkPage } from './homePolicy';
 const SWEEP_ALARM = 'rzn_owned_work_tabs_sweep';
 const PARKED_TABS_KEY = 'rzn_owned_work_tabs_v1';
 
-function available(tab: chrome.tabs.Tab, windowId: number, url: string, selected: boolean): boolean {
+function available(tab: chrome.tabs.Tab, windowId: number, url: string, selected: boolean, rechecking: boolean): boolean {
   return tab.windowId === windowId && tab.active === selected && !tab.discarded &&
     !(tab as chrome.tabs.Tab & { frozen?: boolean }).frozen &&
-    !tab.pendingUrl && tab.status === 'complete' && tab.url === url;
+    !tab.pendingUrl && tab.url === url &&
+    (tab.status === 'complete' || (rechecking && tab.status === 'loading'));
 }
 
 type WorkPageInjection = chrome.scripting.InjectionResult<ReturnType<typeof inspectWorkPage>> & { documentId?: string };
@@ -17,6 +18,9 @@ type WorkPageInjection = chrome.scripting.InjectionResult<ReturnType<typeof insp
 // token is only ownership evidence alongside tab, window, document, and URL.
 function pageOwnership(expectedUrl: string, token: string, action: 'verify' | 'mark' | 'pause-input' | 'resume-input'): boolean {
   if (window.top !== window || location.href !== expectedUrl) return false;
+  // A late iframe can put the tab back in "loading" long after the top
+  // document completed. Only a pinned, previously marked document qualifies.
+  if (action === 'verify' && document.readyState !== 'complete') return false;
   const key = '__rzn_owned_work_tab_v1';
   const isolated = globalThis as typeof globalThis & { rznWorkTabInputPaused?: string };
   try {
@@ -50,13 +54,13 @@ export function installOwnedWorkflowTabs(
   const production = options.mode === 'production';
   const store = production ? chrome.storage?.session : undefined;
   const surfaced = new Set<number>();
-  const availableNow = async (tabId: number, windowId: number, url: string) => {
+  const availableNow = async (tabId: number, windowId: number, url: string, rechecking = false) => {
     const tab = await chrome.tabs.get(tabId);
-    if (!available(tab, windowId, url, production)) return false;
+    if (!available(tab, windowId, url, production, rechecking)) return false;
     if (!production) return true;
     const window = await chrome.windows.get(windowId, { populate: true });
     return (!window.focused || surfaced.has(windowId)) && window.state !== 'minimized' &&
-      window.tabs?.length === 1 && window.tabs[0].id === tabId && available(window.tabs[0], windowId, url, true);
+      window.tabs?.length === 1 && window.tabs[0].id === tabId && available(window.tabs[0], windowId, url, true, rechecking);
   };
   const frameAt = async (tabId: number, url: string) => {
     const frame = await chrome.webNavigation.getFrame({ tabId, frameId: 0 });
@@ -78,7 +82,7 @@ export function installOwnedWorkflowTabs(
       return tab;
     } : createOwnedInactiveTab,
     check: async (tabId, windowId, url, policy, token) => {
-      if (!await availableNow(tabId, windowId, url)) return null;
+      if (!await availableNow(tabId, windowId, url, !!token)) return null;
       const before = await frameAt(tabId, url);
       if (!before) return null;
       if (url === 'about:blank' && !token) {
@@ -93,7 +97,7 @@ export function installOwnedWorkflowTabs(
       }) as WorkPageInjection[];
       if (main?.frameId !== 0 || main.documentId !== before.documentId || !main.result ||
           (token && !await tokenMatches(tabId, before.documentId, url, token, 'verify')) ||
-          !await availableNow(tabId, windowId, url) || (await frameAt(tabId, url))?.documentId !== main.documentId) return null;
+          !await availableNow(tabId, windowId, url, !!token) || (await frameAt(tabId, url))?.documentId !== main.documentId) return null;
       return { ...main.result, documentId: main.documentId };
     },
     ...(production && {
