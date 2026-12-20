@@ -67,6 +67,20 @@
           "type": "number",
           "list": false,
           "changes": true
+        },
+        {
+          "name": "published_label",
+          "of": "item",
+          "type": "string",
+          "list": false,
+          "changes": false
+        },
+        {
+          "name": "published_label_observed_at",
+          "of": "item",
+          "type": "date",
+          "list": false,
+          "changes": false
         }
       ]
     }

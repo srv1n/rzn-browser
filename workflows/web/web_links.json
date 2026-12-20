@@ -2,7 +2,7 @@
   "schema_version": "rzn.workflow_manifest",
   "id": "web/links",
   "name": "Web: List the open page's links",
-  "version": "1.0.0",
+  "version": "1.1.0",
   "system": "web",
   "capability": "web.links",
   "summary": "List the same-site pages the open page links to, as rzn.items/v2 listing entries.",
@@ -42,7 +42,7 @@
           "args": [
             "{url}"
           ],
-          "script": "// The links of the page the owner has open, as listing entries: same-site pages only, each once.\nconst norm = (raw) => { const u = new URL(raw); u.hash = ''; let t = u.toString(); if (u.pathname !== '/' && !u.search && t.endsWith('/')) t = t.slice(0, -1); return t; };\nconst host = location.hostname.replace(/^www\\./, '');\nconst seen = new Set(); const items = [];\nfor (const a of document.querySelectorAll('a[href]')) {\n  let url; try { url = new URL(a.getAttribute('href'), location.href); } catch (e) { continue; }\n  if (!/^https?:$/.test(url.protocol) || url.hostname.replace(/^www\\./, '') !== host) continue;\n  const page = norm(url.toString()); if (seen.has(page)) continue; seen.add(page);\n  const title = String(a.textContent || '').replace(/\\s+/g, ' ').trim();\n  const item = { type: 'rzn.item/v2', key: 'web:page:' + page, kind: 'page', url: page };\n  if (title) item.title = title;\n  items.push(item);\n  if (items.length >= 500) break;\n}\nreturn { type: 'rzn.items/v2', listing: 'feed', next_cursor: null, items };"
+          "script": "// The links of the page the owner has open, as listing entries: same-site pages only, each once.\nconst norm = (raw) => { const u = new URL(raw); u.hash = ''; let t = u.toString(); if (u.pathname !== '/' && !u.search && t.endsWith('/')) t = t.slice(0, -1); return t; };\nconst host = location.hostname.replace(/^www\\./, '');\nconst seen = new Set(); const items = []; let more = false;\nfor (const a of document.querySelectorAll('a[href]')) {\n  let url; try { url = new URL(a.getAttribute('href'), location.href); } catch (e) { continue; }\n  if (!/^https?:$/.test(url.protocol) || url.hostname.replace(/^www\\./, '') !== host) continue;\n  const page = norm(url.toString()); if (seen.has(page)) continue; seen.add(page);\n  if (items.length >= 500) { more = true; break; }\n  const title = String(a.textContent || '').replace(/\\s+/g, ' ').trim();\n  const item = { type: 'rzn.item/v2', key: 'web:page:' + page, kind: 'page', url: page };\n  if (title) item.title = title;\n  items.push(item);\n}\n// A login form or a bot check is not an empty page. Any site can be open here, so whose session it is stays unknown.\nconst shown = (sel) => [...document.querySelectorAll(sel)].some((e) => e.getClientRects().length > 0);\nconst login = shown('input[type=\"password\"]') && (!items.length || /(^|[\\/_-])(log-?in|sign-?in|sso|auth|authwall)([\\/_.-]|$)/i.test(location.pathname));\nconst challenge = !!document.querySelector('#challenge-form, #challenge-running, #cf-challenge-running, #px-captcha') || (!items.length && shown('iframe[src*=\"captcha\"], iframe[src*=\"challenges.cloudflare.com\"]'));\nconst stop = challenge ? 'challenge' : login ? 'auth' : more ? 'limit' : 'exhausted';\nreturn { type: 'rzn.items/v2', listing: 'feed', stop_reason: stop, next_cursor: null, account: { context: 'unknown' }, items: challenge || login ? [] : items };"
         },
         "side_effects": [
           "read_only"
@@ -63,11 +63,26 @@
       "required": [
         "type",
         "listing",
-        "items"
+        "items",
+        "stop_reason"
       ],
       "properties": {
         "type": {
           "const": "rzn.items/v2"
+        },
+        "stop_reason": {
+          "enum": [
+            "continue",
+            "exhausted",
+            "limit",
+            "auth",
+            "challenge",
+            "error"
+          ]
+        },
+        "account": {
+          "type": "object",
+          "description": "Whose session produced the page: context public, account (with ref <system>:<handle>) or unknown."
         }
       }
     },

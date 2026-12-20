@@ -238,6 +238,11 @@
     ],
     "listing": "feed",
     "next_cursor": null,
-    "type": "rzn.items/v2"
+    "type": "rzn.items/v2",
+    "stop_reason": "limit",
+    "account": {
+      "context": "account",
+      "ref": "linkedin:reader-account"
+    }
   }
 }

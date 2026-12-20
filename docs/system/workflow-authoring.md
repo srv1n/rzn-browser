@@ -154,10 +154,28 @@ An item contract also needs:
 - `workflows/<system>/samples/<file stem>.sample.json`:
   `{"sample_of": "<workflow id>", "source": "recorded" | "hand-built", "output": <result>}`. The
   output must pass the vendored schema and the rules a schema cannot express: full items carry
-  `author`, `published_at` (RFC 3339), `published_in` and `blocks`; keys are `<site>:<kind>:<id>`;
+  `author`, `published_in` and `blocks`, and `published_at` (RFC 3339) only when the site gives an
+  exact time; keys are `<site>:<kind>:<id>`;
   `listing` is `full` or `feed` (say `feed` unless the pages name every item in scope).
+- On a page, `stop_reason` and `account` (`crates/rzn_contracts/src/listing.rs`, below).
 - `workflows/<system>/describe.json`: the family's `rzn.describe/v2`, naming workflows of that
   family as `list_tool` and `get_tool`.
+
+Every page says how it ended. `continue` carries `next_cursor` (the listing's `cursor` input) and
+nothing else does. `exhausted` means the site showed its end; a scroll or item bound is `limit`, a
+sign-in page `auth`, a bot check `challenge`, and `error` carries
+`{"class": "transient" | "rate_limited" | "permanent", "retry_after_s"?, "code"?, "message"?}`. An
+earlier step can end the listing with `{"stop_workflow": true, "stop_reason": "auth", "account": ...}`.
+The runner fills a missing `stop_reason` as `continue` or `limit`, never `exhausted`, and refuses a
+contradictory page or a repeated cursor. A listing stopped before any item fails the run and the
+failed result still carries the typed page.
+
+`account` is `{"context": "public"}`, `{"context": "account", "ref": "<system>:<handle>"}` or
+`{"context": "unknown"}`. Read it from the page in the same script that reads the items. With the
+`expect_account` input, a page another account produced is refused.
+
+A date the site gives only as a label ("2w") goes in `fields.published_label` with
+`fields.published_label_observed_at`; leave `published_at` out.
 
 `READ_WORKFLOWS_ON_NONE_BASELINE` in `crates/rzn_browser/src/workflow_contract_lint.rs` counts read
 workflows (no `external_write`) still on `none`. Lower it in the change that moves one; never raise it.

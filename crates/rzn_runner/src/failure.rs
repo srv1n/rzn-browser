@@ -26,6 +26,8 @@ pub struct WorkflowRunFailure {
     /// Stable machine-readable error code returned by the browser bridge, when
     /// one exists. Keep this separate from the prose report classification.
     pub error_code: Option<String>,
+    /// How long the site asked to wait, when the failed step said so.
+    pub retry_after_s: Option<u64>,
     pub report_context: WorkflowFailureReportContext,
     pub failing_step_index: usize,
     pub failure_capture: Option<Value>,

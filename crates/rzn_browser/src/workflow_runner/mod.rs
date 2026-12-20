@@ -17,10 +17,10 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 pub use rzn_runner::{
-    enrich_failure_result, load_workflow_value_for_run, response_error_message, response_success,
-    run_result_from_output_value, run_result_shell, with_browser_target, LoadedWorkflow,
-    RunEventSink, RuntimeStep, SessionSpec, SnapshotMode, StepOverrides, StepTransport,
-    TransportError, WorkflowRuntimeContext,
+    enrich_failure_result, failure_page, load_workflow_value_for_run, response_error_message,
+    response_success, run_result_from_output_value, run_result_shell, typed_error_code,
+    with_browser_target, LoadedWorkflow, RunEventSink, RuntimeStep, SessionSpec, SnapshotMode,
+    StepOverrides, StepTransport, TransportError, WorkflowRuntimeContext,
 };
 
 /// Options for a single native run; [`execute_workflow`] maps them onto the shared loop's.

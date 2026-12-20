@@ -100,6 +100,20 @@ async function startRedditFixture(dir: string): Promise<number> {
       hangSeen = true;
       return;
     }
+    // Typed stops: /r/Login/ redirects to the sign-in page; the header names another reader.
+    const html = (body: string) => {
+      res.writeHead(200, { 'Content-Type': 'text/html' });
+      res.end(`<!doctype html><html><body>${body}</body></html>`);
+    };
+    if (req.url?.startsWith('/r/Login/')) {
+      res.writeHead(302, { Location: 'https://old.reddit.com/login/?dest=listing' });
+      return void res.end();
+    }
+    if (req.url?.startsWith('/login')) return html('<div id="login_login-main"><form action="/login"></form></div>');
+    if (req.url?.startsWith('/r/Challenge/')) {
+      return html('<h1>Please verify you are human</h1><form id="challenge-form"></form>');
+    }
+    if (req.url === '/') return html('<div id="header-bottom-right"><span class="user"><a href="https://old.reddit.com/user/bob/">bob</a></span></div>');
     // /r/Slow/ answers after 4 s: dev builds retry the missing helper every 1 s meanwhile.
     if (req.url?.startsWith('/r/Slow/')) {
       setTimeout(() => {
@@ -148,7 +162,8 @@ test.beforeAll(async () => {
   const port = await startRedditFixture(userDataDir);
   context = await chromium.launchPersistentContext(userDataDir, {
     headless: process.env.RZN_PW_HEADFUL !== '1',
-    channel: (process.env.RZN_PW_CHANNEL || (process.env.RZN_PW_HEADFUL === '1' ? undefined : 'chromium')) as any,
+    // RZN_PW_EXECUTABLE: a local Chromium, where Playwright's own is not installed.
+    ...(process.env.RZN_PW_EXECUTABLE ? { executablePath: process.env.RZN_PW_EXECUTABLE } : { channel: (process.env.RZN_PW_CHANNEL || (process.env.RZN_PW_HEADFUL === '1' ? undefined : 'chromium')) as any }),
     args: [
       `--disable-extensions-except=${extensionPath}`,
       `--load-extension=${extensionPath}`,
@@ -229,6 +244,49 @@ test('A4: retries to reach a missing helper during a job never cancel it', async
   expect(body.run_result.output.items.map((i: any) => i.key)).toEqual(['reddit:thread:aaa111', 'reddit:thread:bbb222']);
   // A port that failed is never reported as a helper.
   expect(await worker.evaluate(() => (globalThis as any).__rznNativeHostConfirmed?.() ?? null)).toBe(false);
+});
+
+/** Runs one job and gives the result the server was posted. */
+async function postedFor(jobId: string, params: Record<string, unknown>): Promise<any> {
+  fleet.results = [];
+  fleet.queue.push({
+    job_id: jobId, workflow_id: 'reddit/listing', workflow_hash: LISTING_HASH, params,
+    lease_expires_at_ms: Date.now() + 10 * 60_000, execution_deadline_seconds: 120,
+  });
+  await expect.poll(async () => {
+    await checkIn(worker);
+    return fleet.results.some((r) => r.path.includes(`/${jobId}/`));
+  }, { timeout: 60_000 }).toBe(true);
+  return fleet.results.find((r) => r.path.includes(`/${jobId}/`))!.body;
+}
+
+test('listing stops: a job page says it ended and that nobody in particular was signed in', async () => {
+  const body = await postedFor('job_s1', { subreddit: 'NewParents', limit: 25 });
+  expect(body.run_result.output).toMatchObject({ stop_reason: 'exhausted', next_cursor: null, account: { context: 'unknown' } });
+  // A local bound leaves rows on the page: the next page starts after the last one returned.
+  const capped = await postedFor('job_s2', { subreddit: 'NewParents', limit: 1 });
+  expect(capped.run_result.output).toMatchObject({ stop_reason: 'continue', next_cursor: 't3_aaa111' });
+  expect(capped.run_result.output.items).toHaveLength(1);
+});
+
+test('listing stops: another account than the expected one delivers nothing', async () => {
+  const body = await postedFor('job_s3', { subreddit: 'NewParents', expect_account: 'alice' });
+  expect(body.status).toBe('failed');
+  expect(body.run_result.failure_summary.error_class).toBe('auth_wall');
+  expect(body.run_result.failure_summary.message).toBe('auth wall: reddit account is bob, expected alice');
+  expect(body.run_result.output).toMatchObject({ stop_reason: 'auth', items: [], next_cursor: null });
+});
+
+test('listing stops: a sign-in page is auth, a bot check is challenge', async () => {
+  const login = await postedFor('job_s4', { subreddit: 'Login' });
+  expect(login.status).toBe('failed');
+  expect(login.run_result.failure_summary.error_class).toBe('auth_wall');
+  expect(login.run_result.output).toMatchObject({ stop_reason: 'auth', items: [], account: { context: 'public' } });
+
+  const challenge = await postedFor('job_s5', { subreddit: 'Challenge' });
+  expect(challenge.status).toBe('failed');
+  expect(challenge.run_result.failure_summary.error_class).toBe('site_challenge');
+  expect(challenge.run_result.output).toMatchObject({ stop_reason: 'challenge', items: [] });
 });
 
 test('A3: stopping the service worker mid-job posts an interrupted result on restart', async () => {

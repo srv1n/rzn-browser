@@ -1,6 +1,6 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
-  "$comment": "Hand-derived from rzn-tools rzn_tools_core/src/item.rs at commit d6413f0 (item.rs sha256 2611c244cec2f4dde38920c441937b85fe1c4c14c650565edafeb36c4986820a), following schemars 1.1 output for items_page_schema(). Not generated: no cargo run was available. Re-derive when that file's hash changes; the rules a schema cannot express live in rzn_core::item_contract.",
+  "$comment": "Hand-derived from rzn-tools rzn_tools_core/src/item.rs at commit 0cd117f (item.rs sha256 98013b0064b7fa00c361f4363be1f743372f8cef4622853a47b15bb9a5c0b799), following schemars 1.1 output for items_page_schema(). Not generated: no cargo run was available. Re-derive when that file's hash changes; the rules a schema cannot express live in rzn_core::item_contract. account is added by rzn-browser.",
   "title": "ItemsPage",
   "description": "A page of items from a list call.",
   "type": "object",
@@ -25,11 +25,50 @@
     },
     "listing": {
       "$ref": "#/$defs/Listing"
+    },
+    "stop_reason": {
+      "description": "Why this page is the last one of the call, or `continue`. Every page says it.",
+      "$ref": "#/$defs/StopReason"
+    },
+    "error": {
+      "description": "The failure, present exactly when `stop_reason` is `error`.",
+      "anyOf": [
+        {
+          "$ref": "#/$defs/GetError"
+        },
+        {
+          "type": "null"
+        }
+      ]
+    },
+    "account": {
+      "description": "Whose browser session produced the page: public, account (with ref <system>:<handle>) or unknown. Added by rzn-browser; not in the rzn-tools schema.",
+      "type": [
+        "object",
+        "null"
+      ],
+      "properties": {
+        "context": {
+          "type": "string",
+          "enum": [
+            "public",
+            "account",
+            "unknown"
+          ]
+        },
+        "ref": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "context"
+      ]
     }
   },
   "required": [
     "items",
-    "listing"
+    "listing",
+    "stop_reason"
   ],
   "$defs": {
     "At": {
@@ -412,6 +451,58 @@
       "required": [
         "reason",
         "returned_blocks"
+      ]
+    },
+    "StopReason": {
+      "type": "string",
+      "enum": [
+        "continue",
+        "exhausted",
+        "limit",
+        "budget",
+        "auth",
+        "challenge",
+        "error"
+      ]
+    },
+    "GetErrorClass": {
+      "type": "string",
+      "enum": [
+        "transient",
+        "rate_limited",
+        "permanent"
+      ]
+    },
+    "GetError": {
+      "description": "A failed get of one key, or a failed list page (`ItemsPage::error`).",
+      "type": "object",
+      "properties": {
+        "class": {
+          "$ref": "#/$defs/GetErrorClass"
+        },
+        "retry_after_s": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint64",
+          "minimum": 0
+        },
+        "code": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "message": {
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "class"
       ]
     }
   }

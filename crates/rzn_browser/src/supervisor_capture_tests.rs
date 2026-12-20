@@ -618,3 +618,28 @@ fn the_web_page_workflow_is_valid_and_runs_whole_in_place() {
     let params = HashMap::from([("url".to_string(), "https://example.com/a".to_string())]);
     load_workflow_value_for_run(manifest, &params).expect("valid manifest");
 }
+
+/// BAC-T-0002 A2, BAC-T-0004 A3: a read made as another account is held, and the item the door
+/// gets never carries the account.
+#[test]
+fn a_read_by_another_account_is_not_delivered() {
+    let dir = base();
+    let capture = Capture::with_door(&dir, Arc::new(CountingDoor::default()), signed_in());
+    let read_as = |handle: &str| {
+        let mut output = Some(json!({"type": "rzn.item/v2", "key": "x:post:1",
+            "account": {"context": "account", "ref": format!("x:{handle}")}}));
+        let account = take_account(&mut output).unwrap();
+        assert_eq!(output, Some(json!({"type": "rzn.item/v2", "key": "x:post:1"})));
+        account
+    };
+    let known = vec!["x:alice".to_string()];
+    assert_eq!(capture.account_drift("x", &read_as("alice"), &known), None);
+    let drift = capture.account_drift("x", &read_as("bob"), &known).unwrap();
+    assert!(drift.contains("read as x:bob, expected x:alice"), "{drift}");
+    assert!(capture.account_drift("x", &ProducingAccount::Public, &known).is_some());
+
+    // No account known: the first read sets it, a later different one is held.
+    assert_eq!(capture.account_drift("reddit", &ProducingAccount::Unknown, &[]), None);
+    assert_eq!(capture.account_drift("reddit", &ProducingAccount::Public, &[]), None);
+    assert!(capture.account_drift("reddit", &read_as("carol"), &[]).is_some());
+}

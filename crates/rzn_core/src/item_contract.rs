@@ -3,6 +3,7 @@
 //! real `check()` on every result; this keeps recorded samples and authoring honest before that.
 
 use jsonschema::{Draft, JSONSchema};
+use rzn_contracts::listing::check_page;
 use rzn_contracts::workflow::OutputContract;
 use serde_json::Value;
 use std::collections::HashSet;
@@ -10,6 +11,10 @@ use std::collections::HashSet;
 pub const ITEM_SCHEMA: &str = include_str!("../../../schema/rzn.item.v2.json");
 pub const ITEMS_PAGE_SCHEMA: &str = include_str!("../../../schema/rzn.items.v2.json");
 pub const DESCRIBE_SCHEMA: &str = include_str!("../../../schema/rzn.describe.v2.json");
+
+/// A publication time the source gave only as a label, and when it was read (rzn-tools names).
+pub const PUBLISHED_LABEL_FIELD: &str = "published_label";
+pub const PUBLISHED_LABEL_OBSERVED_AT_FIELD: &str = "published_label_observed_at";
 
 const ITEM_TYPE: &str = "rzn.item/v2";
 const ITEMS_TYPE: &str = "rzn.items/v2";
@@ -44,6 +49,9 @@ pub fn check_items_page(value: &Value) -> Result<(), Vec<String>> {
     }
     if value.get("type").and_then(Value::as_str) != Some(ITEMS_TYPE) {
         errors.push(format!("type must be {ITEMS_TYPE}"));
+    }
+    if let Err(error) = check_page(value) {
+        errors.push(error);
     }
     for (index, item) in value["items"].as_array().into_iter().flatten().enumerate() {
         let name = item["key"].as_str().unwrap_or("?");
@@ -138,7 +146,29 @@ fn listed_rules(item: &Value) -> Result<(), String> {
     if let Some(date) = item["published_at"].as_str() {
         check_date(date)?;
     }
+    check_published_label(item)?;
     check_fields(&item["fields"])
+}
+
+/// A date the site gave only as a label ("2w") stays a label: `fields.published_label` with the
+/// time it was read, and no `published_at`.
+fn check_published_label(item: &Value) -> Result<(), String> {
+    let fields = &item["fields"];
+    let observed = fields[PUBLISHED_LABEL_OBSERVED_AT_FIELD].as_str();
+    if fields[PUBLISHED_LABEL_FIELD].is_null() {
+        return match observed {
+            Some(_) => Err(format!(
+                "{PUBLISHED_LABEL_OBSERVED_AT_FIELD} without a label"
+            )),
+            None => Ok(()),
+        };
+    }
+    if !item["published_at"].is_null() {
+        return Err(format!(
+            "published_at beside {PUBLISHED_LABEL_FIELD}: a relative label gives no date"
+        ));
+    }
+    check_date(observed.ok_or(format!("{PUBLISHED_LABEL_OBSERVED_AT_FIELD} is missing"))?)
 }
 
 /// A full item, as `Item::check`.
@@ -148,9 +178,6 @@ fn full_item_rules(item: &Value) -> Result<(), String> {
         if item[name]["name"].as_str().unwrap_or("").trim().is_empty() {
             return Err(format!("{name} is missing"));
         }
-    }
-    if item["published_at"].as_str().is_none() {
-        return Err("published_at is missing".to_string());
     }
     let blocks = item["blocks"].as_array().map(Vec::as_slice).unwrap_or(&[]);
     match (blocks.is_empty(), !item["document"].is_null()) {
@@ -325,7 +352,7 @@ mod tests {
     #[test]
     fn a_full_item_and_a_page_of_them_pass() {
         assert_eq!(check_item(&post()), Ok(()));
-        let page = json!({"type": "rzn.items/v2", "items": [post()], "next_cursor": null, "listing": "feed"});
+        let page = json!({"type": "rzn.items/v2", "items": [post()], "next_cursor": null, "listing": "feed", "stop_reason": "limit"});
         assert_eq!(check_items_page(&page), Ok(()));
         assert_eq!(
             check_output(OutputContract::None, &json!("anything")),
@@ -334,12 +361,12 @@ mod tests {
     }
 
     #[test]
-    fn full_items_need_author_date_place_and_a_body() {
-        for field in ["author", "published_at", "published_in", "blocks"] {
+    fn full_items_need_author_place_and_a_body() {
+        for field in ["author", "published_in", "blocks"] {
             let mut item = post();
             item.as_object_mut().expect("object").remove(field);
             assert!(check_item(&item).is_err(), "{field} should be required");
-            let page = json!({"type": "rzn.items/v2", "items": [item], "listing": "feed"});
+            let page = json!({"type": "rzn.items/v2", "items": [item], "listing": "feed", "stop_reason": "limit"});
             if field == "blocks" {
                 assert_eq!(
                     check_items_page(&page),
@@ -358,7 +385,9 @@ mod tests {
     #[test]
     fn keys_listing_dates_counts_and_blocks_are_checked() {
         let page = |item: Value, listing: &str| {
-            check_items_page(&json!({"type": "rzn.items/v2", "items": [item], "listing": listing}))
+            check_items_page(
+                &json!({"type": "rzn.items/v2", "items": [item], "listing": listing, "stop_reason": "limit"}),
+            )
         };
         assert!(page(post(), "partial").is_err());
         let mut item = post();
@@ -384,6 +413,39 @@ mod tests {
             Ok(()),
             "a truncated entry is only listed"
         );
+    }
+
+    #[test]
+    fn a_page_says_how_it_stopped() {
+        let mut page = json!({"type": "rzn.items/v2", "items": [post()], "listing": "feed",
+            "stop_reason": "continue", "next_cursor": "t3_a", "account": {"context": "public"}});
+        assert_eq!(check_items_page(&page), Ok(()));
+        page["stop_reason"] = json!("exhausted");
+        assert!(check_items_page(&page).is_err());
+        page.as_object_mut().expect("object").remove("stop_reason");
+        assert!(check_items_page(&page).is_err());
+    }
+
+    #[test]
+    fn a_relative_date_stays_a_label_and_an_exact_one_stays_exact() {
+        let exact = post();
+        assert_eq!(exact["published_at"], "2026-11-20T08:15:00.000Z");
+        assert_eq!(check_item(&exact), Ok(()));
+
+        let mut relative = post();
+        relative
+            .as_object_mut()
+            .expect("object")
+            .remove("published_at");
+        relative["fields"] = json!({"published_label": "2w",
+            "published_label_observed_at": "2026-12-20T10:00:00Z"});
+        assert_eq!(check_item(&relative), Ok(()));
+        let mut invented = relative.clone();
+        invented["published_at"] = json!("2026-12-06T10:00:00Z");
+        assert!(check_item(&invented).is_err());
+        let mut unobserved = relative;
+        unobserved["fields"] = json!({"published_label": "2w"});
+        assert!(check_item(&unobserved).is_err());
     }
 
     #[test]

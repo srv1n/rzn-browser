@@ -287,20 +287,19 @@ async fn run_once(
             } else {
                 RunStatus::Failed
             },
-            None,
+            (!transport.cancelled())
+                .then(|| crate::workflow_runner::failure_page(&workflow, e))
+                .flatten(),
             &opts.run_id,
             &workflow_id,
             Some(RunError {
-                code: e
-                    .downcast_ref::<WorkflowRunFailure>()
-                    .and_then(|failure| failure.error_code.clone())
-                    .unwrap_or_else(|| {
-                        if transport.cancelled() {
-                            "run_cancelled".into()
-                        } else {
-                            "workflow_execution_error".into()
-                        }
-                    }),
+                code: crate::workflow_runner::typed_error_code(e).unwrap_or_else(|| {
+                    if transport.cancelled() {
+                        "run_cancelled".into()
+                    } else {
+                        "workflow_execution_error".into()
+                    }
+                }),
                 message: e.to_string(),
                 step_id: None,
                 retry_hint: None,
@@ -326,6 +325,10 @@ async fn run_once(
             code,
             message,
         ));
+    }
+    // A stopped listing prints its typed page as a finished one does; the exit code says it failed.
+    if outcome.is_err() && result.output.is_some() {
+        sink.on_result(&serde_json::to_value(&result)?);
     }
     let params = serde_json::to_value(&config.params)?;
     let workflow_hash = workflow_hash(&config.workflow_path).ok();

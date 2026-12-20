@@ -1,6 +1,6 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
-  "$comment": "Hand-derived from rzn-tools rzn_tools_core/src/item.rs at commit d6413f0 (item.rs sha256 2611c244cec2f4dde38920c441937b85fe1c4c14c650565edafeb36c4986820a), following schemars 1.1 output for item_schema(). Not generated: no cargo run was available. Re-derive when that file's hash changes; the rules a schema cannot express live in rzn_core::item_contract.",
+  "$comment": "Hand-derived from rzn-tools rzn_tools_core/src/item.rs at commit 0cd117f (item.rs sha256 98013b0064b7fa00c361f4363be1f743372f8cef4622853a47b15bb9a5c0b799), following schemars 1.1 output for item_schema(). Not generated: no cargo run was available. Re-derive when that file's hash changes; the rules a schema cannot express live in rzn_core::item_contract. account is added by rzn-browser.",
   "title": "Item",
   "description": "`rzn.item/v2`.",
   "type": "object",
@@ -103,7 +103,6 @@
     "kind",
     "url",
     "author",
-    "published_at",
     "published_in"
   ],
   "$defs": {

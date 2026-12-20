@@ -68,7 +68,8 @@ test.beforeAll(async () => {
   }
   context = await chromium.launchPersistentContext(userDataDir, {
     headless: process.env.RZN_PW_HEADFUL !== '1',
-    channel: (process.env.RZN_PW_CHANNEL || (process.env.RZN_PW_HEADFUL === '1' ? undefined : 'chromium')) as any,
+    // RZN_PW_EXECUTABLE: a local Chromium, where Playwright's own is not installed.
+    ...(process.env.RZN_PW_EXECUTABLE ? { executablePath: process.env.RZN_PW_EXECUTABLE } : { channel: (process.env.RZN_PW_CHANNEL || (process.env.RZN_PW_HEADFUL === '1' ? undefined : 'chromium')) as any }),
     args,
   });
   worker = context.serviceWorkers().find((w) => w.url().includes('background')) || (await context.waitForEvent('serviceworker'));

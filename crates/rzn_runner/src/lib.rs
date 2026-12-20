@@ -18,8 +18,11 @@ pub mod timer;
 
 mod base64;
 mod expect_account;
+mod listing;
 #[cfg(target_arch = "wasm32")]
 mod wasm;
+
+pub use crate::listing::failure_page;
 
 use crate::failure::{build_failure_context, WorkflowRunFailure};
 use crate::params::{apply_parameters, inject_script_params};
@@ -27,8 +30,8 @@ use crate::timer::Timer;
 use anyhow::{anyhow, Context, Result};
 use futures_util::future::{select, Either};
 use rzn_contracts::workflow::{
-    validate_manifest_value, DebugBundle, ParamDef, ParamKind, RunError, RunResult, RunStatus,
-    WorkflowManifest, WorkflowStep, RUN_RESULT_CONTRACT,
+    validate_manifest_value, DebugBundle, OutputContract, ParamDef, ParamKind, RunError, RunResult,
+    RunStatus, WorkflowManifest, WorkflowStep, RUN_RESULT_CONTRACT,
 };
 use serde_json::{json, Map, Value};
 use std::collections::HashMap;
@@ -225,22 +228,21 @@ pub async fn execute_workflow(
                 } else {
                     RunStatus::Failed
                 },
-                None,
+                (!cancelled)
+                    .then(|| failure_page(&workflow, &err))
+                    .flatten(),
                 &opts.run_id,
                 &workflow_id,
                 Some(RunError {
-                    code: err
-                        .downcast_ref::<WorkflowRunFailure>()
-                        .and_then(|failure| failure.error_code.clone())
-                        .unwrap_or_else(|| {
-                            if timed_out {
-                                "execution_deadline_exceeded".to_string()
-                            } else if cancelled {
-                                "run_cancelled".to_string()
-                            } else {
-                                "step_failed".to_string()
-                            }
-                        }),
+                    code: typed_error_code(&err).unwrap_or_else(|| {
+                        if timed_out {
+                            "execution_deadline_exceeded".to_string()
+                        } else if cancelled {
+                            "run_cancelled".to_string()
+                        } else {
+                            "step_failed".to_string()
+                        }
+                    }),
                     message: err.to_string(),
                     step_id: None,
                     retry_hint: None,
@@ -256,6 +258,16 @@ pub async fn execute_workflow(
             result
         }
     }
+}
+
+/// The stable code a failed run carries: the browser's own, or how its listing stopped.
+pub fn typed_error_code(error: &anyhow::Error) -> Option<String> {
+    if let Some(stop) = error.downcast_ref::<listing::ListingStop>() {
+        return Some(stop.code().to_string());
+    }
+    error
+        .downcast_ref::<WorkflowRunFailure>()
+        .and_then(|failure| failure.error_code.clone())
 }
 
 pub fn run_result_from_output_value(value: Value, run_id: &str, workflow_id: &str) -> RunResult {
@@ -292,6 +304,10 @@ pub fn enrich_failure_result(result: &mut RunResult, error: &anyhow::Error, work
         result.failure_summary = Some(summary);
         return;
     }
+    if let Some(stop) = error.downcast_ref::<listing::ListingStop>() {
+        result.failure_summary = Some(stop.failure_summary(workflow_hash));
+        return;
+    }
     let Some(failure) = error.downcast_ref::<WorkflowRunFailure>() else {
         return;
     };
@@ -325,6 +341,7 @@ pub async fn run_workflow(
     let mut final_payload: Option<Value> = None;
     let mut step_outputs: HashMap<String, Value> = HashMap::new();
     let mut screenshots: Vec<Value> = Vec::new();
+    let mut stopped_page: Option<Value> = None;
 
     let run = async {
         if transport.cancelled() {
@@ -428,6 +445,7 @@ pub async fn run_workflow(
                         );
                         return Err(anyhow!(WorkflowRunFailure {
                             error_code: None,
+                            retry_after_s: None,
                             classification_message: format!(
                                 "step {} ({}) timed out after {}ms",
                                 step_id, step_type, step_watchdog_ms
@@ -452,6 +470,7 @@ pub async fn run_workflow(
                         );
                         return Err(anyhow!(WorkflowRunFailure {
                             error_code: None,
+                            retry_after_s: None,
                             message: error.clone(),
                             report_context,
                             failing_step_index: idx,
@@ -478,6 +497,11 @@ pub async fn run_workflow(
                         ),
                     }
                     stop_reason = response_stop_reason(&response);
+                    if workflow.is_listing() {
+                        stopped_page = stop_reason
+                            .as_deref()
+                            .and_then(|reason| listing::stopped_page(&response, reason));
+                    }
                     break;
                 }
 
@@ -525,6 +549,7 @@ pub async fn run_workflow(
                 return Err(anyhow!(WorkflowRunFailure {
                     message: format!("step {} ({}) failed", step_id, step_type),
                     error_code: error_code.clone(),
+                    retry_after_s: listing::retry_after_s(&response),
                     report_context,
                     failing_step_index: idx,
                     failure_capture,
@@ -556,11 +581,16 @@ pub async fn run_workflow(
             }
         }
 
-        let output = selected_or_fallback_output(
-            workflow.runtime_context.as_ref(),
-            &step_outputs,
-            final_payload.take(),
-        );
+        let mut output = stopped_page.take().or_else(|| {
+            selected_or_fallback_output(
+                workflow.runtime_context.as_ref(),
+                &step_outputs,
+                final_payload.take(),
+            )
+        });
+        if let Some(output) = output.as_mut() {
+            listing::settle(workflow, output)?;
+        }
         final_payload = attach_screenshots(output, &screenshots).map(|payload| {
             build_cli_run_result(
                 workflow.runtime_context.as_ref(),
@@ -747,6 +777,12 @@ pub struct WorkflowRuntimeContext {
     capability: String,
     declared_side_effects: Vec<String>,
     enforce_side_effects: bool,
+    /// `result.contract` is an item or a page of them.
+    pub(crate) is_item: bool,
+    /// `result.contract` is `rzn.items/v2`.
+    pub(crate) is_listing: bool,
+    /// The cursor this run was asked to continue from.
+    pub(crate) request_cursor: Option<String>,
     output_selector_step_id: Option<String>,
     output_selector_path: Option<String>,
 }
@@ -759,6 +795,15 @@ pub struct LoadedWorkflow {
     pub runtime_context: Option<WorkflowRuntimeContext>,
     /// Set when the run carries `expect_account`: its whoami steps lead `steps`.
     pub(crate) account_check: Option<expect_account::AccountCheck>,
+}
+
+impl LoadedWorkflow {
+    /// The run returns a page of items (`result.contract: rzn.items/v2`).
+    pub fn is_listing(&self) -> bool {
+        self.runtime_context
+            .as_ref()
+            .is_some_and(|context| context.is_listing)
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -887,7 +932,12 @@ fn load_manifest_workflow_for_run(
     params: &HashMap<String, String>,
 ) -> Result<LoadedWorkflow> {
     let normalized_params = normalize_manifest_params(&manifest, params)?;
-    let runtime_context = Some(runtime_context_from_manifest(manifest.clone()));
+    let mut runtime_context = runtime_context_from_manifest(manifest.clone());
+    runtime_context.request_cursor = normalized_params
+        .get(listing::CURSOR_PARAM)
+        .filter(|cursor| !cursor.is_empty())
+        .cloned();
+    let runtime_context = Some(runtime_context);
 
     if manifest.steps.is_empty() {
         return Err(anyhow!(
@@ -1106,6 +1156,12 @@ fn runtime_context_from_manifest(manifest: WorkflowManifest) -> WorkflowRuntimeC
             .map(|effect| effect.class.as_str().to_string())
             .collect(),
         enforce_side_effects: true,
+        is_item: manifest
+            .result
+            .contract
+            .is_some_and(OutputContract::is_item),
+        is_listing: manifest.result.contract == Some(OutputContract::ItemsV2),
+        request_cursor: None,
         output_selector_step_id: output_selector
             .as_ref()
             .map(|selector| selector.step_id.clone()),

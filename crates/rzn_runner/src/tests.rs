@@ -133,6 +133,9 @@ fn step_payload_threads_manifest_identity_and_side_effect_policy() {
         capability: "x.read.unified".to_string(),
         declared_side_effects: vec!["read_only".to_string()],
         enforce_side_effects: true,
+        is_item: false,
+        is_listing: false,
+        request_cursor: None,
         output_selector_step_id: None,
         output_selector_path: None,
     };
@@ -188,6 +191,9 @@ fn manifest_output_selector_picks_named_step_payload() {
         capability: "pubmed.search".to_string(),
         declared_side_effects: vec!["read_only".to_string()],
         enforce_side_effects: true,
+        is_item: false,
+        is_listing: false,
+        request_cursor: None,
         output_selector_step_id: Some("extract".to_string()),
         output_selector_path: Some("$.items[0]".to_string()),
     };
@@ -1007,6 +1013,9 @@ async fn execute_workflow_applies_output_selector_path() {
         capability: "demo.read".to_string(),
         declared_side_effects: vec!["read_only".to_string()],
         enforce_side_effects: true,
+        is_item: false,
+        is_listing: false,
+        request_cursor: None,
         output_selector_step_id: Some("extract".to_string()),
         output_selector_path: Some("$.items[0].title".to_string()),
     };
@@ -1046,6 +1055,9 @@ async fn execute_workflow_hands_screenshot_bytes_to_the_sink_beside_selected_out
         capability: "x.screenshot".to_string(),
         declared_side_effects: vec!["read_only".to_string(), "file_write".to_string()],
         enforce_side_effects: true,
+        is_item: false,
+        is_listing: false,
+        request_cursor: None,
         output_selector_step_id: Some("locate".to_string()),
         output_selector_path: None,
     };
@@ -1562,8 +1574,9 @@ async fn expect_account_match_runs_the_workflow() {
         Ok(json!({ "success": true })),
         script_returned(json!({ "account": "Alice" })),
     ];
-    // capture, s1 navigate, s3 dismiss, s4 wait, s5 scroll (s2 waits locally), then s6 maps.
-    responses.extend((0..5).map(|_| Ok(json!({ "success": true }))));
+    // capture, s1 navigate, s3 dismiss, s4 wait, s4b guard, s5 scroll (s2 waits locally), then
+    // s6 maps.
+    responses.extend((0..6).map(|_| Ok(json!({ "success": true }))));
     responses.push(script_returned(items.clone()));
     let transport = MockTransport::new(Some("sess-match"), responses);
     let sink = RecordingSink::default();
@@ -1577,9 +1590,280 @@ async fn expect_account_match_runs_the_workflow() {
 
     assert_eq!(result.status, RunStatus::Succeeded, "{:?}", result.error);
     assert_eq!(result.workflow_id, "x/list_timeline");
-    assert_eq!(result.output, Some(items));
-    assert_eq!(transport.execute_count(), 8);
+    // The page left out how it stopped and whose it is: partial, and the account just checked.
+    let mut settled = items;
+    settled["stop_reason"] = json!("limit");
+    settled["account"] = json!({"context": "account", "ref": "x:alice"});
+    assert_eq!(result.output, Some(settled));
+    assert_eq!(transport.execute_count(), 9);
     let steps = transport.all_call_params("browser.execute_step");
     assert_eq!(steps[2]["step"]["type"], "capture_responses");
     assert_eq!(steps[3]["step"]["url"], "https://x.com/i/lists/1234567890");
+}
+
+// ---------------------------------------------------------------------------
+// Typed listing stops (BAC-T-0001, BAC-T-0002): every carrier runs this loop. The fleet, the
+// supervisor and the extension take `execute_workflow`'s result; the CLI takes `run_workflow`'s
+// value, or `failure_page` when it failed.
+// ---------------------------------------------------------------------------
+
+fn reddit_listing(cursor: &str, expect_account: Option<&str>) -> LoadedWorkflow {
+    let path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("../../workflows/reddit/reddit-listing.json");
+    let mut params = HashMap::from([
+        ("subreddit".to_string(), "rust".to_string()),
+        ("cursor".to_string(), cursor.to_string()),
+    ]);
+    if let Some(account) = expect_account {
+        params.insert("expect_account".to_string(), account.to_string());
+    }
+    load_workflow_for_run(&path.to_string_lossy(), &params).expect("reddit/listing loads")
+}
+
+fn listed(stop: &str, cursor: Value) -> Value {
+    json!({"type": "rzn.items/v2", "listing": "feed", "stop_reason": stop, "next_cursor": cursor,
+        "account": {"context": "public"},
+        "items": [{"type": "rzn.item/v2", "key": "reddit:thread:a1", "kind": "thread",
+            "url": "https://www.reddit.com/r/rust/comments/a1/"}]})
+}
+
+/// Runs reddit/listing (navigate, wait, read) with `last` as the answer to its read.
+async fn read_listing(
+    workflow: LoadedWorkflow,
+    before: Vec<Result<Value, TransportError>>,
+    last: Result<Value, TransportError>,
+) -> RunResult {
+    let mut responses = before;
+    responses.extend([
+        Ok(json!({"success": true})),
+        Ok(json!({"success": true})),
+        last,
+    ]);
+    let transport = MockTransport::new(Some("sess-list"), responses);
+    execute_workflow(
+        &transport,
+        &RecordingSink::default(),
+        workflow,
+        test_opts(SnapshotMode::None),
+    )
+    .await
+}
+
+#[tokio::test]
+async fn listing_pages_keep_their_stop_and_a_contradiction_is_refused() {
+    for (stop, cursor) in [
+        ("continue", json!("t3_a1")),
+        ("exhausted", json!(null)),
+        ("limit", json!(null)),
+    ] {
+        let page = listed(stop, cursor);
+        let result = read_listing(
+            reddit_listing("", None),
+            vec![],
+            script_returned(page.clone()),
+        )
+        .await;
+        assert_eq!(result.status, RunStatus::Succeeded, "{stop}");
+        assert_eq!(result.output, Some(page));
+    }
+    for page in [
+        listed("continue", json!(null)),
+        listed("exhausted", json!("t3_a1")),
+        listed("error", json!(null)),
+    ] {
+        let result = read_listing(reddit_listing("", None), vec![], script_returned(page)).await;
+        assert_eq!(result.status, RunStatus::Failed);
+        let page = result.output.expect("typed page");
+        assert_eq!(page["stop_reason"], "error");
+        assert_eq!(page["error"]["class"], "permanent");
+        assert_eq!(page["error"]["code"], "contradictory_page");
+        assert_eq!(page["items"], json!([]));
+    }
+}
+
+#[tokio::test]
+async fn listing_that_hands_back_its_own_cursor_is_a_loop() {
+    let page = listed("continue", json!("t3_a1"));
+    let result = read_listing(reddit_listing("t3_a1", None), vec![], script_returned(page)).await;
+    assert_eq!(result.status, RunStatus::Failed);
+    assert_eq!(result.output.expect("page")["error"]["code"], "cursor_loop");
+}
+
+#[tokio::test]
+async fn blocked_listing_fails_with_its_typed_page() {
+    for (stop, class) in [("auth", "auth_wall"), ("challenge", "site_challenge")] {
+        let mut page = listed(stop, json!(null));
+        page["items"] = json!([]);
+        let result = read_listing(
+            reddit_listing("", None),
+            vec![],
+            script_returned(page.clone()),
+        )
+        .await;
+        assert_eq!(result.status, RunStatus::Failed, "{stop}");
+        assert_eq!(result.output, Some(page));
+        assert_eq!(result.failure_summary.expect("summary").error_class, class);
+        assert_eq!(result.error.expect("error").code, class);
+        // What was read before the wall is delivered, still marked partial.
+        let page = listed(stop, json!(null));
+        let result = read_listing(
+            reddit_listing("", None),
+            vec![],
+            script_returned(page.clone()),
+        )
+        .await;
+        assert_eq!(result.status, RunStatus::Succeeded, "{stop}");
+        assert_eq!(result.output, Some(page));
+    }
+}
+
+#[tokio::test]
+async fn a_step_that_stops_the_listing_gives_the_page() {
+    // x/list_timeline: capture, navigate, dismiss, wait, then the guard finds the sign-in page.
+    let mut responses: Vec<_> = (0..4).map(|_| Ok(json!({"success": true}))).collect();
+    responses.push(script_returned(
+        json!({"stop_workflow": true, "stop_reason": "auth",
+        "account": {"context": "public"}}),
+    ));
+    let transport = MockTransport::new(Some("sess-guard"), responses);
+    let result = execute_workflow(
+        &transport,
+        &RecordingSink::default(),
+        list_timeline(None),
+        test_opts(SnapshotMode::None),
+    )
+    .await;
+    assert_eq!(result.status, RunStatus::Failed);
+    let page = result.output.expect("page");
+    assert_eq!(page["stop_reason"], "auth");
+    assert_eq!(page["account"], json!({"context": "public"}));
+    assert_eq!(transport.execute_count(), 5);
+}
+
+#[tokio::test]
+async fn a_failed_step_keeps_its_retry_class_and_delay() {
+    for (response, stop, error) in [
+        (
+            json!({"success": false, "error_code": "SITE_CHALLENGE", "error_msg": "bot check"}),
+            "challenge",
+            json!(null),
+        ),
+        (
+            json!({"success": false, "error_code": "RATE_LIMITED", "error_msg": "slow down",
+                "result": {"retry_after_s": 90}}),
+            "error",
+            json!({"class": "rate_limited", "code": "RATE_LIMITED", "retry_after_s": 90}),
+        ),
+        (
+            json!({"success": false, "error_code": "RESTRICTED_URL", "error_msg": "no"}),
+            "error",
+            json!({"class": "permanent", "code": "RESTRICTED_URL"}),
+        ),
+        // Prose alone decides nothing: no code means another try may help.
+        (
+            json!({"success": false, "error_msg": "please sign in to the captcha"}),
+            "error",
+            json!({"class": "transient"}),
+        ),
+    ] {
+        let result = read_listing(reddit_listing("", None), vec![], Ok(response)).await;
+        assert_eq!(result.status, RunStatus::Failed);
+        let mut page = result.output.expect("page");
+        assert_eq!(page["stop_reason"], stop);
+        if let Some(found) = page.get_mut("error").and_then(Value::as_object_mut) {
+            found.remove("message");
+        }
+        assert_eq!(page["error"], error);
+        rzn_core::item_contract::check_items_page(&json!({"type": "rzn.items/v2",
+            "items": [], "listing": "feed", "stop_reason": stop,
+            "error": page["error"], "account": page["account"]}))
+        .expect("the page passes the contract");
+    }
+}
+
+#[tokio::test]
+async fn account_drift_during_the_run_delivers_nothing() {
+    let whoami = || {
+        vec![
+            Ok(json!({"success": true})),
+            script_returned(json!({"account": "alice"})),
+        ]
+    };
+    let mut page = listed("continue", json!("t3_a1"));
+    page["account"] = json!({"context": "account", "ref": "reddit:alice"});
+    let result = read_listing(
+        reddit_listing("", Some("u/Alice")),
+        whoami(),
+        script_returned(page.clone()),
+    )
+    .await;
+    assert_eq!(result.status, RunStatus::Succeeded, "{:?}", result.error);
+    assert_eq!(result.output, Some(page.clone()));
+
+    for (account, found) in [
+        (json!({"context": "account", "ref": "reddit:bob"}), "bob"),
+        (json!({"context": "public"}), "public"),
+    ] {
+        page["account"] = account;
+        let result = read_listing(
+            reddit_listing("", Some("alice")),
+            whoami(),
+            script_returned(page.clone()),
+        )
+        .await;
+        assert_eq!(result.status, RunStatus::Failed);
+        let output = result.output.expect("page");
+        assert_eq!(output["stop_reason"], "auth");
+        assert_eq!(output["items"], json!([]));
+        assert_eq!(
+            result.error.expect("error").message,
+            format!("auth wall: reddit account is {found}, expected alice")
+        );
+    }
+}
+
+#[tokio::test]
+async fn local_and_fleet_carriers_give_the_same_page() {
+    let blocked = {
+        let mut page = listed("auth", json!(null));
+        page["items"] = json!([]);
+        page
+    };
+    for last in [
+        script_returned(listed("continue", json!("t3_a1"))),
+        script_returned(blocked),
+    ] {
+        let answers = || {
+            vec![
+                Ok(json!({"success": true})),
+                Ok(json!({"success": true})),
+                Ok(last.as_ref().expect("answer").clone()),
+            ]
+        };
+        // The CLI's path.
+        let workflow = reddit_listing("", None);
+        let outcome = run_workflow(
+            &MockTransport::new(Some("sess-cli"), answers()),
+            &RecordingSink::default(),
+            &timer::TokioTimer::default(),
+            &workflow,
+            &test_opts(SnapshotMode::None),
+        )
+        .await;
+        let local = match &outcome {
+            Ok(value) => value.as_ref().expect("result")["output"].clone(),
+            Err(error) => failure_page(&workflow, error).expect("page"),
+        };
+        // The fleet's path, through the body it posts.
+        let run_result = execute_workflow(
+            &MockTransport::new(Some("sess-fleet"), answers()),
+            &RecordingSink::default(),
+            reddit_listing("", None),
+            test_opts(SnapshotMode::None),
+        )
+        .await;
+        let sent = serde_json::to_string(&run_result).expect("body");
+        let received: RunResult = serde_json::from_str(&sent).expect("receiver reads it");
+        assert_eq!(received.output, Some(local));
+    }
 }

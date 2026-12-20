@@ -410,3 +410,38 @@ fn result_contract_accepts_only_known_values_and_needs_a_selector() {
         .iter()
         .any(|issue| issue.field == "result.output_selector"));
 }
+
+/// BAC-T-0004 A2: a result post of a stopped listing reaches the fleet receiver with its partial
+/// outcome, next to the failure the retry table reads.
+#[test]
+fn a_fleet_result_keeps_the_typed_page_of_a_stopped_listing() {
+    use rzn_contracts::fleet::FleetResultPost;
+    use rzn_contracts::listing::{check_page, PageWalk, StopReason};
+
+    for (stop, error, class) in [
+        ("auth", json!(null), "auth_wall"),
+        ("challenge", json!(null), "site_challenge"),
+        (
+            "error",
+            json!({"class": "rate_limited", "retry_after_s": 90}),
+            "unknown",
+        ),
+    ] {
+        let page = json!({"type": "rzn.items/v2", "items": [], "listing": "feed",
+            "next_cursor": null, "stop_reason": stop, "error": error,
+            "account": {"context": "public"}});
+        let body = json!({
+            "job_id": "job_1", "status": "failed", "error": stop,
+            "started_at_ms": 1, "finished_at_ms": 2,
+            "run_result": {"version": RUN_RESULT_CONTRACT, "run_id": "fleet-job_1",
+                "workflow_id": "reddit/listing", "status": "failed", "output": page,
+                "failure_summary": {"error_class": class, "fingerprint": "f", "message": "m"}}
+        });
+        let received: FleetResultPost =
+            serde_json::from_str(&body.to_string()).expect("the receiver reads the post");
+        let output = received.run_result.output.expect("output");
+        assert_eq!(output, page);
+        assert_eq!(check_page(&output).map(StopReason::as_str), Ok(stop));
+        assert_eq!(PageWalk::default().accept(&output).map(StopReason::as_str), Ok(stop));
+    }
+}

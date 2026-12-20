@@ -108,13 +108,23 @@ impl AccountCheck {
             return Ok(());
         }
         let found = if found.is_empty() { "unknown" } else { &found };
-        Err(anyhow!(AccountWall {
+        Err(anyhow!(self.wall(found, idx)))
+    }
+
+    /// `<system>:<handle>` of the expected account.
+    pub(crate) fn reference(&self) -> String {
+        format!("{}:{}", self.system, self.expected)
+    }
+
+    /// The browser holds `found`, not the expected account.
+    pub(crate) fn wall(&self, found: &str, step_index: usize) -> AccountWall {
+        AccountWall {
             message: format!(
                 "auth wall: {} account is {found}, expected {}",
                 self.system, self.expected
             ),
-            step_index: idx,
-        }))
+            step_index,
+        }
     }
 
     /// A whoami step that found the site logged out names the expected account in its wall.

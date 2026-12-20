@@ -2,7 +2,7 @@
   "schema_version": "rzn.workflow_manifest",
   "id": "reddit/search",
   "name": "Reddit: Search",
-  "version": "2.0.0",
+  "version": "2.1.0",
   "system": "reddit",
   "capability": "reddit.search",
   "summary": "Search Reddit via direct URL and return the top result rows.",
@@ -29,6 +29,11 @@
         "kind": "string",
         "required": true,
         "description": "Free-text search query. URL-encoded automatically before navigation."
+      },
+      "expect_account": {
+        "kind": "string",
+        "required": false,
+        "description": "The account the browser must hold on this site (its handle). The run checks it first and refuses a page another account produced."
       }
     },
     "additional_params": false
@@ -111,7 +116,7 @@
           "read_only"
         ],
         "target": {
-          "selector": ".search-result, .search-result-listing, .contents > p"
+          "selector": ".search-result, .search-result-listing, .contents > p, #login_login-main"
         }
       },
       "name": "Wait for search results or 'no results' state",
@@ -125,7 +130,7 @@
           "args": [
             "{limit}"
           ],
-          "script": "const cleanArg = (v) => { const t = String(v == null ? '' : v).trim(); return /^\\{[a-zA-Z0-9_]+\\}$/.test(t) ? '' : t; };\nconst limit = Math.max(1, Math.min(50, parseInt(cleanArg(arg0) || '25', 10) || 25));\nconst BASE = 'https://www.reddit.com';\nconst compact = (o) => { for (const k of Object.keys(o)) { const v = o[k]; if (v == null || v === '' || (typeof v === 'object' && !Array.isArray(v) && !Object.keys(v).length)) delete o[k]; } return o; };\nconst count = (s) => { const m = String(s || '').replace(/,/g, '').match(/-?\\d+/); return m ? Number(m[0]) : null; };\nconst www = (href) => { try { const u = new URL(href, location.origin); return BASE + u.pathname; } catch { return null; } };\nconst items = [];\nfor (const el of document.querySelectorAll('.search-result-link, .search-result')) {\n  const title = el.querySelector('a.search-title, a.title'); const comments = el.querySelector('a.search-comments, a.comments');\n  const permalink = www(comments?.getAttribute('href') || title?.getAttribute('href') || '');\n  const m = (permalink || '').match(/\\/comments\\/([a-z0-9]+)/i); if (!m) continue;\n  const sub = (el.querySelector('a.search-subreddit-link, a.subreddit')?.textContent || '').trim().replace(/^\\/?r\\//i, '').replace(/\\/$/, '');\n  const author = (el.querySelector('a.author')?.textContent || '').trim(); const at = el.querySelector('time')?.getAttribute('datetime');\n  items.push(compact({ type: 'rzn.item/v2', key: 'reddit:thread:' + m[1], kind: 'thread', url: permalink, title: (title?.textContent || '').trim(),\n    author: author && author !== '[deleted]' ? { name: 'u/' + author, id: author, url: BASE + '/user/' + author + '/' } : null,\n    published_at: at ? new Date(at).toISOString().replace(/\\.000Z$/, 'Z').replace(/Z$/, '+00:00') : null,\n    published_in: sub ? { name: 'r/' + sub, id: sub, url: BASE + '/r/' + sub + '/' } : null,\n    counts: compact({ score: count(el.querySelector('.search-score, .score')?.textContent), comments: count(comments?.textContent) }) }));\n  if (items.length >= limit) break;\n}\nreturn { type: 'rzn.items/v2', items, next_cursor: null, listing: 'feed' };"
+          "script": "const cleanArg = (v) => { const t = String(v == null ? '' : v).trim(); return /^\\{[a-zA-Z0-9_]+\\}$/.test(t) ? '' : t; };\nconst limit = Math.max(1, Math.min(50, parseInt(cleanArg(arg0) || '25', 10) || 25));\nconst BASE = 'https://www.reddit.com';\nconst compact = (o) => { for (const k of Object.keys(o)) { const v = o[k]; if (v == null || v === '' || (typeof v === 'object' && !Array.isArray(v) && !Object.keys(v).length)) delete o[k]; } return o; };\nconst count = (s) => { const m = String(s || '').replace(/,/g, '').match(/-?\\d+/); return m ? Number(m[0]) : null; };\nconst www = (href) => { try { const u = new URL(href, location.origin); return BASE + u.pathname; } catch { return null; } };\n// Who old.reddit.com says is signed in: its header, or its page config.\nconst session = () => { for (const a of document.querySelectorAll('#header-bottom-right .user a')) { const u = (a.getAttribute('href') || '').match(/\\/user\\/([A-Za-z0-9_-]{1,32})\\/?$/); if (u) return { context: 'account', ref: 'reddit:' + u[1].toLowerCase() }; }\n  const logged = window.r && window.r.config && window.r.config.logged; if (typeof logged === 'string' && logged) return { context: 'account', ref: 'reddit:' + logged.toLowerCase() };\n  return document.querySelector('#header-bottom-right .login-required, #login_login-main') || /^\\/login\\b/.test(location.pathname) ? { context: 'public' } : { context: 'unknown' }; };\nconst stopped = (stop, error) => ({ type: 'rzn.items/v2', items: [], next_cursor: null, listing: 'feed', stop_reason: stop, account: session(), ...(error ? { error } : {}) });\nif (/^\\/login\\b/.test(location.pathname) || document.querySelector('#login_login-main')) return stopped('auth');\nconst items = []; let more = false;\nfor (const el of document.querySelectorAll('.search-result-link, .search-result')) {\n  const title = el.querySelector('a.search-title, a.title'); const comments = el.querySelector('a.search-comments, a.comments');\n  const permalink = www(comments?.getAttribute('href') || title?.getAttribute('href') || '');\n  const m = (permalink || '').match(/\\/comments\\/([a-z0-9]+)/i); if (!m) continue;\n  if (items.length >= limit) { more = true; break; }\n  const sub = (el.querySelector('a.search-subreddit-link, a.subreddit')?.textContent || '').trim().replace(/^\\/?r\\//i, '').replace(/\\/$/, '');\n  const author = (el.querySelector('a.author')?.textContent || '').trim(); const at = el.querySelector('time')?.getAttribute('datetime');\n  items.push(compact({ type: 'rzn.item/v2', key: 'reddit:thread:' + m[1], kind: 'thread', url: permalink, title: (title?.textContent || '').trim(),\n    author: author && author !== '[deleted]' ? { name: 'u/' + author, id: author, url: BASE + '/user/' + author + '/' } : null,\n    published_at: at ? new Date(at).toISOString().replace(/\\.000Z$/, 'Z').replace(/Z$/, '+00:00') : null,\n    published_in: sub ? { name: 'r/' + sub, id: sub, url: BASE + '/r/' + sub + '/' } : null,\n    counts: compact({ score: count(el.querySelector('.search-score, .score')?.textContent), comments: count(comments?.textContent) }) }));\n}\n// Ranked results: one page of them is a bounded sample, never an inventory.\nconst next = document.querySelector('.nav-buttons a[rel~=\"next\"], .nav-buttons .next-button a');\nreturn { type: 'rzn.items/v2', items, next_cursor: null, listing: 'feed', stop_reason: more || next ? 'limit' : 'exhausted', account: session() };"
         },
         "side_effects": [
           "read_only"
@@ -147,7 +152,8 @@
       "required": [
         "type",
         "items",
-        "listing"
+        "listing",
+        "stop_reason"
       ],
       "properties": {
         "type": {
@@ -173,6 +179,20 @@
         },
         "listing": {
           "const": "feed"
+        },
+        "stop_reason": {
+          "enum": [
+            "continue",
+            "exhausted",
+            "limit",
+            "auth",
+            "challenge",
+            "error"
+          ]
+        },
+        "account": {
+          "type": "object",
+          "description": "Whose session produced the page: context public, account (with ref <system>:<handle>) or unknown."
         }
       }
     },

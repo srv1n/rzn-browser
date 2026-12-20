@@ -338,7 +338,14 @@ async fn run_once(args: &RunArgs, workflow: &str, attempt: Option<(&str, usize)>
     let stdout = String::from_utf8_lossy(&output.stdout);
     let stderr = String::from_utf8_lossy(&output.stderr);
     if !output.status.success() {
-        return Err(failure_code(&format!("{stdout}\n{stderr}")));
+        let code = failure_code(&format!("{stdout}\n{stderr}"));
+        // A listing that was stopped still says how, in its typed page.
+        return match last_frame(&stdout, canonical) {
+            Some(frame) if frame["output"]["type"] == "rzn.items/v2" => {
+                Ok(json!({"success": false, "status": code, "result": frame["output"]}))
+            }
+            _ => Err(code),
+        };
     }
     let payload = parse_result(&stdout, canonical)?;
     let mut result = if is_book {
@@ -442,6 +449,16 @@ fn failure_code(log: &str) -> &'static str {
 }
 
 fn parse_result(log: &str, workflow: &str) -> Result<Value> {
+    let value = last_frame(log, workflow).ok_or("invalid_result")?;
+    if value["status"] != "succeeded" {
+        return Err("workflow_failed");
+    }
+    let output = value.get("output").ok_or("invalid_result")?;
+    Ok(output.get("result").unwrap_or(output).clone())
+}
+
+/// The run result a child run printed for `workflow`.
+fn last_frame(log: &str, workflow: &str) -> Option<Value> {
     // Read the last complete frame: earlier progress may contain JSON-shaped page text.
     let mut frame = None;
     for (start, _) in log.match_indices('{') {
@@ -455,12 +472,7 @@ fn parse_result(log: &str, workflow: &str) -> Result<Value> {
             }
         }
     }
-    let value = frame.ok_or("invalid_result")?;
-    if value["status"] != "succeeded" {
-        return Err("workflow_failed");
-    }
-    let output = value.get("output").ok_or("invalid_result")?;
-    Ok(output.get("result").unwrap_or(output).clone())
+    frame
 }
 
 const BOOK_TTL: Duration = Duration::from_secs(24 * 60 * 60);

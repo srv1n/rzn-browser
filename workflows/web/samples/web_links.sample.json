@@ -21,6 +21,10 @@
         "url": "http://127.0.0.1:8123/blog",
         "title": "Blog"
       }
-    ]
+    ],
+    "stop_reason": "exhausted",
+    "account": {
+      "context": "unknown"
+    }
   }
 }

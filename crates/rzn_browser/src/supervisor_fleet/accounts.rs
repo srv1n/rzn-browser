@@ -192,6 +192,19 @@ impl AccountStore {
     }
 }
 
+/// The accounts (`<system>:<handle>`) the browser of `tab_ref` is known to hold on `system`.
+pub(crate) fn known_accounts(tab_ref: Option<&str>, system: &str) -> Vec<String> {
+    let Some(tab) = tab_ref.and_then(|tab| rzn_contracts::workflow::parse_tab_ref(tab).ok()) else {
+        return Vec::new();
+    };
+    AccountStore::machine()
+        .accounts(&tab.browser_instance_id)
+        .into_iter()
+        .filter(|held| held.system == system)
+        .map(|held| format!("{system}:{}", held.account.to_lowercase()))
+        .collect()
+}
+
 /// `account.status`'s `accounts`: what the calling browser holds.
 pub(crate) fn site_accounts(browser: Option<&str>) -> Value {
     let accounts = browser.map_or_else(Vec::new, |id| AccountStore::machine().accounts(id));

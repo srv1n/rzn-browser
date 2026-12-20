@@ -2,7 +2,7 @@
   "schema_version": "rzn.workflow_manifest",
   "id": "reddit/listing",
   "name": "Reddit: Subreddit listing",
-  "version": "3.0.0",
+  "version": "4.0.0",
   "system": "reddit",
   "capability": "reddit.listing.read",
   "summary": "List posts from a subreddit feed (top or hot) as structured JSON.",
@@ -44,11 +44,16 @@
         "description": "Posts to return, one page of old.reddit.com. Defaults to 25. Clamped to [1, 100].",
         "default": 25
       },
-      "after": {
+      "cursor": {
         "kind": "string",
         "required": false,
         "default": "",
         "description": "next_cursor of the previous page, to read the page after it."
+      },
+      "expect_account": {
+        "kind": "string",
+        "required": false,
+        "description": "The account the browser must hold on this site (its handle). The run checks it first and refuses a page another account produced."
       }
     },
     "additional_params": false
@@ -83,7 +88,7 @@
       "action": {
         "kind": "navigate_to_url",
         "inputs": {
-          "url": "https://old.reddit.com/r/{subreddit}/{sort}/?t={time}&limit={limit}&after={after}"
+          "url": "https://old.reddit.com/r/{subreddit}/{sort}/?t={time}&limit={limit}&after={cursor}"
         },
         "side_effects": [
           "browser_state"
@@ -101,10 +106,10 @@
           "read_only"
         ],
         "target": {
-          "selector": "#siteTable"
+          "selector": "#siteTable, .interstitial, #login_login-main, form[action*='/login']"
         }
       },
-      "name": "Wait for the post rows",
+      "name": "Wait for the post rows, or the page shown instead of them",
       "timeout_ms": 20000
     },
     {
@@ -117,7 +122,7 @@
             "{subreddit}",
             "{limit}"
           ],
-          "script": "// The listing page old.reddit.com rendered (its own response); every post row carries its facts as\n// data- attributes. No request of its own.\nconst cleanArg = (v) => { const t = String(v == null ? '' : v).trim(); return /^\\{[a-zA-Z0-9_]+\\}$/.test(t) ? '' : t; };\nconst sub = cleanArg(arg0).replace(/^\\/?r\\//i, '').replace(/\\/$/, ''); if (!/^[A-Za-z0-9_]{2,32}$/.test(sub)) throw new Error('subreddit is required (name without r/)');\nif (!location.pathname.toLowerCase().startsWith('/r/' + sub.toLowerCase() + '/')) throw new Error('old.reddit.com did not show r/' + sub + ' (it opened ' + location.pathname + '); the subreddit may not exist or be private');\nconst limit = Math.max(1, Math.min(100, parseInt(cleanArg(arg1) || '25', 10) || 25));\nconst BASE = 'https://www.reddit.com';\nconst compact = (o) => { for (const k of Object.keys(o)) { const v = o[k]; if (v == null || v === '' || (typeof v === 'object' && !Array.isArray(v) && !Object.keys(v).length)) delete o[k]; } return o; };\nconst abs = (p) => (!p ? null : /^https?:\\/\\//.test(p) ? p : BASE + p);\nconst int = (v) => (v != null && /^-?\\d+$/.test(String(v).trim()) ? Number(v) : null);\nconst date = (ms) => (int(ms) > 0 ? new Date(int(ms)).toISOString().replace(/\\.000Z$/, '+00:00') : null);\nconst user = (n) => (n && n !== '[deleted]' ? { name: 'u/' + n, id: n, url: BASE + '/user/' + n + '/' } : null);\nconst place = (s) => (s ? { name: 'r/' + s, id: s, url: BASE + '/r/' + s + '/' } : null);\nconst items = [];\nfor (const row of document.querySelectorAll('#siteTable > .thing.link')) {\n  const d = (n) => row.getAttribute('data-' + n);\n  const id = String(d('fullname') || '').replace(/^t3_/, '');\n  if (!id || d('promoted') === 'true') continue;\n  const domain = d('domain') || '';\n  items.push(compact({ type: 'rzn.item/v2', key: 'reddit:thread:' + id, kind: 'thread', url: BASE + (d('permalink') || '/comments/' + id + '/'),\n    title: (row.querySelector('a.title')?.textContent || '').trim(), author: user(d('author')), published_at: date(d('timestamp')), published_in: place(d('subreddit')),\n    fields: compact({ flair: (row.querySelector('.linkflairlabel')?.getAttribute('title') || '').trim(), domain, link: abs(d('url')),\n      is_self: domain.startsWith('self.'), over_18: d('nsfw') === 'true' }),\n    counts: compact({ score: int(d('score')), comments: int(d('comments-count')) }) }));\n  if (items.length >= limit) break;\n}\nconst next = (document.querySelector('.nav-buttons .next-button a')?.getAttribute('href') || '').match(/[?&]after=([^&]+)/);\nreturn { type: 'rzn.items/v2', items, next_cursor: next ? decodeURIComponent(next[1]) : null, listing: 'feed' };"
+          "script": "// The listing page old.reddit.com rendered (its own response); every post row carries its facts as\n// data- attributes. No request of its own.\nconst cleanArg = (v) => { const t = String(v == null ? '' : v).trim(); return /^\\{[a-zA-Z0-9_]+\\}$/.test(t) ? '' : t; };\nconst sub = cleanArg(arg0).replace(/^\\/?r\\//i, '').replace(/\\/$/, ''); if (!/^[A-Za-z0-9_]{2,32}$/.test(sub)) throw new Error('subreddit is required (name without r/)');\n// Who old.reddit.com says is signed in: its header, or its page config.\nconst session = () => { for (const a of document.querySelectorAll('#header-bottom-right .user a')) { const u = (a.getAttribute('href') || '').match(/\\/user\\/([A-Za-z0-9_-]{1,32})\\/?$/); if (u) return { context: 'account', ref: 'reddit:' + u[1].toLowerCase() }; }\n  const logged = window.r && window.r.config && window.r.config.logged; if (typeof logged === 'string' && logged) return { context: 'account', ref: 'reddit:' + logged.toLowerCase() };\n  return document.querySelector('#header-bottom-right .login-required, #login_login-main') || /^\\/login\\b/.test(location.pathname) ? { context: 'public' } : { context: 'unknown' }; };\nconst stopped = (stop, error) => ({ type: 'rzn.items/v2', items: [], next_cursor: null, listing: 'feed', stop_reason: stop, account: session(), ...(error ? { error } : {}) });\nif (/^\\/login\\b/.test(location.pathname) || document.querySelector('#login_login-main')) return stopped('auth');\nif (!document.querySelector('#siteTable') || !location.pathname.toLowerCase().startsWith('/r/' + sub.toLowerCase() + '/')) return stopped('error', { class: 'permanent', code: 'subreddit_unavailable', message: 'old.reddit.com did not list r/' + sub + ' (it opened ' + location.pathname + '); it may not exist or be private' });\nconst limit = Math.max(1, Math.min(100, parseInt(cleanArg(arg1) || '25', 10) || 25));\nconst BASE = 'https://www.reddit.com';\nconst compact = (o) => { for (const k of Object.keys(o)) { const v = o[k]; if (v == null || v === '' || (typeof v === 'object' && !Array.isArray(v) && !Object.keys(v).length)) delete o[k]; } return o; };\nconst abs = (p) => (!p ? null : /^https?:\\/\\//.test(p) ? p : BASE + p);\nconst int = (v) => (v != null && /^-?\\d+$/.test(String(v).trim()) ? Number(v) : null);\nconst date = (ms) => (int(ms) > 0 ? new Date(int(ms)).toISOString().replace(/\\.000Z$/, '+00:00') : null);\nconst user = (n) => (n && n !== '[deleted]' ? { name: 'u/' + n, id: n, url: BASE + '/user/' + n + '/' } : null);\nconst place = (s) => (s ? { name: 'r/' + s, id: s, url: BASE + '/r/' + s + '/' } : null);\nconst items = []; let last = null, more = false;\nfor (const row of document.querySelectorAll('#siteTable > .thing.link')) {\n  const d = (n) => row.getAttribute('data-' + n);\n  const id = String(d('fullname') || '').replace(/^t3_/, '');\n  if (!id || d('promoted') === 'true') continue;\n  if (items.length >= limit) { more = true; break; }\n  last = 't3_' + id;\n  const domain = d('domain') || '';\n  items.push(compact({ type: 'rzn.item/v2', key: 'reddit:thread:' + id, kind: 'thread', url: BASE + (d('permalink') || '/comments/' + id + '/'),\n    title: (row.querySelector('a.title')?.textContent || '').trim(), author: user(d('author')), published_at: date(d('timestamp')), published_in: place(d('subreddit')),\n    fields: compact({ flair: (row.querySelector('.linkflairlabel')?.getAttribute('title') || '').trim(), domain, link: abs(d('url')),\n      is_self: domain.startsWith('self.'), over_18: d('nsfw') === 'true' }),\n    counts: compact({ score: int(d('score')), comments: int(d('comments-count')) }) }));\n}\nconst next = (document.querySelector('.nav-buttons .next-button a')?.getAttribute('href') || '').match(/[?&]after=([^&]+)/);\n// Rows left on the page continue after the last one returned; else Reddit's own next link does.\nconst cursor = more ? last : next ? decodeURIComponent(next[1]) : null;\nreturn { type: 'rzn.items/v2', items, next_cursor: cursor, listing: 'feed', stop_reason: cursor ? 'continue' : 'exhausted', account: session() };"
         },
         "side_effects": [
           "read_only"
@@ -139,7 +144,8 @@
       "required": [
         "type",
         "items",
-        "listing"
+        "listing",
+        "stop_reason"
       ],
       "properties": {
         "type": {
@@ -165,6 +171,20 @@
         },
         "listing": {
           "const": "feed"
+        },
+        "stop_reason": {
+          "enum": [
+            "continue",
+            "exhausted",
+            "limit",
+            "auth",
+            "challenge",
+            "error"
+          ]
+        },
+        "account": {
+          "type": "object",
+          "description": "Whose session produced the page: context public, account (with ref <system>:<handle>) or unknown."
         }
       }
     },

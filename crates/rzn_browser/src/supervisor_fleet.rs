@@ -76,7 +76,7 @@ const BROWSER_CLOSED_RECHECK_MS: u64 = 5_000;
 
 mod accounts;
 mod browsers;
-pub(crate) use accounts::{set_site_account_rpc, site_accounts};
+pub(crate) use accounts::{known_accounts, set_site_account_rpc, site_accounts};
 pub(crate) use browsers::{
     browser_kind, fleet_rpc, fleet_status_rpc, forget_browsers, maybe_spawn_fleet_loop,
     restart_fleet_loop, stop_fleet_loop,

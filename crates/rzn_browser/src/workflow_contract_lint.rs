@@ -135,6 +135,12 @@ pub(crate) fn lint_manifest(manifest_path: &Path, manifest: &Value) -> Vec<Contr
             format!("{} must say recorded or hand-built", path.display()),
         ));
     }
+    if contract == OutputContract::ItemsV2 && sample["output"]["account"].is_null() {
+        issues.push(ContractLintIssue::new(
+            "sample.output",
+            format!("{}: a page names its producing account", path.display()),
+        ));
+    }
     if let Err(errors) = check_output(contract, &sample["output"]) {
         for error in errors {
             issues.push(ContractLintIssue::new(
@@ -190,6 +196,13 @@ pub(crate) fn lint_family_describe(
     }
     for kind in describe["kinds"].as_array().into_iter().flatten() {
         let list_tool = kind["list_tool"].as_str().unwrap_or("");
+        // A browser reads what a page shows its visitor, in the site's order: never an inventory.
+        if kind["listing"].as_str() != Some("feed") {
+            issues.push(ContractLintIssue::new(
+                "describe.listing",
+                format!("{}: {list_tool} must be a feed", path.display()),
+            ));
+        }
         if contract_of(list_tool) != Some(Some(OutputContract::ItemsV2)) {
             issues.push(ContractLintIssue::new(
                 "describe.list_tool",
@@ -207,6 +220,21 @@ pub(crate) fn lint_family_describe(
                     "{}: get_tool {get_tool} is not a workflow of this family",
                     path.display()
                 ),
+            ));
+        }
+    }
+    // Every listing is a described route, so a source can name it.
+    for manifest in manifests {
+        let id = manifest["id"].as_str().unwrap_or("");
+        let described = describe["kinds"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .any(|kind| kind["list_tool"].as_str() == Some(id));
+        if declared_contract(manifest) == Some(OutputContract::ItemsV2) && !described {
+            issues.push(ContractLintIssue::new(
+                "describe.list_tool",
+                format!("{}: no kind names the listing {id}", path.display()),
             ));
         }
     }
@@ -445,7 +473,8 @@ mod tests {
         assert!(issues.iter().all(|issue| issue.field == "sample.output") && !issues.is_empty());
 
         let sample = json!({"sample_of": "demo/list", "source": "hand-built",
-            "output": {"type": "rzn.items/v2", "items": [], "listing": "feed"}});
+            "output": {"type": "rzn.items/v2", "items": [], "listing": "feed",
+            "stop_reason": "exhausted", "account": {"context": "unknown"}}});
         fs::write(sample_path(&path), sample.to_string()).expect("write sample");
         assert!(lint_manifest(&path, &manifest).is_empty());
 

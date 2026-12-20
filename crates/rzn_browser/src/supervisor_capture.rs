@@ -43,6 +43,7 @@ use std::sync::{Arc, Mutex as StdMutex, OnceLock};
 
 use anyhow::{anyhow, bail, Context, Result};
 use async_trait::async_trait;
+use rzn_contracts::listing::ProducingAccount;
 use serde::Deserialize;
 use serde_json::{json, Value};
 use tokio::time::Duration;
@@ -242,6 +243,8 @@ pub(super) struct Capture {
     recent: StdMutex<HashMap<String, i64>>,
     /// The fingerprint of each item queued (its content without counts), to skip it unchanged.
     seen: StdMutex<HashMap<String, u64>>,
+    /// The account each site was first read as, for a site whose account is not known.
+    accounts: StdMutex<HashMap<String, String>>,
     door: Arc<dyn Door>,
     ticker: OnceLock<()>,
     whole: StdMutex<WholeQueue>,
@@ -276,6 +279,7 @@ impl Capture {
             batch: StdMutex::new(Batcher::default()),
             recent: StdMutex::new(HashMap::new()),
             seen: StdMutex::new(HashMap::new()),
+            accounts: StdMutex::new(HashMap::new()),
             door,
             ticker: OnceLock::new(),
             whole: StdMutex::new(WholeQueue::default()),
@@ -336,6 +340,34 @@ impl Capture {
                 seen.insert(key.to_string(), print) != Some(print)
             })
             .collect()
+    }
+
+    /// Why a read of `system` by `account` is not delivered: the browser is checked as another
+    /// account (`known`, from the Account page or whoami), or, with none known, the first read
+    /// here came from another one. `None` lets it through; a page that does not say who is
+    /// signed in is let through and never becomes the account later reads are held to.
+    pub(super) fn account_drift(
+        &self,
+        system: &str,
+        account: &ProducingAccount,
+        known: &[String],
+    ) -> Option<String> {
+        if *account == ProducingAccount::Unknown {
+            return None;
+        }
+        let found = account.label();
+        let expected = if known.is_empty() {
+            let mut first = lock(&self.accounts);
+            vec![first
+                .entry(system.to_string())
+                .or_insert_with(|| found.to_string())
+                .clone()]
+        } else {
+            known.to_vec()
+        };
+        (!expected.iter().any(|name| name == found)).then(|| {
+            format!("account changed: {system} was read as {found}, expected {}", expected.join(" or "))
+        })
     }
 
     /// Queue the items of one read; send the batch when it is full.
@@ -847,7 +879,33 @@ async fn read(
     if result.status != rzn_contracts::workflow::RunStatus::Succeeded {
         return Err(anyhow!("read failed: {}", failure_of(&result)));
     }
-    items_of(result.output)
+    let mut output = result.output;
+    let account = take_account(&mut output)?;
+    let held = reader_site(reader).and_then(|system| {
+        let known = crate::supervisor_fleet::known_accounts(tab_ref, system);
+        state.capture.account_drift(system, &account, &known)
+    });
+    if let Some(drift) = held {
+        bail!("{drift}");
+    }
+    items_of(output)
+}
+
+/// The site whose account a read is bound to; a page of any other site has none.
+fn reader_site(reader: Reader) -> Option<&'static str> {
+    let (system, _) = reader.workflow.split_once('/')?;
+    (system != "web").then_some(system)
+}
+
+/// Takes the producing account off a read's output: it describes the read and is not part of the
+/// item the door gets.
+pub(super) fn take_account(output: &mut Option<Value>) -> Result<ProducingAccount> {
+    let Some(Value::Object(read)) = output else {
+        return Ok(ProducingAccount::Unknown);
+    };
+    let account = ProducingAccount::of(&Value::Object(read.clone())).map_err(|e| anyhow!(e))?;
+    read.remove("account");
+    Ok(account.unwrap_or(ProducingAccount::Unknown))
 }
 
 /// Why a read failed: the run's error and, when a step failed, what that step said (a script's
