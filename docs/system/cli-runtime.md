@@ -98,3 +98,36 @@ Cloud and fleet are coordination layers. Cloud pairs an actor and dispatches
 commands over its own connection. Fleet enrolls a device, polls for jobs,
 fetches workflow data, and posts results. Each job still enters the local
 supervisor and extension path.
+
+## Local whole-job RPC on was/whole-job (unreleased)
+
+Use the authenticated supervisor socket. The supervisor derives the pairing from its local credential, and binds the accepting browser instance and queue. A different browser is not a fallback. The supervisor's routing memory is process-local.
+
+- `job.submit`: pass `{job, browser_target?}`. The job includes job_id, workflow_id, workflow_hash, manifest, params and options. A queued or running reply acknowledges admission, not completion.
+- `job.events`: pass `{job_id, after}`, initially cursor zero. Consume the ordered messages and use the returned cursor for the next wait. Progress is best effort and a slow listener does not hold up execution.
+- `job.status` and `job.cancel`: pass `{job_id}`. Status is the reconnect path. Never infer that effects did not happen from a disconnected client. Only interrupted read-only runs are eligible for one automatic CLI retry.
+
+The native host forwards job notifications. The supervisor retrieves artifacts from the bound browser in 512 KiB chunks, verifies SHA-256 and writes the run's files under runs/artifacts. Results above 8 MiB use a JSON artifact. The serialized run result has a 32 MiB hard limit; larger replies return result_too_large. These limits do not increase cloud result limits.
+
+### Queue and cancellation on the cutover branch
+
+One Chrome profile runs at most one workflow per site, across accounts and sources. For example, LinkedIn need not wait for Reddit, but a second Reddit read waits even if its hostname or account differs. Separate profiles have independent queues. A queue admits up to 32 waiting jobs, with at most ten minutes waiting for a slot. A site challenge pauses that site for 15 minutes. Server pauses can also apply.
+
+The worker saves queue identity and waiting order in browser session storage. On worker replacement, ask for status with the original ID: a previously running job becomes interrupted rather than silently starting over. This does not promise persistence through browser exit. Reads may be retried once by the CLI; for an interrupted external write, check the outcome manually before deciding what to do. A run has no overall CLI time limit unless you pass --timeout in seconds; individual steps still have deadlines. Ctrl-C requests cancellation. An occupied site remains reserved until execution settles or its browser operations have been positively stopped.
+
+## Interactive agent sessions on the whole-job branch
+
+Desktop, MCP and interactive CLI tools choose the next operation after seeing
+the page. They open a local session. Opening with a URL returns a session ID
+and queue position; the first operation waits for the site slot and work tab.
+Opening without a URL defers admission to the first navigation. Sessions
+hold the same per-site slot as workflows. A transfer must reserve the new
+site before moving and cannot wait on another session holding that site.
+
+The session can target only its own tab. Another tab yields
+`session_tab_mismatch`, a busy destination yields `session_site_busy`, and a
+wait exceeding the request budget yields `session_queue_timeout`. Closing,
+pressing Stop or reaching the idle limit (ten minutes unless specified at
+open) releases the slot. On worker replacement, `session_lost` means open
+a fresh session; no prior action is replayed. The local source switch also
+governs new sessions.

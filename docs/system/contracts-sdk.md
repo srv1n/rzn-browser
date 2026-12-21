@@ -80,3 +80,19 @@ are separate from the supervisor's in-memory browser session records.
 Read [`rzn_sdk/src/lib.rs`](../../crates/rzn_sdk/src/lib.rs),
 [`host.rs`](../../crates/rzn_sdk/src/host.rs), and
 [`tools.rs`](../../crates/rzn_sdk/src/tools.rs) before adding an integration.
+
+## Whole jobs on was/whole-job (not released)
+
+The transport identifies the requester and source; neither is accepted in the envelope. A paired local job supplies its exact manifest. A cloud job specifies an ID and revision only. The consumer must load that exact catalog entry before opening a tab. Hash sorted-key compact JSON with SHA-256 and send bare lowercase hex. Cross-language fixtures cover the 117 shipped manifests; this is not a guarantee about arbitrary floating-point JSON.
+
+| Boundary | Budget |
+| --- | --- |
+| Native host to Chrome | 1 MiB including submit JSON, options, parameters and inline manifest; refuse job_too_large |
+| Inline local result | 8 MiB before artifact spill |
+| Inline fleet result | 512 KiB |
+
+These are contract limits. Artifact transport and replacing the four-field demo RPC are separate integration steps. Acceptance of a job is distinct from its terminal result. The full result includes workflow and result hashes plus artifact references.
+
+### Manifest binding on the cutover branch
+
+The native port passes a supervisor-derived requester separately from the submitted job. The local consumer verifies the supplied manifest, returns the complete run result to that requester and keeps status and cancel scoped to the pairing. Fleet assignments carry no manifest. The fleet adapter verifies the exact ID and hash against catalog data and rejects injected routing or tab controls. It keeps the fleet run identifier and the production result structure, scrubbing error text before hashing. The pinned comparison's field projection applies only to the isolated fixture.

@@ -1,0 +1,1480 @@
+diff --git a/Makefile b/Makefile
+index 8304a15..d26f4f7 100644
+--- a/Makefile
++++ b/Makefile
+@@ -56,6 +56,8 @@ help:
+ 	@echo "  make ads-smoke     - Ads packs live smoke lane (selector-drift check; exits non-zero on degraded output)"
+ 	@echo "  make schema-check  - Verify actions schema ↔ generated types"
+ 	@echo "  make test-ext-unit [ARGS='path'] - Run extension Vitest tests"
++	@echo "  make test-whole-job-core - Exercise both transports and WASM with stubbed page steps"
++	@echo "  make test-whole-job-demo - Compare CLI and fake-fleet results on the local Reddit fixture"
+ 	@echo "  make test-setup-ext-sync - Verify canonical runtime extension sync"
+ 	@echo "  make test-release-extension VERSION=1.2.3 - Build and validate the exact release extension path"
+ 	@echo "  make test-release-install - Verify release installer upgrades and legacy-path refresh"
+@@ -180,6 +182,20 @@ test-ext-e2e: RZN_PAGE_TEST_BRIDGE_ENABLED=1
+ test-ext-e2e: build-ext test-ext-e2e-install test-ext-e2e-run
+ 	@echo "✅ Extension e2e complete"
+ 
++# One controlled extraction over both transports. Build before Playwright install
++# so the installer uses the repository's pinned browser revision even on a clean clone.
++.PHONY: test-whole-job-core test-whole-job-demo
++test-whole-job-core test-whole-job-demo: export RZN_WHOLE_JOB_DEMO := 1
++test-whole-job-core test-whole-job-demo: export RZN_PAGE_TEST_BRIDGE_ENABLED := 1
++test-whole-job-core: build-ext
++	@$(MAKE) rust ARGS='build -p rzn-browser -p rzn-native-host --features rzn-browser/whole-job-demo'
++	@$(MAKE) rust ARGS='test -p rzn-browser --features whole-job-demo --bin rzn-browser demo_job::tests'
++	@$(MAKE) test-ext-unit ARGS='src/runner src/fleet/jobs.test.ts src/fleet/boot.test.ts'
++
++test-whole-job-demo: test-whole-job-core
++	@$(MAKE) test-ext-e2e-install
++	@$(MAKE) test-ext-e2e-run ARGS='tests/whole-job-demo.spec.ts --workers=1'
++
+ # Verify generated action types match schema
+ schema-check:
+ 	@node scripts/check-actions-schema.js
+diff --git a/crates/rzn_browser/Cargo.toml b/crates/rzn_browser/Cargo.toml
+index d859480..721655e 100644
+--- a/crates/rzn_browser/Cargo.toml
++++ b/crates/rzn_browser/Cargo.toml
+@@ -9,6 +9,9 @@ autobins = false
+ name = "rzn-browser"
+ path = "src/main.rs"
+ 
++[features]
++whole-job-demo = []
++
+ [dependencies]
+ clap = { version = "4.4", features = ["derive"] }
+ tokio = { version = "1", features = ["full"] }
+diff --git a/crates/rzn_browser/src/demo_job.rs b/crates/rzn_browser/src/demo_job.rs
+new file mode 100644
+index 0000000..a2f1177
+--- /dev/null
++++ b/crates/rzn_browser/src/demo_job.rs
+@@ -0,0 +1,145 @@
++//! Feature-gated client for the isolated whole-job demonstration.
++use anyhow::{ensure, Context, Result};
++use rzn_contracts::workflow::{RunResult, RunStatus, RUN_RESULT_CONTRACT};
++use serde::{Deserialize, Serialize};
++use serde_json::{json, Value};
++use std::path::PathBuf;
++
++pub(super) const METHOD: &str = "demo.job.submit";
++pub(super) const TIMEOUT_MS: u64 = 100_000;
++
++#[derive(clap::Args, Debug)]
++pub(super) struct Args {
++    /// Entire job envelope as JSON
++    #[arg(long)]
++    job: String,
++    /// Directory containing the isolated supervisor socket and token
++    #[arg(long)]
++    app_base: Option<PathBuf>,
++}
++
++#[derive(Deserialize, Serialize)]
++#[serde(deny_unknown_fields)]
++pub(super) struct Job {
++    job_id: String,
++    workflow_id: String,
++    workflow_hash: String,
++    params: serde_json::Map<String, Value>,
++}
++
++impl Job {
++    pub(super) fn parse(value: Value) -> Result<Self> {
++        let job: Job = serde_json::from_value(value).context("invalid whole-job envelope")?;
++        ensure!(!job.job_id.trim().is_empty(), "empty job ID");
++        ensure!(
++            job.workflow_id == "reddit/listing",
++            "unsupported demo workflow"
++        );
++        let hash = job.workflow_hash.strip_prefix("sha256:").unwrap_or("");
++        ensure!(
++            hash.len() == 64
++                && hash
++                    .bytes()
++                    .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)),
++            "invalid workflow hash"
++        );
++        Ok(job)
++    }
++
++    pub(super) fn terminal(&self, reply: Value) -> Result<Value> {
++        ensure!(
++            reply["success"] == true,
++            "extension transport failed: {}",
++            reply
++                .get("error_msg")
++                .or_else(|| reply.get("error"))
++                .unwrap_or(&Value::Null)
++        );
++        let result = reply
++            .get("result")
++            .context("missing extension job result")?;
++        let run: RunResult = serde_json::from_value(result["run_result"].clone())
++            .context("invalid extension run result")?;
++        ensure!(
++            result["job_id"] == self.job_id && run.run_id == self.job_id,
++            "mismatched job ID"
++        );
++        ensure!(
++            result["workflow_hash"] == self.workflow_hash && run.workflow_id == self.workflow_id,
++            "mismatched workflow identity"
++        );
++        ensure!(
++            run.version == RUN_RESULT_CONTRACT
++                && result["status"] == serde_json::to_value(&run.status)?,
++            "invalid terminal status or version"
++        );
++        if run.status == RunStatus::Succeeded {
++            ensure!(
++                run.error.is_none() && run.output.is_some(),
++                "successful job missing output or reporting an error"
++            );
++        } else {
++            ensure!(run.error.is_some(), "failed job missing error");
++        }
++        let fields = json!({"status": run.status, "output": run.output, "error": run.error});
++        let hash = crate::workflow_cache::manifest_content_hash(&fields);
++        ensure!(
++            result["result_hash"] == format!("sha256:{hash}"),
++            "invalid result digest"
++        );
++        Ok(result.clone())
++    }
++}
++
++pub(super) async fn run(args: &Args) -> Result<bool> {
++    let job = Job::parse(serde_json::from_str(&args.job).context("invalid --job JSON")?)?;
++    let config = crate::supervisor::SupervisorConfig {
++        app_base: args.app_base.clone(),
++    };
++    let terminal = crate::supervisor::call(config, METHOD, serde_json::to_value(job)?).await?;
++    println!("{}", serde_json::to_string(&terminal)?);
++    Ok(terminal["status"] == "succeeded")
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    fn job() -> Job {
++        Job::parse(json!({
++            "job_id": "local-1",
++            "workflow_id": "reddit/listing",
++            "workflow_hash": format!("sha256:{}", "1".repeat(64)),
++            "params": {"subreddit": "rust", "limit": 2}
++        }))
++        .unwrap()
++    }
++
++    #[test]
++    fn submit_rejects_caller_selected_destination() {
++        let mut envelope = serde_json::to_value(job()).unwrap();
++        envelope["callback_url"] = json!("http://localhost/");
++        assert!(Job::parse(envelope).is_err());
++    }
++
++    #[test]
++    fn terminal_requires_matching_recipient_and_digest() {
++        let job = job();
++        let output = json!({"type":"rzn.items/v2","items":[]});
++        let hash = crate::workflow_cache::manifest_content_hash(
++            &json!({"output":output,"status":"succeeded","error":null}),
++        );
++        let mut reply = json!({"success":true,"result":{
++            "job_id":"local-1","status":"succeeded","workflow_hash":job.workflow_hash,
++            "result_hash":format!("sha256:{hash}"),"run_result":{
++                "run_id":"local-1","version":RUN_RESULT_CONTRACT,"workflow_id":"reddit/listing","status":"succeeded","output":output
++            }
++        }});
++        assert!(job.terminal(reply.clone()).is_ok());
++        reply["result"]["job_id"] = json!("other");
++        assert!(job.terminal(reply.clone()).is_err());
++        reply["result"]["job_id"] = json!("local-1");
++        reply["result"]["run_result"]["output"]["items"] = json!([1]);
++        assert!(job.terminal(reply).is_err());
++    }
++}
+diff --git a/crates/rzn_browser/src/main.rs b/crates/rzn_browser/src/main.rs
+index 0f34309..b3c3317 100644
+--- a/crates/rzn_browser/src/main.rs
++++ b/crates/rzn_browser/src/main.rs
+@@ -10,6 +10,8 @@
+ 
+ mod agent_output;
+ mod cloud;
++#[cfg(feature = "whole-job-demo")]
++mod demo_job;
+ mod fleet_catalog;
+ mod fleet_cli;
+ mod log_buffer;
+@@ -104,6 +106,10 @@ struct Cli {
+ 
+ #[derive(Subcommand, Debug)]
+ enum Commands {
++    /// Submit one pinned reddit/listing job to the connected demo extension
++    #[cfg(feature = "whole-job-demo")]
++    DemoJob(demo_job::Args),
++
+     /// Run a workflow through the local browser supervisor
+     Run(RunArgs),
+ 
+@@ -1214,6 +1220,15 @@ async fn main() {
+     let config = PlanConfig::default();
+ 
+     match cli.command {
++        #[cfg(feature = "whole-job-demo")]
++        Commands::DemoJob(args) => match demo_job::run(&args).await {
++            Ok(true) => {}
++            Ok(false) => process::exit(1),
++            Err(error) => {
++                eprintln!("demo job failed: {error:#}");
++                process::exit(1);
++            }
++        },
+         Commands::Run(args) => {
+             if let Err(err) = handle_run(args).await {
+                 eprintln!("❌ run failed: {}", err);
+diff --git a/crates/rzn_browser/src/supervisor.rs b/crates/rzn_browser/src/supervisor.rs
+index 7146a6d..29f545d 100644
+--- a/crates/rzn_browser/src/supervisor.rs
++++ b/crates/rzn_browser/src/supervisor.rs
+@@ -2282,6 +2282,26 @@ impl SupervisorState {
+     // FLA-T-0003: `pub(crate)` so the fleet loop's in-process transport can call it.
+     pub(crate) async fn dispatch(&self, method: &str, params: Value) -> Result<Value> {
+         match method {
++            #[cfg(feature = "whole-job-demo")]
++            crate::demo_job::METHOD => {
++                let job = crate::demo_job::Job::parse(params)?;
++                if self.control.paused() {
++                    bail!(AUTOMATION_PAUSED_MESSAGE);
++                }
++                let reply = self
++                    .try_call_native_bridge_raw_inner(
++                        "demo_job_submit",
++                        json!({ "job": &job }),
++                        None,
++                        Some(crate::demo_job::TIMEOUT_MS),
++                        None,
++                        false,
++                        BridgeTarget::Default,
++                    )
++                    .await?
++                    .context("demo job requires a connected native host")?;
++                job.terminal(reply)
++            }
+             "runtime.hello" | "runtime.status" => Ok(self.runtime_status().await),
+             "browser.targets" => Ok(self.browser_targets().await),
+             "browser.cancel_pending" => Err(anyhow!(
+@@ -7740,6 +7760,10 @@ fn supervisor_request_timeout_ms(method: &str, params: &Value) -> u64 {
+                     })
+             })
+         });
++    #[cfg(feature = "whole-job-demo")]
++    if method == crate::demo_job::METHOD {
++        return crate::demo_job::TIMEOUT_MS + REQUEST_TIMEOUT_GRACE_MS;
++    }
+     let default_timeout_ms = if method == "runtime.heal" {
+         let probe_timeout_ms =
+             bridge_probe_timeout_ms(params).saturating_add(BRIDGE_PROBE_TIMEOUT_GRACE_MS);
+diff --git a/extension/src/background.ts b/extension/src/background.ts
+index e845d2e..b243e5e 100644
+--- a/extension/src/background.ts
++++ b/extension/src/background.ts
+@@ -23,6 +23,11 @@ import { RZN_EVAL_ERROR_KEY, evalErrorFromScriptingResult } from './scriptingEva
+ import { buildScriptEvalBody } from './scriptingEvalBody';
+ import { tabNavigationChanged, type TabNavigationState } from './tabNavigation';
+ import { RZN_BUILD_SIGNATURE, RZN_EXTENSION_TARGET, RZN_PAGE_TEST_BRIDGE_ENABLED } from './buildInfo';
++import { createWholeJobConsumer } from './runner/wholeJob';
++declare const __RZN_OFFLINE_FIXTURE__: boolean;
++declare const __RZN_WHOLE_JOB_DEMO__: boolean;
++const wholeJobDemo = typeof __RZN_WHOLE_JOB_DEMO__ !== 'undefined' && __RZN_WHOLE_JOB_DEMO__;
++const isolatedFixture = wholeJobDemo || (typeof __RZN_OFFLINE_FIXTURE__ !== 'undefined' && __RZN_OFFLINE_FIXTURE__);
+ import { installRunnerSpike } from './runner'; // BFL-T-0033 extension-runner spike
+ import { installFleet, UPDATE_BADGE } from './fleet/boot';
+ import { installSelfReload } from './fleet/self_reload'; // BFL-T-0049 reloads itself when the version on disk changes
+@@ -424,7 +429,7 @@ async function recomputeCircuitBreakers() {
+ setInterval(recomputeCircuitBreakers, 60_000);
+ 
+ // Single canonical native host name (keep in sync with rznapp + setup.sh).
+-const BROKER_HOST_CANDIDATES = ['com.rzn.browser.broker'] as const;
++const BROKER_HOST_CANDIDATES = [isolatedFixture ? 'com.rzn.browser.whole_job_demo' : 'com.rzn.browser.broker'] as const;
+ let brokerHostIndex = 0;
+ let brokerHostInUse: string | null = null;
+ 
+@@ -4357,6 +4362,34 @@ function connectToNative(): void {
+         if (maybeResolveNativeControlCallback(message)) {
+           return;
+         }
++        if (wholeJobDemo && message.cmd === 'demo_job_submit') {
++          const job = message.payload?.job;
++          const frame = {jobId: job?.job_id, requestId: String(message.req_id), portEpoch, replied: false};
++          demoFrames.push(frame);
++          void (async () => {
++            await fleet.gate.ready;
++            const holder = 'local:' + crypto.randomUUID();
++            if (!fleet.gate.acquire(holder, Date.now() + 95_000).ok) {
++              if (nativePort === port) port.postMessage({cmd: 'demo_job_submit_response', req_id: message.req_id, success: false, error_msg: 'Browser busy'});
++              return;
++            }
++            try {
++              const result = await consumeWholeJob!(job, 'local');
++              if (nativePort === port && portEpoch === nativePortEpoch) {
++                port.postMessage({cmd: 'demo_job_submit_response', req_id: message.req_id, success: true, result});
++                frame.replied = true;
++              }
++            } finally {
++              fleet.gate.release(holder);
++            }
++          })().catch(error => console.warn('[whole job] native connection ended', String(error)));
++          return;
++        }
++        if (wholeJobDemo && !isBrokerControlPlaneMessage(message)) {
++          if (['execute_step', 'execute_workflow', 'execute_task'].includes(brokerDispatchCommandName(message))) nativeStepAttempts.push(String(message.req_id ?? message.task_id));
++          port.postMessage({req_id: message.req_id, success: false, error_code: 'whole_job_required'});
++          return;
++        }
+         if(message.cmd==='fleet_run_notice'){void handleFleetRunNotice(message.payload as any);return;}
+         // One job at a time: a local run's step is refused while a server job holds the browser.
+         const busy = fleet.gateLocalMessage(brokerDispatchCommandName(message), normalizeSessionId(resolveSessionId(message)), brokerMessageWatchdogMs(message));
+@@ -7131,7 +7164,35 @@ async function dispatchBrokerMessageInWorker(message: any, sessionId?: string):
+ installExternalVersionReply(chrome.runtime?.onMessageExternal, () => chrome.runtime.getManifest().version);
+ // The extension's own fleet account, check-in, server jobs and update notice (src/fleet/boot.ts).
+ // No device token (signed out, or the browser is the helper's) means it never checks in.
++const invocationIds: string[] = [];
++const nativeStepAttempts: string[] = [];
++const demoFrames: {jobId: string; requestId: string; portEpoch: number; replied: boolean}[] = [];
++const consumeWholeJob = wholeJobDemo ? createWholeJobConsumer(dispatchBrokerMessageInWorker, id => invocationIds.push(id)) : null;
++if (wholeJobDemo) {
++  (globalThis as any).__rznWholeJobFrames = demoFrames;
++  (globalThis as any).__rznWholeJobInvocations = invocationIds;
++  (globalThis as any).__rznWholeJobNativeStepAttempts = nativeStepAttempts;
++}
++// A demo worker serves one fixture device. Never send a held reply to a
++// different endpoint or credential after a storage change.
++let demoRecipient: { origin: string; authorization: string } | undefined;
+ const fleet = installFleet({
++  ...(consumeWholeJob ? {
++    runJob: async () => { throw new Error('Demo accepts only complete pinned jobs'); },
++    wholeJob: (job, deadline, cancelled) => consumeWholeJob(job, 'fleet', deadline, cancelled),
++    fetch: (input: RequestInfo | URL, init?: RequestInit) => {
++      const url = new URL(input instanceof Request ? input.url : String(input));
++      if (url.hostname !== '127.0.0.1' && url.hostname !== 'localhost') throw new Error('Demo fleet requires loopback');
++      if (url.pathname !== '/v1/fleet/poll' && !/^\/v1\/fleet\/jobs\/[^/]+\/result$/.test(url.pathname)) throw new Error('Demo fleet permits only poll and result delivery');
++      const authorization = new Headers(init?.headers).get('authorization');
++      if (!authorization || init?.method !== 'POST') throw new Error('Expected authenticated fixture POST');
++      if (!demoRecipient && url.pathname === '/v1/fleet/poll') demoRecipient = { origin: url.origin, authorization };
++      if (demoRecipient?.origin !== url.origin || demoRecipient.authorization !== authorization) {
++        throw new Error('Fixture recipient changed');
++      }
++      return fetch(input, {...init, redirect: 'error'});
++    },
++  } : {}),
+   dispatch: dispatchBrokerMessageInWorker,
+   brokerConnected: nativeHostConfirmed,
+   helperAccountStatus: async (browserInstanceId) => {
+@@ -7141,7 +7202,7 @@ const fleet = installFleet({
+   },
+ });
+ const selfReload = installSelfReload(fleet);
+-const updater = installUpdater({ selfReload, updateNeeded: () => fleet.updateNotice().updateNeeded, testOverrides: RZN_PAGE_TEST_BRIDGE_ENABLED });
++const updater = isolatedFixture ? null : installUpdater({ selfReload, updateNeeded: () => fleet.updateNotice().updateNeeded, testOverrides: RZN_PAGE_TEST_BRIDGE_ENABLED });
+ 
+ // BFL-T-0033 extension-runner spike, dev builds only: the WASM runner's steps go through the
+ // broker dispatcher above (no native host); see src/runner/index.ts.
+@@ -7149,7 +7210,7 @@ if (RZN_PAGE_TEST_BRIDGE_ENABLED) {
+   (globalThis as any).__rznFleet = fleet; // dev builds: tests trigger a check-in without waiting 30 s
+   (globalThis as any).__rznUpdater = updater; // dev builds: tests run an update check
+   (globalThis as any).__rznNativeHostConfirmed = nativeHostConfirmed;
+-  installRunnerSpike((message, sessionId) => (globalThis as any).__rznTestHandleBrokerMessageWithWatchdog(message, sessionId));
++  if (!wholeJobDemo) installRunnerSpike((message, sessionId) => (globalThis as any).__rznTestHandleBrokerMessageWithWatchdog(message, sessionId));
+ }
+ 
+ // Add workflow execution handler
+@@ -8665,6 +8726,10 @@ if (guardListener(chrome.webNavigation?.onHistoryStateUpdated, 'chrome.webNaviga
+ // Handle native input messages from content script
+ if (guardListener(chrome.runtime?.onMessage, 'chrome.runtime.onMessage')) {
+   chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
++  if (wholeJobDemo && message?.cmd === 'demo_job_submit') {
++    sendResponse({ success: false, error_code: 'native_port_required' });
++    return false;
++  }
+   if (message?.cmd === 'fleet_account') {
+     void fleet.handleMessage(message, sender).then(sendResponse);
+     return true;
+diff --git a/extension/src/fleet/boot.ts b/extension/src/fleet/boot.ts
+index e8890b4..42b50b2 100644
+--- a/extension/src/fleet/boot.ts
++++ b/extension/src/fleet/boot.ts
+@@ -77,6 +77,7 @@ export interface FleetBootDeps {
+   now?: () => number;
+   /** Runs a server job's manifest. Present means this browser claims jobs (it has a device token only when signed in via the extension). */
+   runJob?: JobRunnerDeps['run'];
++  wholeJob?: JobRunnerDeps['wholeJob'];
+   /** `chrome.storage.session` in the extension: the running job and the results not yet taken. */
+   session?: KeyValueStore;
+   keepalive?: () => unknown;
+@@ -148,6 +149,7 @@ export function createFleetBoot(deps: FleetBootDeps): FleetBoot {
+         getDeviceToken,
+         loadManifest: (id, hash) => loadJobManifest(deps.catalog, client.fetchManifest, id, hash),
+         run: deps.runJob,
++        wholeJob: deps.wholeJob,
+         keepalive: deps.keepalive,
+         onResult: async (workflowId, status, done) => {
+           await activity.record(activityEntry('job', done.job_id, workflowId, status, done.started_at_ms, done.finished_at_ms, done.result));
+diff --git a/extension/src/fleet/jobs.test.ts b/extension/src/fleet/jobs.test.ts
+index ba5f0ae..3ef2a96 100644
+--- a/extension/src/fleet/jobs.test.ts
++++ b/extension/src/fleet/jobs.test.ts
+@@ -261,6 +261,25 @@ describe('A3: a worker restart mid-job', () => {
+ });
+ 
+ describe('A4: result post failures', () => {
++  it('does not post the held result twice when a check-in overlaps delivery', async () => {
++    let acknowledge!: () => void;
++    const waiting = new Promise<void>(resolve => { acknowledge = resolve; });
++    const post = vi.fn(async () => new Response('{}')).mockImplementationOnce(async () => {
++      await waiting;
++      return new Response('{}');
++    });
++    const { runner } = setup({ fetch: post });
++    await runner.onAssignments([job()]);
++    await vi.waitFor(() => expect(post).toHaveBeenCalledOnce());
++    await runner.flushPending();
++    const interrupt = runner.interrupt();
++    acknowledge();
++    await interrupt;
++    await runner.idle();
++    await runner.flushPending();
++    expect(post).toHaveBeenCalledOnce();
++  });
++
+   it('a 409 is dropped without a retry loop', async () => {
+     const { runner, server, session } = setup({}, [409]);
+     await runner.onAssignments([job()]);
+diff --git a/extension/src/fleet/jobs.ts b/extension/src/fleet/jobs.ts
+index 944793c..4e44548 100644
+--- a/extension/src/fleet/jobs.ts
++++ b/extension/src/fleet/jobs.ts
+@@ -65,6 +65,7 @@ export interface JobRunnerDeps {
+   getDeviceToken: () => Promise<string | null>;
+   /** The manifest the server dispatched (exact hash); throws when it cannot be had. */
+   loadManifest: (workflowId: string, workflowHash: string) => Promise<unknown>;
++  wholeJob?: (job: FleetJobAssignment, deadlineMs: number, cancelled: () => boolean) => Promise<{run_result: RunResultLike; workflow_hash: string; result_hash: string}>;
+   /** Runs the manifest through the runner; rejects when the manifest does not load. */
+   run: (manifest: unknown, params: Record<string, unknown>, options: RunJobOptions) => Promise<RunResultLike>;
+   keepalive?: () => unknown;
+@@ -97,7 +98,7 @@ export function createJobRunner(deps: JobRunnerDeps): JobRunner {
+   const now = deps.now ?? Date.now;
+   const doFetch = deps.fetch ?? ((...args: Parameters<typeof fetch>) => fetch(...args));
+   const log = deps.log ?? (() => undefined);
+-  let current: { record: JobRecord; cancelled: boolean; done: Promise<void> } | null = null;
++  let current: { record: JobRecord; cancelled: boolean; delivering?: boolean; done: Promise<void> } | null = null;
+   let flushing: Promise<void> | null = null;
+ 
+   const pending = async () => (await deps.session.get<Record<string, FleetResultPost>>(PENDING_RESULTS_KEY)) ?? {};
+@@ -146,8 +147,9 @@ export function createJobRunner(deps: JobRunnerDeps): JobRunner {
+ 
+   function flushPending(): Promise<void> {
+     flushing ??= (async () => {
++      const activeAtRead = current?.record.job_id;
+       for (const result of Object.values(await pending())) {
+-        if (current?.record.job_id === result.job_id) continue;
++        if (activeAtRead === result.job_id || current?.record.job_id === result.job_id) continue;
+         await offer(result);
+       }
+     })().finally(() => {
+@@ -156,11 +158,12 @@ export function createJobRunner(deps: JobRunnerDeps): JobRunner {
+     return flushing;
+   }
+ 
+-  async function execute(job: FleetJobAssignment, state: { cancelled: boolean; record: JobRecord }) {
++  async function execute(job: FleetJobAssignment, state: { cancelled: boolean; record: JobRecord; delivering?: boolean }) {
+     const record = state.record;
+     const runId = `fleet-${job.job_id}`;
+     const timer = deps.keepalive ? setInterval(() => void deps.keepalive?.(), KEEPALIVE_MS) : undefined;
+     let result: RunResultLike;
++    let digests: {workflow_hash: string; result_hash: string} | undefined;
+     const holder = serverHolder(job.job_id);
+     const deadlineSecs = job.execution_deadline_seconds && job.execution_deadline_seconds > 0 ? job.execution_deadline_seconds : DEFAULT_JOB_DEADLINE_SECS;
+     const deadlineAt = record.started_at_ms + deadlineSecs * 1000;
+@@ -174,21 +177,27 @@ export function createJobRunner(deps: JobRunnerDeps): JobRunner {
+             : new WaitedOut();
+         }
+       }
+-      let manifest: unknown;
+-      try {
+-        manifest = await deps.loadManifest(job.workflow_id, job.workflow_hash);
+-      } catch (error) {
+-        throw new EarlyFailure(`workflow cache/fetch failed: ${messageOf(error)}`);
+-      }
+-      try {
+-        result = await deps.run(manifest, paramsObject(job.params), {
+-          runId,
+-          workflowHash: job.workflow_hash,
+-          deadlineMs: Math.max(1, deadlineAt - now()),
+-          isCancelled: () => state.cancelled,
+-        });
+-      } catch (error) {
+-        throw new EarlyFailure(`workflow load failed: ${messageOf(error)}`);
++      if (deps.wholeJob) {
++        const terminal = await deps.wholeJob(job, Math.max(1, deadlineAt - now()), () => state.cancelled);
++        result = terminal.run_result;
++        digests = {workflow_hash: terminal.workflow_hash, result_hash: terminal.result_hash};
++      } else {
++        let manifest: unknown;
++        try {
++          manifest = await deps.loadManifest(job.workflow_id, job.workflow_hash);
++        } catch (error) {
++          throw new EarlyFailure(`workflow cache/fetch failed: ${messageOf(error)}`);
++        }
++        try {
++          result = await deps.run(manifest, paramsObject(job.params), {
++            runId,
++            workflowHash: job.workflow_hash,
++            deadlineMs: Math.max(1, deadlineAt - now()),
++            isCancelled: () => state.cancelled,
++          });
++        } catch (error) {
++          throw new EarlyFailure(`workflow load failed: ${messageOf(error)}`);
++        }
+       }
+     } catch (error) {
+       result =
+@@ -210,6 +219,7 @@ export function createJobRunner(deps: JobRunnerDeps): JobRunner {
+       log(`result hook failed: ${messageOf(error)}`);
+     }
+     const finished: FleetResultPost = {
++      ...digests,
+       job_id: job.job_id,
+       status,
+       run_result: result,
+@@ -219,10 +229,12 @@ export function createJobRunner(deps: JobRunnerDeps): JobRunner {
+       lease_expires_at_ms: record.lease_expires_at_ms,
+     };
+     // Held before the record is cleared, so a restart between the two never loses the result.
++    state.delivering = true;
+     await hold(finished);
+     await deps.session.set(JOB_RECORD_KEY, null);
+-    current = null;
++    // A check-in must not retry this held result while its first POST is in flight.
+     await offer(finished);
++    current = null;
+   }
+ 
+   return {
+@@ -266,7 +278,8 @@ export function createJobRunner(deps: JobRunnerDeps): JobRunner {
+       await flushing;
+     },
+     async interrupt() {
+-      if (current) await offer(await interruptedPost(current.record, now()));
++      if (current?.delivering) await current.done;
++      else if (current) await offer(await interruptedPost(current.record, now()));
+     },
+   };
+ }
+diff --git a/extension/src/runner/fixtureHarness.ts b/extension/src/runner/fixtureHarness.ts
+new file mode 100644
+index 0000000..c9de95f
+--- /dev/null
++++ b/extension/src/runner/fixtureHarness.ts
+@@ -0,0 +1,27 @@
++// Browser-free transport proof. Only page operations are stubbed. The packaged
++// WASM bytes, workflow, input expansion and result serialization are real.
++import { readFileSync } from 'node:fs';
++import { vi } from 'vitest';
++import { createWholeJobConsumer } from './wholeJob';
++
++export const fixtureOutput = {
++  type: 'rzn.items/v2', listing: 'feed', next_cursor: null,
++  items: [{key: 'reddit:thread:aaa111', title: 'Post aaa111'}],
++};
++
++export function fixtureConsumer(steps: string[] = [], invocations: string[] = []) {
++  const bytes = readFileSync(new URL('./pkg/rzn_runner_bg.wasm', import.meta.url));
++  vi.stubGlobal('chrome', {runtime: {getManifest: () => ({}), getURL: (s: string) => s}});
++  vi.stubGlobal('fetch', async (name: string) => {
++    if (name !== 'runner/rzn_runner_bg.wasm') throw new Error('unexpected network request');
++    return new Response(bytes, { headers: {'Content-Type': 'application/wasm'} });
++  });
++  return createWholeJobConsumer(async message => {
++    if (message.cmd === 'session_close') return {ok: true};
++    if (message.cmd !== 'execute_step') throw new Error(message.cmd);
++    const step = message.payload.step;
++    const kind = step.type ?? step.kind;
++    steps.push(kind);
++    return {ok: true, success: true, result: kind === 'execute_javascript' ? fixtureOutput : true};
++  }, id => invocations.push(id));
++}
+diff --git a/extension/src/runner/nativeDemo.test.ts b/extension/src/runner/nativeDemo.test.ts
+new file mode 100644
+index 0000000..3c361f7
+--- /dev/null
++++ b/extension/src/runner/nativeDemo.test.ts
+@@ -0,0 +1,98 @@
++import { execFile, spawn, type ChildProcess } from 'node:child_process';
++import { mkdtemp, rm, stat } from 'node:fs/promises';
++import path from 'node:path';
++import { fileURLToPath } from 'node:url';
++import { promisify } from 'node:util';
++import { expect, it, vi } from 'vitest';
++import { fixtureConsumer, fixtureOutput } from './fixtureHarness';
++import { REVIEWED_DIGEST } from './wholeJob';
++
++const exec = promisify(execFile);
++const root = fileURLToPath(new URL('../../../', import.meta.url));
++const cli = process.env.RZN_BROWSER_BIN || path.join(root, 'target/debug/rzn-browser');
++const native = process.env.RZN_NATIVE_HOST_BIN || path.join(root, 'target/debug/rzn-native-host');
++
++async function stop(child: ChildProcess | undefined) {
++  if (!child || child.exitCode !== null || child.signalCode !== null) return;
++  const exited = new Promise(resolve => child.once('exit', resolve));
++  child.kill('SIGKILL');
++  await exited;
++}
++
++it.skipIf(process.env.RZN_WHOLE_JOB_DEMO !== '1')('real CLI and native host deliver one complete job and its matching WASM terminal over framed stdio', async () => {
++  const home = await mkdtemp('/tmp/rzn-port-');
++  const app = path.join(home, 'app');
++  const env = { ...Object.fromEntries(Object.entries(process.env).filter(([k]) => !k.startsWith('RZN_'))),
++    HOME: home, USERPROFILE: home, XDG_CONFIG_HOME: path.join(home, '.config'), RZN_APP_BASE_DIR: app, RZN_SUPERVISOR_APP_BASE: app };
++  const command = (args: string[]) => exec(cli, args, {env, timeout: 10_000, cwd: root});
++  const supervisor = spawn(cli, ['supervisor', 'serve', '--app-base', app], {env, stdio: ['ignore','ignore','pipe']});
++  let diagnostics = '';
++  supervisor.stderr.on('data', bytes => { diagnostics += bytes; });
++  let host: ReturnType<typeof spawn> | undefined;
++  try {
++    const steps: string[] = [];
++    const invocations: string[] = [];
++    const consume = fixtureConsumer(steps, invocations);
++    const socket = path.join(app, 'run/rzn-supervisor.sock');
++    await expect.poll(async () => {
++      if (supervisor.exitCode !== null) throw Error('Supervisor exited: ' + diagnostics);
++      return stat(socket).then(file => file.isSocket(), () => false);
++    }, {timeout: 5000}).toBe(true);
++    host = spawn(native, ['chrome-extension://aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa/',
++      '--socket', socket, '--token', path.join(app, 'secure/rzn-supervisor-token')], {env});
++    const port = host;
++    port.stderr!.on('data', bytes => { diagnostics += bytes; });
++    const nativeCommands: string[] = [];
++    const receivedJobs: unknown[] = [];
++    async function servePort() {
++      let buffer = Buffer.alloc(0);
++      for await (const chunk of port.stdout!) {
++        buffer = Buffer.concat([buffer, chunk]);
++        while (buffer.length >= 4) {
++          const size = buffer.readUInt32LE();
++          if (buffer.length < 4 + size) break;
++          const message = JSON.parse(buffer.subarray(4, 4 + size).toString());
++          buffer = buffer.subarray(4 + size);
++          if (message.cmd === 'native_host_heartbeat') continue;
++          nativeCommands.push(message.cmd);
++          let result;
++          if (message.cmd === 'demo_job_submit') {
++            receivedJobs.push(message.payload.job);
++            result = await consume(message.payload.job, 'local');
++          } else if (message.cmd === 'ping') {
++            result = {browser: 'chromium', extension_target: 'chromium'};
++          } else {
++            throw Error('Unexpected command on real native host: ' + message.cmd);
++          }
++          const bytes = Buffer.from(JSON.stringify({cmd: message.cmd + '_response', req_id: message.req_id, success: true, result}));
++          const prefix = Buffer.alloc(4);
++          prefix.writeUInt32LE(bytes.length);
++          port.stdin!.write(Buffer.concat([prefix, bytes]));
++        }
++      }
++    }
++    const portEnded = servePort().then(() => {throw Error('Native messaging EOF: ' + diagnostics);});
++    void portEnded.catch(() => {});
++    await expect.poll(async () => {
++      if (supervisor.exitCode !== null || host?.exitCode != null) throw Error('Fixture process exited: ' + diagnostics);
++      try {
++        const {stdout} = await command(['browser', 'targets', '--app-base', app, '--json']);
++        return JSON.parse(stdout).targets?.length;
++      } catch { return 0; }
++    }, {timeout: 12_000}).toBe(1);
++    const input = {job_id: 'local-port-fixture', workflow_id: 'reddit/listing', workflow_hash: REVIEWED_DIGEST,
++      params: {subreddit: 'NewParents', limit: 2}};
++    const {stdout} = await Promise.race([command(['demo-job','--app-base', app, '--job', JSON.stringify(input)]), portEnded]);
++    expect(JSON.parse(stdout)).toMatchObject({job_id: input.job_id, workflow_hash: REVIEWED_DIGEST, status: 'succeeded',
++      result_hash: expect.stringMatching(/^sha256:[0-9a-f]{64}$/), run_result: {run_id: input.job_id, output: fixtureOutput}});
++    expect(receivedJobs).toEqual([input]);
++    expect(nativeCommands.filter(cmd => cmd !== 'ping')).toEqual(['demo_job_submit']);
++    expect(invocations).toEqual([input.job_id]);
++    expect(steps.length).toBeGreaterThan(0);
++  } finally {
++    await stop(host);
++    await stop(supervisor);
++    vi.unstubAllGlobals();
++    await rm(home, {recursive: true, force: true});
++  }
++}, 30_000);
+diff --git a/extension/src/runner/wholeJob.test.ts b/extension/src/runner/wholeJob.test.ts
+new file mode 100644
+index 0000000..e0796ed
+--- /dev/null
++++ b/extension/src/runner/wholeJob.test.ts
+@@ -0,0 +1,45 @@
++import { describe, expect, it, vi } from 'vitest';
++import { createWholeJobConsumer, REVIEWED_DIGEST, validateWholeJob } from './wholeJob';
++
++const job = {job_id: 'cli-1', workflow_id: 'reddit/listing', workflow_hash: REVIEWED_DIGEST, params: {subreddit: 'NewParents', limit: 2}};
++
++describe('pinned whole jobs', () => {
++  it('accepts the same typed inputs from the native port and a current personal lease', async () => {
++    expect(await validateWholeJob(job, 'local')).toEqual(job.params);
++    expect(await validateWholeJob({...job, lane: 'mine', lease_expires_at_ms: Date.now() + 10000}, 'fleet')).toEqual(job.params);
++  });
++  it.each([
++    {workflow_hash: 'sha256:' + '0'.repeat(64)}, {manifest: {}}, {callback_url: 'https://example.invalid'},
++    {params: {subreddit: 'NewParents', limit: '2'}}, {params: {subreddit: '../other'}},
++  ])('rejects unsupported native requests before any runner invocation', async change => {
++    const dispatch = vi.fn();
++    const invoke = vi.fn();
++    const result = await createWholeJobConsumer(dispatch, invoke)({...job, ...change}, 'local');
++    expect(result).toMatchObject({job_id: job.job_id, status: 'failed', run_result: {status: 'failed'}});
++    expect(invoke).not.toHaveBeenCalled();
++    expect(dispatch).not.toHaveBeenCalled();
++  });
++  it('rejects shared or expired assignments', async () => {
++    await expect(validateWholeJob({...job, lease_expires_at_ms: Date.now()+10000}, 'fleet')).rejects.toThrow('personal fleet lease');
++    await expect(validateWholeJob({...job, lane: 'pool', lease_expires_at_ms: Date.now() + 10000}, 'fleet')).rejects.toThrow('personal fleet lease');
++    await expect(validateWholeJob({...job, lane: 'mine', lease_expires_at_ms: 1}, 'fleet')).rejects.toThrow('personal fleet lease');
++  });
++});
++
++it('returns a correlated failure without dispatching page work if the packaged WASM is missing', async () => {
++  const invoke = vi.fn();
++  const dispatch = vi.fn();
++  vi.stubGlobal('chrome', {runtime: {getManifest: () => ({}), getURL: (s: string) => s}});
++  vi.stubGlobal('fetch', async () => new Response(null, {status: 404}));
++  try {
++    const outcome = await createWholeJobConsumer(dispatch, invoke)(job, 'local');
++    expect(outcome).toMatchObject({
++      job_id: job.job_id, status: 'failed',
++      run_result: {error: {code: 'RUNNER_WASM_LOAD_FAILED'}},
++    });
++    expect(invoke).not.toHaveBeenCalled();
++    expect(dispatch).not.toHaveBeenCalled();
++  } finally {
++    vi.unstubAllGlobals();
++  }
++});
+diff --git a/extension/src/runner/wholeJob.ts b/extension/src/runner/wholeJob.ts
+new file mode 100644
+index 0000000..f7ea7a4
+--- /dev/null
++++ b/extension/src/runner/wholeJob.ts
+@@ -0,0 +1,56 @@
++import listing from '../../../workflows/reddit/reddit-listing.json';
++import { manifestContentHash } from '../fleet/catalog';
++import type { FleetJobAssignment, RunResultLike } from '../fleet/contract';
++import { brokerStepFunction, loadRunner, type BrokerDispatch } from './index';
++import { runWorkflow } from './pkg/rzn_runner.js';
++
++const fields = ['job_id', 'workflow_id', 'workflow_hash', 'params'];
++const fleetFields = [...fields, 'lane', 'priority', 'single_delivery', 'lease_expires_at_ms', 'execution_deadline_seconds', 'contract'];
++export const REVIEWED_DIGEST = 'sha256:536110a0daa8e5f0b78c46b345071915ee05358c96f4f5ebb29cd738bdcd12d3';
++
++class JobRejection extends Error {
++  constructor(readonly code: string, message: string) { super(message); }
++}
++function requireJob(ok: unknown, code: string, reason: string): asserts ok {
++  if (!ok) throw new JobRejection(code, reason);
++}
++
++export async function validateWholeJob(job: FleetJobAssignment, source: 'local' | 'fleet') {
++  const allowed = source === 'local' ? fields : fleetFields;
++  requireJob(job && typeof job === 'object' && Object.keys(job).every(k => allowed.includes(k)), 'invalid_job', 'Unexpected job fields');
++  requireJob(typeof job.job_id === 'string' && job.job_id.trim().length > 0, 'invalid_job', 'Missing job ID');
++  if (source === 'fleet') {
++    requireJob(job.lane === 'mine' && Number.isSafeInteger(job.lease_expires_at_ms) && job.lease_expires_at_ms > Date.now(), 'outside_grant', 'A current personal fleet lease is required');
++  }
++  requireJob(job.workflow_id === listing.id && job.workflow_hash === REVIEWED_DIGEST && 'sha256:' + await manifestContentHash(listing) === REVIEWED_DIGEST, 'workflow_digest_mismatch', 'Job must select the packaged reddit/listing revision');
++  const p = job.params as Record<string, unknown>;
++  requireJob(p && typeof p === 'object' && !Array.isArray(p) && Object.keys(p).every(k => Object.prototype.hasOwnProperty.call(listing.params.properties, k)), 'invalid_inputs', 'Unknown listing inputs');
++  requireJob(typeof p.subreddit === 'string' && /^[a-zA-Z0-9_]+$/.test(p.subreddit)
++    && (p.sort === undefined || ['top', 'hot'].includes(String(p.sort)) && typeof p.sort === 'string')
++    && (p.time === undefined || listing.params.properties.time.enum_values.includes(String(p.time)) && typeof p.time === 'string')
++    && (p.limit === undefined || Number.isSafeInteger(p.limit))
++    && (p.after === undefined || typeof p.after === 'string' && /^[a-zA-Z0-9_]*$/.test(p.after)), 'invalid_inputs', 'Invalid typed listing inputs');
++  return p;
++}
++
++export async function resultHash(result: RunResultLike) {
++  return 'sha256:' + await manifestContentHash({status: result.status, output: result.output ?? null, error: result.error ?? null});
++}
++
++export function createWholeJobConsumer(dispatch: BrokerDispatch, onInvoke: (id: string) => void) {
++  const step = brokerStepFunction(dispatch);
++  return async (job: FleetJobAssignment, source: 'local' | 'fleet', deadlineMs = 90_000, isCancelled = () => false) => {
++    let result: RunResultLike;
++    try {
++      const params = await validateWholeJob(job, source);
++      await loadRunner();
++      const remaining = source === 'fleet' ? Math.min(deadlineMs, job.lease_expires_at_ms - Date.now()) : deadlineMs;
++      requireJob(remaining > 0 && !isCancelled(), 'outside_grant', 'Expired or cancelled before execution');
++      onInvoke(job.job_id);
++      result = await runWorkflow(listing, params, {source, runId: job.job_id, workflowHash: job.workflow_hash, deadlineMs: remaining, isCancelled}, step, () => {});
++    } catch (error: any) {
++      result = {version: 'rzn.run_result', run_id: job?.job_id ?? '', workflow_id: job?.workflow_id ?? '', status: 'failed', error: {code: error?.code || 'runner_failed', message: error?.message || String(error)}};
++    }
++    return {job_id: result.run_id, workflow_hash: job?.workflow_hash ?? '', status: result.status, result_hash: await resultHash(result), run_result: result};
++  };
++}
+diff --git a/extension/src/runner/wholeJobWasm.test.ts b/extension/src/runner/wholeJobWasm.test.ts
+new file mode 100644
+index 0000000..5573646
+--- /dev/null
++++ b/extension/src/runner/wholeJobWasm.test.ts
+@@ -0,0 +1,52 @@
++import { afterEach, expect, it, vi } from 'vitest';
++import { fixtureConsumer, fixtureOutput } from './fixtureHarness';
++import { FakeFleet } from '../../tests/fixtures/fake-reddit-fleet';
++import { createFleetClient } from '../fleet/client';
++import { MemoryCatalogStorage, MemoryKeyValueStore } from '../fleet/catalog';
++import { createJobRunner } from '../fleet/jobs';
++import { REVIEWED_DIGEST } from './wholeJob';
++
++afterEach(() => vi.unstubAllGlobals());
++it('runs the same pinned listing through WASM for both sources with browser steps stubbed', async ({ onTestFinished }) => {
++  const net = globalThis.fetch;
++  const server = new FakeFleet(false);
++  const url = await server.listen();
++  onTestFinished(() => { server.server.closeAllConnections(); server.server.close(); });
++  const getDeviceToken = async () => 'fld_test';
++  const steps: string[] = [], invocations: string[] = [];
++  const consume = fixtureConsumer(steps, invocations);
++  const job = {workflow_id: 'reddit/listing', workflow_hash: REVIEWED_DIGEST, params: {subreddit: 'NewParents', limit: 25}};
++  const local = await consume({...job, job_id: 'local-1'}, 'local');
++  expect(local.run_result, JSON.stringify(local)).toMatchObject({status:'succeeded', output: fixtureOutput});
++  const fallback = vi.fn(async () => { throw new Error('unexpected fallback'); });
++  const fleet = createJobRunner({
++    session: new MemoryKeyValueStore(),
++    serverUrl: async () => url,
++    getDeviceToken,
++    loadManifest: fallback,
++    run: fallback,
++    wholeJob: (assignment, deadline, cancelled) => consume(assignment, 'fleet', deadline, cancelled),
++    fetch: net,
++  });
++  const client = createFleetClient({
++    serverUrl: url, getDeviceToken, fetch: net, extensionVersion: 'fixture',
++    alarms: { get: async () => undefined, clear: () => true, create: () => {} },
++    catalog: new MemoryCatalogStorage(), kv: new MemoryKeyValueStore(),
++    claimJobs: true, onAssignments: jobs => fleet.onAssignments(jobs),
++  });
++  server.queue.push({...job, job_id: 'remote-2', lane: 'mine', lease_expires_at_ms: Date.now()+60000});
++  await client.start();
++  await fleet.idle();
++  expect(server.requests).toEqual(['/v1/fleet/poll', '/v1/fleet/jobs/remote-2/result']);
++  expect(server.results).toEqual([{
++    path: '/v1/fleet/jobs/remote-2/result', auth: 'Bearer fld_test',
++    body: expect.objectContaining({
++      job_id: 'remote-2', result_hash: local.result_hash, workflow_hash: REVIEWED_DIGEST,
++      run_result: expect.objectContaining({run_id: 'remote-2', status: 'succeeded', output: fixtureOutput}),
++    }),
++  }]);
++  expect(fallback).not.toHaveBeenCalled();
++  expect(invocations).toEqual(['local-1', 'remote-2']);
++  const sequence = ['navigate_to_url', 'wait_for_element', 'execute_javascript'];
++  expect(steps).toEqual([...sequence, ...sequence]);
++});
+diff --git a/extension/tests/extension-fleet-job.spec.ts b/extension/tests/extension-fleet-job.spec.ts
+index bf1104b..5ca8d8e 100644
+--- a/extension/tests/extension-fleet-job.spec.ts
++++ b/extension/tests/extension-fleet-job.spec.ts
+@@ -6,10 +6,9 @@
+ // extension-runner-spike.spec.ts. The browser is signed in by seeding the account record the
+ // extension keeps after a real sign-in (fleet/account.ts), so no OAuth runs here.
+ import { chromium, test, expect, type BrowserContext, type Worker } from '@playwright/test';
+-import { createHash } from 'crypto';
++import { CHECK_IN_ALARM, FakeFleet, LISTING_HASH, LISTING_HTML } from './fixtures/fake-reddit-fleet';
+ import { execFileSync } from 'child_process';
+ import fs from 'fs';
+-import http from 'http';
+ import https from 'https';
+ import os from 'os';
+ import path from 'path';
+@@ -17,71 +16,7 @@ import { fileURLToPath } from 'url';
+ 
+ const __dirname = path.dirname(fileURLToPath(import.meta.url));
+ const extensionPath = path.resolve(__dirname, '../dist/chrome');
+-const listing = JSON.parse(fs.readFileSync(path.resolve(__dirname, '../../workflows/reddit/reddit-listing.json'), 'utf8'));
+-const CHECK_IN_ALARM = 'rzn-fleet-check-in';
+-
+-const row = (id: string) => `
+-  <div class="thing link" data-fullname="t3_${id}" data-author="parent_${id}" data-subreddit="NewParents"
+-       data-permalink="/r/NewParents/comments/${id}/post_${id}/" data-timestamp="1764720000000"
+-       data-score="42" data-comments-count="7" data-domain="self.NewParents"
+-       data-url="/r/NewParents/comments/${id}/post_${id}/">
+-    <a class="title" href="/r/NewParents/comments/${id}/post_${id}/">Post ${id}</a>
+-  </div>`;
+-const LISTING_HTML = `<!doctype html><html><body><div id="siteTable">${row('aaa111')}${row('bbb222')}</div></body></html>`;
+-
+-/** `manifest_content_hash`: sha256 of the JSON with object keys sorted. */
+-function canonical(value: unknown): unknown {
+-  if (Array.isArray(value)) return value.map(canonical);
+-  if (value && typeof value === 'object') {
+-    return Object.fromEntries(Object.keys(value as object).sort().map((k) => [k, canonical((value as any)[k])]));
+-  }
+-  return value;
+-}
+-const LISTING_HASH = createHash('sha256').update(JSON.stringify(canonical(listing))).digest('hex');
+-
+-type Post = { path: string; auth: string | undefined; body: any };
+-
+-/** The fake fleet: hands out queued jobs on check-in and records every result. */
+-class FakeFleet {
+-  queue: any[] = [];
+-  polls: any[] = [];
+-  results: Post[] = [];
+-  server = http.createServer((req, res) => {
+-    let raw = '';
+-    req.on('data', (chunk) => (raw += chunk));
+-    req.on('end', () => {
+-      const url = new URL(req.url || '/', 'http://fleet');
+-      const reply = (status: number, body: unknown) => {
+-        res.writeHead(status, { 'content-type': 'application/json' });
+-        res.end(JSON.stringify(body));
+-      };
+-      if (req.headers.authorization !== 'Bearer fld_test') return reply(401, { error: { code: 'unauthorized', message: 'bad token' } });
+-      if (url.pathname === '/v1/fleet/poll') {
+-        const body = JSON.parse(raw);
+-        this.polls.push(body);
+-        const jobs = body.max_jobs > 0 ? this.queue.splice(0, 1) : [];
+-        return reply(200, { device_status: 'active', jobs, catalog_changed: body.catalog_hash !== 'cat1' });
+-      }
+-      if (url.pathname === '/v1/fleet/catalog') {
+-        return reply(200, { catalog_hash: 'cat1', workflows: [{ workflow_id: 'reddit/listing', content_hash: LISTING_HASH, status: 'active', system: 'reddit' }] });
+-      }
+-      if (url.pathname === `/v1/fleet/workflows/reddit%2Flisting/${LISTING_HASH}`) {
+-        return reply(200, { workflow_id: 'reddit/listing', content_hash: LISTING_HASH, manifest: listing });
+-      }
+-      const m = /^\/v1\/fleet\/jobs\/([^/]+)\/result$/.exec(url.pathname);
+-      if (m && req.method === 'POST') {
+-        this.results.push({ path: url.pathname, auth: req.headers.authorization, body: JSON.parse(raw) });
+-        return reply(200, { ok: true, job_status: 'stored' });
+-      }
+-      reply(404, { error: { code: 'not_found', message: url.pathname } });
+-    });
+-  });
+-  async listen(): Promise<string> {
+-    await new Promise<void>((resolve) => this.server.listen(0, '127.0.0.1', resolve));
+-    return `http://127.0.0.1:${(this.server.address() as any).port}`;
+-  }
+-}
+-
++let userDataDir: string;
+ let context: BrowserContext;
+ let worker: Worker;
+ let extensionId: string;
+@@ -142,17 +77,19 @@ const checkIn = (w: Worker) => w.evaluate((name) => (globalThis as any).__rznFle
+ test.describe.configure({ mode: 'serial' });
+ 
+ test.beforeAll(async () => {
+-  const userDataDir = fs.mkdtempSync(path.join(os.tmpdir(), 'rzn-fleet-job-'));
++  userDataDir = fs.mkdtempSync(path.join(os.tmpdir(), 'rzn-fleet-job-'));
+   fleet = new FakeFleet();
+   serverUrl = await fleet.listen();
+   const port = await startRedditFixture(userDataDir);
+   context = await chromium.launchPersistentContext(userDataDir, {
++    env: { HOME: userDataDir, CFFIXED_USER_HOME: userDataDir, USERPROFILE: userDataDir,
++      XDG_CONFIG_HOME: path.join(userDataDir, '.config'), PATH: process.env.PATH || '' },
+     headless: process.env.RZN_PW_HEADFUL !== '1',
+     channel: (process.env.RZN_PW_CHANNEL || (process.env.RZN_PW_HEADFUL === '1' ? undefined : 'chromium')) as any,
+     args: [
+       `--disable-extensions-except=${extensionPath}`,
+       `--load-extension=${extensionPath}`,
+-      `--host-resolver-rules=MAP old.reddit.com 127.0.0.1:${port}`,
++      `--host-resolver-rules=MAP old.reddit.com 127.0.0.1:${port}, EXCLUDE 127.0.0.1, MAP * ~NOTFOUND`, '--no-proxy-server', '--disable-background-networking', '--disable-component-update',
+       '--ignore-certificate-errors',
+     ],
+   });
+@@ -177,6 +114,7 @@ test.beforeAll(async () => {
+ 
+ test.afterAll(async () => {
+   await context?.close();
++  if (userDataDir) fs.rmSync(userDataDir, {recursive: true, force: true, maxRetries: 3});
+   fleet?.server.close();
+   fixture?.close();
+ });
+diff --git a/extension/tests/extension-runner-spike.spec.ts b/extension/tests/extension-runner-spike.spec.ts
+index 4aee6f3..0d14b87 100644
+--- a/extension/tests/extension-runner-spike.spec.ts
++++ b/extension/tests/extension-runner-spike.spec.ts
+@@ -40,6 +40,7 @@ const LISTING_HTML = `<!doctype html><html><head><title>NewParents</title></head
+ 
+ test.describe.configure({ mode: 'serial' });
+ 
++let userDataDir: string;
+ let context: BrowserContext;
+ let worker: Worker;
+ let extensionId: string;
+@@ -60,13 +61,15 @@ async function startListingServer(dir: string): Promise<number> {
+ }
+ 
+ test.beforeAll(async () => {
+-  const userDataDir = fs.mkdtempSync(path.join(os.tmpdir(), 'rzn-runner-spike-'));
++  userDataDir = fs.mkdtempSync(path.join(os.tmpdir(), 'rzn-runner-spike-'));
+   const args = [`--disable-extensions-except=${extensionPath}`, `--load-extension=${extensionPath}`];
+   if (!live) {
+     const port = await startListingServer(userDataDir);
+-    args.push(`--host-resolver-rules=MAP old.reddit.com 127.0.0.1:${port}`, '--ignore-certificate-errors');
++    args.push(`--host-resolver-rules=MAP old.reddit.com 127.0.0.1:${port}, EXCLUDE 127.0.0.1, MAP * ~NOTFOUND`, '--no-proxy-server', '--disable-background-networking', '--disable-component-update', '--ignore-certificate-errors');
+   }
+   context = await chromium.launchPersistentContext(userDataDir, {
++    env: { HOME: userDataDir, CFFIXED_USER_HOME: userDataDir, USERPROFILE: userDataDir,
++      XDG_CONFIG_HOME: path.join(userDataDir, '.config'), PATH: process.env.PATH || '' },
+     headless: process.env.RZN_PW_HEADFUL !== '1',
+     channel: (process.env.RZN_PW_CHANNEL || (process.env.RZN_PW_HEADFUL === '1' ? undefined : 'chromium')) as any,
+     args,
+@@ -80,6 +83,7 @@ test.beforeAll(async () => {
+ 
+ test.afterAll(async () => {
+   await context?.close();
++  if (userDataDir) fs.rmSync(userDataDir, {recursive: true, force: true, maxRetries: 3});
+   fixtureServer?.close();
+ });
+ 
+diff --git a/extension/tests/fixtures/fake-reddit-fleet.ts b/extension/tests/fixtures/fake-reddit-fleet.ts
+new file mode 100644
+index 0000000..8ed4f92
+--- /dev/null
++++ b/extension/tests/fixtures/fake-reddit-fleet.ts
+@@ -0,0 +1,74 @@
++import { createHash } from 'node:crypto';
++import fs from 'node:fs';
++import http from 'node:http';
++import path from 'node:path';
++import { fileURLToPath } from 'node:url';
++
++const __dirname = path.dirname(fileURLToPath(import.meta.url));
++const listing = JSON.parse(fs.readFileSync(path.resolve(__dirname, '../../../workflows/reddit/reddit-listing.json'), 'utf8'));
++export const CHECK_IN_ALARM = 'rzn-fleet-check-in';
++
++const row = (id: string) => `
++  <div class="thing link" data-fullname="t3_${id}" data-author="parent_${id}" data-subreddit="NewParents"
++       data-permalink="/r/NewParents/comments/${id}/post_${id}/" data-timestamp="1764720000000"
++       data-score="42" data-comments-count="7" data-domain="self.NewParents"
++       data-url="/r/NewParents/comments/${id}/post_${id}/">
++    <a class="title" href="/r/NewParents/comments/${id}/post_${id}/">Post ${id}</a>
++  </div>`;
++export const LISTING_HTML = `<!doctype html><html><body><div id="siteTable">${row('aaa111')}${row('bbb222')}</div></body></html>`;
++
++/** `manifest_content_hash`: sha256 of the JSON with object keys sorted. */
++export function canonical(value: unknown): unknown {
++  if (Array.isArray(value)) return value.map(canonical);
++  if (value && typeof value === 'object') {
++    return Object.fromEntries(Object.keys(value as object).sort().map((k) => [k, canonical((value as any)[k])]));
++  }
++  return value;
++}
++export const LISTING_HASH = createHash('sha256').update(JSON.stringify(canonical(listing))).digest('hex');
++
++type Post = { path: string; auth: string | undefined; body: any };
++
++/** The fake fleet: hands out queued jobs on check-in and records every result. */
++export class FakeFleet {
++  constructor(private readonly syncCatalog = true) {}
++  requests: string[] = [];
++  queue: any[] = [];
++  polls: any[] = [];
++  results: Post[] = [];
++  server = http.createServer((req, res) => {
++    let raw = '';
++    req.on('data', (chunk) => (raw += chunk));
++    req.on('end', () => {
++      const url = new URL(req.url || '/', 'http://fleet');
++      this.requests.push(url.pathname);
++      const reply = (status: number, body: unknown) => {
++        res.writeHead(status, { 'content-type': 'application/json' });
++        res.end(JSON.stringify(body));
++      };
++      if (req.headers.authorization !== 'Bearer fld_test') return reply(401, { error: { code: 'unauthorized', message: 'bad token' } });
++      if (url.pathname === '/v1/fleet/poll') {
++        const body = JSON.parse(raw);
++        this.polls.push(body);
++        const jobs = body.max_jobs > 0 ? this.queue.splice(0, 1) : [];
++        return reply(200, { device_status: 'active', jobs, catalog_changed: this.syncCatalog && body.catalog_hash !== 'cat1' });
++      }
++      if (url.pathname === '/v1/fleet/catalog') {
++        return reply(200, { catalog_hash: 'cat1', workflows: [{ workflow_id: 'reddit/listing', content_hash: LISTING_HASH, status: 'active', system: 'reddit' }] });
++      }
++      if (url.pathname === `/v1/fleet/workflows/reddit%2Flisting/${LISTING_HASH}`) {
++        return reply(200, { workflow_id: 'reddit/listing', content_hash: LISTING_HASH, manifest: listing });
++      }
++      const m = /^\/v1\/fleet\/jobs\/([^/]+)\/result$/.exec(url.pathname);
++      if (m && req.method === 'POST') {
++        this.results.push({ path: url.pathname, auth: req.headers.authorization, body: JSON.parse(raw) });
++        return reply(200, { ok: true, job_status: 'stored' });
++      }
++      reply(404, { error: { code: 'not_found', message: url.pathname } });
++    });
++  });
++  async listen(): Promise<string> {
++    await new Promise<void>((resolve) => this.server.listen(0, '127.0.0.1', resolve));
++    return `http://127.0.0.1:${(this.server.address() as any).port}`;
++  }
++}
+diff --git a/extension/tests/whole-job-demo.spec.ts b/extension/tests/whole-job-demo.spec.ts
+new file mode 100644
+index 0000000..8eb4268
+--- /dev/null
++++ b/extension/tests/whole-job-demo.spec.ts
+@@ -0,0 +1,339 @@
++import { chromium, expect, test, type BrowserContext, type Worker } from '@playwright/test';
++import { execFile, spawn } from 'node:child_process';
++import { createHash } from 'node:crypto';
++import fs from 'node:fs/promises';
++import https from 'node:https';
++import type { AddressInfo } from 'node:net';
++import path from 'node:path';
++import { fileURLToPath } from 'node:url';
++import { promisify } from 'node:util';
++import { canonical, CHECK_IN_ALARM, FakeFleet, LISTING_HASH, LISTING_HTML } from './fixtures/fake-reddit-fleet';
++
++const exec = promisify(execFile);
++const root = fileURLToPath(new URL('../../', import.meta.url));
++const bundle = path.join(root, 'extension/dist/chrome');
++const cli = process.env.RZN_BROWSER_BIN || path.join(root, 'target/debug/rzn-browser');
++const host = process.env.RZN_NATIVE_HOST_BIN || path.join(root, 'target/debug/rzn-native-host');
++const wasmPath = 'runner/rzn_runner_bg.wasm';
++const workflowHash = 'sha256:' + LISTING_HASH;
++const params = { subreddit: 'NewParents', limit: 25 };
++const job = (job_id: string) => ({ job_id, workflow_id: 'reddit/listing', workflow_hash: workflowHash, params });
++const expected = {
++  type: 'rzn.items/v2', listing: 'feed', next_cursor: null,
++  items: ['aaa111', 'bbb222'].map(id => {
++    const url = `https://www.reddit.com/r/NewParents/comments/${id}/post_${id}/`;
++    return {
++      type: 'rzn.item/v2', key: 'reddit:thread:' + id, kind: 'thread', url, title: 'Post ' + id,
++      author: { id: 'parent_' + id, name: 'u/parent_' + id, url: `https://www.reddit.com/user/parent_${id}/` },
++      published_at: '2025-12-03T00:00:00+00:00',
++      published_in: { id: 'NewParents', name: 'r/NewParents', url: 'https://www.reddit.com/r/NewParents/' },
++      fields: { domain: 'self.NewParents', link: url, is_self: true, over_18: false },
++      counts: { score: 42, comments: 7 },
++    };
++  }),
++};
++const resultHash = 'sha256:' + createHash('sha256').update(JSON.stringify(canonical({
++  status: 'succeeded', output: expected, error: null,
++}))).digest('hex');
++
++function environment(dir: string) {
++  const env = Object.fromEntries(Object.entries(process.env).filter(([k,v]) => v !== undefined && !k.startsWith('RZN_'))) as Record<string,string>;
++  return Object.assign(env, {
++    HOME: dir, ...(process.platform === 'darwin' ? { CFFIXED_USER_HOME: dir } : {}), USERPROFILE: dir, XDG_CONFIG_HOME: path.join(dir, '.config'), XDG_CACHE_HOME: path.join(dir, '.cache'),
++    XDG_DATA_HOME: path.join(dir, '.local/share'), RZN_APP_BASE_DIR: path.join(dir, 'app'),
++    RZN_SUPERVISOR_APP_BASE: path.join(dir, 'app'),
++  });
++}
++
++async function engine(worker: Worker) {
++  return worker.evaluate(async name => {
++    const bytes = await (await fetch(chrome.runtime.getURL(name))).arrayBuffer();
++    const digest = await crypto.subtle.digest('SHA-256', bytes);
++    return Array.from(new Uint8Array(digest), n => n.toString(16).padStart(2, '0')).join('');
++  }, wasmPath);
++}
++const frames = (worker: Worker) => worker.evaluate(() => (globalThis as any).__rznWholeJobFrames);
++const invocations = (worker: Worker) => worker.evaluate(() => (globalThis as any).__rznWholeJobInvocations ?? []);
++const nativeSteps = (worker: Worker) => worker.evaluate(() => (globalThis as any).__rznWholeJobNativeStepAttempts);
++const checkIn = (worker: Worker) => worker.evaluate(name => (globalThis as any).__rznFleet.handleAlarm({ name }), CHECK_IN_ALARM);
++
++test('whole-job demo compares actual CLI and helper-free fleet against golden Reddit fixture', async () => {
++  test.skip(process.env.RZN_WHOLE_JOB_DEMO !== '1', 'requires unpublished demo build and local binaries');
++  test.setTimeout(180_000);
++  const tmp = await fs.mkdtemp('/tmp/rzn-was-');
++  const env = environment(path.join(tmp, 'local'));
++  const profile = path.join(tmp, 'local-profile');
++  const fleetEnv = environment(path.join(tmp, 'fleet'));
++  const nativeName = 'com.rzn.browser.whole_job_demo';
++  const contexts: BrowserContext[] = [];
++  const fake = new FakeFleet(false);
++  const requests: string[] = [];
++  let supervisor: ReturnType<typeof spawn> | undefined;
++  let fixture: https.Server | undefined;
++  const command = async (args: string[]) => JSON.parse((await exec(cli, args, { env, cwd: root, timeout: 45_000 })).stdout);
++  async function submit(input: ReturnType<typeof job>) {
++    try {
++      return await command(['demo-job', '--app-base', env.RZN_APP_BASE_DIR, '--job', JSON.stringify(input)]);
++    } catch (error: any) {
++      if (error.stdout?.trim()) return JSON.parse(error.stdout);
++      throw error;
++    }
++  }
++  try {
++    const serverUrl = await fake.listen();
++    const cert = path.join(tmp, 'cert.pem');
++    const key = path.join(tmp, 'key.pem');
++    await exec('openssl', ['req', '-x509', '-newkey', 'rsa:2048', '-nodes', '-keyout', key, '-out', cert, '-days', '1', '-subj', '/CN=old.reddit.com']);
++    let releasePage!: () => void;
++    const pendingPage = new Promise<void>(resolve => { releasePage = resolve; });
++    fixture = https.createServer({ key: await fs.readFile(key), cert: await fs.readFile(cert) }, async (req, res) => {
++      if (req.url?.startsWith('/r/NewParents/')) {
++        requests.push(req.url);
++        if (requests.length === 2) await pendingPage;
++        res.writeHead(200, { 'content-type': 'text/html', 'cache-control': 'no-store' }).end(LISTING_HTML);
++      } else res.writeHead(404).end();
++    });
++    await new Promise<void>(resolve => fixture!.listen(0, '127.0.0.1', resolve));
++    const port = (fixture.address() as AddressInfo).port;
++    const logs: string[] = [];
++    const targets = async () => (await command(['browser', 'targets', '--app-base', env.RZN_APP_BASE_DIR, '--json'])).targets;
++    const launch = async (dir: string, extension: string, browserEnv: Record<string,string>) => {
++      const netlog = path.join(tmp, 'net-' + logs.length + '.json');
++      logs.push(netlog);
++      const context = await chromium.launchPersistentContext(dir, {
++        headless: true, channel: 'chromium', env: browserEnv,
++        ignoreDefaultArgs: ['--disable-extensions'],
++        args: [`--log-net-log=${netlog}`, `--disable-extensions-except=${extension}`, `--load-extension=${extension}`,
++          `--host-resolver-rules=MAP old.reddit.com 127.0.0.1:${port}, EXCLUDE 127.0.0.1, MAP * ~NOTFOUND`,
++          '--no-proxy-server', '--disable-background-networking', '--disable-component-update', '--ignore-certificate-errors'],
++      });
++      contexts.push(context);
++      const worker = context.serviceWorkers()[0] || await context.waitForEvent('serviceworker');
++      expect(new URL(worker.url()).host, 'service worker origin must match native manifest').toBe(extensionId);
++      await expect.poll(() => worker.evaluate(() => ({
++        native: typeof chrome.runtime?.connectNative,
++        bridge: typeof (globalThis as any).__rznNativeHostConfirmed,
++        demo: Array.isArray((globalThis as any).__rznWholeJobInvocations),
++        updaterDisabled: (globalThis as any).__rznUpdater === null,
++      })), {timeout: 10_000, message: 'load the whole-job build with the test bridge enabled'}).toEqual({updaterDisabled: true, native: 'function', bridge: 'function', demo: true});
++      return { context, worker };
++    };
++    // Use the bundle key for the manifest, then verify the actual worker ID at launch.
++    const { key: publicKey } = JSON.parse(await fs.readFile(path.join(bundle, 'manifest.json'), 'utf8'));
++    const extensionId = createHash('sha256').update(Buffer.from(publicKey, 'base64')).digest('hex')
++      .slice(0, 32).replace(/[0-9a-f]/g, ch => String.fromCharCode(97 + parseInt(ch, 16)));
++    const origin = `chrome-extension://${extensionId}/`;
++    async function register(dir: string, home: Record<string,string>, executable: string, origins: string[]) {
++      const chromiumHome = process.platform === 'darwin'
++        ? path.join(home.HOME, 'Library/Application Support/Chromium')
++        : path.join(home.XDG_CONFIG_HOME, 'chromium');
++      for (const base of [dir, chromiumHome]) {
++        const hosts = path.join(base, 'NativeMessagingHosts');
++        await fs.mkdir(hosts, {recursive: true});
++        await fs.writeFile(path.join(hosts, nativeName + '.json'), JSON.stringify({
++          name: nativeName, description: 'Isolated whole-job fixture', path: executable,
++          type: 'stdio', allowed_origins: origins,
++        }));
++      }
++    }
++    const socket = path.join(env.RZN_APP_BASE_DIR, 'run/rzn-supervisor.sock');
++    const token = path.join(env.RZN_APP_BASE_DIR, 'secure/rzn-supervisor-token');
++    const launcher = path.join(tmp, 'launch-host');
++    const marker = path.join(tmp, 'host-started');
++    // Keep Chrome's origin and framed stdio intact. Pin the same endpoint as the CLI.
++    const quote = (value: string) => "'" + value.replaceAll("'", `'"'"'`) + "'";
++    await fs.writeFile(launcher, [
++      '#!/bin/sh',
++      `export HOME=${quote(env.HOME)} RZN_APP_BASE_DIR=${quote(env.RZN_APP_BASE_DIR)}`,
++      `echo started >> ${quote(marker)}`,
++      `exec ${quote(await fs.realpath(host))} "$@" --socket ${quote(socket)} --token ${quote(token)}`,
++    ].join('\n') + '\n', {mode: 0o700});
++    await register(profile, env, launcher, [origin]);
++    const fleetProfile = path.join(tmp, 'fleet-profile');
++    await register(fleetProfile, fleetEnv, path.join(tmp, 'absent-host'), []);
++    supervisor = spawn(cli, ['supervisor', 'serve', '--app-base', env.RZN_APP_BASE_DIR], { env, stdio: ['ignore','ignore','pipe'] });
++    let supervisorError = '';
++    supervisor.stderr!.on('data', bytes => { supervisorError = (supervisorError + bytes).slice(-1000); });
++    supervisor.on('error', error => { supervisorError = error.message; });
++    await expect.poll(async () => {
++      if (!supervisor?.pid || supervisor.exitCode !== null || supervisor.signalCode) throw Error('Supervisor exited ' + supervisorError);
++      return await fs.stat(socket).then(f => f.isSocket(), () => false)
++        && await fs.stat(token).then(f => f.size > 0, () => false);
++    }, {timeout: 10_000, message: 'isolated supervisor socket and token'}).toBe(true);
++    const probe = await exec(launcher, [origin, '--self-test'], {env, timeout: 5000});
++    const report = JSON.parse(probe.stderr.trim().split('\n').pop()!);
++    expect(report.caller_origin).toBe(origin);
++    expect(report.candidate_endpoints).toEqual([expect.objectContaining({
++      socket_path: socket, token_path: token, socket_exists: true, token_exists: true,
++    })]);
++    await fs.unlink(marker);
++    console.log('Supervisor ready and native host verified against isolated endpoint');
++    async function waitForLocal(worker: Worker) {
++      let last = '';
++      await expect.poll(async () => {
++        const state = {
++          hostLaunched: await fs.stat(marker).then(() => true, () => false),
++          ...await worker.evaluate(() => ({
++            confirmed: (globalThis as any).__rznNativeHostConfirmed(),
++            port: (globalThis as any).__rznTestGetNativeConnectionState(),
++          })),
++          targets: (await targets()).length,
++          supervisorExit: supervisor?.exitCode,
++        };
++        const snapshot = JSON.stringify(state);
++        if (snapshot !== last) console.log('Native handshake', snapshot);
++        last = snapshot;
++        return state;
++      }, {timeout: 25_000, message: 'Chromium must launch the fixture host and register one browser'})
++        .toMatchObject({hostLaunched: true, confirmed: true, targets: 1, supervisorExit: null, port: {connected: true}});
++    }
++    const local = await launch(profile, bundle, env);
++    await waitForLocal(local.worker);
++    expect(await targets()).toMatchObject([{caller_origin: origin, extension_id: extensionId}]);
++    const fleet = await launch(fleetProfile, bundle, fleetEnv);
++    await fleet.worker.evaluate(async server_url => {
++      await chrome.storage.local.set({ rzn_fleet_account: { version: 'rzn.fleet.account', server_url,
++        refresh_token: 'rt_test', access_token: 'at_test', access_expires_at: Date.now() + 3_600_000,
++        user_id: 'fixture', device: { device_id: 'dev_ext', device_token: 'fld_test', name: 'Fixture', poll_interval_seconds: 45 },
++      } });
++    }, serverUrl);
++    const wasmHash = createHash('sha256').update(await fs.readFile(path.join(bundle, wasmPath))).digest('hex');
++    expect(await engine(local.worker)).toBe(wasmHash);
++    expect(await engine(fleet.worker)).toBe(wasmHash);
++    const localJob = job('local-demo');
++    const sender = await local.context.newPage();
++    await sender.goto(origin + 'manifest.json');
++    expect(await sender.evaluate(job => chrome.runtime.sendMessage({cmd: 'demo_job_submit', payload: {job}}),
++      job('forged-sender'))).toEqual({success: false, error_code: 'native_port_required'});
++    await sender.close();
++    expect(await invocations(local.worker)).toEqual([]);
++    const received = await submit(localJob);
++    expect(received).toMatchObject({job_id: localJob.job_id, workflow_hash: workflowHash, result_hash: resultHash,
++      status: 'succeeded', run_result: { workflow_id: localJob.workflow_id, run_id: localJob.job_id, status: 'succeeded' }});
++    expect(received.run_result.output).toEqual(expected);
++    expect(requests).toHaveLength(1);
++    expect(fake.results).toHaveLength(0);
++    const opened: string[] = [];
++    local.context.on('page', page => opened.push(page.url()));
++    const bad = await submit({ ...job('bad-digest'), workflow_hash: 'sha256:' + '0'.repeat(64) });
++    expect(bad).toMatchObject({job_id: 'bad-digest', status: 'failed', run_result: {error: {code: 'workflow_digest_mismatch'}}});
++    expect(await nativeSteps(local.worker)).toEqual([]);
++    expect(await nativeSteps(fleet.worker)).toEqual([]);
++    expect(await invocations(local.worker)).toEqual([localJob.job_id]);
++    expect(opened).toEqual([]);
++    const trace = await frames(local.worker);
++    expect(trace).toMatchObject([localJob.job_id, 'bad-digest'].map(jobId => ({
++      jobId, requestId: expect.stringMatching(/^native-host-[0-9a-f-]{36}$/), replied: true, portEpoch: trace[0].portEpoch,
++    })));
++    expect(trace[0].requestId).not.toBe(trace[1].requestId);
++    console.log('Paired frames', JSON.stringify(trace));
++    await local.context.close();
++    await expect.poll(targets).toEqual([]);
++
++    const fleetJob = job('fleet-demo');
++    fake.queue.push({ ...fleetJob, lane: 'mine', lease_expires_at_ms: Date.now() + 120_000, execution_deadline_seconds: 60 });
++    try {
++      await expect.poll(async () => { await checkIn(fleet.worker); return requests.length; }, {timeout: 15_000}).toBe(2);
++      await checkIn(fleet.worker);
++      expect(fake.polls.at(-1)).toMatchObject({active_job_ids: [fleetJob.job_id], max_jobs: 0});
++      expect(fake.results).toEqual([]);
++    } finally {
++      releasePage();
++    }
++    await expect.poll(async () => { await checkIn(fleet.worker); return fake.results.length; }, { timeout: 30_000 }).toBe(1);
++    const [post] = fake.results;
++    expect(post).toMatchObject({ path: '/v1/fleet/jobs/fleet-demo/result', auth: 'Bearer fld_test',
++      body: { job_id: fleetJob.job_id, workflow_hash: workflowHash, result_hash: resultHash, status: 'succeeded',
++        run_result: { run_id: fleetJob.job_id, workflow_id: fleetJob.workflow_id, status: 'succeeded' } } });
++    expect(post.body.run_result.output).toEqual(expected);
++    expect(post.body.run_result.output).toEqual(received.run_result.output);
++    expect(requests).toEqual(Array(2).fill('/r/NewParents/top/?t=all&limit=25&after='));
++    expect(await invocations(fleet.worker)).toEqual([fleetJob.job_id]);
++    expect(await fleet.worker.evaluate(() => (globalThis as any).__rznNativeHostConfirmed())).toBe(false);
++    expect(fake.requests.filter(p => p.includes('/catalog') || p.includes('/workflows/'))).toEqual([]);
++
++    expect(await targets()).toEqual([]);
++    expect(await nativeSteps(fleet.worker)).toEqual([]);
++    fleet.context.on('page', page => opened.push(page.url()));
++    const denials = [
++      {id: 'fleet-digest', extra: {workflow_hash: 'sha256:' + '0'.repeat(64)}, code: 'workflow_digest_mismatch'},
++      {id: 'fleet-replace', extra: {manifest: {steps: []}}, code: 'invalid_job'},
++      {id: 'fleet-reply', extra: {callback_url: serverUrl + '/wrong'}, code: 'invalid_job'},
++    ];
++    for (const [i, {id, extra, code}] of denials.entries()) {
++      fake.queue.push({...job(id), lane: 'mine', lease_expires_at_ms: Date.now() + 60_000, ...extra});
++      await expect.poll(async () => { await checkIn(fleet.worker); return fake.results.length; }).toBe(i + 2);
++      expect(fake.results[i + 1]).toMatchObject({path: '/v1/fleet/jobs/' + id + '/result',
++        body: {job_id: id, status: 'failed', run_result: {run_id: id, error: {code}}}});
++    }
++    expect(await invocations(fleet.worker)).toEqual([fleetJob.job_id]);
++    expect(await nativeSteps(fleet.worker)).toEqual([]);
++    const broken = path.join(tmp, 'broken-extension');
++    await fs.cp(bundle, broken, {recursive: true});
++    await fs.unlink(path.join(broken, wasmPath));
++    await fs.unlink(marker);
++    const missing = await launch(profile, broken, env);
++    await waitForLocal(missing.worker);
++    missing.context.on('page', page => opened.push(page.url()));
++    const failure = await submit(job('missing-wasm'));
++    expect(failure).toMatchObject({job_id: 'missing-wasm', status: 'failed', run_result: {error: {code: 'RUNNER_WASM_LOAD_FAILED'}}});
++    expect(await nativeSteps(missing.worker)).toEqual([]);
++    expect(await invocations(missing.worker)).toEqual([]);
++    expect(opened).toEqual([]);
++    expect(requests).toHaveLength(2);
++    const resultIds = [fleetJob.job_id, ...denials.map(d => d.id)];
++    expect(fake.results.map(post => post.body.job_id)).toEqual(resultIds);
++    await missing.context.close();
++    expect(await frames(fleet.worker)).toEqual([]);
++    await fleet.context.close();
++    expect(fake.results.map(post => post.body.job_id)).toEqual(resultIds);
++    for (const [i, file] of logs.entries()) {
++      const {constants, events} = JSON.parse(await fs.readFile(file, 'utf8'));
++      const types = constants.logEventTypes;
++      const urls: string[] = [], sockets: string[] = [];
++      const blocked = new Map<number, string>();
++      const failed = new Set<number>();
++      const udp = new Set<string>();
++      expect(types.UDP_BYTES_SENT).toBeDefined();
++      expect(types.TCP_CONNECT_ATTEMPT).toBeDefined();
++      expect(events.filter((e: any) => e.type === types.UDP_BYTES_SENT)).toHaveLength(0);
++      for (const {type, params, source} of events) {
++        if (params?.net_error < 0) failed.add(source.id);
++        if (type === types.UDP_CONNECT && params?.address) udp.add(params.address);
++        if (type === types.TCP_CONNECT_ATTEMPT && params?.address) sockets.push(params.address);
++        if (type !== types.URL_REQUEST_START_JOB || !params?.url) continue;
++        const url = new URL(params.url);
++        if (!['http:', 'https:', 'ws:', 'wss:'].includes(url.protocol)) continue;
++        if (['clients2.google.com', 'accounts.google.com', 'android.clients.google.com'].includes(url.hostname)
++          && !String(params.initiator).startsWith('chrome-extension:')) {
++          blocked.set(source.id, url.hostname);
++          continue;
++        }
++        urls.push(url.origin === serverUrl ? 'fleet' + url.pathname : url.origin === 'https://old.reddit.com' ? 'site' + url.pathname : url.hostname);
++      }
++      console.log('Network', i, JSON.stringify({urls: [...new Set(urls)], sockets: [...new Set(sockets)],
++        chromiumStartup: [...new Set(blocked.values())], udpConnect: [...udp], udpBytesSent: 0}));
++      expect([...udp].filter(address => address !== '[2001:4860:4860::8888]:443')).toEqual([]);
++      expect([...blocked.keys()].filter(id => !failed.has(id))).toEqual([]);
++      expect(sockets.every(address => ['127.0.0.1:' + port, new URL(serverUrl).host].includes(address))).toBe(true);
++      expect(urls.filter(u => u === 'site/r/NewParents/top/')).toHaveLength(i === 2 ? 0 : 1);
++      const results = i === 1 ? resultIds.map(id => 'fleet/v1/fleet/jobs/' + id + '/result') : [];
++      expect(urls.filter(u => u.startsWith('fleet/') && u !== 'fleet/v1/fleet/poll')).toEqual(results);
++      expect(urls.includes('fleet/v1/fleet/poll')).toBe(i === 1);
++      expect(urls.filter(u => !['site/r/NewParents/top/', 'site/favicon.ico', 'fleet/v1/fleet/poll', ...results].includes(u))).toEqual([]);
++      if (i !== 2) expect(sockets).toContain('127.0.0.1:' + port);
++      if (i === 1) expect(sockets).toContain(new URL(serverUrl).host);
++    }
++    console.log(JSON.stringify({ fixture: 'loopback HTTPS old.reddit.com', workflowHash, wasmHash, resultHash,
++      output: received.run_result.output, requests, recipients: [localJob.job_id, post.path],
++      invocations: [localJob.job_id, fleetJob.job_id], nativeStepAttempts: 0, fleetDenials: denials.map(d => [d.id, d.code]), rejected: [bad, failure].map(r => r.run_result?.error?.code) }));
++  } finally {
++    for (const context of contexts.reverse()) await context.close();
++    supervisor?.kill();
++    fake.server.closeAllConnections();
++    fake.server.close();
++    fixture?.closeAllConnections();
++    fixture?.close();
++    await fs.rm(tmp, { recursive: true, force: true, maxRetries: 3 });
++  }
++});
+diff --git a/extension/vite.config.background.ts b/extension/vite.config.background.ts
+index 7b6a214..a3d161c 100644
+--- a/extension/vite.config.background.ts
++++ b/extension/vite.config.background.ts
+@@ -2,6 +2,8 @@ import { defineConfig } from 'vite';
+ 
+ export default defineConfig({
+   define: {
++    __RZN_OFFLINE_FIXTURE__: JSON.stringify(process.env.RZN_OFFLINE_FIXTURE === '1' && process.env.RZN_PAGE_TEST_BRIDGE_ENABLED === '1'),
++    __RZN_WHOLE_JOB_DEMO__: JSON.stringify(process.env.RZN_WHOLE_JOB_DEMO === '1' && process.env.RZN_PAGE_TEST_BRIDGE_ENABLED === '1'),
+     __RZN_BUILD_SIGNATURE__: JSON.stringify(process.env.RZN_BUILD_SIGNATURE || 'dev-unknown'),
+     __RZN_EXTENSION_TARGET__: JSON.stringify(process.env.RZN_EXTENSION_TARGET || 'unknown'),
+     __RZN_PAGE_TEST_BRIDGE_ENABLED__: JSON.stringify(process.env.RZN_PAGE_TEST_BRIDGE_ENABLED === '1'),

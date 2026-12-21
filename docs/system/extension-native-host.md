@@ -136,3 +136,16 @@ The extension has broad page, tab, scripting, download, debugger, and native
 messaging permissions. Treat it as trusted code for the signed-in browser
 profile. The page bridge runs in the page world and is visible to page
 JavaScript. Do not use it as a secret boundary.
+
+## Runner options on was/whole-job (not released)
+
+| Option | Native | Extension WASM |
+| --- | --- | --- |
+| Approval, continue on timeout, step grace | Shared step overrides | Same overrides from the envelope |
+| Snapshot | After step, on error or none | Same modes via broker DOM snapshot |
+| Existing tab and keep open | Session options | Broker session open and close; borrowed tabs are never closed |
+| Screenshot | Native artifact reference | Host stores bytes and returns reference; unsafe viewport capture is refused |
+| Deadline | Run budget | Remaining budget at dispatch, capped by cloud lease |
+| Progress | Event sink | Ordered step events forwarded to the supplied sink |
+
+Late dwell records overshoot without failing solely for lateness. A reached deadline still stops work. Broker fixtures prove reference creation, not real browser screenshot parity. Artifact delivery and live workflows require separate proof.

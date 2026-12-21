@@ -95,22 +95,58 @@ graph TD
   n_developer_guide["Developer guide"]
   n_documentation["Documentation guide"]
   n_extension_native_host["Extension and native host"]
+  n_extension_runs_every_job["extension-runs-every-job"]
   n_installation_operations["Installation and operations"]
+  n_live_read_browser_profile["live-read-browser-profile"]
   n_overview["System overview"]
   n_release["Release"]
+  n_runner_architect_review["runner-architect-review"]
+  n_runner_fixture_review["runner-fixture-review"]
   n_security["Security and privacy"]
   n_testing["Testing"]
+  n_whole_job_cutover_plan["whole-job-cutover-plan"]
   n_workflow_authoring["Workflow authoring"]
-  n_overview --> n_architecture
-  n_architecture --> n_cli_runtime
-  n_architecture --> n_contracts_sdk
-  n_overview --> n_developer_guide
-  n_overview --> n_documentation
-  n_architecture --> n_extension_native_host
-  n_developer_guide --> n_installation_operations
-  n_overview --> n_release
-  n_overview --> n_security
-  n_overview --> n_testing
-  n_overview --> n_workflow_authoring
+  n_architecture -->|part of| n_overview
+  n_cli_runtime -->|part of| n_architecture
+  n_contracts_sdk -->|part of| n_architecture
+  n_developer_guide -->|link| n_testing
+  n_developer_guide -->|part of| n_overview
+  n_documentation -->|part of| n_overview
+  n_extension_native_host -->|part of| n_architecture
+  n_extension_runs_every_job -->|decides for| n_whole_job_cutover_plan
+  n_extension_runs_every_job -->|part of| n_overview
+  n_installation_operations -->|part of| n_developer_guide
+  n_live_read_browser_profile -->|decides for| n_overview
+  n_live_read_browser_profile -->|part of| n_overview
+  n_overview -->|link| n_architecture
+  n_overview -->|link| n_cli_runtime
+  n_overview -->|link| n_contracts_sdk
+  n_overview -->|link| n_developer_guide
+  n_overview -->|link| n_documentation
+  n_overview -->|link| n_extension_native_host
+  n_overview -->|link| n_installation_operations
+  n_overview -->|link| n_release
+  n_overview -->|link| n_security
+  n_overview -->|link| n_testing
+  n_overview -->|link| n_workflow_authoring
+  n_release -->|part of| n_overview
+  n_runner_architect_review -->|link| n_runner_fixture_review
+  n_runner_architect_review -->|part of| n_overview
+  n_runner_fixture_review -->|part of| n_overview
+  n_security -->|part of| n_overview
+  n_testing -->|part of| n_overview
+  n_whole_job_cutover_plan -->|part of| n_overview
+  n_whole_job_cutover_plan -->|source| n_extension_runs_every_job
+  n_whole_job_cutover_plan -->|source| n_live_read_browser_profile
+  n_whole_job_cutover_plan -->|source| n_runner_architect_review
+  n_whole_job_cutover_plan -->|source| n_runner_fixture_review
+  n_whole_job_cutover_plan -->|updates| n_architecture
+  n_whole_job_cutover_plan -->|updates| n_cli_runtime
+  n_whole_job_cutover_plan -->|updates| n_extension_native_host
+  n_whole_job_cutover_plan -->|updates| n_release
+  n_whole_job_cutover_plan -->|updates| n_testing
+  n_whole_job_cutover_plan -->|updates| n_workflow_authoring
+  n_workflow_authoring -->|link| n_security
+  n_workflow_authoring -->|part of| n_overview
 ```
 <!-- tusker:docs-map:end -->

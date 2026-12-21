@@ -2,84 +2,119 @@
   "nodes": [
     {
       "subject": "architecture",
-      "kind": "canonical",
+      "kind": "doc",
       "path": "docs/system/architecture.md",
       "title": "Architecture",
       "status": ""
     },
     {
       "subject": "cli-runtime",
-      "kind": "canonical",
+      "kind": "doc",
       "path": "docs/system/cli-runtime.md",
       "title": "CLI and runtime",
       "status": ""
     },
     {
       "subject": "contracts-sdk",
-      "kind": "canonical",
+      "kind": "doc",
       "path": "docs/system/contracts-sdk.md",
       "title": "Contracts and Rust SDK",
       "status": ""
     },
     {
       "subject": "developer-guide",
-      "kind": "canonical",
+      "kind": "doc",
       "path": "docs/system/developer-guide.md",
       "title": "Developer guide",
       "status": ""
     },
     {
       "subject": "documentation",
-      "kind": "canonical",
+      "kind": "doc",
       "path": "docs/system/documentation.md",
       "title": "Documentation guide",
       "status": ""
     },
     {
       "subject": "extension-native-host",
-      "kind": "canonical",
+      "kind": "doc",
       "path": "docs/system/extension-native-host.md",
       "title": "Extension and native host",
       "status": ""
     },
     {
+      "subject": "extension-runs-every-job",
+      "kind": "decision",
+      "path": "docs/system/decisions/extension-runs-every-job.md",
+      "title": "",
+      "status": "accepted"
+    },
+    {
       "subject": "installation-operations",
-      "kind": "canonical",
+      "kind": "doc",
       "path": "docs/system/installation-operations.md",
       "title": "Installation and operations",
       "status": ""
     },
     {
+      "subject": "live-read-browser-profile",
+      "kind": "decision",
+      "path": "docs/system/decisions/live-read-browser-profile.md",
+      "title": "",
+      "status": "accepted"
+    },
+    {
       "subject": "overview",
-      "kind": "canonical",
+      "kind": "doc",
       "path": "docs/system/00-overview.md",
       "title": "System overview",
       "status": ""
     },
     {
       "subject": "release",
-      "kind": "canonical",
+      "kind": "doc",
       "path": "docs/system/release.md",
       "title": "Release",
       "status": ""
     },
     {
+      "subject": "runner-architect-review",
+      "kind": "doc",
+      "path": "docs/system/runner-architect-review.md",
+      "title": "",
+      "status": "current"
+    },
+    {
+      "subject": "runner-fixture-review",
+      "kind": "doc",
+      "path": "docs/system/runner-fixture-review.md",
+      "title": "",
+      "status": "current"
+    },
+    {
       "subject": "security",
-      "kind": "canonical",
+      "kind": "doc",
       "path": "docs/system/security.md",
       "title": "Security and privacy",
       "status": ""
     },
     {
       "subject": "testing",
-      "kind": "canonical",
+      "kind": "doc",
       "path": "docs/system/testing.md",
       "title": "Testing",
       "status": ""
     },
     {
+      "subject": "whole-job-cutover-plan",
+      "kind": "proposal",
+      "path": "docs/system/proposals/whole-job-cutover-plan.md",
+      "title": "",
+      "status": "proposed"
+    },
+    {
       "subject": "workflow-authoring",
-      "kind": "canonical",
+      "kind": "doc",
       "path": "docs/system/workflow-authoring.md",
       "title": "Workflow authoring",
       "status": ""
@@ -103,6 +138,11 @@
     },
     {
       "from": "developer-guide",
+      "to": "testing",
+      "kind": "link"
+    },
+    {
+      "from": "developer-guide",
       "to": "overview",
       "kind": "part_of"
     },
@@ -117,12 +157,102 @@
       "kind": "part_of"
     },
     {
+      "from": "extension-runs-every-job",
+      "to": "whole-job-cutover-plan",
+      "kind": "decides_for"
+    },
+    {
+      "from": "extension-runs-every-job",
+      "to": "overview",
+      "kind": "part_of"
+    },
+    {
       "from": "installation-operations",
       "to": "developer-guide",
       "kind": "part_of"
     },
     {
+      "from": "live-read-browser-profile",
+      "to": "overview",
+      "kind": "decides_for"
+    },
+    {
+      "from": "live-read-browser-profile",
+      "to": "overview",
+      "kind": "part_of"
+    },
+    {
+      "from": "overview",
+      "to": "architecture",
+      "kind": "link"
+    },
+    {
+      "from": "overview",
+      "to": "cli-runtime",
+      "kind": "link"
+    },
+    {
+      "from": "overview",
+      "to": "contracts-sdk",
+      "kind": "link"
+    },
+    {
+      "from": "overview",
+      "to": "developer-guide",
+      "kind": "link"
+    },
+    {
+      "from": "overview",
+      "to": "documentation",
+      "kind": "link"
+    },
+    {
+      "from": "overview",
+      "to": "extension-native-host",
+      "kind": "link"
+    },
+    {
+      "from": "overview",
+      "to": "installation-operations",
+      "kind": "link"
+    },
+    {
+      "from": "overview",
+      "to": "release",
+      "kind": "link"
+    },
+    {
+      "from": "overview",
+      "to": "security",
+      "kind": "link"
+    },
+    {
+      "from": "overview",
+      "to": "testing",
+      "kind": "link"
+    },
+    {
+      "from": "overview",
+      "to": "workflow-authoring",
+      "kind": "link"
+    },
+    {
       "from": "release",
+      "to": "overview",
+      "kind": "part_of"
+    },
+    {
+      "from": "runner-architect-review",
+      "to": "runner-fixture-review",
+      "kind": "link"
+    },
+    {
+      "from": "runner-architect-review",
+      "to": "overview",
+      "kind": "part_of"
+    },
+    {
+      "from": "runner-fixture-review",
       "to": "overview",
       "kind": "part_of"
     },
@@ -135,6 +265,66 @@
       "from": "testing",
       "to": "overview",
       "kind": "part_of"
+    },
+    {
+      "from": "whole-job-cutover-plan",
+      "to": "overview",
+      "kind": "part_of"
+    },
+    {
+      "from": "whole-job-cutover-plan",
+      "to": "extension-runs-every-job",
+      "kind": "source"
+    },
+    {
+      "from": "whole-job-cutover-plan",
+      "to": "live-read-browser-profile",
+      "kind": "source"
+    },
+    {
+      "from": "whole-job-cutover-plan",
+      "to": "runner-architect-review",
+      "kind": "source"
+    },
+    {
+      "from": "whole-job-cutover-plan",
+      "to": "runner-fixture-review",
+      "kind": "source"
+    },
+    {
+      "from": "whole-job-cutover-plan",
+      "to": "architecture",
+      "kind": "updates"
+    },
+    {
+      "from": "whole-job-cutover-plan",
+      "to": "cli-runtime",
+      "kind": "updates"
+    },
+    {
+      "from": "whole-job-cutover-plan",
+      "to": "extension-native-host",
+      "kind": "updates"
+    },
+    {
+      "from": "whole-job-cutover-plan",
+      "to": "release",
+      "kind": "updates"
+    },
+    {
+      "from": "whole-job-cutover-plan",
+      "to": "testing",
+      "kind": "updates"
+    },
+    {
+      "from": "whole-job-cutover-plan",
+      "to": "workflow-authoring",
+      "kind": "updates"
+    },
+    {
+      "from": "workflow-authoring",
+      "to": "security",
+      "kind": "link"
     },
     {
       "from": "workflow-authoring",

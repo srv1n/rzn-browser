@@ -129,6 +129,19 @@ Wait for content with a `MutationObserver`. Give `wait_for_navigation` a
 `url_pattern`, because without one it waits for the full load event, which slow
 ads can delay past the step timeout. The G2 and Capterra packs show the pattern.
 
+## Home navigation on the whole-job branch
+
+Keep Home rules in the packaged site configuration. Specify an exact same-origin
+`url` without query or fragment, a `linkSelector` for a single visible Home anchor,
+a destination `readySelector` and, when needed, its exact `label`. Do not use a
+script as a Home rule. Test the source page and destination separately.
+
+On warm reuse the runner checks ownership and account, clicks the verified link
+and waits for the exact destination and marker. Missing or ambiguous controls,
+a different origin or lost ownership must stop the reset. Cold navigation and
+an explicitly borrowed tab are separate cases. A passing loopback check does
+not establish that a live site still has the same controls.
+
 ## Shipped packs
 
 Production packs live in `workflows/<system>/`: search and research (Google,

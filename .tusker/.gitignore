@@ -1,0 +1,18 @@
+# tusker
+config.local.yaml
+_system/generated/
+.obsidian/workspace*
+.obsidian/cache
+.trash/
+events/**/*.json
+attempts/**/*.json
+attempts/**/*.jsonl
+attempts/**/*.log
+_generated/
+scratch/
+verify/
+tidy/
+workspaces/
+_runtime/
+_system/locks/
+evidence/**/artifacts/

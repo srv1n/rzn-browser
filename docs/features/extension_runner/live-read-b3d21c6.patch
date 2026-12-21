@@ -1,0 +1,116 @@
+diff --git a/extension/build.sh b/extension/build.sh
+index c79994c..b321aec 100755
+--- a/extension/build.sh
++++ b/extension/build.sh
+@@ -17,6 +17,11 @@ ROOT_DIR="$(cd "${SCRIPT_DIR}/.." && pwd)"
+ BUILD_ROOT="${SCRIPT_DIR}/.build"
+ DIST_ROOT="${SCRIPT_DIR}/dist"
+ MANIFEST_ARGS=()
++if [ "${RZN_LIVE_READ_CHECK:-}" = "1" ] && { [ "${RZN_OFFLINE_FIXTURE:-}" != "1" ] ||
++    [ "${RZN_WHOLE_JOB_DEMO:-}" = "1" ] || [ "${RZN_STANDALONE_FIXTURE:-}" = "1" ]; }; then
++    echo "Live checks require the isolated reference build" >&2
++    exit 2
++fi
+ if [ "${RZN_STANDALONE_FIXTURE:-}" = "1" ]; then
+     if [ "${RZN_OFFLINE_FIXTURE:-}" != "1" ] ||
+         [ "${RZN_PAGE_TEST_BRIDGE_ENABLED:-}" != "1" ] ||
+@@ -76,6 +81,10 @@ build_target() {
+     echo "Building background script..."
+     bun x vite build --config vite.config.background.ts
+ 
++    if [ "${RZN_LIVE_READ_CHECK:-}" = "1" ]; then
++        # Only the worker needs the runner harness. Never expose test hooks to sites.
++        local -x RZN_PAGE_TEST_BRIDGE_ENABLED=0
++    fi
+     if [ "${RZN_STANDALONE_FIXTURE:-}" != "1" ]; then
+         echo "Building content script..."
+         bun x vite build --config vite.config.content.ts
+diff --git a/extension/tests/live-read.spec.ts b/extension/tests/live-read.spec.ts
+new file mode 100644
+index 0000000..a61da2f
+--- /dev/null
++++ b/extension/tests/live-read.spec.ts
+@@ -0,0 +1,68 @@
++import { chromium, expect, test } from '@playwright/test';
++import fs from 'node:fs';
++import os from 'node:os';
++import path from 'node:path';
++import { browserBundle } from './fixtures/browserBundle';
++import { wakeBackground } from './fixtures/wake-background';
++
++for (const site of ['reddit', 'linkedin'] as const) {
++  test('authorized live read: ' + site, async () => {
++    test.skip(process.env.RZN_LIVE_READ_CHECK !== '1' || process.env.RZN_AUTHORIZED_READS !== 'reddit,linkedin');
++    test.setTimeout(120000);
++    const build = JSON.parse(fs.readFileSync(path.join(browserBundle, 'manifest.json'), 'utf8'));
++    expect(build.name).toBe('RZN (isolated live read)');
++    expect(build.externally_connectable).toBeUndefined();
++    const signed = process.env.RZN_TEMP_READ_PROFILE;
++    if (signed && (!/^\/tmp\/rzn-authorized-read\.[A-Za-z0-9]+$/.test(signed) ||
++      fs.realpathSync(signed) !== fs.realpathSync('/tmp') + '/' + path.basename(signed) ||
++      fs.lstatSync(path.join(signed, 'profile')).isSymbolicLink())) throw new Error('Expected a disposable read profile');
++    const home = signed || fs.mkdtempSync(path.join(os.tmpdir(), 'rzn-read-'));
++    const manifest = JSON.parse(fs.readFileSync(path.resolve(process.cwd(), '../workflows',
++      site === 'reddit' ? 'reddit/reddit-listing.json' : 'linkedin/linkedin_whoami.json'), 'utf8'));
++    const context = await chromium.launchPersistentContext(path.join(home, 'profile'), {
++      channel: 'chromium', headless: !signed,
++      env: {HOME: home, CFFIXED_USER_HOME: home, PATH: process.env.PATH || ''},
++      args: ['--disable-background-networking', '--disable-component-update', '--disable-sync',
++        '--disable-extensions-except=' + browserBundle, '--load-extension=' + browserBundle],
++    });
++    try {
++      const domains = site === 'reddit' ? ['reddit.com','redditstatic.com','redditmedia.com','redd.it'] : ['linkedin.com','licdn.com'];
++      await context.route('**/*', route => {
++        const url = new URL(route.request().url());
++        if (route.request().isNavigationRequest()) console.log(site, url.protocol, domains.some(d => url.hostname === d || url.hostname.endsWith('.' + d)) ? 'site' : 'other');
++        return ['about:', 'chrome-extension:'].includes(url.protocol) || (url.protocol === 'https:' &&
++          domains.some(d => url.hostname === d || url.hostname.endsWith('.' + d)))
++          ? route.continue() : route.abort();
++      });
++      const worker = await wakeBackground(context);
++      const state = new Set<string>();
++      context.on('response', response => {
++        if (!response.request().isNavigationRequest()) return;
++        const u = new URL(response.url());
++        const kind = /login|authwall|checkpoint|challenge|signin/i.test(u.pathname) ? 'auth' : 'document';
++        state.add(kind + ':' + response.status());
++      });
++      context.on('requestfailed', req => {
++        if (req.isNavigationRequest()) state.add(req.failure()?.errorText.match(/ERR_[A-Z_]+/)?.[0] || 'request_failed');
++      });
++      const summary = await worker.evaluate(async ({manifest, site}) => {
++        const reply = await (globalThis as any).__rznRunner.run({manifest, params: site === 'reddit' ? {subreddit:'NewParents',limit:25} : {}});
++        const result = reply.result;
++        const data = result?.output;
++        const code = result?.error?.code ?? reply.error_code;
++        const kind = String(result?.error?.message ?? reply.error).match(/ERR_[A-Z_]+|timeout|login|not found|blocked|forbidden|cancelled|denied/i)?.[0];
++        const tabs = (await chrome.tabs.query({})).map(t => /login|checkpoint|authwall|challenge/i.test(t.url || '') ? 'auth' : t.url?.startsWith('https:') ? 'web' : 'internal');
++        return {code: /^[a-z_]{1,50}$/i.test(code || '') ? code : 'other', kind, tabs, events: reply.events?.length, success: result?.status === 'succeeded' && result?.workflow_id === manifest.id,
++          listing: data?.type === 'rzn.items/v2' && data.listing === 'feed' && Array.isArray(data.items) ? data.items.length : 0,
++          identified: typeof data?.account === 'string' && !!data.account.trim()};
++      }, {manifest, site});
++      console.log(site, JSON.stringify({...summary, navigation:[...state]}));
++      expect(summary.success).toBe(true);
++      if (site === 'reddit') expect(summary.listing).toBeGreaterThan(0);
++      else expect(summary.identified).toBe(true);
++    } finally {
++      await context.close();
++      if (!signed) fs.rmSync(home, {recursive: true, force: true});
++    }
++  });
++}
+diff --git a/scripts/build-ext.ts b/scripts/build-ext.ts
+index 09d9311..932a0f4 100755
+--- a/scripts/build-ext.ts
++++ b/scripts/build-ext.ts
+@@ -135,6 +135,10 @@ export async function buildFor(browser: ExtensionBuildTarget, options: BuildOpti
+     }
+     merged.name = 'RZN (' + variant + ')';
+     delete merged.update_url;
++    if (process.env.RZN_LIVE_READ_CHECK === '1') {
++      delete merged.externally_connectable;
++      merged.name = 'RZN (isolated live read)';
++    }
+     // Stable public keys for private test profiles only; no signing keys are retained.
+     merged.key = demo
+       ? 'MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEA4mvIzsVmnq1K255sPTf9guw1a/3/Pp4BmO6m7rElfvhpfPSL9ZKxTD/8Cd9nwUlA0vYYaZYKg7lLBzmOlzgFHwzJqf3qWjuBmQT2fxQUIyRPyhDDk5BTu7GMdnaBnGHzQ6uN3R2L82PAC8OVSy0jnaR6qNR+ILd71Mk1rp47cO0IboYnGWkj3028VHdDIAHXNiYz010TD3eOQ51TC8V2X744pc6scviF4D3jWc88DU0XIYdSXnrk6U3d1ktMu2AKe4nXZxZmEPgxEU6taSWipNkMLZVxOqxAiceFyOFW+Lfea0ZTClM9mvcA3XmC1MlS7OsCOegXl6uFLDIrD3pxnQIDAQAB'

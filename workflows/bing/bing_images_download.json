@@ -2,7 +2,7 @@
   "schema_version": "rzn.workflow_manifest",
   "id": "bing/images_download",
   "name": "Bing: Images Download",
-  "version": "2.1.0",
+  "version": "2.2.0",
   "system": "bing",
   "capability": "bing.images.download",
   "summary": "Collect up to N (default 100) full-size original Bing Images URLs, Extra-large by default; with --download-dir the CLI saves the originals.",
@@ -41,6 +41,12 @@
         "default": 0,
         "min": 0,
         "description": "Skip images shorter than this many pixels (0 = no minimum)."
+      },
+      "orientation": {
+        "kind": "string",
+        "required": false,
+        "default": "any",
+        "description": "`portrait` (taller than wide), `landscape` (wider than tall), `square`, or `any` (default). Uses Bing's aspect filter, then drops any result whose reported dimensions don't match."
       }
     },
     "additional_params": false
@@ -202,15 +208,16 @@
         "inputs": {
           "world": "main",
           "args": [
-            "{size}"
+            "{size}",
+            "{orientation}"
           ],
-          "script": "const cleanArg=(v)=>{const t=String(v==null?'':v).trim();return /^\\{[a-zA-Z0-9_]+\\}$/.test(t)?'':t;};\nconst size=(cleanArg(arg0)||'wallpaper').toLowerCase();\nconst qft={large:'+filterui:imagesize-large',wallpaper:'+filterui:imagesize-wallpaper'}[size];\nif(!qft)return {filtered:false,size:'any'};\nconst u=new URL(location.href);u.searchParams.set('qft',qft);\nsetTimeout(()=>location.assign(u.toString()),0);\nreturn {filtered:true,size,target:u.toString()};"
+          "script": "const cleanArg=(v)=>{const t=String(v==null?'':v).trim();return /^\\{[a-zA-Z0-9_]+\\}$/.test(t)?'':t;};\nconst size=(cleanArg(arg0)||'wallpaper').toLowerCase();\nconst orientation=(cleanArg(arg1)||'any').toLowerCase();\nconst parts=[{large:'+filterui:imagesize-large',wallpaper:'+filterui:imagesize-wallpaper'}[size],{portrait:'+filterui:aspect-tall',landscape:'+filterui:aspect-wide',square:'+filterui:aspect-square'}[orientation]].filter(Boolean);\nif(!parts.length)return {filtered:false,size,orientation};\nconst u=new URL(location.href);u.searchParams.set('qft',parts.join(''));\nsetTimeout(()=>location.assign(u.toString()),0);\nreturn {filtered:true,size,orientation,target:u.toString()};"
         },
         "side_effects": [
           "browser_state"
         ]
       },
-      "name": "Apply Bing's image-size filter (same as picking it in the Filter menu)",
+      "name": "Apply Bing's size/aspect filters (same as picking them in the Filter menu)",
       "timeout_ms": 10000
     },
     {
@@ -251,7 +258,7 @@
             "{min_width}",
             "{min_height}"
           ],
-          "script": "const cleanArg=(v)=>{const t=String(v==null?'':v).trim();return /^\\{[a-zA-Z0-9_]+\\}$/.test(t)?'':t;};\nconst n=parseInt(cleanArg(arg0),10);\nconst count=Number.isFinite(n)&&n>0?Math.min(n,500):100;\nconst sleep=(ms)=>new Promise(r=>setTimeout(r,ms));\nconst collect=()=>{const seen=new Set();const items=[];for(const a of document.querySelectorAll('a.iusc[m]')){let m=null;try{m=JSON.parse(a.getAttribute('m')||'{}');}catch(e){continue;}const u=(m&&m.murl)||'';if(!/^https?:\\/\\//i.test(u)||seen.has(u))continue;let width=0,height=0;try{const h=new URL(a.getAttribute('href')||'',location.origin).searchParams;width=parseInt(h.get('expw'),10)||0;height=parseInt(h.get('exph'),10)||0;}catch(e){}if((minW&&width<minW)||(minH&&height<minH))continue;seen.add(u);items.push({title:(m.t||'').trim(),width,height,high_res_url:u,thumbnail_url:m.turl||'',source_page:m.purl||''});}return items;};\nconst minW=parseInt(cleanArg(arg1),10)||0;const minH=parseInt(cleanArg(arg2),10)||0;\nconst deadline=Date.now()+24000;\nlet items=collect();let stalls=0;\nwhile(items.length<count&&Date.now()<deadline&&stalls<4){window.scrollTo(0,document.documentElement.scrollHeight);await sleep(1200);const more=document.querySelector('a.btn_seemore, .btn_seemore');if(more&&more.offsetParent)more.click();const next=collect();stalls=next.length>items.length?0:stalls+1;items=next;}\nitems=items.slice(0,count);\nreturn {requested:count,items_count:items.length,image_urls:items.map(i=>i.high_res_url),items};"
+          "script": "const cleanArg=(v)=>{const t=String(v==null?'':v).trim();return /^\\{[a-zA-Z0-9_]+\\}$/.test(t)?'':t;};\nconst n=parseInt(cleanArg(arg0),10);\nconst count=Number.isFinite(n)&&n>0?Math.min(n,500):100;\nconst sleep=(ms)=>new Promise(r=>setTimeout(r,ms));\nconst collect=()=>{const seen=new Set();const items=[];for(const a of document.querySelectorAll('a.iusc[m]')){let m=null;try{m=JSON.parse(a.getAttribute('m')||'{}');}catch(e){continue;}const u=(m&&m.murl)||'';if(!/^https?:\\/\\//i.test(u)||seen.has(u))continue;let width=0,height=0;try{const h=new URL(a.getAttribute('href')||'',location.origin).searchParams;width=parseInt(h.get('expw'),10)||0;height=parseInt(h.get('exph'),10)||0;}catch(e){}if((minW&&width<minW)||(minH&&height<minH)||!shapeOk(width,height))continue;seen.add(u);items.push({title:(m.t||'').trim(),width,height,high_res_url:u,thumbnail_url:m.turl||'',source_page:m.purl||''});}return items;};\nconst minW=parseInt(cleanArg(arg1),10)||0;const minH=parseInt(cleanArg(arg2),10)||0;\nconst orient=String((window.__rzn_params||{}).orientation||'any').toLowerCase();const shapeOk=(w,h)=>{if(!w||!h||orient==='any')return true;const r=w/h;return orient==='portrait'?r<0.95:orient==='landscape'?r>1.05:orient==='square'?r>=0.95&&r<=1.05:true;};\nconst deadline=Date.now()+24000;\nlet items=collect();let stalls=0;\nwhile(items.length<count&&Date.now()<deadline&&stalls<4){window.scrollTo(0,document.documentElement.scrollHeight);await sleep(1200);const more=document.querySelector('a.btn_seemore, .btn_seemore');if(more&&more.offsetParent)more.click();const next=collect();stalls=next.length>items.length?0:stalls+1;items=next;}\nitems=items.slice(0,count);\nreturn {requested:count,items_count:items.length,image_urls:items.map(i=>i.high_res_url),items};"
         },
         "side_effects": [
           "read_only"
@@ -323,7 +330,8 @@
       "count": "How many images to collect (default 100, max 500).",
       "size": "Bing size filter: `wallpaper` (Bing's Extra large, the default), `large`, or `any` (no filter).",
       "min_width": "Skip images narrower than this many pixels (0 = no minimum).",
-      "min_height": "Skip images shorter than this many pixels (0 = no minimum)."
+      "min_height": "Skip images shorter than this many pixels (0 = no minimum).",
+      "orientation": "`portrait` (taller than wide), `landscape` (wider than tall), `square`, or `any` (default). Uses Bing's aspect filter, then drops any result whose reported dimensions don't match."
     },
     "examples": [
       {
@@ -337,6 +345,10 @@
       {
         "command": "rzn-browser run bing images-download --param search_query=\"red pandas\" --param min_width=3840 --download-dir ~/Pictures/red-pandas",
         "description": "Only originals at least 3840 px wide (4K)."
+      },
+      {
+        "command": "rzn-browser run bing images-download --param search_query=\"forest\" --param orientation=portrait --download-dir ~/Pictures/forest",
+        "description": "Vertical (phone-wallpaper shaped) originals only."
       }
     ],
     "returns": [

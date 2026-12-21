@@ -50,13 +50,23 @@ flowchart LR
 | Page bridge | Main-world helpers. Visible to page JavaScript. |
 | CDP | Explicit fallback for trusted input, frames, accessibility. |
 
-## Planned: the extension as the runner
+## Whole-job branch (unreleased)
 
-Not built. Today every machine that takes fleet jobs needs the helper (supervisor and native host)
-installed. The plan is for the extension to sign in, check in, claim server jobs and run them itself,
-with the helper needed only for local CLI and desktop-app runs. The chain in Components stays for local runs; server jobs get a second, shorter chain inside the browser. What changes in this repo is in
-[`docs/features/extension_runner/README.md`](../features/extension_runner/README.md); the product spec is in the backend repo at
-`docs/plans/browser-fleet/extension-runner.md`.
+On `was/whole-job`, CLI and desktop requests cross the supervisor and native host
+as complete jobs. The extension can also claim personal jobs directly with
+**Take workflows** enabled. This route does not require the desktop helper.
+Local access and personal polling are independent. The extension runs the pinned
+workflow in WASM and delivers the result to the originating requester.
+
+Reddit and LinkedIn can run concurrently. Two Reddit jobs, even on separate
+accounts, wait their turn. Interactive agent sessions share those site slots.
+Worker restart can recover queued jobs; it does not replay an agent's last step.
+An explicit borrowed tab remains open. Owned work tabs must still match their
+window, document, site, account and ownership marker before reuse.
+
+The native comparison loop and helper claim code still exist pending live
+verification and caller review. See [the cutover evidence](cutover-findings.md)
+for tested routes and gaps. The execution diagram below describes the original path.
 
 ## Execution path
 

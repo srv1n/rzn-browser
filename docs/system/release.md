@@ -76,3 +76,9 @@ flowchart LR
 ```
 
 A green source build is not installed-release or human-acceptance proof.
+
+## Whole-job cutover (candidate, not released)
+
+Release the matching CLI and native host together first. After separate push approval, publish the extension through the normal main-branch publisher. Check the published version, wait for the installed extension to reload, confirm its ping advertises whole_jobs version 1, and run the approved smoke set. The two halves may be incompatible for up to an hour while browsers update. An old extension may not understand a request to check for updates; update and reload it manually if necessary. A raw workflow step is not a fallback for a rejected whole job.
+
+For rollback, stop accepting new jobs and record the outcome of active jobs, especially writes. Restore the last known working extension source through a reviewed revert and the normal publisher with a newer release sequence. Verify installed extension identity. Reinstall the matching previous CLI and native host from their verified release archive, restart the supervisor and reconnect Chrome. Recheck target registration and a read-only smoke before resuming. If either half cannot be restored, leave the incompatible path disabled. Do not replay uncertain writes.

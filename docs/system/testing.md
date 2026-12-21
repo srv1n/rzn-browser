@@ -56,6 +56,22 @@ smoke is opt-in. The fleet smoke script is not a substitute for browser proof.
 - `workflows/<system>/*.test.mjs` harnesses exercise selector robustness and
   state transitions for a pack.
 
+## Whole-job cutover checks (was/whole-job)
+
+Production builds leave `RZN_PAGE_TEST_BRIDGE_ENABLED` off. The browser test build enables
+the bridge to inspect jobs, tabs and delivery. Both use the same extension WASM executor.
+Use `make test-ext-unit ARGS='src/manifestGeneration.test.ts'` to check the production
+manifest and absence of test hooks. A bridge build is never an install candidate.
+
+Set `RZN_BASE_BROWSER_BIN` to the independent 0d2fb52 CLI with its companion host and
+extension. With that baseline, `make test-ext-e2e` enables both native jobs and parity.
+Use `RZN_RELEASE_DIR` for the separate package-load checks. `make test-parity` builds
+in a private output folder and compares the same fixture inputs, including file outputs.
+The catalog inventory needs the owner’s workflow root; never include its contents in reports.
+
+Physical sleep is a separate release check. Only opt in with `RZN_E2E_MAC_SLEEP=1`
+when the owner is ready to suspend the Mac. A normal green suite does not prove wake behavior.
+
 ## Runtime proof
 
 Build and load the exact extension bundle before a browser smoke. Check the

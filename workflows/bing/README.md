@@ -15,7 +15,7 @@ Read-only search workflows for Bing. All open a fresh tab so they can run in par
 ## Image pack split
 
 - `bing_images_search` returns metadata for the first ~50 results without scrolling.
-- `bing_images_download` scrolls the grid until `count` results load and returns their original URLs (Bing's `m.murl`) as `image_urls`. It applies Bing's Extra-large size filter by default (`size=wallpaper|large|any`) and can drop anything below `min_width`/`min_height` pixels. With `--download-dir`, the CLI fetches each original into `<dir>/images/` and writes `manifest.json`. Hosts that block hotlinking are logged and skipped, so expect a few fewer files than `count`.
+- `bing_images_download` scrolls the grid until `count` results load and returns their original URLs (Bing's `m.murl`) as `image_urls`. It applies Bing's Extra-large size filter by default (`size=wallpaper|large|any`) can restrict shape (`orientation=portrait|landscape|square`), and can drop anything below `min_width`/`min_height` pixels. With `--download-dir`, the CLI fetches each original into `<dir>/images/` and writes `manifest.json`. Hosts that block hotlinking are logged and skipped, so expect a few fewer files than `count`.
 
 ## Running
 
