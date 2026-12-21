@@ -1194,7 +1194,11 @@ async fn main() {
         Commands::Run(args) => {
             if let Err(err) = handle_run(args).await {
                 eprintln!("❌ run failed: {}", err);
-                process::exit(if err.is::<cli_jobs::Cancelled>() { 130 } else { 1 });
+                process::exit(if err.is::<cli_jobs::Cancelled>() {
+                    130
+                } else {
+                    1
+                });
             }
         }
         Commands::Update(args) => {
@@ -1511,15 +1515,14 @@ async fn handle_native_host_doctor(args: NativeHostDoctorArgs) -> anyhow::Result
     let extension_bundle_path = args
         .extension_dir
         .unwrap_or_else(|| default_extension_bundle_path_for_browser(browser, &config));
-    let output =
-        build_native_host_doctor_report(
-            browser,
-            extension_origin,
-            explicit_origin,
-            extension_bundle_path,
-            &config,
-        )
-            .await;
+    let output = build_native_host_doctor_report(
+        browser,
+        extension_origin,
+        explicit_origin,
+        extension_bundle_path,
+        &config,
+    )
+    .await;
     if args.json {
         println!("{}", serde_json::to_string_pretty(&output)?);
     } else {
@@ -1791,14 +1794,14 @@ fn extension_bundle_manifest_key_check(
     match extension_id_from_manifest_key(key) {
         Ok(extension_id) => {
             let derived_origin = format!("chrome-extension://{extension_id}/");
-            let status =
-                if (extension_id == RZN_DEV_EXTENSION_ID || extension_id == RZN_STORE_EXTENSION_ID)
-                    && derived_origin == extension_origin
-                {
-                    DoctorCheckStatus::Pass
-                } else {
-                    DoctorCheckStatus::Fail
-                };
+            let status = if (extension_id == RZN_DEV_EXTENSION_ID
+                || extension_id == RZN_STORE_EXTENSION_ID)
+                && derived_origin == extension_origin
+            {
+                DoctorCheckStatus::Pass
+            } else {
+                DoctorCheckStatus::Fail
+            };
             doctor_check(
                 "extension_bundle_manifest_key",
                 status,
@@ -7208,9 +7211,9 @@ async fn handle_observe(
 }
 
 fn agent_start_url(url: Option<&str>) -> Result<&str, &'static str> {
-    url.map(str::trim).filter(|url| !url.is_empty()).ok_or(
-        "Pass --url <URL> so the agent can load the page in its own work tab.",
-    )
+    url.map(str::trim)
+        .filter(|url| !url.is_empty())
+        .ok_or("Pass --url <URL> so the agent can load the page in its own work tab.")
 }
 
 async fn handle_action_surface_act(
@@ -8106,7 +8109,8 @@ mod tests {
             RZN_DEV_EXTENSION_ORIGIN
         );
         let both = mk(&[RZN_STORE_EXTENSION_ORIGIN, RZN_DEV_EXTENSION_ORIGIN]);
-        let dev_connected = json!({"targets":[{"browser":"chrome","caller_origin":RZN_DEV_EXTENSION_ORIGIN}]});
+        let dev_connected =
+            json!({"targets":[{"browser":"chrome","caller_origin":RZN_DEV_EXTENSION_ORIGIN}]});
         assert_eq!(
             pick_default_doctor_origin(&both, BrowserKind::Chrome, Some(&dev_connected)),
             RZN_DEV_EXTENSION_ORIGIN

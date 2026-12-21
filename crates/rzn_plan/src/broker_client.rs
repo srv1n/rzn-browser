@@ -502,17 +502,29 @@ impl BrokerClient {
         let client = self.supervisor_client.as_mut().ok_or_else(|| {
             PlanError::BrokerError("Supervisor endpoint is not connected".to_string())
         })?;
-        let response = client.call_tool("browser.session_open", json!({"url":url})).await?;
+        let response = client
+            .call_tool("browser.session_open", json!({"url":url}))
+            .await?;
         if !supervisor_response_success(&response) {
-            let code = response["error_code"].as_str().unwrap_or("session_open_failed");
-            let message = response["error"].as_str().or_else(|| response["error_msg"].as_str())
+            let code = response["error_code"]
+                .as_str()
+                .unwrap_or("session_open_failed");
+            let message = response["error"]
+                .as_str()
+                .or_else(|| response["error_msg"].as_str())
                 .unwrap_or("Could not queue an agent session");
             return Err(PlanError::BrokerError(format!("{code}: {message}")));
         }
-        let id = response["session_id"].as_str().filter(|id| !id.is_empty()).ok_or_else(|| {
-            PlanError::BrokerError("Agent session open did not return a session ID".to_string())
-        })?;
-        self.session = BrokerSession {session_id:id.to_string(), ..BrokerSession::new()};
+        let id = response["session_id"]
+            .as_str()
+            .filter(|id| !id.is_empty())
+            .ok_or_else(|| {
+                PlanError::BrokerError("Agent session open did not return a session ID".to_string())
+            })?;
+        self.session = BrokerSession {
+            session_id: id.to_string(),
+            ..BrokerSession::new()
+        };
         self.agent_session_open = true;
         Ok(())
     }
@@ -524,7 +536,12 @@ impl BrokerClient {
         self.agent_session_open = false;
         let session = std::mem::take(&mut self.session);
         if let Some(client) = self.supervisor_client.as_mut() {
-            client.call_tool("browser.session_close", json!({"session_id":session.session_id})).await?;
+            client
+                .call_tool(
+                    "browser.session_close",
+                    json!({"session_id":session.session_id}),
+                )
+                .await?;
         }
         Ok(())
     }

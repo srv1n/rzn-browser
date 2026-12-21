@@ -816,7 +816,7 @@ fn verify_bundle_zip(zip_path: &Path, public_key_path: &Path) -> Result<()> {
     let mut entry_names: Vec<String> = Vec::new();
     for i in 0..archive.len() {
         let mut entry = archive.by_index(i)?;
-        let entry_name = entry.name().to_string();
+        let entry_name = entry.name()?.into_owned();
         if !is_safe_relative_path(&entry_name) {
             bail!("unsafe zip entry path {}", entry_name);
         }

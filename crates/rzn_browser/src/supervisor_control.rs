@@ -1,3 +1,5 @@
+// RunningRun is the busy-slot answer callers inspect; boxing it would only add indirection.
+#![allow(clippy::result_large_err)]
 use crate::log_buffer::{LogBuffer, LogEntry};
 use crate::run_store::{RunListFilter, RunRecord, RunStore};
 use anyhow::{Context, Result};
@@ -995,7 +997,7 @@ mod tests {
             let mut entry = archive.by_index(i).unwrap();
             let mut text = String::new();
             entry.read_to_string(&mut text).unwrap();
-            members.insert(entry.name().to_owned(), text);
+            members.insert(entry.name().unwrap().into_owned(), text);
         }
         assert_eq!(
             members.keys().map(String::as_str).collect::<Vec<_>>(),

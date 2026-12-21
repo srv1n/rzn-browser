@@ -268,9 +268,7 @@ pub(crate) fn browser_device_name(
     let machine = host.strip_suffix(".local").unwrap_or(&host);
     let label = match kind {
         "" => "Browser".to_string(),
-        "chrome" | "chromium" | "edge" | "brave" => {
-            kind[..1].to_ascii_uppercase() + &kind[1..]
-        }
+        "chrome" | "chromium" | "edge" | "brave" => kind[..1].to_ascii_uppercase() + &kind[1..],
         other => other.to_string(),
     };
     let taken = |name: &str| {
@@ -341,7 +339,9 @@ pub(crate) async fn enroll_from_rpc(
     let server_url = normalize_fleet_server_url(server)?;
     let config_path = fleet_config_path();
     let device_name = match browser {
-        Some((id, kind)) => browser_device_name(read_fleet_config(&config_path)?.as_ref(), id, kind),
+        Some((id, kind)) => {
+            browser_device_name(read_fleet_config(&config_path)?.as_ref(), id, kind)
+        }
         None => default_device_name(),
     };
     let request = FleetEnrollRequest {
@@ -352,9 +352,15 @@ pub(crate) async fn enroll_from_rpc(
         cli_version: cli_version(),
         extension_version: detect_extension_version().await,
     };
-    let config =
-        perform_enroll(&fleet_http_client()?, &server_url, &request, &config_path, false, browser)
-            .await?;
+    let config = perform_enroll(
+        &fleet_http_client()?,
+        &server_url,
+        &request,
+        &config_path,
+        false,
+        browser,
+    )
+    .await?;
     // Start polling now with the new identity instead of on the next restart.
     let loop_started = crate::supervisor_fleet::restart_fleet_loop().await;
     let device_id = config.device_of(browser.map(|b| b.0));
@@ -976,9 +982,16 @@ mod tests {
             extension_version: String::new(),
         };
 
-        let config = perform_enroll(&fleet_http_client().unwrap(), &base, &request, &path, false, None)
-            .await
-            .expect("enroll succeeds");
+        let config = perform_enroll(
+            &fleet_http_client().unwrap(),
+            &base,
+            &request,
+            &path,
+            false,
+            None,
+        )
+        .await
+        .expect("enroll succeeds");
 
         assert_eq!(config.device_id, "dev_enrolled");
         assert_eq!(config.device_token, "fld_top_secret");
@@ -1019,9 +1032,16 @@ mod tests {
             extension_version: String::new(),
         };
 
-        let err = perform_enroll(&fleet_http_client().unwrap(), &base, &request, &path, false, None)
-            .await
-            .expect_err("invalid code must error");
+        let err = perform_enroll(
+            &fleet_http_client().unwrap(),
+            &base,
+            &request,
+            &path,
+            false,
+            None,
+        )
+        .await
+        .expect_err("invalid code must error");
         let text = err.to_string();
         assert!(
             text.contains("enrollment code invalid or expired"),
@@ -1061,9 +1081,16 @@ mod tests {
             extension_version: String::new(),
         };
 
-        let err = perform_enroll(&fleet_http_client().unwrap(), &base, &request, &path, false, None)
-            .await
-            .expect_err("existing config blocks enroll without --force");
+        let err = perform_enroll(
+            &fleet_http_client().unwrap(),
+            &base,
+            &request,
+            &path,
+            false,
+            None,
+        )
+        .await
+        .expect_err("existing config blocks enroll without --force");
         assert!(err.to_string().contains("--force"), "got: {err}");
         // Original identity untouched.
         assert_eq!(
@@ -1072,9 +1099,16 @@ mod tests {
         );
 
         // With --force the identity is replaced.
-        let config = perform_enroll(&fleet_http_client().unwrap(), &base, &request, &path, true, None)
-            .await
-            .expect("force overwrites");
+        let config = perform_enroll(
+            &fleet_http_client().unwrap(),
+            &base,
+            &request,
+            &path,
+            true,
+            None,
+        )
+        .await
+        .expect("force overwrites");
         assert_eq!(config.device_id, "dev_second");
         assert_eq!(config.poll_interval_seconds, None, "0 interval → omitted");
         assert_eq!(
@@ -1105,15 +1139,26 @@ mod tests {
         for (code, browser) in [("a", "browser-a"), ("b", "browser-b")] {
             let request = FleetEnrollRequest {
                 code: code.to_string(),
-                device_name: browser_device_name(read_fleet_config(&path).unwrap().as_ref(), browser, "edge"),
+                device_name: browser_device_name(
+                    read_fleet_config(&path).unwrap().as_ref(),
+                    browser,
+                    "edge",
+                ),
                 platform: device_platform(),
                 capabilities: device_capabilities(),
                 cli_version: cli_version(),
                 extension_version: String::new(),
             };
-            perform_enroll(&client, &base, &request, &path, false, Some((browser, "edge")))
-                .await
-                .expect("enroll a browser");
+            perform_enroll(
+                &client,
+                &base,
+                &request,
+                &path,
+                false,
+                Some((browser, "edge")),
+            )
+            .await
+            .expect("enroll a browser");
         }
         let config = read_fleet_config(&path).unwrap().unwrap();
         assert_eq!(config.browsers["browser-a"].device_token, "fld_a");
@@ -1124,7 +1169,10 @@ mod tests {
 
         remove_browser_device(&path, "browser-a").unwrap();
         let config = read_fleet_config(&path).unwrap().unwrap();
-        assert_eq!(config.browsers.keys().collect::<Vec<_>>(), vec!["browser-b"]);
+        assert_eq!(
+            config.browsers.keys().collect::<Vec<_>>(),
+            vec!["browser-b"]
+        );
         assert_eq!(config.user_id, "usr_1", "the machine keeps its user");
         let _ = std::fs::remove_dir_all(dir);
     }
@@ -1136,9 +1184,15 @@ mod tests {
         let path = dir.join(FLEET_CONFIG_FILENAME);
         let old = r#"{"version":"rzn.fleet.device_config","server_url":"https://f","device_id":"dev_old","device_token":"fld_old","user_id":"usr_1"}"#;
         std::fs::write(&path, old).unwrap();
-        assert!(read_fleet_config(&path).unwrap().unwrap().has_untied_device());
+        assert!(read_fleet_config(&path)
+            .unwrap()
+            .unwrap()
+            .has_untied_device());
         assert!(attach_untied_at(&path, "browser-a", "chrome").unwrap());
-        assert!(!attach_untied_at(&path, "browser-b", "edge").unwrap(), "only one device to give");
+        assert!(
+            !attach_untied_at(&path, "browser-b", "edge").unwrap(),
+            "only one device to give"
+        );
         let config = read_fleet_config(&path).unwrap().unwrap();
         assert_eq!(config.browsers["browser-a"].device_id, "dev_old");
         assert_eq!(config.browsers["browser-a"].browser, "chrome");

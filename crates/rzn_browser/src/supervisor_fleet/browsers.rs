@@ -180,7 +180,10 @@ fn browser_dir(base: &Path, browser: &str) -> PathBuf {
 fn adopt_legacy_journal(base: &Path, browser: &str) {
     let dir = browser_dir(base, browser);
     let _ = fs::create_dir_all(&dir);
-    for (from, to) in [(JOURNAL_FILENAME, JOURNAL_FILENAME), (RESULTS_DIRNAME, RESULTS_DIRNAME)] {
+    for (from, to) in [
+        (JOURNAL_FILENAME, JOURNAL_FILENAME),
+        (RESULTS_DIRNAME, RESULTS_DIRNAME),
+    ] {
         let (from, to) = (base.join(from), dir.join(to));
         if from.exists() && !to.exists() {
             if let Err(err) = fs::rename(&from, &to) {
@@ -202,7 +205,10 @@ fn start_browser_loop(
     let journal = match Journal::open(dir.join(JOURNAL_FILENAME)) {
         Ok(journal) => Arc::new(journal),
         Err(err) => {
-            tracing::warn!(browser, "fleet: could not open journal, loop not started: {err}");
+            tracing::warn!(
+                browser,
+                "fleet: could not open journal, loop not started: {err}"
+            );
             return;
         }
     };
@@ -324,7 +330,9 @@ pub(super) fn status_of<'a>(
     let disabled = json!({ "state": "disabled", "reason": "fleet not enrolled" });
     let mut loops = loops.filter(|(id, _)| browser.is_none_or(|b| b == *id));
     if browser.is_some() {
-        return loops.next().map_or(disabled, |(_, shared)| shared.status_json());
+        return loops
+            .next()
+            .map_or(disabled, |(_, shared)| shared.status_json());
     }
     let statuses: Map<String, Value> = loops
         .map(|(id, shared)| (id.to_string(), shared.status_json()))

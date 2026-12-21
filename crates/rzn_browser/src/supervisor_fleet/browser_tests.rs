@@ -93,17 +93,46 @@ async fn two_browsers_check_in_separately_and_a_closed_one_not_at_all() {
     let bridges = Bridges::new(&["browser-a", "browser-b"]);
     let machine = Arc::new(MachineSlot::default());
     let empty = || MockApi::new(Vec::new(), poll_active_empty());
-    let a = start(&dir, "browser-a", empty(), ExecBehavior::Succeed, &bridges, &machine);
-    let b = start(&dir, "browser-b", empty(), ExecBehavior::Succeed, &bridges, &machine);
-    wait_until(|| a.api.poll_count() >= 2 && b.api.poll_count() >= 2, "both check in").await;
+    let a = start(
+        &dir,
+        "browser-a",
+        empty(),
+        ExecBehavior::Succeed,
+        &bridges,
+        &machine,
+    );
+    let b = start(
+        &dir,
+        "browser-b",
+        empty(),
+        ExecBehavior::Succeed,
+        &bridges,
+        &machine,
+    );
+    wait_until(
+        || a.api.poll_count() >= 2 && b.api.poll_count() >= 2,
+        "both check in",
+    )
+    .await;
 
     bridges.close("browser-b");
-    wait_until(|| b.shared.status_json()["state"] == "browser_closed", "b closed").await;
+    wait_until(
+        || b.shared.status_json()["state"] == "browser_closed",
+        "b closed",
+    )
+    .await;
     let b_polls = b.api.poll_count();
     let a_polls = a.api.poll_count();
     wait_until(|| a.api.poll_count() >= a_polls + 3, "a keeps checking in").await;
-    assert!(b.api.poll_count() <= b_polls + 1, "a closed browser does not check in");
-    assert!(a.api.requests().iter().all(|r| r.health.extension_bridge_up));
+    assert!(
+        b.api.poll_count() <= b_polls + 1,
+        "a closed browser does not check in"
+    );
+    assert!(a
+        .api
+        .requests()
+        .iter()
+        .all(|r| r.health.extension_bridge_up));
     stop(a).await;
     stop(b).await;
     let _ = fs::remove_dir_all(dir);
@@ -120,7 +149,14 @@ async fn a_job_runs_in_its_browser_and_holds_the_machine() {
         vec![MockPoll::Ok(poll_with_job(assignment("job_b")))],
         poll_active_empty(),
     );
-    let b = start(&dir, "browser-b", b_api, ExecBehavior::RunUntilCancelled, &bridges, &machine);
+    let b = start(
+        &dir,
+        "browser-b",
+        b_api,
+        ExecBehavior::RunUntilCancelled,
+        &bridges,
+        &machine,
+    );
     wait_until(|| b.executor.executed() == vec!["job_b"], "b runs its job").await;
     let a = start(
         &dir,
@@ -133,10 +169,21 @@ async fn a_job_runs_in_its_browser_and_holds_the_machine() {
     let seen = 0;
     wait_until(|| a.api.poll_count() >= seen + 3, "a checks in meanwhile").await;
     assert!(a.executor.executed().is_empty(), "the job never runs in a");
-    let late: Vec<u32> = a.api.requests()[seen..].iter().map(|r| r.max_jobs).collect();
-    assert!(late.iter().all(|n| *n == 0), "a asks for nothing while b runs: {late:?}");
+    let late: Vec<u32> = a.api.requests()[seen..]
+        .iter()
+        .map(|r| r.max_jobs)
+        .collect();
+    assert!(
+        late.iter().all(|n| *n == 0),
+        "a asks for nothing while b runs: {late:?}"
+    );
     wait_until(
-        || b.api.requests().iter().any(|r| r.health.running_job_ids == vec!["job_b"]),
+        || {
+            b.api
+                .requests()
+                .iter()
+                .any(|r| r.health.running_job_ids == vec!["job_b"])
+        },
         "b lists its running job",
     )
     .await;
@@ -155,18 +202,40 @@ async fn an_extension_that_claims_fleet_jobs_stops_the_loop_for_its_browser() {
     let machine = Arc::new(MachineSlot::default());
     bridges.set_claims("browser-b", true);
     let empty = || MockApi::new(Vec::new(), poll_active_empty());
-    let a = start(&dir, "browser-a", empty(), ExecBehavior::Succeed, &bridges, &machine);
-    let b = start(&dir, "browser-b", empty(), ExecBehavior::Succeed, &bridges, &machine);
+    let a = start(
+        &dir,
+        "browser-a",
+        empty(),
+        ExecBehavior::Succeed,
+        &bridges,
+        &machine,
+    );
+    let b = start(
+        &dir,
+        "browser-b",
+        empty(),
+        ExecBehavior::Succeed,
+        &bridges,
+        &machine,
+    );
     wait_until(|| a.api.poll_count() >= 3, "a checks in").await;
     wait_until(
         || b.shared.status_json()["state"] == "extension_claims",
         "b defers",
     )
     .await;
-    assert_eq!(b.api.poll_count(), 0, "the loop never checks in for a claiming extension");
+    assert_eq!(
+        b.api.poll_count(),
+        0,
+        "the loop never checks in for a claiming extension"
+    );
 
     bridges.set_claims("browser-b", false);
-    wait_until(|| b.api.poll_count() >= 1, "b back after a hello without the capability").await;
+    wait_until(
+        || b.api.poll_count() >= 1,
+        "b back after a hello without the capability",
+    )
+    .await;
     stop(a).await;
     stop(b).await;
 
@@ -192,7 +261,9 @@ async fn an_extension_that_claims_fleet_jobs_stops_the_loop_for_its_browser() {
         "c keeps checking in while it holds a job",
     )
     .await;
-    assert!(c.api.requests()[polls..].iter().all(|r| r.active_job_ids == vec!["job_c"]));
+    assert!(c.api.requests()[polls..]
+        .iter()
+        .all(|r| r.active_job_ids == vec!["job_c"]));
     stop(c).await;
     let _ = fs::remove_dir_all(dir);
 }
@@ -207,7 +278,14 @@ async fn a_cancel_reaches_only_its_own_browser() {
         vec![MockPoll::Ok(poll_with_job(assignment("job_b")))],
         poll_active_empty(),
     );
-    let b = start(&dir, "browser-b", b_api, ExecBehavior::RunUntilCancelled, &bridges, &machine);
+    let b = start(
+        &dir,
+        "browser-b",
+        b_api,
+        ExecBehavior::RunUntilCancelled,
+        &bridges,
+        &machine,
+    );
     wait_until(|| b.executor.executed() == vec!["job_b"], "b runs").await;
     let a = start(
         &dir,
@@ -233,9 +311,18 @@ fn status_and_cleared_walls_are_per_browser() {
     b.set_state(LoopState::BrowserClosed, None);
     let loops = || [("browser-a", &a), ("browser-b", &b)].into_iter();
 
-    assert_eq!(status_of(loops(), Some("browser-a"))["login_walls"], json!(["x"]));
-    assert_eq!(status_of(loops(), Some("browser-b"))["state"], json!("browser_closed"));
-    assert_eq!(status_of(loops(), Some("browser-c"))["state"], json!("disabled"));
+    assert_eq!(
+        status_of(loops(), Some("browser-a"))["login_walls"],
+        json!(["x"])
+    );
+    assert_eq!(
+        status_of(loops(), Some("browser-b"))["state"],
+        json!("browser_closed")
+    );
+    assert_eq!(
+        status_of(loops(), Some("browser-c"))["state"],
+        json!("disabled")
+    );
     let all = status_of(loops(), None);
     assert_eq!(all["state"], json!("polling"));
     assert_eq!(all["login_walls"], json!(["x"]));
@@ -244,7 +331,11 @@ fn status_and_cleared_walls_are_per_browser() {
     assert_eq!(report_cleared_in(loops(), Some("browser-a"), "x"), 1);
     assert_eq!(a.pending_cleared(), vec!["x".to_string()]);
     assert!(b.pending_cleared().is_empty(), "b did not clear anything");
-    assert_eq!(report_cleared_in(loops(), None, "reddit"), 2, "the CLI clears everywhere");
+    assert_eq!(
+        report_cleared_in(loops(), None, "reddit"),
+        2,
+        "the CLI clears everywhere"
+    );
 }
 
 // A3: a run that failed after its browser's bridge went away ends `browser_unavailable`.
@@ -253,11 +344,17 @@ fn a_run_without_its_browser_ends_browser_unavailable() {
     let mut failed = failed_result("r", "wf", "BROWSER_INSTANCE_NOT_CONNECTED".into());
     browsers::mark_browser_unavailable(&mut failed, "h", false);
     let summary = failed.failure_summary.clone().unwrap();
-    assert_eq!(summary.error_class, rzn_contracts::fleet::BROWSER_UNAVAILABLE);
+    assert_eq!(
+        summary.error_class,
+        rzn_contracts::fleet::BROWSER_UNAVAILABLE
+    );
 
     let mut other = failed_result("r", "wf", "selector not found".into());
     browsers::mark_browser_unavailable(&mut other, "h", true);
-    assert!(other.failure_summary.is_none(), "connected: left to the usual classing");
+    assert!(
+        other.failure_summary.is_none(),
+        "connected: left to the usual classing"
+    );
     let mut ok = succeeded_run_result("r", "wf");
     browsers::mark_browser_unavailable(&mut ok, "h", false);
     assert!(ok.failure_summary.is_none());
@@ -300,14 +397,26 @@ fn the_machine_slot_holds_one_browser() {
 
 #[test]
 fn handles_are_canonical() {
-    assert_eq!(canonical_handle("x", " @SaravN ").as_deref(), Some("saravn"));
-    assert_eq!(canonical_handle("reddit", "u/Some_User").as_deref(), Some("some_user"));
-    assert_eq!(canonical_handle("reddit", "/u/Some_User").as_deref(), Some("some_user"));
+    assert_eq!(
+        canonical_handle("x", " @SaravN ").as_deref(),
+        Some("saravn")
+    );
+    assert_eq!(
+        canonical_handle("reddit", "u/Some_User").as_deref(),
+        Some("some_user")
+    );
+    assert_eq!(
+        canonical_handle("reddit", "/u/Some_User").as_deref(),
+        Some("some_user")
+    );
     assert_eq!(
         canonical_handle("linkedin", "https://www.linkedin.com/in/Sarav-N-123/?trk=x").as_deref(),
         Some("sarav-n-123")
     );
-    assert_eq!(canonical_handle("linkedin", "sarav-n-123").as_deref(), Some("sarav-n-123"));
+    assert_eq!(
+        canonical_handle("linkedin", "sarav-n-123").as_deref(),
+        Some("sarav-n-123")
+    );
     assert_eq!(canonical_handle("x", "@"), None);
     assert_eq!(canonical_handle("x", "two words"), None);
 }
@@ -323,12 +432,28 @@ fn held(system: &str, account: &str, source: &str) -> DeviceAccount {
 
 #[test]
 fn whoami_replaces_typed_login_required_removes_failure_keeps() {
-    let mut accounts = vec![held("x", "typed_one", "typed"), held("reddit", "r1", "whoami")];
+    let mut accounts = vec![
+        held("x", "typed_one", "typed"),
+        held("reddit", "r1", "whoami"),
+    ];
     merge_whoami(&mut accounts, "x", &WhoamiOutcome::Found("found".into()), 5);
-    assert_eq!(accounts.iter().find(|a| a.system == "x").unwrap().account, "found");
-    assert_eq!(accounts.iter().find(|a| a.system == "x").unwrap().source, "whoami");
+    assert_eq!(
+        accounts.iter().find(|a| a.system == "x").unwrap().account,
+        "found"
+    );
+    assert_eq!(
+        accounts.iter().find(|a| a.system == "x").unwrap().source,
+        "whoami"
+    );
     merge_whoami(&mut accounts, "reddit", &WhoamiOutcome::Failed, 6);
-    assert_eq!(accounts.iter().find(|a| a.system == "reddit").unwrap().account, "r1");
+    assert_eq!(
+        accounts
+            .iter()
+            .find(|a| a.system == "reddit")
+            .unwrap()
+            .account,
+        "r1"
+    );
     merge_whoami(&mut accounts, "reddit", &WhoamiOutcome::LoginRequired, 7);
     assert!(accounts.iter().all(|a| a.system != "reddit"));
 }
@@ -337,7 +462,10 @@ fn whoami_replaces_typed_login_required_removes_failure_keeps() {
 fn whoami_results_are_read_from_output_or_login_required() {
     let mut found = succeeded_run_result("r", "x/whoami");
     found.output = Some(json!({ "account": "@Sarav" }));
-    assert_eq!(whoami_outcome("x", &found), WhoamiOutcome::Found("sarav".into()));
+    assert_eq!(
+        whoami_outcome("x", &found),
+        WhoamiOutcome::Found("sarav".into())
+    );
     let wall = failed_result("r", "x/whoami", "login_required: sign in to X".into());
     assert_eq!(whoami_outcome("x", &wall), WhoamiOutcome::LoginRequired);
     let broken = failed_result("r", "x/whoami", "selector not found".into());
@@ -373,14 +501,26 @@ async fn whoami_fills_the_check_in_accounts_and_reruns_after_a_wall() {
     }
     assert_eq!(whoami.0.lock().unwrap().len(), 3, "each site once at start");
     accounts.refresh_one("browser-a", &machine, false).await;
-    assert_eq!(whoami.0.lock().unwrap().len(), 3, "then not again within the day");
+    assert_eq!(
+        whoami.0.lock().unwrap().len(),
+        3,
+        "then not again within the day"
+    );
 
     accounts.walls_changed(&[], &["reddit".to_string()]);
     accounts.refresh_one("browser-a", &machine, true).await;
-    assert_eq!(whoami.0.lock().unwrap().len(), 3, "never while the machine is busy");
+    assert_eq!(
+        whoami.0.lock().unwrap().len(),
+        3,
+        "never while the machine is busy"
+    );
     assert!(machine.try_reserve("browser-b"));
     accounts.refresh_one("browser-a", &machine, false).await;
-    assert_eq!(whoami.0.lock().unwrap().len(), 3, "nor while another browser holds it");
+    assert_eq!(
+        whoami.0.lock().unwrap().len(),
+        3,
+        "nor while another browser holds it"
+    );
     machine.release("browser-b");
     accounts.refresh_one("browser-a", &machine, false).await;
     assert_eq!(whoami.0.lock().unwrap().last().unwrap(), "browser-a:reddit");
@@ -396,8 +536,20 @@ async fn whoami_fills_the_check_in_accounts_and_reruns_after_a_wall() {
     shared.request_disable();
     handle.await.unwrap();
     let sent = &api.requests()[0].health.accounts;
-    let names: Vec<(&str, &str)> = sent.iter().map(|a| (a.system.as_str(), a.account.as_str())).collect();
-    assert_eq!(names, vec![("linkedin", "linkedin_user"), ("reddit", "reddit_user"), ("x", "x_user")]);
-    assert!(AccountStore::at(dir.join("fleet_accounts.json")).accounts("browser-b").is_empty());
+    let names: Vec<(&str, &str)> = sent
+        .iter()
+        .map(|a| (a.system.as_str(), a.account.as_str()))
+        .collect();
+    assert_eq!(
+        names,
+        vec![
+            ("linkedin", "linkedin_user"),
+            ("reddit", "reddit_user"),
+            ("x", "x_user")
+        ]
+    );
+    assert!(AccountStore::at(dir.join("fleet_accounts.json"))
+        .accounts("browser-b")
+        .is_empty());
     let _ = fs::remove_dir_all(dir);
 }

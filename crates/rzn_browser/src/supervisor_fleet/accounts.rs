@@ -51,7 +51,8 @@ pub(crate) fn canonical_handle(system: &str, raw: &str) -> Option<String> {
         _ => &lower,
     }
     .trim_matches('/');
-    let usable = !handle.is_empty() && !handle.contains(char::is_whitespace) && !handle.contains('/');
+    let usable =
+        !handle.is_empty() && !handle.contains(char::is_whitespace) && !handle.contains('/');
     usable.then(|| handle.to_string())
 }
 
@@ -166,7 +167,12 @@ impl AccountStore {
 
     fn apply(&self, browser: &str, system: &str, outcome: &WhoamiOutcome, now: i64) {
         self.update(|all| {
-            merge_whoami(all.entry(browser.to_string()).or_default(), system, outcome, now)
+            merge_whoami(
+                all.entry(browser.to_string()).or_default(),
+                system,
+                outcome,
+                now,
+            )
         });
     }
 
@@ -343,7 +349,12 @@ impl Whoami for StateWhoami {
         let loaded = self
             .state
             .resolve_local_workflow(&workflow_id)
-            .and_then(|path| Ok((load_workflow_for_run(&path.to_string_lossy(), &params)?, path)));
+            .and_then(|path| {
+                Ok((
+                    load_workflow_for_run(&path.to_string_lossy(), &params)?,
+                    path,
+                ))
+            });
         let (workflow, path) = match loaded {
             Ok(loaded) => loaded,
             Err(err) => {

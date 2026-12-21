@@ -513,16 +513,10 @@ impl FailureTracker {
         }
 
         // Abort if we've tried user intervention multiple times
-        if self
-            .recovery_attempts
+        self.recovery_attempts
             .get(&RecoveryStrategy::RequestUserIntervention)
             .unwrap_or(&0)
             > &2
-        {
-            return true;
-        }
-
-        false
     }
 }
 

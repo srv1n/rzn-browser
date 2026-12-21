@@ -325,12 +325,10 @@ async fn run_once(args: &RunArgs, workflow: &str, attempt: Option<(&str, usize)>
     child
         .arg("--max-download-mib")
         .arg(args.max_download_mib.to_string());
-    if args.download_dir.is_some() {
-        child.arg("--download-dir").arg(if is_book {
-            &scratch.0
-        } else {
-            args.download_dir.as_ref().unwrap()
-        });
+    if let Some(dir) = args.download_dir.as_ref() {
+        child
+            .arg("--download-dir")
+            .arg(if is_book { &scratch.0 } else { dir });
     }
     child.env("RZN_OUTPUT", "json").kill_on_drop(true);
     let timeout = args

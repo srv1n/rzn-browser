@@ -347,7 +347,7 @@ pub fn canonical_json_bytes(value: &Value) -> Vec<u8> {
         match value {
             Value::Object(map) => {
                 let mut entries: Vec<_> = map.iter().collect();
-                entries.sort_unstable_by(|(a, _), (b, _)| a.cmp(b));
+                entries.sort_unstable_by_key(|(a, _)| *a);
                 Value::Object(
                     entries
                         .into_iter()

@@ -442,6 +442,9 @@ fn a_fleet_result_keeps_the_typed_page_of_a_stopped_listing() {
         let output = received.run_result.output.expect("output");
         assert_eq!(output, page);
         assert_eq!(check_page(&output).map(StopReason::as_str), Ok(stop));
-        assert_eq!(PageWalk::default().accept(&output).map(StopReason::as_str), Ok(stop));
+        assert_eq!(
+            PageWalk::default().accept(&output).map(StopReason::as_str),
+            Ok(stop)
+        );
     }
 }

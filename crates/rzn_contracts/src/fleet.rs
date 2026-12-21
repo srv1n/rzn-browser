@@ -1209,7 +1209,10 @@ mod schema_tests {
     fn assert_object_schema<T: schemars::JsonSchema>() {
         let schema = serde_json::to_value(schemars::schema_for!(T)).unwrap_or_default();
         assert_eq!(schema.get("type"), Some(&Value::from("object")), "{schema}");
-        assert!(schema.get("properties").is_some_and(Value::is_object), "{schema}");
+        assert!(
+            schema.get("properties").is_some_and(Value::is_object),
+            "{schema}"
+        );
     }
 
     #[test]

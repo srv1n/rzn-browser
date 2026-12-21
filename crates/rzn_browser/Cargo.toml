@@ -31,7 +31,7 @@ tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["fmt", "std", "tracing-log"] }
 dirs = "5.0"
 dotenvy = "0.15"
-zip = { version = "2.4", default-features = false, features = ["deflate"] }
+zip = { version = "9", default-features = false, features = ["deflate"] }
 
 # Dependencies for Titanium CLI
 anyhow = "1.0"

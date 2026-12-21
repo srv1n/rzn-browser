@@ -3301,12 +3301,20 @@ impl SupervisorState {
             if let Some(url) = &requested_url {
                 request["url"] = json!(url);
             }
-            for key in ["idle_timeout_ms", "idleTimeoutMs", "tab_ref", "tab_id", "current_tab_id", "mcp_request_id"] {
+            for key in [
+                "idle_timeout_ms",
+                "idleTimeoutMs",
+                "tab_ref",
+                "tab_id",
+                "current_tab_id",
+                "mcp_request_id",
+            ] {
                 if let Some(value) = params.get(key) {
                     request[key] = value.clone();
                 }
             }
-            let Some(extension) = self.try_call_native_bridge("session_open", request).await? else {
+            let Some(extension) = self.try_call_native_bridge("session_open", request).await?
+            else {
                 return Ok(None);
             };
             if !response_success(&extension) {
@@ -3324,7 +3332,11 @@ impl SupervisorState {
                 return Err(anyhow!("Extension returned an invalid agent session acknowledgment; update the extension and retry"));
             }
             if self.mcp_request_cancelled(&params).await {
-                return Ok(Some(with_run_result("browser.session_open", bridge_cancelled_response("session_open"), true)));
+                return Ok(Some(with_run_result(
+                    "browser.session_open",
+                    bridge_cancelled_response("session_open"),
+                    true,
+                )));
             }
             guard.disarm();
             return Ok(Some(with_run_result(
@@ -3413,7 +3425,10 @@ impl SupervisorState {
             params["keep_window"] =
                 Value::Bool(failed && self.settings.get().fleet_keep_window_on_failure);
         }
-        if lifecycle.as_ref().is_some_and(BrowserSessionLifecycle::is_agent) {
+        if lifecycle
+            .as_ref()
+            .is_some_and(BrowserSessionLifecycle::is_agent)
+        {
             params["agent_session"] = json!(true);
         }
 
@@ -3501,7 +3516,10 @@ impl SupervisorState {
                 true,
             )));
         }
-        match self.try_agent_bridge("execute_step", params, None, None).await {
+        match self
+            .try_agent_bridge("execute_step", params, None, None)
+            .await
+        {
             Ok(value) => Ok(value),
             Err(err) if is_native_bridge_transient_dispatch_error(&err.to_string()) => {
                 let message = err.to_string();
@@ -3577,21 +3595,32 @@ impl SupervisorState {
         let session_id = session_id_from_params(&payload)
             .or_else(|| data.as_ref().and_then(session_id_from_params));
         let lifecycle = if let Some(id) = &session_id {
-            self.sessions.lock().await.get(id).map(|session| session.lifecycle.clone())
+            self.sessions
+                .lock()
+                .await
+                .get(id)
+                .map(|session| session.lifecycle.clone())
         } else {
             None
         };
         if let Some(id) = &session_id {
             if lifecycle.is_none() {
-                return Ok(Some(with_run_result(cmd, json!({
-                    "ok":false,"success":false,"error_code":"session_lost",
-                    "error":"Open a new browser session before retrying.",
-                    "error_msg":"Open a new browser session before retrying."
-                }), true)));
+                return Ok(Some(with_run_result(
+                    cmd,
+                    json!({
+                        "ok":false,"success":false,"error_code":"session_lost",
+                        "error":"Open a new browser session before retrying.",
+                        "error_msg":"Open a new browser session before retrying."
+                    }),
+                    true,
+                )));
             }
             payload["session_id"] = json!(id);
         }
-        if lifecycle.as_ref().is_none_or(BrowserSessionLifecycle::is_agent) {
+        if lifecycle
+            .as_ref()
+            .is_none_or(BrowserSessionLifecycle::is_agent)
+        {
             payload["agent_session"] = json!(true);
             if let Some(data) = data.as_mut() {
                 data["agent_session"] = json!(true);
@@ -3603,14 +3632,20 @@ impl SupervisorState {
 
         let (mut target, timeout, req_id) = match routing {
             Some(routing) => routing,
-            None => (normalized_bridge_target_from_params(&mut payload)?, None, None),
+            None => (
+                normalized_bridge_target_from_params(&mut payload)?,
+                None,
+                None,
+            ),
         };
         if target == BridgeTarget::Default {
             if let Some(id) = &session_id {
                 target = BridgeTarget::SessionId(id.clone());
             }
         }
-        let result = self.try_call_native_bridge_raw_with_target(cmd, payload, data, timeout, req_id, target).await?;
+        let result = self
+            .try_call_native_bridge_raw_with_target(cmd, payload, data, timeout, req_id, target)
+            .await?;
         if let Some(value) = &result {
             if value["error_code"] == "session_lost" {
                 if let Some(id) = &session_id {
@@ -8675,7 +8710,9 @@ mod tests {
                 let request = serde_json::from_slice(&rx.recv().await.unwrap()).unwrap();
                 acknowledge_agent_open_for_test(state, bridge_id, request).await;
             })
-        }).await.expect("agent session open completed");
+        })
+        .await
+        .expect("agent session open completed");
         let opened = opened.unwrap();
         assert_eq!(opened["queue_position"], 1);
         opened
@@ -9722,7 +9759,10 @@ mod tests {
             let request: Value = serde_json::from_slice(&rx.recv().await.unwrap()).unwrap();
             let request = if request["params"]["cmd"] == "ping" {
                 let response = current_bridge_ping_response(request["id"].clone(), "fresh-build");
-                assert!(complete_bridge_response_for_test(&state_for_bridge, "late-bridge", &response).await);
+                assert!(
+                    complete_bridge_response_for_test(&state_for_bridge, "late-bridge", &response)
+                        .await
+                );
                 serde_json::from_slice(&rx.recv().await.unwrap()).unwrap()
             } else {
                 request
@@ -12273,21 +12313,53 @@ mod tests {
     async fn agent_session_callers_route_open_steps_snapshot_and_close() {
         let state = SupervisorState::new(test_config());
         let (tx, mut rx) = mpsc::unbounded_channel();
-        state.register_native_bridge("agent-bridge".into(), tx).await;
+        state
+            .register_native_bridge("agent-bridge".into(), tx)
+            .await;
         let url = "http://127.0.0.1:4321/fixture";
         let exercise = async {
-            let open = state.dispatch("browser.session_open", json!({"url":url,"idle_timeout_ms":9000})).await.unwrap();
+            let open = state
+                .dispatch(
+                    "browser.session_open",
+                    json!({"url":url,"idle_timeout_ms":9000}),
+                )
+                .await
+                .unwrap();
             let id = open["session_id"].as_str().unwrap();
             assert_eq!(open["queue_position"], 1);
-            let step = state.dispatch("browser.execute_step", json!({"session_id":id,"step":{"type":"get_current_url"}})).await.unwrap();
+            let step = state
+                .dispatch(
+                    "browser.execute_step",
+                    json!({"session_id":id,"step":{"type":"get_current_url"}}),
+                )
+                .await
+                .unwrap();
             assert_eq!(step["result"]["url"], url);
-            let snapshot = state.dispatch("browser.snapshot", json!({"session_id":id})).await.unwrap();
+            let snapshot = state
+                .dispatch("browser.snapshot", json!({"session_id":id}))
+                .await
+                .unwrap();
             assert_eq!(snapshot["result"]["dom_hash"], "fixture-hash");
-            let observe = state.dispatch("browser.static_command", json!({"cmd":"observe","data":{"session_id":id},"payload":{}})).await.unwrap();
+            let observe = state
+                .dispatch(
+                    "browser.static_command",
+                    json!({"cmd":"observe","data":{"session_id":id},"payload":{}}),
+                )
+                .await
+                .unwrap();
             assert_eq!(observe["result"]["candidate_count"], 1);
-            let closed = state.dispatch("browser.session_close", json!({"session_id":id})).await.unwrap();
+            let closed = state
+                .dispatch("browser.session_close", json!({"session_id":id}))
+                .await
+                .unwrap();
             assert_eq!(closed["tab_closed"], true);
-            let stale = state.dispatch("browser.execute_step", json!({"session_id":id,"step":{"type":"get_current_url"}})).await.unwrap();
+            let stale = state
+                .dispatch(
+                    "browser.execute_step",
+                    json!({"session_id":id,"step":{"type":"get_current_url"}}),
+                )
+                .await
+                .unwrap();
             assert_eq!(stale["error_code"], "session_lost");
         };
         let worker = async {
@@ -12307,11 +12379,18 @@ mod tests {
                 assert_eq!(request["params"]["payload"]["agent_session"], true);
                 assert_eq!(request["params"]["payload"]["session_id"], id);
                 let reply = json!({"jsonrpc":"2.0","id":request["id"],"result":{"success":true,"result":result}});
-                assert!(complete_bridge_response_for_test(&state,"agent-bridge",&reply).await);
+                assert!(complete_bridge_response_for_test(&state, "agent-bridge", &reply).await);
             }
         };
-        timeout(Duration::from_secs(5), async { tokio::join!(exercise, worker); }).await.unwrap();
-        assert!(rx.try_recv().is_err(), "a closed session must not reach the worker");
+        timeout(Duration::from_secs(5), async {
+            tokio::join!(exercise, worker);
+        })
+        .await
+        .unwrap();
+        assert!(
+            rx.try_recv().is_err(),
+            "a closed session must not reach the worker"
+        );
     }
 
     #[tokio::test]
@@ -12439,7 +12518,8 @@ mod tests {
             .expect("fleet close joins")
             .expect("fleet close succeeds");
 
-        let local = open_agent_session_for_test(&state, "chrome-bridge", &mut chrome_rx, json!({})).await;
+        let local =
+            open_agent_session_for_test(&state, "chrome-bridge", &mut chrome_rx, json!({})).await;
         let local_session_id = local
             .get("session_id")
             .and_then(Value::as_str)
@@ -12497,7 +12577,8 @@ mod tests {
         )
         .await;
 
-        let session_open = open_agent_session_for_test(&state, "chrome-bridge", &mut chrome_rx, json!({})).await;
+        let session_open =
+            open_agent_session_for_test(&state, "chrome-bridge", &mut chrome_rx, json!({})).await;
         let session_id = session_open
             .get("session_id")
             .and_then(Value::as_str)
@@ -12806,7 +12887,13 @@ mod tests {
         )
         .await;
 
-        let opened = open_agent_session_for_test(&state, "chrome-bridge", &mut chrome_rx, json!({"browser":"chrome"})).await;
+        let opened = open_agent_session_for_test(
+            &state,
+            "chrome-bridge",
+            &mut chrome_rx,
+            json!({"browser":"chrome"}),
+        )
+        .await;
         let session_id = opened
             .get("session_id")
             .and_then(Value::as_str)
@@ -12900,7 +12987,13 @@ mod tests {
         )
         .await;
 
-        let chrome_opened = open_agent_session_for_test(&state, "chrome-bridge", &mut chrome_rx, json!({"browser":"chrome"})).await;
+        let chrome_opened = open_agent_session_for_test(
+            &state,
+            "chrome-bridge",
+            &mut chrome_rx,
+            json!({"browser":"chrome"}),
+        )
+        .await;
         assert_eq!(
             chrome_opened
                 .pointer("/resolved_browser_target/browser")
@@ -12912,7 +13005,13 @@ mod tests {
             .and_then(Value::as_str)
             .expect("chrome session id")
             .to_string();
-        let edge_opened = open_agent_session_for_test(&state, "edge-bridge", &mut edge_rx, json!({"browser":"edge"})).await;
+        let edge_opened = open_agent_session_for_test(
+            &state,
+            "edge-bridge",
+            &mut edge_rx,
+            json!({"browser":"edge"}),
+        )
+        .await;
         assert_eq!(
             edge_opened
                 .pointer("/resolved_browser_target/browser")
@@ -13142,7 +13241,13 @@ mod tests {
         )
         .await;
 
-        let opened = open_agent_session_for_test(&state, "chrome-retired", &mut retired_chrome_rx, json!({"browser":"chrome"})).await;
+        let opened = open_agent_session_for_test(
+            &state,
+            "chrome-retired",
+            &mut retired_chrome_rx,
+            json!({"browser":"chrome"}),
+        )
+        .await;
         let session_id = opened
             .get("session_id")
             .and_then(Value::as_str)
@@ -13658,7 +13763,8 @@ mod tests {
             Some(&json!(orphan_id))
         );
 
-        let session = open_agent_session_for_test(&state, "session-bridge", &mut bridge_rx, json!({})).await;
+        let session =
+            open_agent_session_for_test(&state, "session-bridge", &mut bridge_rx, json!({})).await;
         let session_id = session
             .pointer("/result/session_id")
             .or_else(|| session.get("session_id"))

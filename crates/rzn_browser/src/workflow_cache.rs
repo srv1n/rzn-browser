@@ -22,7 +22,6 @@ use std::time::{Duration, SystemTime};
 use async_trait::async_trait;
 use serde_json::Value;
 
-
 use rzn_contracts::fleet::FleetWorkflowFetchResponse;
 
 /// Content hash of a manifest: sha256 hex over the compact `serde_json`
@@ -153,7 +152,11 @@ impl WorkflowCache {
     }
 
     /// Where `(workflow_id, content_hash)` is stored, once `get` has put it there.
-    pub fn manifest_path(&self, workflow_id: &str, content_hash: &str) -> Result<PathBuf, CacheError> {
+    pub fn manifest_path(
+        &self,
+        workflow_id: &str,
+        content_hash: &str,
+    ) -> Result<PathBuf, CacheError> {
         let id = sanitize_workflow_id(workflow_id)?;
         let hash = validate_content_hash(content_hash)?;
         Ok(self.path_for(&id, &hash))
@@ -733,7 +736,9 @@ mod tests {
         let manifest = serde_json::json!({ "name": "demo" });
         let hash = manifest_content_hash(&manifest);
 
-        for bad in ["../evil", "a//b", "/a", "a/", "UPPER", "", "with.dot", "sp ace"] {
+        for bad in [
+            "../evil", "a//b", "/a", "a/", "UPPER", "", "with.dot", "sp ace",
+        ] {
             let (fetcher, calls) = MockFetcher::new(manifest.clone());
             let result = cache.get(bad, &hash, &fetcher).await;
             assert!(
@@ -764,7 +769,10 @@ mod tests {
         assert_eq!(calls.load(Ordering::SeqCst), 1);
         let stored = root.join("x%2Fprofile_posts").join(format!("{hash}.json"));
         assert!(stored.exists());
-        assert_eq!(cache.manifest_path("x/profile_posts", &hash).unwrap(), stored);
+        assert_eq!(
+            cache.manifest_path("x/profile_posts", &hash).unwrap(),
+            stored
+        );
         cache.get("x/profile_posts", &hash, &fetcher).await.unwrap();
         assert_eq!(calls.load(Ordering::SeqCst), 1, "second get is a cache hit");
 

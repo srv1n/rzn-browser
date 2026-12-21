@@ -629,17 +629,30 @@ fn a_read_by_another_account_is_not_delivered() {
         let mut output = Some(json!({"type": "rzn.item/v2", "key": "x:post:1",
             "account": {"context": "account", "ref": format!("x:{handle}")}}));
         let account = take_account(&mut output).unwrap();
-        assert_eq!(output, Some(json!({"type": "rzn.item/v2", "key": "x:post:1"})));
+        assert_eq!(
+            output,
+            Some(json!({"type": "rzn.item/v2", "key": "x:post:1"}))
+        );
         account
     };
     let known = vec!["x:alice".to_string()];
     assert_eq!(capture.account_drift("x", &read_as("alice"), &known), None);
     let drift = capture.account_drift("x", &read_as("bob"), &known).unwrap();
     assert!(drift.contains("read as x:bob, expected x:alice"), "{drift}");
-    assert!(capture.account_drift("x", &ProducingAccount::Public, &known).is_some());
+    assert!(capture
+        .account_drift("x", &ProducingAccount::Public, &known)
+        .is_some());
 
     // No account known: the first read sets it, a later different one is held.
-    assert_eq!(capture.account_drift("reddit", &ProducingAccount::Unknown, &[]), None);
-    assert_eq!(capture.account_drift("reddit", &ProducingAccount::Public, &[]), None);
-    assert!(capture.account_drift("reddit", &read_as("carol"), &[]).is_some());
+    assert_eq!(
+        capture.account_drift("reddit", &ProducingAccount::Unknown, &[]),
+        None
+    );
+    assert_eq!(
+        capture.account_drift("reddit", &ProducingAccount::Public, &[]),
+        None
+    );
+    assert!(capture
+        .account_drift("reddit", &read_as("carol"), &[])
+        .is_some());
 }

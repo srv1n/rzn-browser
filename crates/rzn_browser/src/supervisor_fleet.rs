@@ -1087,7 +1087,8 @@ impl FleetLoop {
                 continue;
             }
             let sites_cleared = self.shared.pending_cleared();
-            let busy = self.state.automation_paused() || !self.state.control.active_runs().is_empty();
+            let busy =
+                self.state.automation_paused() || !self.state.control.active_runs().is_empty();
             // Ask for a job only when one can start now (the server claims what it sends) and
             // no other browser of this machine holds the machine's one job slot.
             let claim = should_claim_job(current.is_none(), false, busy)
@@ -1165,7 +1166,9 @@ impl FleetLoop {
                         self.machine.release(&self.browser);
                         if let Some(accounts) = &self.accounts {
                             sites_cleared.iter().for_each(|site| accounts.force(site));
-                            accounts.refresh_one(&self.browser, &self.machine, busy).await;
+                            accounts
+                                .refresh_one(&self.browser, &self.machine, busy)
+                                .await;
                         }
                     }
 

@@ -44,8 +44,8 @@ use std::sync::{Arc, Mutex as StdMutex, OnceLock};
 
 use anyhow::{anyhow, bail, Context, Result};
 use async_trait::async_trait;
-use rzn_contracts::listing::ProducingAccount;
 use rzn_contracts::job::{manifest_content_hash, JobEnvelope, JobOptions, JobSnapshot};
+use rzn_contracts::listing::ProducingAccount;
 use rzn_contracts::workflow::parse_tab_ref;
 use serde::Deserialize;
 use serde_json::{json, Value};
@@ -126,7 +126,9 @@ impl Targets for SignedIn {
         if settings.capture_index.is_empty() || settings.capture_source.is_empty() {
             bail!("choose the index and pushed source for captured pages in Settings");
         }
-        if crate::supervisor_fleet::fleet_status_rpc(&serde_json::json!({}))["state"] == "stopped_revoked" {
+        if crate::supervisor_fleet::fleet_status_rpc(&serde_json::json!({}))["state"]
+            == "stopped_revoked"
+        {
             bail!("this browser was signed out from the app; sign in again on the Account page");
         }
         let (server_url, token) = crate::fleet_cli::signin::access_token().await?;
@@ -386,7 +388,10 @@ impl Capture {
             known.to_vec()
         };
         (!expected.iter().any(|name| name == found)).then(|| {
-            format!("account changed: {system} was read as {found}, expected {}", expected.join(" or "))
+            format!(
+                "account changed: {system} was read as {found}, expected {}",
+                expected.join(" or ")
+            )
         })
     }
 
@@ -789,12 +794,14 @@ pub(super) fn reader_for(url: &str) -> Option<Reader> {
         if segments.first() == Some(&"pulse") && segments.len() == 2 {
             return reader(WEB_PAGE_WORKFLOW, "url", false);
         }
-        let list = match segments.as_slice() {
-            ["feed"] | ["in", _] => true,
-            ["in", _, "recent-activity", ..] => true,
-            ["company" | "showcase", _] | ["company" | "showcase", _, "posts"] => true,
-            _ => false,
-        };
+        let list = matches!(
+            segments.as_slice(),
+            ["feed"]
+                | ["in", _]
+                | ["in", _, "recent-activity", ..]
+                | ["company" | "showcase", _]
+                | ["company" | "showcase", _, "posts"]
+        );
         return if list {
             reader("linkedin/open", "url", true)
         } else {

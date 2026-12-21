@@ -160,7 +160,14 @@ async fn sign_in(
     let path = session_path(config_path);
     write_session(&path, server_url, &granted.refresh_token)?;
     cache(&path, server_url, &granted).await;
-    enroll_browser(client, server_url, &granted.access_token, config_path, browser).await
+    enroll_browser(
+        client,
+        server_url,
+        &granted.access_token,
+        config_path,
+        browser,
+    )
+    .await
 }
 
 /// Enroll `browser` as its own device: mint a one-time code with the user's access token and
@@ -315,11 +322,18 @@ async fn sign_out_at(
     let path = session_path(config_path);
     let config = read_fleet_config(config_path)?.unwrap_or_default();
     let devices: Vec<String> = match browser {
-        Some(id) => config.browsers.get(id).map(|d| d.device_id.clone()).into_iter().collect(),
-        None => config.browsers.values().map(|d| d.device_id.clone()).chain(
-            Some(config.device_id.clone()).filter(|id| !id.is_empty()),
-        )
-        .collect(),
+        Some(id) => config
+            .browsers
+            .get(id)
+            .map(|d| d.device_id.clone())
+            .into_iter()
+            .collect(),
+        None => config
+            .browsers
+            .values()
+            .map(|d| d.device_id.clone())
+            .chain(Some(config.device_id.clone()).filter(|id| !id.is_empty()))
+            .collect(),
     };
     let session = read_session(&path)?;
     let mut revoked = 0;
@@ -327,7 +341,11 @@ async fn sign_out_at(
         if let Ok((server_url, token)) = access_token_at(client, config_path).await {
             for device_id in &devices {
                 let url = format!("{server_url}/v1/fleet/devices/{device_id}/revoke");
-                let sent = client.post(&url).bearer_auth(&token).json(&json!({})).send();
+                let sent = client
+                    .post(&url)
+                    .bearer_auth(&token)
+                    .json(&json!({}))
+                    .send();
                 revoked += usize::from(sent.await.is_ok_and(|r| r.status().is_success()));
             }
         }
@@ -380,8 +398,13 @@ fn status_rpc(params: &Value) -> Result<Value> {
     let session = read_session(&session_path(&config_path))?;
     let browser = browser_param(params);
     let device = match browser {
-        Some(id) => config.browsers.get(id).map(|d| (d.device_id.clone(), d.name.clone())),
-        None => config.any_device().map(|d| (d.0.to_string(), String::new())),
+        Some(id) => config
+            .browsers
+            .get(id)
+            .map(|d| (d.device_id.clone(), d.name.clone())),
+        None => config
+            .any_device()
+            .map(|d| (d.0.to_string(), String::new())),
     };
     let known = !config.server_url.is_empty();
     Ok(json!({
