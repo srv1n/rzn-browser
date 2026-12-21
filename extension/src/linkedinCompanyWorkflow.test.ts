@@ -11,7 +11,13 @@ function harness(document: any, frames: any[][] = []) {
   const sessionStorage = { getItem: (k: string) => store.get(k) || null, setItem: (k: string, v: string) => store.set(k, v), removeItem: (k: string) => store.delete(k) };
   const location = { origin: 'https://www.linkedin.com', href: 'https://www.linkedin.com/company/stripe/posts/', assign: (url: string) => { location.href = url; } };
   let frame = 0;
-  const window = { innerHeight: 1000, scrollBy: () => { throw new Error('the page scrolls inside main#workspace, not the window'); } };
+  // LinkedIn clears web storage between its pages, so the workflow stashes its state in window.name.
+  const window = {
+    innerHeight: 1000,
+    scrollBy: () => { throw new Error('the page scrolls inside main#workspace, not the window'); },
+    get name() { return JSON.stringify(Object.fromEntries(store)); },
+    set name(value: string) { store.clear(); for (const [k, v] of Object.entries(JSON.parse(value))) store.set(k, String(v)); },
+  };
   const pane = {
     scrollTop: 0, scrollHeight: 6000, clientHeight: 1000, scrolls: 0,
     scrollBy(_x: number, dy: number) { pane.scrolls++; pane.scrollTop = Math.min(pane.scrollHeight - pane.clientHeight, pane.scrollTop + dy); frame++; },
