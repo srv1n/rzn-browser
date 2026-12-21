@@ -3322,7 +3322,8 @@ async function injectedRznScriptingEval(
       const s = scripts[i] as HTMLScriptElement;
       if (s.nonce) return s.nonce;
     }
-    return null;
+    // Kept by scriptNonce.ts for pages that delete their scripts after boot.
+    return (window as any).__rzn_script_nonce || null;
   };
 
   const nonce = findNonce();

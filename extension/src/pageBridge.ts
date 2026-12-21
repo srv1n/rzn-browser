@@ -8,11 +8,18 @@
 
 import { RZN_BUILD_SIGNATURE, RZN_PAGE_TEST_BRIDGE_ENABLED } from './buildInfo';
 import { installPageCapture } from './pageCapture';
+import { SCRIPT_NONCE_KEY, rememberScriptNonce } from './scriptNonce';
 
 // capture_responses' page backend: wrap fetch and XMLHttpRequest before the page's own scripts
 // run, in the top frame only (the debugger backend also watches only the top target).
 try {
   if (window === window.top) installPageCapture(window);
+} catch {
+  // Never break the page.
+}
+
+try {
+  rememberScriptNonce(window);
 } catch {
   // Never break the page.
 }
@@ -240,7 +247,7 @@ function findPageScriptNonce(): string | null {
   for (const s of Array.from(scripts) as HTMLScriptElement[]) {
     if (s.nonce) return s.nonce;
   }
-  return null;
+  return (window as any)[SCRIPT_NONCE_KEY] || null;
 }
 
 async function runViaScriptTag(
