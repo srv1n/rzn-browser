@@ -55,6 +55,9 @@ pub struct CapabilityCatalogEntry {
     pub workflow_path: String,
     pub manifest_version: String,
     pub content_hash: String,
+    /// The manifest's own `version` field (the workflow revision, not the contract version).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub version: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub description: Option<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -135,6 +138,7 @@ struct WorkflowEntry {
     relative_stem: String,
     name: Option<String>,
     description: Option<String>,
+    version: Option<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -748,16 +752,36 @@ fn is_fixture_relative_path(relative_path: &str) -> bool {
 }
 
 fn collect_workflow_entries() -> Result<Vec<WorkflowEntry>> {
-    let mut entries = collect_all_workflow_entries()?;
-    entries.sort_by(|a, b| {
-        source_rank(&a.source)
-            .cmp(&source_rank(&b.source))
+    Ok(effective_workflow_entries(collect_all_workflow_entries()?))
+}
+
+/// One entry per workflow id: the one with the best [`precedence_ranks`].
+fn effective_workflow_entries(entries: Vec<WorkflowEntry>) -> Vec<WorkflowEntry> {
+    let ranks = precedence_ranks(
+        &entries
+            .iter()
+            .map(|entry| {
+                (
+                    entry.id.as_str(),
+                    entry.source.as_str(),
+                    entry.version.as_deref(),
+                )
+            })
+            .collect::<Vec<_>>(),
+    );
+    let mut ranked = ranks.into_iter().zip(entries).collect::<Vec<_>>();
+    ranked.sort_by(|(rank_a, a), (rank_b, b)| {
+        rank_a
+            .cmp(rank_b)
             .then_with(|| a.id.cmp(&b.id))
             .then_with(|| a.path.cmp(&b.path))
     });
     let mut seen_ids: HashSet<String> = HashSet::new();
-    entries.retain(|entry| seen_ids.insert(entry.id.clone()));
-    Ok(entries)
+    ranked
+        .into_iter()
+        .map(|(_, entry)| entry)
+        .filter(|entry| seen_ids.insert(entry.id.clone()))
+        .collect()
 }
 
 fn collect_all_workflow_entries() -> Result<Vec<WorkflowEntry>> {
@@ -888,6 +912,7 @@ fn collect_capability_entries_from_records(
             workflow_path: record.path.to_string_lossy().to_string(),
             manifest_version,
             content_hash: record.content_hash.clone(),
+            version: manifest_revision(&record.value),
             description: manifest.description.or(manifest.summary),
             effects: manifest_side_effect_classes(&manifest.side_effects),
         });
@@ -929,25 +954,38 @@ fn manifest_side_effect_classes(side_effects: &[Value]) -> Vec<String> {
 fn effective_capability_entries(
     entries: Vec<CapabilityCatalogEntry>,
 ) -> Vec<CapabilityCatalogEntry> {
+    let ranks = precedence_ranks(
+        &entries
+            .iter()
+            .map(|entry| {
+                (
+                    (entry.system.as_str(), entry.capability_id.as_str()),
+                    entry.source.as_str(),
+                    entry.version.as_deref(),
+                )
+            })
+            .collect::<Vec<_>>(),
+    );
     let mut best_rank_by_route: BTreeMap<(String, String), usize> = BTreeMap::new();
-    for entry in &entries {
+    for (entry, rank) in entries.iter().zip(&ranks) {
         let key = (entry.system.clone(), entry.capability_id.clone());
-        let rank = source_rank(&entry.source);
         best_rank_by_route
             .entry(key)
-            .and_modify(|best| *best = (*best).min(rank))
-            .or_insert(rank);
+            .and_modify(|best| *best = (*best).min(*rank))
+            .or_insert(*rank);
     }
 
     entries
         .into_iter()
-        .filter(|entry| {
+        .zip(ranks)
+        .filter(|(entry, rank)| {
             let key = (entry.system.clone(), entry.capability_id.clone());
             best_rank_by_route
                 .get(&key)
-                .map(|best| source_rank(&entry.source) == *best)
+                .map(|best| rank == best)
                 .unwrap_or(true)
         })
+        .map(|(entry, _)| entry)
         .collect()
 }
 
@@ -973,35 +1011,37 @@ fn push_duplicate_capability_route_issues(
 fn effective_capability_manifest_record_paths(
     records: &[CapabilityManifestRecord],
 ) -> BTreeSet<PathBuf> {
-    let mut best_rank_by_route: BTreeMap<(String, String), usize> = BTreeMap::new();
-    let mut keyed_records: Vec<(PathBuf, usize, Vec<(String, String)>)> = Vec::new();
     let mut effective_paths = BTreeSet::new();
-
+    // One row per (record, route key); a record is effective when it wins any of its routes.
+    let mut keyed: Vec<(&PathBuf, (String, String), &str, Option<String>)> = Vec::new();
     for record in records {
         let keys = capability_manifest_route_keys(record);
         if keys.is_empty() {
             effective_paths.insert(record.path.clone());
             continue;
         }
-
-        let rank = source_rank(&record.source);
-        for key in &keys {
-            best_rank_by_route
-                .entry(key.clone())
-                .and_modify(|best| *best = (*best).min(rank))
-                .or_insert(rank);
+        let version = manifest_revision(&record.value);
+        for key in keys {
+            keyed.push((&record.path, key, record.source.as_str(), version.clone()));
         }
-        keyed_records.push((record.path.clone(), rank, keys));
     }
 
-    for (path, rank, keys) in keyed_records {
-        if keys.iter().any(|key| {
-            best_rank_by_route
-                .get(key)
-                .map(|best| *best == rank)
-                .unwrap_or(true)
-        }) {
-            effective_paths.insert(path);
+    let ranks = precedence_ranks(
+        &keyed
+            .iter()
+            .map(|(_, key, source, version)| (key, *source, version.as_deref()))
+            .collect::<Vec<_>>(),
+    );
+    let mut best_rank_by_route: BTreeMap<&(String, String), usize> = BTreeMap::new();
+    for ((_, key, _, _), rank) in keyed.iter().zip(&ranks) {
+        best_rank_by_route
+            .entry(key)
+            .and_modify(|best| *best = (*best).min(*rank))
+            .or_insert(*rank);
+    }
+    for ((path, key, _, _), rank) in keyed.iter().zip(&ranks) {
+        if best_rank_by_route.get(key) == Some(rank) {
+            effective_paths.insert((*path).clone());
         }
     }
 
@@ -1062,7 +1102,19 @@ fn collect_capability_manifest_records(
 
 fn repo_local_workflows_dir() -> Option<PathBuf> {
     let workflows_dir = std::env::current_dir().ok()?.join("workflows");
-    workflows_dir.is_dir().then_some(workflows_dir)
+    if workflows_dir.is_dir() {
+        return Some(workflows_dir);
+    }
+    // Unit tests run from the crate folder; they read the checkout's catalog, never the
+    // machine's installed one, so they pass the same on a fresh CI runner.
+    #[cfg(test)]
+    {
+        let checkout = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../workflows");
+        if checkout.is_dir() {
+            return Some(checkout);
+        }
+    }
+    None
 }
 
 fn collect_capability_manifest_records_from_root(
@@ -1150,12 +1202,21 @@ fn build_named_workflow_entries(
     }
 
     let mut results = Vec::new();
-    for ((_system, _workflow), mut group) in grouped {
-        group.sort_by(|a, b| {
-            source_rank(&a.source)
-                .cmp(&source_rank(&b.source))
-                .then_with(|| a.path.cmp(&b.path))
+    for ((_system, _workflow), group) in grouped {
+        let ranks = precedence_ranks(
+            &group
+                .iter()
+                .map(|entry| ((), entry.source.as_str(), entry.version.as_deref()))
+                .collect::<Vec<_>>(),
+        );
+        let mut ranked = ranks.into_iter().zip(group).collect::<Vec<_>>();
+        ranked.sort_by(|(rank_a, a), (rank_b, b)| {
+            rank_a.cmp(rank_b).then_with(|| a.path.cmp(&b.path))
         });
+        let group = ranked
+            .into_iter()
+            .map(|(_, entry)| entry)
+            .collect::<Vec<_>>();
 
         let winning_source = group.first().map(|entry| entry.source.clone());
         let overridden_sources: Vec<String> = group
@@ -1214,6 +1275,7 @@ fn build_named_workflow_entries(
         a.system
             .cmp(&b.system)
             .then_with(|| a.workflow.cmp(&b.workflow))
+            .then_with(|| b.effective.cmp(&a.effective))
             .then_with(|| source_rank(&a.source).cmp(&source_rank(&b.source)))
             .then_with(|| a.path.cmp(&b.path))
     });
@@ -1276,6 +1338,7 @@ fn collect_entries_from_root(
             relative_stem,
             name: Some(manifest.name),
             description: manifest.description.or(manifest.summary),
+            version: manifest_revision(&value),
         });
     }
     entries.sort_by(|a, b| {
@@ -1343,14 +1406,89 @@ fn read_workflow_identity_metadata(path: &Path) -> Option<WorkflowIdentity> {
     }
 }
 
+/// Static precedence of a catalog source; lower wins. Rank 2 is left free for a builtin copy
+/// promoted over an older fleet copy (see [`precedence_ranks`]).
 fn source_rank(source: &str) -> usize {
     match source {
         "repo" => 0,
         "user" => 1,
-        "fleet" => 2,
-        "builtin" => 3,
-        _ => 4,
+        "fleet" => 3,
+        "builtin" => 4,
+        _ => 5,
     }
+}
+
+/// Rank of a builtin copy that carries a newer manifest `version` than every fleet copy of the
+/// same workflow: above fleet, still below repo and user overrides.
+const PROMOTED_BUILTIN_RANK: usize = 2;
+
+/// Effective precedence rank of each `(key, source, version)` item, index-aligned with `items`;
+/// lower wins. Items with the same `key` compete for one workflow id or capability route.
+///
+/// This is [`source_rank`] with one exception between `fleet` and `builtin`: a builtin copy
+/// whose `version` is a strictly higher semver than every fleet copy of the same key outranks
+/// fleet, so a stale held fleet copy cannot shadow a freshly pulled builtin catalog. When any
+/// version is missing, unparseable or equal, fleet keeps winning. repo and user always win.
+/// Fleet jobs never come through here: they run the manifest the server named by content hash.
+fn precedence_ranks<K: Ord>(items: &[(K, &str, Option<&str>)]) -> Vec<usize> {
+    // Per key: None once any fleet copy has no parseable version (fleet then always wins).
+    let mut newest_fleet: BTreeMap<&K, Option<(u64, u64, u64)>> = BTreeMap::new();
+    for (key, source, version) in items {
+        if *source == "fleet" {
+            let parsed = version.and_then(parse_manifest_version);
+            newest_fleet
+                .entry(key)
+                .and_modify(|best| *best = best.zip(parsed).map(|(a, b)| a.max(b)))
+                .or_insert(parsed);
+        }
+    }
+    items
+        .iter()
+        .map(|(key, source, version)| {
+            let promoted = *source == "builtin"
+                && matches!(
+                    (newest_fleet.get(key), version.and_then(parse_manifest_version)),
+                    (Some(Some(fleet)), Some(builtin)) if builtin > *fleet
+                );
+            if promoted {
+                PROMOTED_BUILTIN_RANK
+            } else {
+                source_rank(source)
+            }
+        })
+        .collect()
+}
+
+/// `MAJOR[.MINOR[.PATCH]]` (optional leading `v`, build metadata ignored). A pre-release or
+/// any other shape is unparseable, which keeps the default source order.
+fn parse_manifest_version(raw: &str) -> Option<(u64, u64, u64)> {
+    let raw = raw.trim();
+    let core = raw.strip_prefix('v').unwrap_or(raw);
+    let core = core.split('+').next().unwrap_or(core);
+    let parts = core
+        .split('.')
+        .map(|part| {
+            (!part.is_empty() && part.bytes().all(|b| b.is_ascii_digit()))
+                .then(|| part.parse::<u64>().ok())
+                .flatten()
+        })
+        .collect::<Option<Vec<_>>>()?;
+    match parts.as_slice() {
+        [major] => Some((*major, 0, 0)),
+        [major, minor] => Some((*major, *minor, 0)),
+        [major, minor, patch] => Some((*major, *minor, *patch)),
+        _ => None,
+    }
+}
+
+/// The manifest's workflow revision (`version`), as opposed to its contract `schema_version`.
+fn manifest_revision(value: &Value) -> Option<String> {
+    value
+        .get("version")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .map(str::to_string)
 }
 
 fn normalize_relative_path(path: &Path) -> String {
@@ -1422,18 +1560,19 @@ fn is_true(value: &bool) -> bool {
 mod tests {
     use super::{
         build_named_workflow_entries, collect_capability_entries_from_records,
-        collect_capability_manifest_records_from_root, collect_json_files,
-        detect_catalog_source_root, effective_capability_entries,
-        effective_capability_manifest_record_paths, find_matching_workflow_entry,
-        install_builtin_catalog_to_root, is_fixture_catalog_path, is_manifest_value,
-        normalize_capability_id, push_duplicate_capability_route_issues,
-        resolve_workflow_reference, validate_manifest_contracts, validate_workflow_file,
-        CapabilityCatalogEntry, CapabilityCatalogQuery, CapabilityManifestRecord,
-        CatalogValidationLevel, WorkflowCatalogQuery, WorkflowEntry,
+        collect_capability_manifest_records_from_root, collect_entries_from_root,
+        collect_json_files, detect_catalog_source_root, effective_capability_entries,
+        effective_capability_manifest_record_paths, effective_workflow_entries,
+        find_matching_workflow_entry, install_builtin_catalog_to_root, is_fixture_catalog_path,
+        is_manifest_value, normalize_capability_id, parse_manifest_version,
+        push_duplicate_capability_route_issues, resolve_workflow_reference,
+        validate_manifest_contracts, validate_workflow_file, CapabilityCatalogEntry,
+        CapabilityCatalogQuery, CapabilityManifestRecord, CatalogValidationLevel,
+        WorkflowCatalogQuery, WorkflowEntry,
     };
     use std::collections::BTreeSet;
     use std::fs;
-    use std::path::PathBuf;
+    use std::path::{Path, PathBuf};
     use uuid::Uuid;
 
     fn temp_dir(prefix: &str) -> PathBuf {
@@ -1588,6 +1727,7 @@ mod tests {
             relative_stem: format!("{}/{}", system, workflow),
             name: None,
             description: None,
+            version: None,
         }
     }
 
@@ -1614,6 +1754,7 @@ mod tests {
             workflow_path: format!("/tmp/{source}-{suffix}.json"),
             manifest_version: "rzn.workflow_manifest".to_string(),
             content_hash: suffix.to_string(),
+            version: None,
             description: None,
             effects: Vec::new(),
         }
@@ -1848,6 +1989,133 @@ mod tests {
         assert!(!effective_paths.contains(&shadowed_builtin.path));
         assert!(effective_paths.contains(&repo_duplicate_a.path));
         assert!(effective_paths.contains(&repo_duplicate_b.path));
+    }
+
+    fn write_versioned_manifest(root: &Path, workflow: &str, version: &str) {
+        fs::create_dir_all(root.join("x")).expect("create system dir");
+        let manifest = serde_json::json!({
+            "schema_version": "rzn.workflow_manifest",
+            "id": format!("x/{workflow}"),
+            "name": workflow,
+            "version": version,
+            "system": "x",
+            "capability": format!("x.{workflow}"),
+            "result": {}
+        });
+        fs::write(
+            root.join("x").join(format!("{workflow}.json")),
+            serde_json::to_string(&manifest).expect("serialize manifest"),
+        )
+        .expect("write manifest");
+    }
+
+    #[test]
+    fn newer_manifest_version_decides_between_fleet_and_builtin_only() {
+        let user = temp_dir("rzn_catalog_version_user");
+        let fleet = temp_dir("rzn_catalog_version_fleet");
+        let builtin = temp_dir("rzn_catalog_version_builtin");
+        // profile-posts: stale fleet copy, newer builtin -> builtin wins.
+        write_versioned_manifest(&fleet, "profile-posts", "2.0.0");
+        write_versioned_manifest(&builtin, "profile-posts", "2.2.0");
+        // open: newer fleet copy -> fleet wins.
+        write_versioned_manifest(&fleet, "open", "3.1.0");
+        write_versioned_manifest(&builtin, "open", "3.0.9");
+        // search: equal versions -> default order, fleet wins.
+        write_versioned_manifest(&fleet, "search", "1.0.0");
+        write_versioned_manifest(&builtin, "search", "1.0.0");
+        // thread: unparseable fleet version -> default order, fleet wins.
+        write_versioned_manifest(&fleet, "thread", "next");
+        write_versioned_manifest(&builtin, "thread", "9.0.0");
+        // listing: an old user override beats both.
+        write_versioned_manifest(&user, "listing", "0.1.0");
+        write_versioned_manifest(&fleet, "listing", "1.0.0");
+        write_versioned_manifest(&builtin, "listing", "5.0.0");
+
+        let expected = [
+            ("x/profile-posts", "builtin"),
+            ("x/open", "fleet"),
+            ("x/search", "fleet"),
+            ("x/thread", "fleet"),
+            ("x/listing", "user"),
+        ];
+
+        // Run resolution (`collect_workflow_entries`).
+        let mut entries = Vec::new();
+        collect_entries_from_root("user", &user, &mut entries).expect("collect user");
+        collect_entries_from_root("fleet", &fleet, &mut entries).expect("collect fleet");
+        collect_entries_from_root("builtin", &builtin, &mut entries).expect("collect builtin");
+        let effective = effective_workflow_entries(entries.clone());
+        assert_eq!(effective.len(), expected.len());
+        for (id, source) in expected {
+            let entry = find_matching_workflow_entry(&effective, id, id).expect("resolved");
+            assert_eq!(entry.source, source, "run resolution of {id}");
+        }
+
+        // Listing (`workflow list`).
+        let listed = build_named_workflow_entries(entries, &WorkflowCatalogQuery::default());
+        for (id, source) in expected {
+            let entry = listed.iter().find(|entry| entry.id == id).expect("listed");
+            assert_eq!(entry.source, source, "listing of {id}");
+            assert!(entry.effective);
+        }
+        let all = build_named_workflow_entries(
+            effective.clone(),
+            &WorkflowCatalogQuery {
+                include_all_sources: true,
+                ..WorkflowCatalogQuery::default()
+            },
+        );
+        assert!(all.iter().all(|entry| entry.effective));
+
+        // Capability routes (`inspect`, `--capability`) and strict validation.
+        let mut records = Vec::new();
+        for (source, root) in [("user", &user), ("fleet", &fleet), ("builtin", &builtin)] {
+            collect_capability_manifest_records_from_root(source, root, &mut records, false)
+                .expect("collect records");
+        }
+        let effective_paths = effective_capability_manifest_record_paths(&records);
+        assert_eq!(effective_paths.len(), expected.len());
+        let mut issues = Vec::new();
+        let capabilities = collect_capability_entries_from_records(
+            &CapabilityCatalogQuery::default(),
+            &mut issues,
+            records,
+        );
+        assert!(issues.is_empty(), "{issues:?}");
+        assert_eq!(capabilities.len(), expected.len());
+        for (id, source) in expected {
+            let entry = capabilities
+                .iter()
+                .find(|entry| {
+                    Some(entry.capability_id.as_str())
+                        == id.strip_prefix("x/").map(|w| format!("x.{w}")).as_deref()
+                })
+                .expect("capability");
+            assert_eq!(entry.source, source, "capability route of {id}");
+            assert!(effective_paths.contains(&PathBuf::from(&entry.manifest_path)));
+        }
+        let profile = capabilities
+            .iter()
+            .find(|entry| entry.capability_id == "x.profile-posts")
+            .expect("profile-posts");
+        assert_eq!(profile.version.as_deref(), Some("2.2.0"));
+
+        for dir in [user, fleet, builtin] {
+            fs::remove_dir_all(dir).expect("cleanup");
+        }
+    }
+
+    #[test]
+    fn manifest_versions_parse_as_semver_core_only() {
+        assert_eq!(parse_manifest_version("2.2.0"), Some((2, 2, 0)));
+        assert_eq!(parse_manifest_version("v1.4"), Some((1, 4, 0)));
+        assert_eq!(parse_manifest_version("3"), Some((3, 0, 0)));
+        assert_eq!(parse_manifest_version("1.2.3+build.5"), Some((1, 2, 3)));
+        assert!(parse_manifest_version("1.2.3-beta").is_none());
+        assert!(parse_manifest_version("1.2.3.4").is_none());
+        assert!(parse_manifest_version("").is_none());
+        assert!(parse_manifest_version("next").is_none());
+        assert!(parse_manifest_version("1..2").is_none());
     }
 
     #[test]
