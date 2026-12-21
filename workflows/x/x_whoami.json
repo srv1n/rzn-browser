@@ -2,7 +2,7 @@
   "schema_version": "rzn.workflow_manifest",
   "id": "x/whoami",
   "name": "X: Who Am I",
-  "version": "1.0.0",
+  "version": "1.1.0",
   "system": "x",
   "capability": "x.account.whoami",
   "summary": "Return the X account this browser is logged in to.",
@@ -76,7 +76,8 @@
         "kind": "execute_javascript",
         "inputs": {
           "world": "main",
-          "script": "const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));\n// The left nav's Profile link is /<screen name>; the account switcher shows @<screen name>.\nconst handle = () => {\n  const link = document.querySelector(\"a[data-testid='AppTabBar_Profile_Link']\");\n  const m = (link?.getAttribute('href') || '').match(/^\\/([A-Za-z0-9_]{1,15})\\/?$/);\n  if (m) return m[1];\n  const t = (document.querySelector(\"[data-testid='SideNav_AccountSwitcher_Button']\")?.textContent || '').match(/@([A-Za-z0-9_]{1,15})/);\n  return t ? t[1] : '';\n};\nconst loggedOut = () => /^\\/(login|i\\/flow\\/(login|signup))\\b/.test(location.pathname)\n  || !!document.querySelector(\"[data-testid='loginButton'], [data-testid='signupButton'], a[href='/login'], a[href^='/i/flow/login']\");\nfor (let i = 0; i < 30; i++) {\n  const h = handle();\n  if (h) return { account: h.toLowerCase() };\n  if (loggedOut()) throw new Error('login required: x is logged out in this browser');\n  await sleep(500);\n}\nthrow new Error('selector for the x account was not found on the home page');"
+          "script": "const pause = (ms) => new Promise((resolve) => setTimeout(resolve, ms));\nconst HANDLE = /^\\/([A-Za-z0-9_]{1,15})\\/?$/;\n// The left nav's Profile link is /<screen name>; the account switcher shows @<screen name>.\n// Since Dec 2026 X ships the nav without data-testid, so the aria label is the fallback.\nconst handle = () => {\n  for (const link of document.querySelectorAll(\"a[data-testid='AppTabBar_Profile_Link'], nav a[aria-label='Profile'][href]\")) {\n    const m = (link.getAttribute('href') || '').match(HANDLE);\n    if (m) return m[1];\n  }\n  const t = (document.querySelector(\"[data-testid='SideNav_AccountSwitcher_Button']\")?.textContent || '').match(/@([A-Za-z0-9_]{1,15})/);\n  return t ? t[1] : '';\n};\nconst loggedOut = () => /^\\/(login|i\\/flow\\/(login|signup))\\b/.test(location.pathname)\n  || !!document.querySelector(\"[data-testid='loginButton'], [data-testid='signupButton'], a[href='/login'], a[href^='/i/flow/login']\");\n// A background tab runs timers about once a second, so wait by the clock, not by a count.\nconst end = Date.now() + 20000;\nwhile (Date.now() < end) {\n  const h = handle();\n  if (h) return { account: h.toLowerCase() };\n  if (loggedOut()) throw new Error('login required: x is logged out in this browser');\n  await pause(500);\n}\nthrow new Error('selector for the x account was not found on the home page');\n",
+          "use_cdp_eval": true
         },
         "side_effects": [
           "read_only"

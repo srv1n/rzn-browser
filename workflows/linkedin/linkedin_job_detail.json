@@ -2,7 +2,7 @@
   "schema_version": "rzn.workflow_manifest",
   "id": "linkedin/job_detail",
   "name": "LinkedIn: Job Detail",
-  "version": "1.0.0",
+  "version": "1.0.1",
   "system": "linkedin",
   "capability": "linkedin.jobs.detail",
   "summary": "Open one LinkedIn job posting by id read-only and return title, company, meta line, full description, and apply type.",
@@ -75,17 +75,6 @@
       },
       "name": "Allow the job page to hydrate",
       "timeout_ms": 3000
-    },
-    {
-      "id": "s2",
-      "action": {
-        "kind": "dismiss_popups",
-        "inputs": {},
-        "side_effects": [
-          "browser_state"
-        ]
-      },
-      "name": "Dismiss popups if present"
     },
     {
       "id": "s3",

@@ -9,6 +9,7 @@ class Text {
   constructor(text) { this.text = text; this.parentElement = null; }
   get textContent() { return this.text; }
   get innerText() { return this.text; }
+  cloneNode() { return new Text(this.text); }
 }
 
 export class El {
@@ -27,6 +28,9 @@ export class El {
   querySelector(sel) { return this.querySelectorAll(sel)[0] || null; }
   matches(sel) { return matches(this, sel); }
   closest(sel) { for (let e = this; e; e = e.parentElement) if (e instanceof El && matches(e, sel)) return e; return null; }
+  contains(node) { for (let e = node; e; e = e.parentElement) if (e === this) return true; return false; }
+  cloneNode(deep) { const e = new El(this.tag, { ...this.attrs }); if (deep) e.append(...this.childNodes.map((n) => n.cloneNode(true))); return e; }
+  replaceWith(...nodes) { const p = this.parentElement; if (!p) return; const made = nodes.map((n) => (typeof n === 'object' ? n : new Text(String(n)))); made.forEach((n) => { n.parentElement = p; }); p.childNodes.splice(p.childNodes.indexOf(this), 1, ...made); }
   click() { if (this.onclick) this.onclick(); }
   dispatchEvent() { return true; }
 }

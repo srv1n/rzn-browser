@@ -21,6 +21,10 @@ assert.deepEqual(await runStep(wf, 's3'), { account: 'jack_dorsey' });
 page(`<html><body><header><button data-testid="SideNav_AccountSwitcher_Button"><span>Ann</span><span>@ann_b</span></button></header></body></html>`, 'https://x.com/home');
 assert.deepEqual(await runStep(wf, 's3'), { account: 'ann_b' });
 
+// Logged in, nav without data-testid (x.com since Dec 2026): the aria-labelled Profile link.
+page(`<html><body><nav><a href="/home" aria-label="Home">Home</a><a href="/Ann_B" aria-label="Profile">Profile</a></nav></body></html>`, 'https://x.com/home');
+assert.deepEqual(await runStep(wf, 's3'), { account: 'ann_b' });
+
 // Logged out: x.com/home sends the browser to the login flow.
 page(`<html><body><main><a href="/login" data-testid="loginButton">Sign in</a></main></body></html>`, 'https://x.com/i/flow/login?redirect_after_login=%2Fhome');
 await assert.rejects(runStep(wf, 's3'), /^Error: login required: x is logged out in this browser$/);
