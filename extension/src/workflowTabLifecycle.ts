@@ -172,6 +172,7 @@ export class WorkTabError extends Error {
 
 /** How long a page in a closeAfterRun tab may keep moving before the run gives up on it. */
 const UNSETTLED_PAGE_MS = 5_000;
+const OPENED_PAGE_MS = 20_000;
 
 function tabUnavailable(why?: string) {
   return new WorkTabError('WORK_TAB_UNAVAILABLE', `The owned tab is closed, changed, or no longer available${why ? ` (${why})` : ''}.`);
@@ -695,12 +696,21 @@ export class OwnedWorkflowTabs {
     this.assertOwns(run, tab);
     await this.browser.wait(tab.id, timeoutMs);
     this.assertOwns(run, tab);
-    const page = await this.check(tab);
-    this.assertOwns(run, tab);
-    if (!page) throw tabUnavailable();
-    this.verifyPage(page, run);
-    await this.commitPage(run, tab, page);
-    return page;
+    // A redirect can land between the wait and the check; see `settling` in forWorkflowStep.
+    const until = this.now() + (this.browser.closeAfterRun ? Math.min(UNSETTLED_PAGE_MS, timeoutMs) : 0);
+    for (;;) {
+      const page = await this.check(tab);
+      this.assertOwns(run, tab);
+      if (page) this.verifyPage(page, run);
+      const committed = page && await this.commitPage(run, tab, page).then(() => true, error => {
+        this.assertOwns(run, tab);
+        if (this.now() >= until) throw error;
+        return false;
+      });
+      if (page && committed) return page;
+      if (this.now() >= until) throw tabUnavailable('the page it opened could not be verified');
+      await new Promise(resolve => setTimeout(resolve, 100));
+    }
   }
 
   private async commitPage(run: ManagedRun, tab: OwnedTab, page: WorkTabPage, remainsCurrent = () => true): Promise<void> {
@@ -729,7 +739,8 @@ export class OwnedWorkflowTabs {
     const run = this.runs.get(sessionId);
     const tab = run?.tab;
     if (!run || !tab) throw tabUnavailable();
-    const deadline = this.now() + timeoutMs;
+    // A page the previous step opened may load longer than a quick step, such as a scroll, is given.
+    const deadline = this.now() + (this.browser.closeAfterRun && tab.pageNavigation?.observed ? Math.max(timeoutMs, OPENED_PAGE_MS) : timeoutMs);
     // The page of a tab that closes with its run may move again (a redirect, history.replaceState)
     // between a check and Chrome's event for it. One failed check there proves nothing: look again
     // for a few seconds. A tab the user took has left `tabs` and still fails at once.
@@ -749,7 +760,7 @@ export class OwnedWorkflowTabs {
           navigation.expiresAt = Math.max(navigation.expiresAt, deadline);
         }
         if (navigation?.observed) {
-          if (navigation.expiresAt <= this.now()) throw tabUnavailable();
+          if (navigation.expiresAt <= this.now()) throw tabUnavailable('its navigation took too long');
           const committed = navigation.committed;
           if (committed) {
             await this.browser.wait(tab.id, Math.max(1, deadline - this.now()));
@@ -795,12 +806,12 @@ export class OwnedWorkflowTabs {
         }
         await new Promise(resolve => setTimeout(resolve, Math.min(50, Math.max(0, deadline - this.now()))));
       }
-      if (tab.pageNavigation?.observed) throw tabUnavailable();
+      if (tab.pageNavigation?.observed) throw tabUnavailable('the page it opened did not finish loading');
       throw new WorkTabError('WAIT_NAVIGATION_ERROR', 'The owned tab did not reach the expected URL before the deadline.');
     } catch (error) {
       if (error instanceof WorkTabError && error.code === 'WAIT_NAVIGATION_ERROR') throw error;
       if (!run.closed && !run.isCancelled()) this.relinquish(tab.id);
-      throw error instanceof WorkTabError ? error : tabUnavailable();
+      throw error instanceof WorkTabError ? error : tabUnavailable(error instanceof Error ? error.message : undefined);
     }
   }
 
