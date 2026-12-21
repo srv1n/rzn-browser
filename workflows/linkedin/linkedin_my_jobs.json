@@ -2,7 +2,7 @@
   "schema_version": "rzn.workflow_manifest",
   "id": "linkedin/my_jobs",
   "name": "LinkedIn: My Jobs",
-  "version": "1.0.0",
+  "version": "1.0.1",
   "system": "linkedin",
   "capability": "linkedin.jobs.mine",
   "summary": "List the logged-in user's own LinkedIn jobs (applied / saved / in_progress / archived) read-only and return up to max_jobs rows.",
@@ -109,17 +109,6 @@
       },
       "name": "Allow the My Jobs tab to hydrate",
       "timeout_ms": 3000
-    },
-    {
-      "id": "s3",
-      "action": {
-        "kind": "dismiss_popups",
-        "inputs": {},
-        "side_effects": [
-          "browser_state"
-        ]
-      },
-      "name": "Dismiss popups if present"
     },
     {
       "id": "s4",

@@ -90,10 +90,29 @@ for (const [file, url, args] of X) {
     expect(limited).toMatchObject({ stop_reason: 'error', error: { class: 'rate_limited' } });
     expect(limited.items).toHaveLength(1);
 
-    const guard = { id: 's4b' };
+    const guard = { id: 's5' };
     expect(await run(file, 'https://x.com/i/flow/login', '<input autocomplete="username">', [], guard)).toMatchObject({ stop_workflow: true, stop_reason: 'auth', account: { context: 'public' } });
     expect(await run(file, url, `${NAV}<main><div data-testid="emptyState"></div></main>`, [], guard)).toMatchObject({ stop_workflow: true, stop_reason: 'exhausted' });
-    expect(await run(file, url, `${NAV}<main><article></article></main>`, [], guard)).toEqual({ posts: 1 });
+  });
+
+  test(`${file}: X's web client of December 2026 (no data-testid, no <time>)`, async () => {
+    const card = (id: string, sn: string, text: string, extra = '', before = '') => `<li><div role="article" data-href="/${sn}/status/${id}"><article role="none">${before}<div id="_r_${id}_-author"><a href="/${sn}"><div dir="auto">Ada <img alt="🎤"></div></a><a href="/${sn}"><span dir="ltr">@${sn}</span></a></div>
+      <a id="_r_${id}_-time" href="/${sn}/status/${id}">Nov 28</a><div dir="auto" lang="en"><span id="_r_${id}_-text">${text}</span></div><div id="_r_${id}_-attachments">${extra}</div>
+      <div id="_r_${id}_-counts" role="group" aria-label="1,204 replies, 3 reposts, 9 likes, 2 bookmarks"></div></article></div></li>`;
+    const quote = `<a data-engagement-action="media" href="/ada/status/1/photo/1"><img alt="A chart" width="800" height="600" src="https://pbs.twimg.com/media/AbC?format=jpg&amp;name=large"></a>
+      <div role="link" data-href="/bob/status/1890000000000000001"><article><div dir="auto">Bob</div><span dir="ltr">@bob</span><div dir="auto" lang="en">Quoted words</div></article></div>`;
+    const html = `<nav><a aria-label="Profile" href="/Reader_1">Profile</a></nav><main><ul>
+      ${card('2134635436291297645', 'ada', 'See <a href="https://t.co/x" title="https://example.com/a/long/path">example.com/a/lo…</a>', quote)}
+      ${card('2134635436291297646', 'ada', 'An ad', '', '<div id="_r_9_-promoted">Ad</div>')}
+      ${card('2134635436291297644', 'ada', 'Cut text</span><button>Show more</button><span>')}</ul></main>`;
+    const out = await run(file, url, html, args);
+    expect(out.account).toEqual({ context: 'account', ref: 'x:reader_1' });
+    expect(out.items.map((i: any) => i.key)).toEqual(['x:post:2134635436291297645', 'x:post:2134635436291297644']);
+    expect(out.items[0]).toMatchObject({ author: { name: 'Ada 🎤', id: 'ada' }, published_at: '2026-12-20T13:02:02Z', counts: { replies: 1204, reposts: 3, likes: 9, bookmarks: 2 } });
+    expect(out.items[0].blocks[0]).toMatchObject({ text: 'See https://example.com/a/long/path', attachments: [{ kind: 'image', url: 'https://pbs.twimg.com/media/AbC.jpg', alt: 'A chart', width: 800, height: 600 }] });
+    expect(out.items[0].blocks[1]).toMatchObject({ kind: 'quoted', text: 'Quoted words', author: { id: 'bob' }, url: 'https://x.com/bob/status/1890000000000000001' });
+    expect(out.items[0].truncated).toBeUndefined();
+    expect(out.items[1].truncated.reason).toBe('text_collapsed');
   });
 }
 
@@ -110,6 +129,11 @@ test('linkedin/posts: the bound, the sign-in wall, the checkpoint, and a relativ
   expect(relative.published_at).toBeUndefined();
   expect(relative.fields.published_label).toBe('2w');
   expect(Number.isNaN(Date.parse(relative.fields.published_label_observed_at))).toBe(false);
+
+  // December 2026: a card carries its id only in React's binding.
+  const current = `<div role="listitem" componentkey="update-card-1"><button aria-label="Open control menu for post by Acme"></button><a href="/company/acme/">Acme</a><p>2d •</p><span data-testid="expandable-text-box">Bound</span></div>
+    <script>document.querySelector('[role=listitem]').__reactFiber$x = { child: { memoizedProps: { children: [{ props: { bindingKey: { key: { value: { id: 'reactionState-urn:li:ugcPost:7270000000000000001' } } } } }] } } };</script>`;
+  expect((await run('linkedin/linkedin_posts.json', url, current, ['company/acme'])).items[0]).toMatchObject({ key: 'linkedin:post:7270000000000000001', url: 'https://www.linkedin.com/feed/update/urn:li:ugcPost:7270000000000000001/' });
 
   const go = { id: 's2' };
   expect(await run('linkedin/linkedin_posts.json', 'https://www.linkedin.com/authwall', '', ['company/acme'], go)).toMatchObject({ stop_workflow: true, stop_reason: 'auth', account: { context: 'public' } });

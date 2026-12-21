@@ -2,7 +2,7 @@
   "schema_version": "rzn.workflow_manifest",
   "id": "linkedin/search",
   "name": "LinkedIn: Search",
-  "version": "1.0.0",
+  "version": "1.1.0",
   "system": "linkedin",
   "capability": "linkedin.search",
   "summary": "Search LinkedIn (people, posts, or companies) read-only by driving the real global typeahead and return flat result cards.",
@@ -96,17 +96,6 @@
       "timeout_ms": 2500
     },
     {
-      "id": "s2",
-      "action": {
-        "kind": "dismiss_popups",
-        "inputs": {},
-        "side_effects": [
-          "browser_state"
-        ]
-      },
-      "name": "Dismiss popups if present"
-    },
-    {
       "id": "s3",
       "action": {
         "kind": "click_element",
@@ -175,7 +164,7 @@
         "kind": "execute_javascript",
         "inputs": {
           "world": "main",
-          "script": "const cleanArg=(v)=>{const t=String(v==null?'':v).trim();return /^\\{[a-zA-Z0-9_]+\\}$/.test(t)?'':t;};const vertical=(cleanArg(arg0)||'people').toLowerCase();const want=vertical==='content'?'Posts':(vertical==='companies'?'Companies':'People');let clicked='';const nodes=Array.from(document.querySelectorAll('main button, main a, button, a'));for(const n of nodes){const t=(n.innerText||n.textContent||'').replace(/\\s+/g,' ').trim();if(t===want){try{n.click();clicked=want;break;}catch(e){}}}return {vertical_clicked:clicked};",
+          "script": "const clean = (v) => { const t = String(v == null ? '' : v).trim(); return /^\\{[a-zA-Z0-9_]+\\}$/.test(t) ? '' : t; };\nconst vertical = (clean(arg0) || 'people').toLowerCase();\nconst [want, path] = { content: ['Posts', 'content'], companies: ['Companies', 'companies'] }[vertical] || ['People', 'people'];\nconst nap = (ms) => new Promise((r) => setTimeout(r, ms)); const text = (e) => String(e.textContent || '').replace(/\\s+/g, ' ').trim();\nconst there = () => location.pathname.indexOf('/search/results/' + path) === 0;\n// The result tabs are radio buttons with a label since December 2026, and were buttons before.\nlet tab = null; for (let i = 0; i < 12 && !tab && !there(); i++) { tab = document.querySelector(\"main input[aria-label='Filter by \" + want + \"']\") || [...document.querySelectorAll('main label, main button, main a')].find((e) => text(e) === want); if (!tab) await nap(400); }\nif (tab && !there()) tab.click();\nfor (let i = 0; i < 10 && !there(); i++) await nap(300);\nif (there()) return { vertical_clicked: want };\nconst query = new URLSearchParams(location.search).get('keywords'); if (!query) throw new Error('LinkedIn did not open its search results: ' + location.pathname);\nsetTimeout(() => location.assign('/search/results/' + path + '/?keywords=' + encodeURIComponent(query) + '&origin=SWITCH_SEARCH_VERTICAL'), 0);\nreturn { vertical_clicked: '', opened: path };",
           "args": [
             "{vertical}"
           ],
@@ -201,40 +190,12 @@
       "timeout_ms": 2500
     },
     {
-      "id": "s9",
-      "action": {
-        "kind": "dismiss_popups",
-        "inputs": {},
-        "side_effects": [
-          "browser_state"
-        ]
-      },
-      "name": "Dismiss popups if present after switching vertical"
-    },
-    {
-      "id": "s10",
-      "action": {
-        "kind": "infinite_scroll",
-        "inputs": {
-          "max_scrolls": 8,
-          "scroll_delay": 1500,
-          "target_selector": "main a[href*='/in/'], main a[href*='/company/'], main [data-testid='expandable-text-box']",
-          "target_count": 30
-        },
-        "side_effects": [
-          "browser_state"
-        ]
-      },
-      "name": "Scroll to load more result cards",
-      "timeout_ms": 25000
-    },
-    {
       "id": "s11",
       "action": {
         "kind": "execute_javascript",
         "inputs": {
           "world": "main",
-          "script": "const cleanArg=(v)=>{const t=String(v==null?'':v).trim();return /^\\{[a-zA-Z0-9_]+\\}$/.test(t)?'':t;};\nconst norm=(s)=>(s||'').replace(/ /g,' ').replace(/\\s+/g,' ').trim();\nconst rawLines=(el)=>(el?(el.innerText||el.textContent||''):'').split('\\n').map((l)=>l.replace(/ /g,' ').replace(/\\s+/g,' ').trim()).filter(Boolean);\nconst max=Math.max(1,Math.min(50,parseInt(cleanArg(arg0)||'20',10)||20));\nconst vertical=(cleanArg(arg1)||'people').toLowerCase();\nconst stripQ=(u)=>{try{const x=new URL(u,location.origin);let p=x.pathname;if(p.length>1&&p.endsWith('/'))p=p.slice(0,-1);return x.origin+p;}catch(e){return u||'';}};\nconst isDeg=(l)=>/^•?\\s*(1st|2nd|3rd\\+?)\\b/i.test(l)||/^•\\s/.test(l);\nconst isAct=(l)=>/^(Connect|Follow|Message|Pending|Save|Saved|Following|Remove connection|Unfollow)$/i.test(l);\nconst out=[];const seen=new Set();\nif(vertical==='companies'){\n  const links=[...document.querySelectorAll('main a[href*=\"/company/\"]')];\n  for(const a of links){const href=a.getAttribute('href')||'';if(href.indexOf('/company/')===-1)continue;if(a.children.length===1&&a.children[0].tagName==='IMG')continue;const ls=rawLines(a);if(!ls.length)continue;const key=stripQ(href);if(seen.has(key))continue;const name=ls[0];if(!name)continue;seen.add(key);let industry='';for(let i=1;i<ls.length;i++){const l=ls[i];if(l===name||isAct(l)||isDeg(l))continue;industry=l;break;}out.push({name:name,industry:industry,company_url:key});if(out.length>=max)break;}\n}else if(vertical==='content'){\n  const btns=[...document.querySelectorAll('button[aria-label^=\"Open control menu for post by \"]')];\n  for(const btn of btns){const author=norm((btn.getAttribute('aria-label')||'').replace('Open control menu for post by ',''));let card=btn.parentElement;let hops=0;while(card&&hops<15&&!card.querySelector('[data-testid=\"expandable-text-box\"]')){card=card.parentElement;hops++;}const textEl=card?card.querySelector('[data-testid=\"expandable-text-box\"]'):null;const text=textEl?norm(textEl.innerText||textEl.textContent||''):'';if(!text)continue;const key=author+'|'+text.slice(0,60);if(seen.has(key))continue;seen.add(key);out.push({author:author,text:text,post_url:''});if(out.length>=max)break;}\n}else{\n  const links=[...document.querySelectorAll('main a[href*=\"/in/\"]')];\n  for(const a of links){const href=a.getAttribute('href')||'';if(href.indexOf('/in/')===-1)continue;if(a.children.length===1&&a.children[0].tagName==='IMG')continue;const ls=rawLines(a);if(ls.length<1)continue;const key=stripQ(href);if(seen.has(key))continue;let name=ls[0].replace(/\\s*•.*$/,'').trim();if(!name||/^view\\b/i.test(name))continue;seen.add(key);let location='';for(let i=1;i<ls.length;i++){const l=ls[i];if(/^Current:/i.test(l))continue;if(l.indexOf(',')>=0&&l.length<80&&!isDeg(l)&&!isAct(l)){location=l;break;}}let headline='';const cur=ls.find((l)=>/^Current:/i.test(l));if(cur){headline=cur.replace(/^Current:\\s*/i,'').trim();}else{for(let i=1;i<ls.length;i++){const l=ls[i];if(l===name||isDeg(l)||isAct(l)||l===location)continue;headline=l;break;}}out.push({name:name,headline:headline,location:location,profile_url:key});if(out.length>=max)break;}\n}\nreturn out;",
+          "script": "// --- LinkedIn page helpers: the same block in every LinkedIn read workflow that uses them ---\n// LinkedIn's pages of December 2026 scroll inside main#workspace, not the window, and a post card\n// carries no address: its id is only in the card's React binding (\"reactionState-urn:li:activity:…\").\nconst liPage = (() => {\n  const nap = (ms) => new Promise((r) => setTimeout(r, ms));\n  const pane = () => { const m = document.querySelector('main#workspace'); return m && m.scrollHeight > m.clientHeight + 50 ? m : document.scrollingElement || document.documentElement; };\n  const down = async (part, ms) => { const p = pane(); const before = p.scrollTop; p.scrollBy(0, Math.round((p.clientHeight || window.innerHeight) * part)); await nap(ms); return pane().scrollTop > before + 2; };\n  const URNS = /urn:li:(activity|share|ugcPost):(\\d+)/;\n  // [whole, type, id] of a post card, or null.\n  const urnOf = (card) => {\n    const own = String(card.getAttribute('data-urn') || card.getAttribute('data-id') || '').match(URNS); if (own) return own;\n    const key = Object.keys(card).find((k) => /^__reactFiber\\$/.test(k)); if (!key) return null;\n    const stack = [card[key]]; let left = 6000;\n    while (stack.length && left-- > 0) { const f = stack.pop(); if (!f) continue; const kids = f.memoizedProps && f.memoizedProps.children;\n      for (const p of [f.memoizedProps, ...(Array.isArray(kids) ? kids : [kids]).map((k) => k && k.props)]) { const id = p && p.bindingKey && p.bindingKey.key && p.bindingKey.key.value && p.bindingKey.key.value.id; const m = typeof id === 'string' && id.match(URNS); if (m) return m; }\n      if (f.sibling && f !== card[key]) stack.push(f.sibling); if (f.child) stack.push(f.child); }\n    return null; };\n  const postUrl = (urn) => (urn ? 'https://www.linkedin.com/feed/update/' + urn[0] + '/' : '');\n  // A card far below the view has its text but not yet its binding: bring it into view until it does.\n  const bound = async (card) => { let urn = urnOf(card); if (urn) return urn; card.scrollIntoView({ block: 'center' }); for (let i = 0; i < 8 && !urn; i++) { await nap(250); urn = urnOf(card); } return urn; };\n  return { nap, pane, down, urnOf, bound, postUrl };\n})();\n// --- end of LinkedIn page helpers ---\nconst cleanArg=(v)=>{const t=String(v==null?'':v).trim();return /^\\{[a-zA-Z0-9_]+\\}$/.test(t)?'':t;};\nconst norm=(s)=>(s||'').replace(/ /g,' ').replace(/\\s+/g,' ').trim();\nconst rawLines=(el)=>(el?(el.innerText||el.textContent||''):'').split('\\n').map((l)=>l.replace(/ /g,' ').replace(/\\s+/g,' ').trim()).filter(Boolean);\nconst max=Math.max(1,Math.min(50,parseInt(cleanArg(arg0)||'20',10)||20));\nconst vertical=(cleanArg(arg1)||'people').toLowerCase();\nconst stripQ=(u)=>{try{const x=new URL(u,location.origin);let p=x.pathname;if(p.length>1&&p.endsWith('/'))p=p.slice(0,-1);return x.origin+p;}catch(e){return u||'';}};\nconst isDeg=(l)=>/^•?\\s*(1st|2nd|3rd\\+?)\\b/i.test(l)||/^•\\s/.test(l);\nconst isAct=(l)=>/^(Connect|Follow|Message|Pending|Save|Saved|Following|Remove connection|Unfollow)$/i.test(l);\nconst out=[];const seen=new Set();const until=Date.now()+20000;let still=0;\nfor(let round=0;round<20;round++){const before=out.length;\nif(vertical==='companies'){\n  const links=[...document.querySelectorAll('main a[href*=\"/company/\"]')];\n  for(const a of links){const href=a.getAttribute('href')||'';if(href.indexOf('/company/')===-1)continue;if(a.children.length===1&&a.children[0].tagName==='IMG')continue;const ls=rawLines(a);if(!ls.length)continue;const key=stripQ(href);if(seen.has(key))continue;const name=ls[0];if(!name)continue;seen.add(key);let industry='';for(let i=1;i<ls.length;i++){const l=ls[i];if(l===name||isAct(l)||isDeg(l))continue;industry=l;break;}out.push({name:name,industry:industry,company_url:key});if(out.length>=max)break;}\n}else if(vertical==='content'){\n  const btns=[...document.querySelectorAll('button[aria-label^=\"Open control menu for post by \"]')];\n  for(const btn of btns){const author=norm((btn.getAttribute('aria-label')||'').replace('Open control menu for post by ',''));let card=btn.parentElement;let hops=0;while(card&&hops<15&&!card.querySelector('[data-testid=\"expandable-text-box\"]')){card=card.parentElement;hops++;}const textEl=card?card.querySelector('[data-testid=\"expandable-text-box\"]'):null;const text=textEl?norm(textEl.innerText||textEl.textContent||''):'';if(!text)continue;const key=author+'|'+text.slice(0,60);if(seen.has(key))continue;seen.add(key);const prof=card?card.querySelector('a[href*=\"/in/\"],a[href*=\"/company/\"]'):null;const urnEl=card?(card.closest('[data-urn]')||card.querySelector('[data-urn^=\"urn:li:activity\"]')):null;const urn=liPage.urnOf((card&&(card.closest('[componentkey^=\"update-card\"]')||card.querySelector('[componentkey^=\"update-card\"]')))||card||btn)||(urnEl?String(urnEl.getAttribute('data-urn')||'').match(/urn:li:(activity|share|ugcPost):(\\d+)/):null);out.push({author:author,text:text,profile_url:prof?stripQ(prof.getAttribute('href')):'',post_url:liPage.postUrl(urn)});if(out.length>=max)break;}\n}else{\n  const links=[...document.querySelectorAll('main a[href*=\"/in/\"]')];\n  for(const a of links){const href=a.getAttribute('href')||'';if(href.indexOf('/in/')===-1)continue;if(a.children.length===1&&a.children[0].tagName==='IMG')continue;const ls=rawLines(a);if(ls.length<1)continue;const key=stripQ(href);if(seen.has(key))continue;let name=ls[0].replace(/\\s*•.*$/,'').trim();if(!name||/^view\\b/i.test(name))continue;seen.add(key);let location='';for(let i=1;i<ls.length;i++){const l=ls[i];if(/^Current:/i.test(l))continue;if(l.indexOf(',')>=0&&l.length<80&&!isDeg(l)&&!isAct(l)){location=l;break;}}let headline='';const cur=ls.find((l)=>/^Current:/i.test(l));if(cur){headline=cur.replace(/^Current:\\s*/i,'').trim();}else{for(let i=1;i<ls.length;i++){const l=ls[i];if(l===name||isDeg(l)||isAct(l)||l===location)continue;headline=l;break;}}out.push({name:name,headline:headline,location:location,profile_url:key});if(out.length>=max)break;}\n}\n// LinkedIn hides the name and profile of people outside the account's network, and more of them once its search limit is near.\nif(vertical==='people')for(const e of document.querySelectorAll('main [role=\"listitem\"]')){const p=[...e.querySelectorAll('p')].map((x)=>norm(x.innerText)).filter(Boolean);if(p[0]!=='LinkedIn Member'||out.length>=max)continue;const key='hidden|'+p.slice(0,3).join('|');if(seen.has(key))continue;seen.add(key);out.push({name:p[0],headline:p[1]||'',location:p[2]||'',profile_url:''});}\nif(out.length>=max||Date.now()>until)break;still=out.length>before?0:still+1;if(still>=3)break;\nconst next=vertical!=='content'&&!(await liPage.down(0.9,1100))?[...document.querySelectorAll('button')].find(b=>/^Next$/.test(norm(b.innerText))&&!b.disabled):null;\nif(vertical==='content')await liPage.down(0.9,1400);else if(next){next.click();await liPage.nap(3000);}\n}\nreturn out;",
           "args": [
             "{max_results}",
             "{vertical}"
@@ -246,7 +207,7 @@
         ]
       },
       "name": "Extract result cards for the selected vertical",
-      "timeout_ms": 20000
+      "timeout_ms": 32000
     }
   ],
   "result": {
@@ -323,7 +284,8 @@
       "Read-only. Never connects, messages, follows, or posts.",
       "Drives the real UI: feed -> global typeahead -> Enter -> vertical tab, not a /search URL.",
       "post_url is empty for the content vertical (LinkedIn does not expose per-post permalinks as hrefs in feed cards).",
-      "Results are deduped by canonical href (query string stripped) and capped at max_results."
+      "Results are deduped by canonical href (query string stripped) and capped at max_results.",
+      "People outside the account's network come back as 'LinkedIn Member' with an empty profile_url: LinkedIn hides them, more often once the account's monthly search limit is near."
     ]
   }
 }

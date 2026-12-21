@@ -1574,9 +1574,8 @@ async fn expect_account_match_runs_the_workflow() {
         Ok(json!({ "success": true })),
         script_returned(json!({ "account": "Alice" })),
     ];
-    // capture, s1 navigate, s3 dismiss, s4 wait, s4b guard, s5 scroll (s2 waits locally), then
-    // s6 maps.
-    responses.extend((0..6).map(|_| Ok(json!({ "success": true }))));
+    // capture, s1 navigate, s3 dismiss, s5 scroll (s2 waits locally), then s6 maps.
+    responses.extend((0..4).map(|_| Ok(json!({ "success": true }))));
     responses.push(script_returned(items.clone()));
     let transport = MockTransport::new(Some("sess-match"), responses);
     let sink = RecordingSink::default();
@@ -1595,7 +1594,7 @@ async fn expect_account_match_runs_the_workflow() {
     settled["stop_reason"] = json!("limit");
     settled["account"] = json!({"context": "account", "ref": "x:alice"});
     assert_eq!(result.output, Some(settled));
-    assert_eq!(transport.execute_count(), 9);
+    assert_eq!(transport.execute_count(), 7);
     let steps = transport.all_call_params("browser.execute_step");
     assert_eq!(steps[2]["step"]["type"], "capture_responses");
     assert_eq!(steps[3]["step"]["url"], "https://x.com/i/lists/1234567890");

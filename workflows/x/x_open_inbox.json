@@ -2,7 +2,7 @@
   "schema_version": "rzn.workflow_manifest",
   "id": "x/open_inbox",
   "name": "X: Open Inbox",
-  "version": "1.1.0",
+  "version": "1.2.0",
   "system": "x",
   "capability": "x.open.inbox",
   "summary": "Open the X DM inbox in a fresh tab and report whether the inbox shell or the passcode onboarding gate is showing.",
@@ -84,14 +84,14 @@
     {
       "id": "s3",
       "action": {
-        "kind": "wait_for_element",
-        "inputs": {},
+        "kind": "execute_javascript",
+        "inputs": {
+          "world": "main",
+          "script": "// The inbox, its onboarding, or the page where X asks for the chat PIN.\nconst ready = () => /^\\/i\\/chat\\/pin\\//.test(location.pathname) || document.querySelector(\"main [data-testid='dm-container'], main [data-testid='dm-inbox-panel'], main [data-testid='dm-conversation-panel'], main [data-testid='dm-empty-inbox'], main [data-testid='dm-new-chat-button'], main [data-testid='DmScrollerContainer'], main [href*='/messages/'], main [href*='/i/chat/'], main div[role='textbox'][data-testid='dmComposerTextInput'], button[data-testid='pin-onboarding-setup-now'], a[data-testid='NewDM_Button']\") || /^\\/(login|i\\/flow\\/)/.test(location.pathname);\nfor (let i = 0; i < 45 && !ready(); i++) await new Promise((r) => setTimeout(r, 400));\nif (!ready()) throw new Error('X showed neither the inbox nor its PIN page: ' + location.pathname);\nreturn { ready: true };"
+        },
         "side_effects": [
           "read_only"
-        ],
-        "target": {
-          "selector": "main [data-testid='dm-container'], main [data-testid='dm-inbox-panel'], main [data-testid='dm-conversation-panel'], main [data-testid='dm-empty-inbox'], main [data-testid='dm-new-chat-button'], main [data-testid='DmScrollerContainer'], main [href*='/messages/'], main [href*='/i/chat/'], main div[role='textbox'][data-testid='dmComposerTextInput'], button[data-testid='pin-onboarding-setup-now'], a[data-testid='NewDM_Button']"
-        }
+        ]
       },
       "name": "Wait for the inbox shell or onboarding gate",
       "timeout_ms": 20000
@@ -102,7 +102,7 @@
         "kind": "execute_javascript",
         "inputs": {
           "world": "main",
-          "script": "const q = (sel) => document.querySelectorAll(sel); const has = (sel) => !!document.querySelector(sel); return { url: location.href, thread_link_count: q(\"main a[href*='/messages/'], main a[href*='/i/chat/']\").length, composer_present: has(\"div[data-testid='dmComposerTextInput'], div[role='textbox'][data-testid='dmComposerTextInput']\"), pin_onboarding_present: has(\"button[data-testid='pin-onboarding-setup-now']\"), new_dm_button_present: has(\"a[data-testid='NewDM_Button'], main [data-testid='dm-new-chat-button']\"), inbox_shell_present: has(\"main [data-testid='dm-container'], main [data-testid='dm-inbox-panel']\"), empty_inbox_present: has(\"main [data-testid='dm-empty-inbox']\"), empty_conversation_state_present: has(\"main [data-testid='dm-empty-conversation-state']\") };"
+          "script": "const q = (sel) => document.querySelectorAll(sel); const has = (sel) => !!document.querySelector(sel); return { url: location.href, pin_required: /^\\/i\\/chat\\/pin\\//.test(location.pathname), thread_link_count: q(\"main a[href*='/messages/'], main a[href*='/i/chat/']\").length, composer_present: has(\"div[data-testid='dmComposerTextInput'], div[role='textbox'][data-testid='dmComposerTextInput']\"), pin_onboarding_present: has(\"button[data-testid='pin-onboarding-setup-now']\"), new_dm_button_present: has(\"a[data-testid='NewDM_Button'], main [data-testid='dm-new-chat-button']\"), inbox_shell_present: has(\"main [data-testid='dm-container'], main [data-testid='dm-inbox-panel']\"), empty_inbox_present: has(\"main [data-testid='dm-empty-inbox']\"), empty_conversation_state_present: has(\"main [data-testid='dm-empty-conversation-state']\") };"
         },
         "side_effects": [
           "read_only"
@@ -121,14 +121,33 @@
     "output_schema": {
       "type": "object",
       "properties": {
-        "url": { "type": "string" },
-        "thread_link_count": { "type": "integer" },
-        "composer_present": { "type": "boolean" },
-        "pin_onboarding_present": { "type": "boolean" },
-        "new_dm_button_present": { "type": "boolean" },
-        "inbox_shell_present": { "type": "boolean" },
-        "empty_inbox_present": { "type": "boolean" },
-        "empty_conversation_state_present": { "type": "boolean" }
+        "url": {
+          "type": "string"
+        },
+        "thread_link_count": {
+          "type": "integer"
+        },
+        "composer_present": {
+          "type": "boolean"
+        },
+        "pin_onboarding_present": {
+          "type": "boolean"
+        },
+        "new_dm_button_present": {
+          "type": "boolean"
+        },
+        "inbox_shell_present": {
+          "type": "boolean"
+        },
+        "empty_inbox_present": {
+          "type": "boolean"
+        },
+        "empty_conversation_state_present": {
+          "type": "boolean"
+        },
+        "pin_required": {
+          "type": "boolean"
+        }
       }
     },
     "output_selector": {
@@ -153,7 +172,8 @@
       "`inbox_shell_present` is true when the new X DM UI (data-testid='dm-container' / 'dm-inbox-panel') has mounted, even if there are zero threads.",
       "`empty_inbox_present` is true when X shows the empty-inbox placeholder (data-testid='dm-empty-inbox') — i.e. the account has no DM threads yet.",
       "Read-only: never sends a message.",
-      "Opens a fresh tab so other workflows can run in parallel against the same browser session."
+      "Opens a fresh tab so other workflows can run in parallel against the same browser session.",
+      "pin_required is true when X asks for the chat PIN before it shows any conversation. Only the account owner can enter it, in Chrome, once per device."
     ]
   }
 }

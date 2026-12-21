@@ -1,0 +1,212 @@
+{
+  "schema_version": "rzn.workflow_manifest",
+  "id": "linkedin/page_dump",
+  "name": "LinkedIn: page dump",
+  "version": "1.1.0",
+  "system": "linkedin",
+  "capability": "linkedin.page_dump",
+  "summary": "Read-only: open a linkedin.com path, return main text, images, and a viewport screenshot.",
+  "description": "Open a public or authenticated X URL, find the requested post/reply or longform article, and save a PNG clipped to that content element. The image is intentionally unstyled for downstream processing.",
+  "params": {
+    "properties": {
+      "path": {
+        "kind": "string",
+        "required": true,
+        "description": "Path starting with /, e.g. /in/slug/"
+      },
+      "scrolls": {
+        "kind": "string",
+        "required": false,
+        "default": "0",
+        "description": "Page-down scrolls (0-6)"
+      }
+    },
+    "additional_params": false
+  },
+  "side_effects": [
+    {
+      "class": "read_only",
+      "idempotency": "safe_retry",
+      "confirmation_required": false,
+      "scopes": []
+    },
+    {
+      "class": "browser_state",
+      "idempotency": "safe_retry",
+      "confirmation_required": false,
+      "scopes": []
+    },
+    {
+      "class": "file_write",
+      "idempotency": "safe_retry",
+      "confirmation_required": false,
+      "scopes": []
+    }
+  ],
+  "runtime": {
+    "actor": "supervisor",
+    "requires_cdp": true,
+    "requires_existing_session": true,
+    "timeout_ms": 90000
+  },
+  "steps": [
+    {
+      "id": "s0",
+      "action": {
+        "kind": "navigate_to_url",
+        "inputs": {
+          "url": "https://www.linkedin.com{path}"
+        },
+        "side_effects": [
+          "browser_state"
+        ]
+      },
+      "name": "Open",
+      "timeout_ms": 60000
+    },
+    {
+      "id": "s1",
+      "action": {
+        "kind": "wait_for_timeout",
+        "inputs": {},
+        "side_effects": [
+          "read_only"
+        ]
+      },
+      "name": "Allow the content to settle",
+      "timeout_ms": 6000
+    },
+    {
+      "id": "s3",
+      "action": {
+        "kind": "wait_for_element",
+        "inputs": {},
+        "side_effects": [
+          "read_only"
+        ],
+        "target": {
+          "selector": "main, body"
+        }
+      },
+      "name": "Wait for the page",
+      "timeout_ms": 20000
+    },
+    {
+      "id": "s4",
+      "action": {
+        "kind": "execute_javascript",
+        "inputs": {
+          "world": "main",
+          "args": [],
+          "script": "// --- LinkedIn page helpers: the same block in every LinkedIn read workflow that uses them ---\n// LinkedIn's pages of December 2026 scroll inside main#workspace, not the window, and a post card\n// carries no address: its id is only in the card's React binding (\"reactionState-urn:li:activity:…\").\nconst liPage = (() => {\n  const nap = (ms) => new Promise((r) => setTimeout(r, ms));\n  const pane = () => { const m = document.querySelector('main#workspace'); return m && m.scrollHeight > m.clientHeight + 50 ? m : document.scrollingElement || document.documentElement; };\n  const down = async (part, ms) => { const p = pane(); const before = p.scrollTop; p.scrollBy(0, Math.round((p.clientHeight || window.innerHeight) * part)); await nap(ms); return pane().scrollTop > before + 2; };\n  const URNS = /urn:li:(activity|share|ugcPost):(\\d+)/;\n  // [whole, type, id] of a post card, or null.\n  const urnOf = (card) => {\n    const own = String(card.getAttribute('data-urn') || card.getAttribute('data-id') || '').match(URNS); if (own) return own;\n    const key = Object.keys(card).find((k) => /^__reactFiber\\$/.test(k)); if (!key) return null;\n    const stack = [card[key]]; let left = 6000;\n    while (stack.length && left-- > 0) { const f = stack.pop(); if (!f) continue; const kids = f.memoizedProps && f.memoizedProps.children;\n      for (const p of [f.memoizedProps, ...(Array.isArray(kids) ? kids : [kids]).map((k) => k && k.props)]) { const id = p && p.bindingKey && p.bindingKey.key && p.bindingKey.key.value && p.bindingKey.key.value.id; const m = typeof id === 'string' && id.match(URNS); if (m) return m; }\n      if (f.sibling && f !== card[key]) stack.push(f.sibling); if (f.child) stack.push(f.child); }\n    return null; };\n  const postUrl = (urn) => (urn ? 'https://www.linkedin.com/feed/update/' + urn[0] + '/' : '');\n  // A card far below the view has its text but not yet its binding: bring it into view until it does.\n  const bound = async (card) => { let urn = urnOf(card); if (urn) return urn; card.scrollIntoView({ block: 'center' }); for (let i = 0; i < 8 && !urn; i++) { await nap(250); urn = urnOf(card); } return urn; };\n  return { nap, pane, down, urnOf, bound, postUrl };\n})();\n// --- end of LinkedIn page helpers ---\nconst n=Math.min(6,parseInt('{scrolls}')||0);for(let i=0;i<n;i++)await liPage.down(0.9,1500);\nconst imgs=[...document.querySelectorAll('main img')].filter(i=>i.width>=48).slice(0,25).map(i=>({src:i.src,alt:i.alt,w:i.width}));\nconst posts=[...document.querySelectorAll('[data-urn],[data-id^=\"urn:li:activity\"],.feed-shared-update-v2,[role=\"listitem\"][componentkey^=\"update-card\"]')].slice(0,12).map(e=>({urn:e.getAttribute('data-urn')||e.getAttribute('data-id')||(liPage.urnOf(e)||[''])[0],t:Array.from(e.innerText).slice(0,1500).join('')}));\nliPage.pane().scrollTo(0,0);await new Promise(r=>setTimeout(r,500));\nconst links=[...new Set([...document.querySelectorAll('a[href*=\"/in/\"],a[href*=\"/posts/\"],a[href*=\"activity-\"]')].map(a=>a.href.split('?')[0]))].slice(0,40);return {links,url:location.href,title:document.title,h1:(document.querySelector('h1')||document.querySelector('main h2'))?.innerText||'',imgs,posts,text:Array.from(document.querySelector('main')?.innerText||document.body.innerText).slice(0,14000).join('')};",
+          "use_cdp_eval": true
+        },
+        "side_effects": [
+          "browser_state",
+          "read_only"
+        ]
+      },
+      "name": "Identify the exact post, reply, or article",
+      "timeout_ms": 60000
+    },
+    {
+      "id": "s5",
+      "action": {
+        "kind": "take_screenshot",
+        "inputs": {
+          "format": "png"
+        },
+        "side_effects": [
+          "read_only",
+          "file_write"
+        ]
+      },
+      "name": "Capture the viewport as PNG"
+    }
+  ],
+  "result": {
+    "artifact_policy": {
+      "prefer_downloads": false
+    },
+    "include_debug": false,
+    "output_schema": {
+      "type": "object",
+      "properties": {
+        "url": {
+          "type": "string"
+        },
+        "title": {
+          "type": "string"
+        },
+        "h1": {
+          "type": "string"
+        },
+        "text": {
+          "type": "string"
+        },
+        "links": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "imgs": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "properties": {
+              "src": {
+                "type": "string"
+              },
+              "alt": {
+                "type": "string"
+              },
+              "w": {
+                "type": "number"
+              }
+            }
+          }
+        },
+        "posts": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "properties": {
+              "urn": {
+                "type": "string"
+              },
+              "t": {
+                "type": "string"
+              }
+            }
+          }
+        }
+      }
+    },
+    "output_selector": {
+      "step_id": "s4",
+      "path": "$"
+    },
+    "contract": "none"
+  },
+  "help": {
+    "summary": "Open a linkedin.com path and return its text, images, links and a screenshot.",
+    "parameters": {
+      "path": "Path starting with /, for example /company/github/posts/.",
+      "scrolls": "How many screens to scroll first, 0 to 6."
+    },
+    "examples": [
+      {
+        "command": "rzn-browser run linkedin page-dump --param path=\"/company/github/about/\"",
+        "description": "Read one company page as text."
+      }
+    ],
+    "returns": [
+      "{ url, title, h1, text, links[], imgs[], posts[] } plus the screenshot as an artifact. text is the first 14,000 characters."
+    ],
+    "notes": [
+      "Read-only: it clicks nothing. Requires a logged-in linkedin.com session.",
+      "Prefer the typed reads (linkedin/company, linkedin/posts, linkedin/profile) where one exists."
+    ]
+  }
+}

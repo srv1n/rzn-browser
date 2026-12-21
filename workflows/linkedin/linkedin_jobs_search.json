@@ -2,7 +2,7 @@
   "schema_version": "rzn.workflow_manifest",
   "id": "linkedin/jobs_search",
   "name": "LinkedIn: Jobs Search",
-  "version": "1.0.0",
+  "version": "1.1.0",
   "system": "linkedin",
   "capability": "linkedin.jobs.search",
   "summary": "Search LinkedIn Jobs read-only and return up to max_jobs result cards with title, company, location, job URL, and footer flags.",
@@ -114,17 +114,6 @@
       "timeout_ms": 2000
     },
     {
-      "id": "s2",
-      "action": {
-        "kind": "dismiss_popups",
-        "inputs": {},
-        "side_effects": [
-          "browser_state"
-        ]
-      },
-      "name": "Dismiss popups if present"
-    },
-    {
       "id": "s3",
       "action": {
         "kind": "execute_javascript",
@@ -135,7 +124,7 @@
             "{location}",
             "{\"date_posted\":\"{date_posted}\",\"remote\":\"{remote}\"}"
           ],
-          "script": "const c=(v)=>{const t=String(v==null?'':v).trim();return /^\\{[a-zA-Z0-9_]+\\}$/.test(t)?'':t;}; const kw=c(arg0); const loc=c(arg1); let opt={}; try{opt=JSON.parse(c(arg2)||'{}');}catch(e){opt={};} const dp=c(opt.date_posted); const rm=c(opt.remote); const params=new URLSearchParams(); params.set('keywords',kw); if(loc)params.set('location',loc); const tpr={past_month:'r2592000',past_week:'r604800',past_24h:'r86400'}; if(tpr[dp])params.set('f_TPR',tpr[dp]); const wt={on_site:'1',remote:'2',hybrid:'3'}; if(wt[rm])params.set('f_WT',wt[rm]); const url='https://www.linkedin.com/jobs/search/?'+params.toString(); setTimeout(()=>location.assign(url),0); return {search_url:url};",
+          "script": "// LinkedIn's job search reads place and workplace from the words; of the older filters it keeps only the date.\nconst c=(v)=>{const t=String(v==null?'':v).trim();return /^\\{[a-zA-Z0-9_]+\\}$/.test(t)?'':t;}; const kw=c(arg0); const loc=c(arg1); let opt={}; try{opt=JSON.parse(c(arg2)||'{}');}catch(e){opt={};} const dp=c(opt.date_posted); const rm=c(opt.remote); const words=[kw,{on_site:'on-site',remote:'remote',hybrid:'hybrid'}[rm],loc?'in '+loc:''].filter(Boolean).join(' '); const params=new URLSearchParams(); params.set('keywords',words); const tpr={past_month:'r2592000',past_week:'r604800',past_24h:'r86400'}; if(tpr[dp])params.set('f_TPR',tpr[dp]); const url='https://www.linkedin.com/jobs/search-results/?'+params.toString(); setTimeout(()=>location.assign(url),0); return {search_url:url};",
           "use_cdp_eval": true
         },
         "side_effects": [
@@ -158,17 +147,6 @@
       "timeout_ms": 3000
     },
     {
-      "id": "s5",
-      "action": {
-        "kind": "dismiss_popups",
-        "inputs": {},
-        "side_effects": [
-          "browser_state"
-        ]
-      },
-      "name": "Dismiss popups if present after navigation"
-    },
-    {
       "id": "s6",
       "action": {
         "kind": "wait_for_element",
@@ -177,28 +155,11 @@
           "read_only"
         ],
         "target": {
-          "selector": "li[data-occludable-job-id]"
+          "selector": "[componentkey^='job-card-component-ref-'], li[data-occludable-job-id]"
         }
       },
       "name": "Wait for the job result cards",
       "timeout_ms": 20000
-    },
-    {
-      "id": "s7",
-      "action": {
-        "kind": "infinite_scroll",
-        "inputs": {
-          "max_scrolls": 8,
-          "scroll_delay": 1500,
-          "target_selector": "li[data-occludable-job-id]",
-          "target_count": 30
-        },
-        "side_effects": [
-          "browser_state"
-        ]
-      },
-      "name": "Scroll until roughly max_jobs cards are loaded",
-      "timeout_ms": 30000
     },
     {
       "id": "s8",
@@ -209,15 +170,15 @@
           "args": [
             "{max_jobs}"
           ],
-          "script": "const c=(v)=>{const t=String(v==null?'':v).trim();return /^\\{[a-zA-Z0-9_]+\\}$/.test(t)?'':t;}; let max=parseInt(c(arg0),10); if(!Number.isFinite(max)||max<1)max=25; if(max>50)max=50; const norm=(v)=>(v||'').replace(/\\u00a0/g,' ').replace(/\\s+/g,' ').trim(); const txt=(el)=>el?norm(el.innerText||el.textContent||''):''; const firstLine=(el)=>{if(!el)return '';return norm((el.innerText||el.textContent||'').split('\\n')[0]);}; const cleanUrl=(a)=>{if(!a)return '';try{const u=new URL(a.getAttribute('href'),location.origin);return u.origin+u.pathname;}catch(e){return a.getAttribute('href')||'';}}; const cards=Array.from(document.querySelectorAll('li[data-occludable-job-id]')); const out=[]; const seen=new Set(); for(const li of cards){ const id=li.getAttribute('data-occludable-job-id')||''; if(!id||seen.has(id))continue; const titleEl=li.querySelector('a.job-card-container__link')||li.querySelector('a.job-card-list__title')||li.querySelector('.artdeco-entity-lockup__title'); const title=firstLine(titleEl); const company=txt(li.querySelector('.artdeco-entity-lockup__subtitle')); const location=txt(li.querySelector('.artdeco-entity-lockup__caption')); const job_url=cleanUrl(li.querySelector('a[href*=\"/jobs/view/\"]')); const footer=li.querySelector('.job-card-container__footer-wrapper'); const flags=footer?((footer.innerText||footer.textContent||'').replace(/\\s*\\n+\\s*/g,' / ').replace(/[ \\t]+/g,' ').trim()):''; seen.add(id); out.push({job_id:id,title:title,company:company,location:location,job_url:job_url,flags:flags}); if(out.length>=max)break; } return out;",
+          "script": "// --- LinkedIn job cards: the same block in jobs_search and company_jobs ---\n// Reads the result list of both job pages (search-results of December 2026, and the older one) and\n// turns its pages with the page's own Next button until `max` jobs were seen.\nconst jobCards = async (max, budgetMs) => {\n  const N = (s) => String(s == null ? '' : s).replace(/\\s+/g, ' ').trim(); const nap = (ms) => new Promise((r) => setTimeout(r, ms)); const until = Date.now() + budgetMs;\n  const shown = (el) => N((el.querySelector(\"[aria-hidden='true']\") || el).textContent); const store = new Map();\n  const add = (id, title, company, place, notes) => { if (!id || !title || store.has(id) || store.size >= max) return; const m = place.match(/\\((Remote|Hybrid|On-site)\\)/i); const flags = notes.filter((l) => l && l !== '·' && l !== '•');\n    store.set(id, { job_id: id, title, company, place, location: N(place.replace(/\\s*\\((Remote|Hybrid|On-site)\\)\\s*/i, ' ')), workplace: m ? m[1] : '', posted: (flags.join(' ').match(/(Just now|\\d+\\s*(?:minute|hour|day|week|month|year)s?\\s*ago)/i) || [])[1] || '', job_url: 'https://www.linkedin.com/jobs/view/' + id + '/', flags: flags.join(' / ') }); };\n  const read = () => {\n    for (const c of document.querySelectorAll(\"div[role='button'][componentkey^='job-card-component-ref-']\")) { const l = [...c.querySelectorAll('p')].map(shown).filter(Boolean); add(c.getAttribute('componentkey').replace(/^\\D+/, ''), l[0], l[1] || '', l[2] || '', l.slice(3)); }\n    for (const li of document.querySelectorAll('li[data-occludable-job-id]')) { const t = (s) => { const e = li.querySelector(s); return e ? N(String(e.innerText || e.textContent).split('\\n')[0]) : ''; };\n      add(li.getAttribute('data-occludable-job-id'), t('a.job-card-container__link') || t('.artdeco-entity-lockup__title'), t('.artdeco-entity-lockup__subtitle'), t('.artdeco-entity-lockup__caption'), String((li.querySelector('.job-card-container__footer-wrapper') || {}).innerText || '').split('\\n').map(N)); } };\n  const first = () => { const e = (document.querySelector(\"[componentkey^='job-card-component-ref-'], li[data-occludable-job-id]\") || { getAttribute: () => '' }); return e.getAttribute('componentkey') || e.getAttribute('data-occludable-job-id') || ''; };\n  for (let page = 0; page < 6 && store.size < max && Date.now() < until; page++) {\n    let same = 0;\n    while (same < 3 && store.size < max && Date.now() < until) { const n = store.size; read(); same = store.size > n ? 0 : same + 1;\n      const cards = document.querySelectorAll(\"div[role='button'][componentkey^='job-card-component-ref-'], li[data-occludable-job-id]\"); if (cards.length) cards[cards.length - 1].scrollIntoView({ block: 'end' }); await nap(500); }\n    const next = document.querySelector(\"[data-testid='pagination-controls-next-button-visible'], button[aria-label='View next page']\"); if (store.size >= max || !next || next.disabled) break;\n    const was = first(); next.click(); for (let i = 0; i < 25 && (first() === was || !first()); i++) await nap(400); await nap(600);\n  }\n  return [...store.values()];\n};\n// --- end of LinkedIn job cards ---\nconst c=(v)=>{const t=String(v==null?'':v).trim();return /^\\{[a-zA-Z0-9_]+\\}$/.test(t)?'':t;};let max=parseInt(c(arg0),10);if(!Number.isFinite(max)||max<1)max=25;if(max>50)max=50;\nreturn (await jobCards(max,24000)).map((j)=>({job_id:j.job_id,title:j.title,company:j.company,location:j.place,job_url:j.job_url,flags:j.flags}));",
           "use_cdp_eval": true
         },
         "side_effects": [
-          "read_only"
+          "browser_state"
         ]
       },
       "name": "Extract job cards (job_id, title, company, location, job_url, flags)",
-      "timeout_ms": 20000
+      "timeout_ms": 32000
     }
   ],
   "result": {

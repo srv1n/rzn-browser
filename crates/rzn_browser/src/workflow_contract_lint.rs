@@ -22,9 +22,10 @@ use std::path::{Path, PathBuf};
 
 /// Read workflows (no `external_write`) still on `result.contract: none`. Lower it in the change
 /// that moves one. Raised once, 85 to 87, on 21 Dec 2026 by Sarav: x/timeline_full and a LinkedIn
-/// read had landed on `none` (024b655). The family and ratchet rules run in this module's repo test.
+/// read had landed on `none` (024b655). 87 to 89 the same day: linkedin/search_posts and
+/// linkedin/page_dump, which Sarav uses from a user folder, moved into the catalog as they were. The family and ratchet rules run in this module's repo test.
 #[cfg(test)]
-pub(crate) const READ_WORKFLOWS_ON_NONE_BASELINE: usize = 87;
+pub(crate) const READ_WORKFLOWS_ON_NONE_BASELINE: usize = 89;
 
 /// Read workflows that still make requests of their own (see [`own_requests`]). Lower it in
 /// the change that moves one to `capture_responses`; never raise it.

@@ -9,7 +9,7 @@ Canonical pack for automating `x.com` via the authenticated Chrome session. Work
 | `x_home_timeline_digest` | Scroll the home timeline and return a bounded digest. | — |
 | `x_open` | Open one post URL and return the post, the author's self-thread around it, or the article as one `rzn.item/v2`, from the responses the page itself loads. | `url` |
 | `x_screenshot` | Capture one post, reply, or longform article as a tightly cropped PNG. | `url` (+ optional `mode`) |
-| `x_open_inbox` | Open the DM inbox read-only. | — |
+| `x_open_inbox` | Open the DM inbox read-only. `pin_required: true` means X asks for the chat PIN first; only the account owner can enter it. | — |
 | `x_open_dm_thread` | Open one DM thread URL read-only. | `thread_url` |
 | `x_like_post` | Like one post after a review gate. | `post_url` |
 | `x_reply_post` | Reply to one post after a review gate. | `post_url`, `reply_text` |
@@ -27,15 +27,17 @@ All mutating flows (`x_like_post`, `x_reply_post`, `x_create_post`, `x_send_dm`,
 
 ## Items for an index
 
-`x_profile_posts` and `x_search_posts` declare `result.contract: rzn.items/v2` and return one
-`rzn.item/v2` per thread (key `x:post:<first post id>`), listing `feed`. They make no request of
-their own: a first `capture_responses` step keeps the `UserTweets` / `SearchTimeline` batches the
-page itself downloads while the workflow opens and scrolls, and the final `execute_javascript` step
-(`captured_responses: true`) maps those for the full text (long posts included), thread id, edit
-count and exact counts. Posts X removed from the page while scrolling are still returned. A post no
-captured batch carried comes back from its card, `truncated` (`post_detail_unavailable`). Reposts
-and ads are dropped; a thread whose first post was not listed comes back `truncated` and is not
-indexed.
+`x_profile_posts`, `x_search_posts` and `x_list_timeline` declare `result.contract: rzn.items/v2` and
+return one `rzn.item/v2` per thread (key `x:post:<first post id>`), listing `feed`, in page order. They
+make no request of their own. X puts the first posts into the page itself, so a scroll step reads every
+card as the page draws it; later posts also arrive in the GraphQL batches a first `capture_responses`
+step keeps, and a post found there is read from there. Both of X's web clients are read. The one of
+December 2026 has no `data-testid` and no `<time>`: the time comes from the post id. A post is
+`truncated` when its text stays cut (`text_collapsed`) or it is an article (`article_body_not_loaded`).
+Reposts and ads are dropped; a thread whose first post was not listed is not indexed.
+
+The card reader is one block of code (`// --- x page reader`) copied into each read workflow;
+`x_page_reader.test.mjs` fails when the copies differ.
 `describe.json` is the family's `rzn.describe/v2` (connector `x-browser`); `samples/` holds the
 outputs the lint checks (hand-built until recorded, see `scripts/workflow_samples/`).
 
