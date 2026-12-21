@@ -12,8 +12,8 @@ next_task_number: 1
 next_gate_number: 1
 next_decision_number: 1
 created_at: "2026-12-20T16:23:53Z"
-updated_at: "2026-12-20T16:24:38Z"
-state_rev: "sha256:3c236299b1caddb6a7d311dc38c91076db2731ee61091c100179661f9ab7bfee"
+updated_at: "2026-12-21T01:34:42Z"
+state_rev: "sha256:684c16c31a4d32e1b01d589555bab672b3127c4737e09d6dfdd51241891ee974"
 capsule:
   skip_when: "Skip when you need a specific task contract, proof row, gate, or attempt."
   use_when: "Use to triage this workstream's scope, active tasks, and durable direction."
@@ -40,7 +40,7 @@ TBD.
 
 | Gate | Owner | Blocks | Action |
 |---|---|---|---|
-| _None._ |  |  |  |
+| [[BAC-G-0001]] | human:sarav | [[BAC-T-0005]] | Choose the browser profile signed in to Reddit, X and LinkedIn for read-only checks and allow them |
 
 ## Active work
 
@@ -48,10 +48,7 @@ TBD.
 
 | Task | Status | Next owner | Next action |
 |---|---|---|---|
-| [[BAC-T-0001]] | ready | agent | Implement the contract, commit, then run tusker done. |
-| [[BAC-T-0002]] | ready | blocked_dependency | Wait for dependency BAC-T-0001 to reach done. |
-| [[BAC-T-0003]] | ready | blocked_dependency | Wait for dependency BAC-T-0001 to reach done. |
-| [[BAC-T-0004]] | ready | blocked_dependency | Wait for dependency BAC-T-0002 to reach done. |
+| [[BAC-T-0005]] | ready | human:sarav | Accept, waive, or return rework for BAC-G-0001. |
 
 ## Recently completed
 
@@ -59,4 +56,7 @@ TBD.
 
 | Task | Accepted by | Closed at |
 |---|---|---|
-| _None._ |  | |
+| [[BAC-T-0001]] |  | 2026-12-21T01:34:41Z |
+| [[BAC-T-0002]] |  | 2026-12-21T01:34:41Z |
+| [[BAC-T-0003]] |  | 2026-12-21T01:34:41Z |
+| [[BAC-T-0004]] |  | 2026-12-21T01:34:41Z |
