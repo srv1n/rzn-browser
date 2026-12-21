@@ -15,10 +15,10 @@ Evidence is reached through each domain's findings page.
 | [overview](00-overview.md) | You need the map of the product. |
 | [cli-runtime](cli-runtime.md) | You need the command or local runtime state. |
 | [contracts-sdk](contracts-sdk.md) | You change a data shape or use the Rust SDK. |
+| [cutover-findings](cutover-findings.md) | Checking whole-job cutover evidence and pending acceptance |
 | [documentation](documentation.md) | You need to write or update project documentation. |
 | [extension-native-host](extension-native-host.md) | You need to change or diagnose the browser bridge. |
-| [installation-operations](installation-operations.md) | You install the product or diagnose local wiring. |
-| 6 more | |
+| 7 more | |
 
 ## decisions
 
@@ -27,7 +27,10 @@ Evidence is reached through each domain's findings page.
 | Subject | Read when |
 |---|---|
 | [extension-runs-every-job](decisions/extension-runs-every-job.md) | Deciding how a browser job gets executed, or whether to add an engine flag or fallback |
+| [live-cutover-scope](decisions/live-cutover-scope.md) | Preparing the signed-in Chrome cutover, retiring SDK paths or running final smoke tests |
 | [live-read-browser-profile](decisions/live-read-browser-profile.md) | Planning or running a live-site read for the extension runner |
+| [site-execution-order](decisions/site-execution-order.md) | Scheduling extension jobs and resetting reusable work tabs |
+| [suspend-before-release](decisions/suspend-before-release.md) | Planning whole-job release verification |
 
 ## proposals
 

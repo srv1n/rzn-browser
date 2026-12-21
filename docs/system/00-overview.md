@@ -92,23 +92,31 @@ graph TD
   n_architecture["Architecture"]
   n_cli_runtime["CLI and runtime"]
   n_contracts_sdk["Contracts and Rust SDK"]
+  n_cutover_findings["cutover-findings"]
   n_developer_guide["Developer guide"]
   n_documentation["Documentation guide"]
   n_extension_native_host["Extension and native host"]
   n_extension_runs_every_job["extension-runs-every-job"]
   n_installation_operations["Installation and operations"]
+  n_live_cutover_scope["live-cutover-scope"]
   n_live_read_browser_profile["live-read-browser-profile"]
   n_overview["System overview"]
   n_release["Release"]
   n_runner_architect_review["runner-architect-review"]
   n_runner_fixture_review["runner-fixture-review"]
   n_security["Security and privacy"]
+  n_site_execution_order["site-execution-order"]
+  n_suspend_before_release["suspend-before-release"]
   n_testing["Testing"]
   n_whole_job_cutover_plan["whole-job-cutover-plan"]
   n_workflow_authoring["Workflow authoring"]
+  n_architecture -->|link| n_cutover_findings
   n_architecture -->|part of| n_overview
   n_cli_runtime -->|part of| n_architecture
   n_contracts_sdk -->|part of| n_architecture
+  n_cutover_findings -->|link| n_live_cutover_scope
+  n_cutover_findings -->|link| n_suspend_before_release
+  n_cutover_findings -->|part of| n_overview
   n_developer_guide -->|link| n_testing
   n_developer_guide -->|part of| n_overview
   n_documentation -->|part of| n_overview
@@ -116,6 +124,8 @@ graph TD
   n_extension_runs_every_job -->|decides for| n_whole_job_cutover_plan
   n_extension_runs_every_job -->|part of| n_overview
   n_installation_operations -->|part of| n_developer_guide
+  n_live_cutover_scope -->|decides for| n_overview
+  n_live_cutover_scope -->|part of| n_overview
   n_live_read_browser_profile -->|decides for| n_overview
   n_live_read_browser_profile -->|part of| n_overview
   n_overview -->|link| n_architecture
@@ -134,6 +144,10 @@ graph TD
   n_runner_architect_review -->|part of| n_overview
   n_runner_fixture_review -->|part of| n_overview
   n_security -->|part of| n_overview
+  n_site_execution_order -->|decides for| n_overview
+  n_site_execution_order -->|part of| n_overview
+  n_suspend_before_release -->|decides for| n_overview
+  n_suspend_before_release -->|part of| n_overview
   n_testing -->|part of| n_overview
   n_whole_job_cutover_plan -->|part of| n_overview
   n_whole_job_cutover_plan -->|source| n_extension_runs_every_job

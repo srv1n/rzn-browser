@@ -22,6 +22,13 @@
       "status": ""
     },
     {
+      "subject": "cutover-findings",
+      "kind": "doc",
+      "path": "docs/system/cutover-findings.md",
+      "title": "",
+      "status": "current"
+    },
+    {
       "subject": "developer-guide",
       "kind": "doc",
       "path": "docs/system/developer-guide.md",
@@ -55,6 +62,13 @@
       "path": "docs/system/installation-operations.md",
       "title": "Installation and operations",
       "status": ""
+    },
+    {
+      "subject": "live-cutover-scope",
+      "kind": "decision",
+      "path": "docs/system/decisions/live-cutover-scope.md",
+      "title": "",
+      "status": "accepted"
     },
     {
       "subject": "live-read-browser-profile",
@@ -99,6 +113,20 @@
       "status": ""
     },
     {
+      "subject": "site-execution-order",
+      "kind": "decision",
+      "path": "docs/system/decisions/site-execution-order.md",
+      "title": "",
+      "status": "proposed"
+    },
+    {
+      "subject": "suspend-before-release",
+      "kind": "decision",
+      "path": "docs/system/decisions/suspend-before-release.md",
+      "title": "",
+      "status": "accepted"
+    },
+    {
       "subject": "testing",
       "kind": "doc",
       "path": "docs/system/testing.md",
@@ -123,6 +151,11 @@
   "edges": [
     {
       "from": "architecture",
+      "to": "cutover-findings",
+      "kind": "link"
+    },
+    {
+      "from": "architecture",
       "to": "overview",
       "kind": "part_of"
     },
@@ -134,6 +167,21 @@
     {
       "from": "contracts-sdk",
       "to": "architecture",
+      "kind": "part_of"
+    },
+    {
+      "from": "cutover-findings",
+      "to": "live-cutover-scope",
+      "kind": "link"
+    },
+    {
+      "from": "cutover-findings",
+      "to": "suspend-before-release",
+      "kind": "link"
+    },
+    {
+      "from": "cutover-findings",
+      "to": "overview",
       "kind": "part_of"
     },
     {
@@ -169,6 +217,16 @@
     {
       "from": "installation-operations",
       "to": "developer-guide",
+      "kind": "part_of"
+    },
+    {
+      "from": "live-cutover-scope",
+      "to": "overview",
+      "kind": "decides_for"
+    },
+    {
+      "from": "live-cutover-scope",
+      "to": "overview",
       "kind": "part_of"
     },
     {
@@ -258,6 +316,26 @@
     },
     {
       "from": "security",
+      "to": "overview",
+      "kind": "part_of"
+    },
+    {
+      "from": "site-execution-order",
+      "to": "overview",
+      "kind": "decides_for"
+    },
+    {
+      "from": "site-execution-order",
+      "to": "overview",
+      "kind": "part_of"
+    },
+    {
+      "from": "suspend-before-release",
+      "to": "overview",
+      "kind": "decides_for"
+    },
+    {
+      "from": "suspend-before-release",
       "to": "overview",
       "kind": "part_of"
     },
