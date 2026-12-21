@@ -29,6 +29,7 @@ import { chromeNotifier, JOIN_URL } from './notify';
 import { RELEASE_PUBLIC_KEY_B64 } from './release_key';
 import { sha256Hex, verifyReleaseList, type ReleaseFile, type ReleaseList } from './release_verify';
 import type { SelfReload } from './self_reload';
+import { WHOLE_JOBS_MARKER } from '../wholeJobProtocol';
 import { compareVersions } from './version';
 
 export const UPDATER_KEY = 'fleet.updater';
@@ -58,6 +59,7 @@ export type UpdateOutcome =
   | 'disabled' // a flat (dev) build: never updated
   | 'offline' // latest.json could not be fetched; the next hour retries
   | 'bad_signature' // the list is refused, nothing written
+  | 'incompatible' // keep the installed executor and wait for a compatible release
   | 'current' // no newer version
   | 'manual' // the fallback notice is shown
   | 'written'; // the new version is on disk; self_reload takes it from here
@@ -216,6 +218,16 @@ export function createUpdater(deps: UpdaterDeps): Updater {
     if (!/^\d+(\.\d+){0,3}$/.test(list.version)) return 'current';
     if (!list.files.some((f) => f.path === 'manifest.json') || !list.files.every((f) => safeReleasePath(f.path, list.version))) {
       return manual(list.version, 'the release list has a path outside v/<version>/');
+    }
+
+    // A newer signed build may come from a branch predating whole-job execution.
+    // Never direct the user to install that build manually either.
+    const paths = new Set(list.files.map(f => f.path));
+    if (![WHOLE_JOBS_MARKER, 'runner/rzn_runner_bg.wasm'].every(p => paths.has(`v/${list.version}/${p}`))) {
+      const reason = `Release ${list.version} lacks compatible whole-job support`;
+      log(reason);
+      await save({ last_error: reason });
+      return 'incompatible';
     }
 
     if (!(await deps.wayA().catch(() => false))) return manual(list.version, 'this platform does not update itself yet');

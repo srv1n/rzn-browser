@@ -27,8 +27,8 @@ function harness(options: { attachError?: string; bodies?: Record<string, { body
     release: async () => { holds--; return holds === 0 && !frameRouterAttached; },
   };
   const capture = new NetworkCapture(deps);
-  const page = (tabId: number, requestId: string, url: string, opts: { type?: string; method?: string; status?: number; mime?: string } = {}) => {
-    capture.onEvent({ tabId }, 'Network.requestWillBeSent', { requestId, request: { url, method: opts.method ?? 'GET' }, type: opts.type ?? 'Fetch' });
+  const page = (tabId: number, requestId: string, url: string, opts: { type?: string; method?: string; status?: number; mime?: string; documentURL?: string } = {}) => {
+    capture.onEvent({ tabId }, 'Network.requestWillBeSent', { requestId, documentURL: opts.documentURL, request: { url, method: opts.method ?? 'GET' }, type: opts.type ?? 'Fetch' });
     capture.onEvent({ tabId }, 'Network.responseReceived', { requestId, response: { status: opts.status ?? 200, mimeType: opts.mime ?? 'application/json', url } });
   };
   const finish = (tabId: number, requestId: string) => capture.onEvent({ tabId }, 'Network.loadingFinished', { requestId });
@@ -38,6 +38,28 @@ function harness(options: { attachError?: string; bodies?: Record<string, { body
 const TIMELINE = 'https://x.com/i/api/graphql/q1/UserTweets?variables=%7B%7D';
 
 describe('network capture', () => {
+  it('keeps only matching requests from the owned document and stops collecting on relinquish', async () => {
+    const h = harness({ bodies: { own: { body: '{"owned":true}' } } });
+    let current = true;
+    let revoke!: () => void;
+    await h.capture.start('s1', 7, { url_pattern: 'UserTweets' }, {
+      current: () => current, documentId: 'owned',
+      permitsUrl: url => url === 'https://x.com/home', allowsDocument: () => false,
+      onRevoke: handler => { revoke = handler; return () => {}; },
+    });
+    h.page(7, 'own', TIMELINE, { documentURL: 'https://x.com/home' });
+    h.finish(7, 'own');
+    h.page(7, 'other-origin', TIMELINE, { documentURL: 'https://personal.test/' });
+    h.finish(7, 'other-origin');
+    expect((await h.capture.read('s1')).responses.map(row => row.json)).toEqual([{ owned: true }]);
+    current = false;
+    revoke();
+    h.page(7, 'after-revoke', TIMELINE, { documentURL: 'https://x.com/home' });
+    h.finish(7, 'after-revoke');
+    await expect(h.capture.read('s1')).rejects.toMatchObject({ code: 'CAPTURE_NOT_STARTED' });
+    expect(h.sent.filter(row => row.method === 'Network.getResponseBody').map(row => row.params?.requestId)).toEqual(['own']);
+  });
+
   it('keeps matching bodies the page received, in arrival order, once each, and sends no request', async () => {
     const h = harness({ bodies: {
       a: { body: '{"page":1}' },

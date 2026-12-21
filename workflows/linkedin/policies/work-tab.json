@@ -1,0 +1,10 @@
+{
+  "site": "https://www.linkedin.com",
+  "render": true,
+  "home": {
+    "url": "https://www.linkedin.com/feed/",
+    "linkSelector": "#global-nav a.global-nav__primary-link[href], header nav a[href]",
+    "readySelector": "main .feed-shared-update-v2[data-urn], main [componentkey^=\"update-card\"]",
+    "label": "Home"
+  }
+}

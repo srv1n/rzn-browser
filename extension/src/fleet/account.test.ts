@@ -85,22 +85,34 @@ describe('fleet account (BFL-T-0034)', () => {
     for (const spy of spies) expect(spy).not.toHaveBeenCalled();
     expect(store[STORAGE_KEY].refresh_token).toBe('REF1');
     // A content script (a page's url), another extension, or a page asking from outside is refused.
-    for (const sender of [{ id: 'ext', url: 'https://evil.example/' }, { id: 'other', url: `${origin}x` }, {}]) {
+    for (const sender of [{ id: 'ext', url: 'https://evil.example/' }, { id: 'ext', url: 'chrome-extension://ext.evil/' }, { id: 'other', url: `${origin}x` }, {}]) {
       expect(await account.handleMessage({ method: 'account.status' }, sender, 'ext', origin)).toEqual({ success: false, error: 'not allowed' });
     }
   });
 
-  it('A2: a server error that echoes nothing secret is shown; no request token appears in errors', async () => {
-    const { account } = harness(happy({ '/v1/fleet/enroll': () => json(403, { error: { code: 'forbidden', message: 'device limit reached' } }) }));
+  it('untrusted_context_denied: a page cannot sign in by forging sender fields in its message', async () => {
+    const {account, calls, store} = harness(happy());
+    const origin = 'chrome-extension://ext/';
+    const reply = await account.handleMessage({
+      method: 'account.sign_in',
+      params: {...params, sender: {id: 'ext', url: origin + 'dashboard.html'}},
+    }, {id: 'ext', url: 'https://fixture.invalid/form'}, 'ext', origin);
+    expect(reply).toEqual({success: false, error: 'not allowed'});
+    expect(calls).toEqual([]);
+    expect(store).toEqual({});
+  });
+
+  it('nested_credentials_redacted: account refuses to echo the server response', async () => {
+    const { account } = harness(happy({ '/v1/fleet/enroll': () => json(403, { error: { code: 'forbidden', message: 'device limit reached: ACC1 REF1', nested: { device_token: 'fld_secret' } } }) }));
     const error = await account.signIn(params).catch(e => e);
     expect(error).toBeInstanceOf(AccountError);
-    expect(error.message).toBe('enrollment failed: device limit reached (forbidden)');
+    expect(error.message).toBe('enrollment failed: server returned HTTP 403');
     for (const secret of SECRETS) expect(error.message).not.toContain(secret);
   });
 
-  it('A4: a refused trade shows the server message and stores nothing', async () => {
+  it('A4: a refused trade shows the HTTP status and stores nothing', async () => {
     const { account, store, calls } = harness(happy({ '/oauth/token': () => json(400, { error: 'invalid_grant', error_description: 'code already used' }) }));
-    await expect(account.signIn(params)).rejects.toThrow('sign-in refused: code already used');
+    await expect(account.signIn(params)).rejects.toThrow('sign-in refused: server returned HTTP 400');
     expect(store).toEqual({});
     expect(calls).toHaveLength(1);
     expect((await account.state()).signed_in).toBe(false);
@@ -126,7 +138,7 @@ describe('fleet account (BFL-T-0034)', () => {
         ? json(200, { device_id: 'dev_1', device_token: 'fld_secret', user_id: 'usr_1', user_email: 'me@example.com' })
         : json(503, { error: { code: 'unavailable', message: 'try later' } })),
     }));
-    await expect(account.signIn(params)).rejects.toThrow('enrollment failed: try later (unavailable)');
+    await expect(account.signIn(params)).rejects.toThrow('enrollment failed: server returned HTTP 503');
     expect(store[STORAGE_KEY].refresh_token).toBe('REF1');
     expect(await account.state()).toMatchObject({ signed_in: false, machine_signed_in: true, enrolled: false, device_id: null });
     expect(await account.getDeviceToken()).toBeNull();
@@ -168,7 +180,7 @@ describe('fleet account (BFL-T-0034)', () => {
     }));
     await account.signIn(params);
     advance(2 * 3600 * 1000);
-    await expect(account.refresh()).rejects.toThrow('sign-in refused: refresh token revoked');
+    await expect(account.refresh()).rejects.toThrow('sign-in refused: server returned HTTP 400');
     expect(await account.getDeviceToken()).toBeNull();
     expect(await account.state()).toMatchObject({ signed_in: false, machine_signed_in: false, enrolled: false, notice: 'Your RZN session ended. Sign in again.' });
     expect(JSON.stringify(store)).not.toMatch(/REF1|fld_secret|ACC1/);

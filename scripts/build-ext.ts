@@ -1,6 +1,8 @@
 import { promises as fs } from 'fs';
+import { WHOLE_JOBS_MARKER } from '../extension/src/wholeJobProtocol';
 import crypto from 'node:crypto';
 import path from 'path';
+import { fixtureBuildSettings } from '../extension/fixtureBuild';
 
 type JsonRecord = Record<string, any>;
 
@@ -116,7 +118,38 @@ export async function buildFor(browser: ExtensionBuildTarget, options: BuildOpti
   const distRootDir = options.distRootDir ?? path.join(rootDir, 'extension');
   const distDir = path.join(distRootDir, browser);
   const buildSignatureValue = options.buildSignature ?? buildSignature();
+  const { documentCapture, standaloneFixture, testBridge, variant } = fixtureBuildSettings();
+  if (testBridge && buildSignatureValue.startsWith('v')) {
+    throw new Error('Release signatures cannot label a build with the test bridge');
+  }
+  if (variant && path.resolve(distRootDir) !== path.resolve(rootDir, 'extension/.build', variant, 'dist')) {
+    throw new Error('Refusing to write a fixture outside its private build directory');
+  }
+
   const merged = await buildManifestForTarget(browser, rootDir);
+  // The document experiment observes only explicitly approved documents.
+  if (documentCapture) {
+    delete merged.content_scripts;
+    delete merged.externally_connectable;
+  }
+  if (variant && !standaloneFixture) {
+    merged.name = 'RZN (' + variant + ')';
+    delete merged.update_url;
+    // Stable public keys for private test profiles only; no signing keys are retained.
+    merged.key = documentCapture
+      ? 'MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEA4mvIzsVmnq1K255sPTf9guw1a/3/Pp4BmO6m7rElfvhpfPSL9ZKxTD/8Cd9nwUlA0vYYaZYKg7lLBzmOlzgFHwzJqf3qWjuBmQT2fxQUIyRPyhDDk5BTu7GMdnaBnGHzQ6uN3R2L82PAC8OVSy0jnaR6qNR+ILd71Mk1rp47cO0IboYnGWkj3028VHdDIAHXNiYz010TD3eOQ51TC8V2X744pc6scviF4D3jWc88DU0XIYdSXnrk6U3d1ktMu2AKe4nXZxZmEPgxEU6taSWipNkMLZVxOqxAiceFyOFW+Lfea0ZTClM9mvcA3XmC1MlS7OsCOegXl6uFLDIrD3pxnQIDAQAB'
+      : 'MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEAooPpT16L+XnZ6aRRPm+v59DpicgbGNDBb2iAY/YCf3GlP+yBqYQqMudJSWaLMK4qTXqCx3lH+QSBGbSpWM5yGy2n3jfOrzzPDHD2hd1dOJHNjDHPcY6PpXlBMLlieqdVFb1MVGHAC8A0w0Cd0cSpYGJsJ0OBamJlgwfX1vgZJbziPa7CMEoyCooKam3X4wNO6FEYVLNVpG1AvjntlKhV+yGMeftNGj5QURhQotAT4//8aGhFqYdktx9t0aYDEYSJMqYo41M93MnmgM/QkZT9UDV28GreY6EVJi2FNWNft9kxkCp2gYMlyGab+C5ZipUL/PBGQVSxNhTv/OoH/8jpEwIDAQAB';
+  }
+  if (standaloneFixture) {
+    merged.name = 'RZN (Standalone Fixture)';
+    merged.description = 'An offline fixture for checking a clean standalone install.';
+    merged.permissions = ['storage', 'alarms'];
+    for (const field of ['key', 'update_url', 'content_scripts', 'externally_connectable',
+      'host_permissions', 'optional_permissions', 'optional_host_permissions', 'web_accessible_resources']) {
+      delete merged[field];
+    }
+    merged.content_security_policy.extension_pages += "; connect-src 'self'";
+  }
   const cachebusterVersion = (CHROMIUM_EXTENSION_TARGETS as readonly string[]).includes(browser)
     ? chromeManifestVersionForBuildSignature(buildSignatureValue)
     : undefined;
@@ -127,11 +160,18 @@ export async function buildFor(browser: ExtensionBuildTarget, options: BuildOpti
   await fs.mkdir(distDir, { recursive: true });
   if (options.copyFiles !== false) {
     await copyBuiltFiles(browser, options);
+    if (!variant && browser === 'chrome') {
+      await fs.access(path.join(distDir, 'runner/rzn_runner_bg.wasm'));
+      await fs.writeFile(path.join(distDir, WHOLE_JOBS_MARKER), '{}');
+    }
   }
-  await fs.writeFile(
-    path.join(distDir, 'rzn-build.json'),
-    JSON.stringify(buildMetadataForTarget(browser, buildSignatureValue), null, 2)
-  );
+  // Isolated fixtures use separate extension identities; omit production install metadata.
+  if (!variant) {
+    await fs.writeFile(
+      path.join(distDir, 'rzn-build.json'),
+      JSON.stringify(buildMetadataForTarget(browser, buildSignatureValue), null, 2)
+    );
+  }
   // Last, through a rename: a running extension reloads itself when this file names a new version
   // (extension/src/fleet/self_reload.ts), so it must never see it before the other files.
   const manifestPath = path.join(distDir, 'manifest.json');

@@ -32,6 +32,19 @@ describe('FrameRouter lifecycle', () => {
     else Reflect.deleteProperty(globalThis, 'chrome');
   });
 
+  test('a late process swap cannot erase the replacement child frame session', async () => {
+    const router = new FrameRouter();
+    await router.attachToTab(1);
+    const emit = (sessionId: string | undefined, method: string, params: object) =>
+      listeners.forEach(listener => listener({ tabId: 1, sessionId }, method, params));
+    emit('new', 'Runtime.executionContextCreated', { context: { id: 1, auxData: { frameId: 'child' } } });
+    emit(undefined, 'Page.frameDetached', { frameId: 'child', reason: 'swap' });
+    emit('old', 'Page.frameDetached', { frameId: 'child', reason: 'swap' });
+    expect(router.getFrameSessionsForTab(1)).toContainEqual({ frameId: 'child', target: { tabId: 1, sessionId: 'new' } });
+    emit('new', 'Page.frameDetached', { frameId: 'child', reason: 'swap' });
+    expect(router.getFrameSessionsForTab(1)).toEqual([{ frameId: 'main', target: { tabId: 1 } }]);
+  });
+
   test('detaching one tab keeps other tabs execution contexts', async () => {
     const router = new FrameRouter();
     await router.attachToTab(1);

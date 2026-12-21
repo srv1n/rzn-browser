@@ -124,3 +124,88 @@ export function createFileStore(options: FileStoreOptions = {}) {
 }
 
 export type FileStore = ReturnType<typeof createFileStore>;
+
+/** A local grant comes from trusted device state, never from a job or page.
+ * This store is separate from the unscoped comparison build's file tree. */
+export interface LocalFileGrant {
+  recipient: string;
+  grantId: string;
+  runId: string;
+  kind: 'export' | 'screenshot';
+  expiresAt: number;
+}
+
+// All grants share the same worker and OPFS budget. Serialize admission and
+// writes so simultaneous saves cannot both spend the same free bytes.
+let grantWrites = Promise.resolve();
+function mutateGrant(work: () => Promise<boolean>) {
+  const result = grantWrites.then(work).catch(() => false);
+  grantWrites = result.then(() => {});
+  return result;
+}
+
+async function grantedBytes(dir: DirHandle): Promise<number> {
+  let total = 0;
+  for await (const [, entry] of dir.entries()) {
+    total += entry.kind === 'directory' ? await grantedBytes(entry) : (await entry.getFile()).size;
+  }
+  return total;
+}
+
+export async function openGrantedFiles(
+  grant: LocalFileGrant,
+  current: () => Promise<LocalFileGrant | null>,
+  options: FileStoreOptions & {now?: () => number} = {},
+) {
+  const {recipient, grantId, runId, kind, expiresAt} = grant;
+  if (!recipient || !grantId || !runId || runId !== safe(runId) ||
+      !['export', 'screenshot'].includes(kind) || !Number.isSafeInteger(expiresAt)) throw new Error('Invalid file grant');
+  const authorized = async (deleting = false) => {
+    const live = await current();
+    return live?.recipient === recipient && live.grantId === grantId && live.runId === runId &&
+      live.kind === kind && live.expiresAt === expiresAt && (deleting || expiresAt > (options.now ?? Date.now)());
+  };
+  const hash = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(JSON.stringify(
+    ['rzn-local-files-v1', recipient, grantId, runId, kind, expiresAt])));
+  const scope = Array.from(new Uint8Array(hash), b => b.toString(16).padStart(2, '0')).join('');
+  const parent = options.root ?? (async () => {
+    const root = await navigator.storage.getDirectory();
+    return await root.getDirectoryHandle('rzn-granted-files', {create: true}) as unknown as DirHandle;
+  });
+  const root = async () => {
+    if (!await authorized()) throw new Error('File access unavailable');
+    return (await parent()).getDirectoryHandle(scope, {create: true});
+  };
+  const store = createFileStore({root, capBytes: options.capBytes});
+  const valid = (name: string) => name.length > 0 && name === safe(name);
+  return {
+    save(name: string, bytes: Uint8Array) {
+      return mutateGrant(async () => {
+        if (!valid(name) || !await authorized()) return false;
+        const cap = options.capBytes ?? DEFAULT_STORE_CAP_BYTES;
+        if (bytes.byteLength > cap) return false;
+        const used = await grantedBytes(await parent());
+        const previous = await store.read(fileRef(runId, name));
+        if (used - (previous?.size ?? 0) + bytes.byteLength > cap) return false;
+        const result = await store.put(runId, name, bytes);
+        if (!await authorized()) {
+          await (await parent()).removeEntry(scope, {recursive: true});
+          return false;
+        }
+        return result.stored;
+      });
+    },
+    async read(name: string) {
+      if (!valid(name) || !await authorized()) return null;
+      const file = await store.read(fileRef(runId, name));
+      return await authorized() ? file : null;
+    },
+    erase() {
+      return mutateGrant(async () => {
+        if (!await authorized(true)) return false;
+        await (await parent()).removeEntry(scope, {recursive: true});
+        return true;
+      });
+    },
+  };
+}

@@ -1,3 +1,4 @@
+import { wakeBackground } from '../fixtures/wake-background';
 import { chromium, test, expect, type BrowserContext, type Worker } from '@playwright/test';
 import fs from 'fs';
 import http from 'http';
@@ -25,27 +26,14 @@ function startServer(html: string): Promise<{ url: string; close: () => Promise<
   });
 }
 
-function findBackgroundWorker(context: BrowserContext): Worker | undefined {
-  return context.serviceWorkers().find(w => w.url().includes('/background.js'));
-}
-
 async function waitForBackgroundHelper(
   context: BrowserContext,
   helperName: string,
   timeout = 30000,
 ): Promise<Worker> {
-  let worker = findBackgroundWorker(context);
-  if (!worker) {
-    try {
-      worker = await context.waitForEvent('serviceworker', { timeout });
-    } catch {
-      worker = undefined;
-    }
-  }
-
+  let worker = await wakeBackground(context);
   await expect.poll(async () => {
-    worker = worker || findBackgroundWorker(context);
-    if (!worker) return false;
+    worker = context.serviceWorkers().filter(w => w.url().endsWith('/background.js')).at(-1) ?? worker;
     try {
       return await worker.evaluate(
         name => typeof (globalThis as any)[name] === 'function',
@@ -590,14 +578,31 @@ test.describe('Multi-workflow concurrency e2e', () => {
       const worker = await waitForBackgroundHelper(context, '__rznTestHandleBrokerMessageWithWatchdog');
       const result = await worker.evaluate(async () => {
         const handle = (globalThis as any).__rznTestHandleBrokerMessageWithWatchdog;
+        // This synthetic broker has no host. An unrelated reconnect would
+        // advance the native epoch and discard already queued messages.
+        (globalThis as any).__rznTestResetNativeConnection(true);
         const sessionId = 'session-close-queued-reuse';
         (globalThis as any).__rznTestLateMutationCount = 0;
+        // Hold just the synthetic mutation at its sleep point. Under load,
+        // a fixed 50 ms pause could expire before the broker acquired a lease.
+        const timer = globalThis.setTimeout;
+        let release!: () => void;
+        let entered!: () => void;
+        const paused = new Promise<void>(resolve => { entered = resolve; });
+        const marker = 397;
+        globalThis.setTimeout = ((callback: () => void, ms: number, ...args: unknown[]) => {
+          if (ms !== marker) return timer(callback, ms, ...args);
+          globalThis.setTimeout = timer;
+          release = () => callback();
+          entered();
+          return 0;
+        }) as typeof setTimeout;
         const staleRequest = handle({
           cmd: '__rzn_test_sleep_then_mutate',
           req_id: 'close-queued-stale-request',
-          payload: { session_id: sessionId, timeout_ms: 10_000, sleep_ms: 400 },
+          payload: { session_id: sessionId, timeout_ms: 10_000, sleep_ms: marker },
         }, sessionId);
-        await new Promise(resolve => setTimeout(resolve, 50));
+        await Promise.race([paused, staleRequest.then(() => { throw Error('Request ended before lease barrier'); })]);
         const completionOrder: string[] = [];
         const queuedBeforeClose = handle({
           cmd: '__rzn_test_sleep_then_mutate',
@@ -612,6 +617,7 @@ test.describe('Multi-workflow concurrency e2e', () => {
           req_id: 'close-queued-close',
           payload: { session_id: sessionId },
         }, sessionId);
+        release();
         const reusedAfterClose = handle({
           cmd: '__rzn_test_sleep_then_mutate',
           req_id: 'close-queued-reuse-after-close',
@@ -666,7 +672,7 @@ test.describe('Multi-workflow concurrency e2e', () => {
 
     const worker = await waitForBackgroundHelper(context, '__rznTestRunWorkflowSteps');
 
-    const jobStates = await worker.evaluate(async ({ baseUrl }) => {
+    const { bindings, jobStates } = await worker.evaluate(async ({ baseUrl }) => {
       const runSteps = (globalThis as any).__rznTestRunWorkflowSteps;
       if (typeof runSteps !== 'function') {
         throw new Error('Missing __rznTestRunWorkflowSteps');
@@ -717,16 +723,20 @@ test.describe('Multi-workflow concurrency e2e', () => {
         });
       }
 
-      return states;
+      const getSession = (globalThis as any).__rznTestGetWorkflowSession;
+      return {
+        bindings: [getSession('session-a')?.workflowTabId, getSession('session-b')?.workflowTabId],
+        jobStates: states,
+      };
     }, { baseUrl: srv.url });
 
-    const bySearch = new Map<string, string>();
-    for (const item of jobStates) {
-      bySearch.set(item.search, item.value);
-    }
-
-    expect(bySearch.get('?job=a')).toBe('SessionA');
-    expect(bySearch.get('?job=b')).toBe('SessionB');
+    expect(bindings, 'each workflow should bind a dedicated tab').toEqual([expect.any(Number), expect.any(Number)]);
+    expect(bindings[0]).not.toBe(bindings[1]);
+    expect(jobStates).toHaveLength(2);
+    expect(jobStates).toEqual(expect.arrayContaining([
+      { search: '?job=a', value: 'SessionA', tabId: bindings[0] },
+      { search: '?job=b', value: 'SessionB', tabId: bindings[1] },
+    ]));
 
     await context.close();
     await srv.close();
@@ -794,10 +804,11 @@ test.describe('Multi-workflow concurrency e2e', () => {
       return { enableA, enableB, contextA, contextB };
     }, { baseUrl: srv.url });
 
-    expect(responses.enableA?.success).toBeTruthy();
-    expect(responses.enableB?.success).toBeTruthy();
-    expect(responses.contextA?.success).toBeTruthy();
-    expect(responses.contextB?.success).toBeTruthy();
+    expect(responses.enableA, 'enable debug for cdp-a').toMatchObject({ success: true, result: { tab_id: expect.any(Number) } });
+    expect(responses.enableB, 'enable debug for cdp-b').toMatchObject({ success: true, result: { tab_id: expect.any(Number) } });
+    expect(responses.enableA.result.tab_id).not.toBe(responses.enableB.result.tab_id);
+    expect(responses.contextA, 'read CDP context for cdp-a').toMatchObject({ success: true });
+    expect(responses.contextB, 'read CDP context for cdp-b').toMatchObject({ success: true });
     expect(responses.contextA?.result).toBeTruthy();
     expect(responses.contextB?.result).toBeTruthy();
 

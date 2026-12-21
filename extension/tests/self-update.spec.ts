@@ -4,7 +4,7 @@
 // An older release-layout build sits in a test `Downloads/rzn-extension`, as a person who unzipped
 // the release would have it. A local server plays the release bucket, signed with a throwaway key;
 // dev builds read that bucket and key from `fleet.updater.test` in storage (production builds never
-// do). Needs a dev build in dist/chrome: `bun run build:dev`.
+// do). Run with `make test-ext-e2e ARGS=tests/self-update.spec.ts`.
 //
 // Playwright's bundled Chromium is started directly, never an installed Chrome: Playwright's own
 // launcher takes over the download behaviour (as in spikes/self-update/run.ts), so the worker is
@@ -20,7 +20,7 @@ import { fileURLToPath } from 'url';
 import { fileList, layoutRelease, publicKeyB64, signReleaseList } from '../scripts/release';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
-const built = path.resolve(__dirname, '../dist/chrome');
+const built = process.env.RZN_TEST_BUNDLE || path.resolve(__dirname, '../dist/chrome');
 const OLD = '1.0.0.1';
 const NEW = '1.0.0.2';
 
@@ -50,7 +50,10 @@ class Bucket {
   tamper: string | null = null;
   dir = '';
   server = http.createServer((req, res) => {
-    const url = new URL(req.url || '/', 'http://bucket');
+    // Direct loopback requests use a path. Chromium sends all other HTTP requests
+    // here as a proxy with an absolute URL; never forward them.
+    if (!req.url?.startsWith('/')) return void ((res.statusCode = 403), res.end());
+    const url = new URL(req.url, 'http://bucket');
     if (url.pathname === '/extension/latest.json') return void res.end(this.latest);
     const m = /^\/extension\/files\/v\/([^/]+)\/(.+)$/.exec(url.pathname);
     const file = m ? path.join(this.dir, m[2]) : '';
@@ -59,6 +62,7 @@ class Bucket {
   });
   base = '';
   async start(): Promise<void> {
+    this.server.on('connect', (_req, socket) => socket.destroy());
     await new Promise<void>((resolve) => this.server.listen(0, '127.0.0.1', resolve));
     this.base = `http://127.0.0.1:${(this.server.address() as any).port}/extension`;
   }
@@ -73,35 +77,56 @@ class Bucket {
 class Browser {
   ws!: WebSocket;
   next = 1;
-  pending = new Map<number, (msg: any) => void>();
+  pending = new Map<number, { finish: (msg: any) => void; fail: (error: Error) => void }>();
   constructor(readonly debugPort: number) {}
   async connect(): Promise<void> {
-    const { webSocketDebuggerUrl } = await (await fetch(`http://127.0.0.1:${this.debugPort}/json/version`)).json();
+    const { webSocketDebuggerUrl } = await (await fetch(`http://127.0.0.1:${this.debugPort}/json/version`, { signal: AbortSignal.timeout(5_000) })).json();
     this.ws = new WebSocket(webSocketDebuggerUrl);
-    await new Promise((resolve) => (this.ws.onopen = resolve));
+    await new Promise<void>((resolve, reject) => {
+      const timer = setTimeout(() => {
+        this.ws.close();
+        reject(new Error('Chromium CDP did not open'));
+      }, 5_000);
+      this.ws.onopen = () => { clearTimeout(timer); resolve(); };
+      this.ws.onerror = () => { clearTimeout(timer); reject(new Error('Chromium CDP connection failed')); };
+    });
+    this.ws.onclose = () => {
+      for (const pending of this.pending.values()) pending.fail(new Error('Chromium CDP connection closed'));
+    };
     this.ws.onmessage = (event) => {
       const msg = JSON.parse(String(event.data));
-      if (msg.id && this.pending.has(msg.id)) {
-        this.pending.get(msg.id)!(msg);
-        this.pending.delete(msg.id);
-      }
+      this.pending.get(msg.id)?.finish(msg);
     };
   }
-  send(method: string, params: object = {}, sessionId?: string): Promise<any> {
+  send(method: string, params: object = {}, sessionId?: string, timeout = 5_000): Promise<any> {
     const id = this.next++;
     return new Promise((resolve, reject) => {
-      this.pending.set(id, (msg) => (msg.error ? reject(new Error(`${method}: ${msg.error.message}`)) : resolve(msg.result)));
-      this.ws.send(JSON.stringify({ id, method, params, ...(sessionId ? { sessionId } : {}) }));
+      const done = () => { clearTimeout(timer); this.pending.delete(id); };
+      const fail = (error: Error) => { done(); reject(error); };
+      const timer = setTimeout(() => fail(new Error(`Chromium CDP timed out: ${method}`)), timeout);
+      this.pending.set(id, {
+        fail,
+        finish: (msg) => {
+          done();
+          if (msg.error) reject(new Error(`${method}: ${msg.error.message}`));
+          else resolve(msg.result);
+        },
+      });
+      try {
+        this.ws.send(JSON.stringify({ id, method, params, ...(sessionId ? { sessionId } : {}) }));
+      } catch (error) {
+        fail(new Error(`Chromium CDP could not send ${method}: ${String(error)}`));
+      }
     });
   }
   /** Evaluates `expression` (awaiting a promise) in the first target whose url matches. */
-  async evaluate(match: (t: any) => boolean, expression: string): Promise<any> {
+  async evaluate(match: (t: any) => boolean, expression: string, timeout?: number): Promise<any> {
     const { targetInfos } = await this.send('Target.getTargets');
     const target = targetInfos.find(match);
     if (!target) throw new Error('no such target');
     const { sessionId } = await this.send('Target.attachToTarget', { targetId: target.targetId, flatten: true });
     try {
-      const r = await this.send('Runtime.evaluate', { expression, awaitPromise: true, returnByValue: true }, sessionId);
+      const r = await this.send('Runtime.evaluate', { expression, awaitPromise: true, returnByValue: true }, sessionId, timeout);
       if (r.exceptionDetails) throw new Error(r.exceptionDetails.exception?.description || r.exceptionDetails.text);
       return r.result.value;
     } finally {
@@ -113,8 +138,8 @@ class Browser {
     return targetInfos.filter((t: any) => t.type === 'service_worker' && t.url.startsWith('chrome-extension://')).map((t: any) => t.url);
   }
   /** Evaluates in this extension's worker of `version`. */
-  inWorker(version: string, expression: string): Promise<any> {
-    return this.evaluate((t) => t.type === 'service_worker' && t.url.endsWith(`/v/${version}/background.js`), expression);
+  inWorker(version: string, expression: string, timeout?: number): Promise<any> {
+    return this.evaluate((t) => t.type === 'service_worker' && t.url.endsWith(`/v/${version}/background.js`), expression, timeout);
   }
 }
 
@@ -130,6 +155,7 @@ async function launch(name: string, extDir: string, downloads: string): Promise<
   const child = spawn(chromium.executablePath(), [
     `--user-data-dir=${profile}`, process.env.RZN_PW_HEADFUL === '1' ? '' : '--headless=new', '--no-first-run', '--use-mock-keychain',
     '--password-store=basic', '--no-default-browser-check', '--remote-debugging-port=0',
+    '--disable-background-networking', `--proxy-server=http://${new URL(bucket.base).host}`,
     `--disable-extensions-except=${extDir}`, `--load-extension=${extDir}`, 'about:blank',
   ].filter(Boolean), { stdio: 'ignore' });
   browsers.push(child);
@@ -161,16 +187,16 @@ async function installedOld(name: string, inDownloads = true): Promise<{ browser
 }
 
 const diskVersion = (extDir: string) => JSON.parse(fs.readFileSync(path.join(extDir, 'manifest.json'), 'utf8')).version;
-const check = (browser: Browser) => browser.inWorker(OLD, `globalThis.__rznUpdater.check()`);
+const check = (browser: Browser) => browser.inWorker(OLD, `globalThis.__rznUpdater.check()`, 30_000);
 const record = (browser: Browser, version = OLD) => browser.inWorker(version, `chrome.storage.local.get('fleet.updater').then((r) => r['fleet.updater'])`);
 
 let bucket: Bucket;
 
-test.describe.configure({ mode: 'serial' });
+test.describe.configure({ mode: 'default' });
 
 test.beforeAll(async () => {
   if (!fs.existsSync(path.join(built, 'background.js')) || !fs.readFileSync(path.join(built, 'background.js'), 'utf8').includes('__rznUpdater')) {
-    throw new Error('dist/chrome is not a dev build with the updater: run `bun run build:dev`');
+    throw new Error(`No test-bridge updater at ${built}; run make test-ext-e2e ARGS=tests/self-update.spec.ts`);
   }
   root = fs.mkdtempSync(path.join(os.tmpdir(), 'rzn-self-update-'));
   bucket = new Bucket();
@@ -187,16 +213,20 @@ test('A1: a newer signed release runs with no click, its downloads hidden from t
   bucket.publish(NEW);
   bucket.tamper = null;
   const { browser, extDir } = await installedOld('a1');
-  expect(await check(browser)).toBe('written');
-  expect(diskVersion(extDir)).toBe(NEW);
+  // Dispatch the real check without holding a CDP request open on the worker it replaces.
+  await browser.inWorker(OLD, `void globalThis.__rznUpdater.check()`);
+  await expect.poll(() => diskVersion(extDir), { message: 'signed release writes its manifest', timeout: 30_000 }).toBe(NEW);
   // self_reload sees the new manifest and reloads: the worker now runs from v/<new>/.
   await expect.poll(() => browser.workerUrls(), { timeout: 20_000 }).toContainEqual(expect.stringContaining(`/v/${NEW}/background.js`));
   await expect.poll(() => browser.inWorker(NEW, 'chrome.runtime.getManifest().version').catch(() => null), { timeout: 10_000 }).toBe(NEW);
   const after = await record(browser, NEW);
-  expect(after.manual ?? null).toBeNull();
-  expect(after.downloads[NEW].length).toBeGreaterThan(5);
+  const written = fileList(bucket.dir);
+  expect(fileList(extDir).filter((file) => file.path === 'manifest.json' || file.path.startsWith(`v/${NEW}/`))).toEqual(written);
+  expect(after).toMatchObject({ manual: null, last_error: null, probe: { version: OLD, ok: true } });
+  expect(after.downloads[NEW]).toHaveLength(written.length - 1);
   // Only the new version's files stay listed (for the next version to delete); manifest.json and the probe are erased.
   const listed: string[] = await browser.inWorker(NEW, `chrome.downloads.search({}).then((d) => d.map((x) => x.filename))`);
+  expect(listed).toHaveLength(written.length - 1);
   expect(listed.some((f) => f.endsWith('/rzn-extension/manifest.json') || f.includes('probe-'))).toBe(false);
   expect(listed.every((f) => f.includes(`/rzn-extension/v/${NEW}/`))).toBe(true);
   expect(fs.readdirSync(path.join(extDir, 'v')).filter((f) => f.startsWith('probe-'))).toEqual([]);

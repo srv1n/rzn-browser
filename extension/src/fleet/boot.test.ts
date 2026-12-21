@@ -1,6 +1,6 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { createFleetBoot, installFleet, OLD_HELPER_MESSAGE, UPDATE_BADGE, UPDATE_NOTICE_KEY, whoamiOutcome, type AccountApi, type FleetBootDeps } from './boot';
-import { gateLocalStep, serverHolder } from './gate';
+import { GATE_KEY, gateLocalStep, serverHolder } from './gate';
 import { MemoryCatalogStorage, MemoryKeyValueStore } from './catalog';
 import { CHECK_IN_ALARM, CHECK_IN_PERIOD_MINUTES, SITES_CLEARED_KEY, type AlarmsApi } from './client';
 import type { FleetPollResponse } from './contract';
@@ -159,18 +159,20 @@ describe('server jobs', () => {
     await catalog.putWorkflow({ workflow_id: 'reddit/listing', content_hash: hash, manifest });
     let release!: () => void;
     const gate = new Promise<void>((resolve) => (release = resolve));
-    const runJob = vi.fn(async (_m: unknown, _p: unknown, o: any) => {
+    const wholeJob = vi.fn(async (assignment: {job_id: string}) => {
       await gate;
-      return { version: 'rzn.run_result', run_id: o.runId, workflow_id: 'reddit/listing', status: 'succeeded' };
+      return {run_result: {version: 'rzn.run_result', run_id: 'fleet-' + assignment.job_id, workflow_id: 'reddit/listing', status: 'succeeded'}};
     });
     const kv = new MemoryKeyValueStore();
     const boot = createFleetBoot({
       account: fakeAccount().api, kv, session: new MemoryKeyValueStore(), catalog,
-      extensionVersion: '0.1.6', alarms: fakeAlarms().api, fetch: fetchFn, now: () => 1_000_000, runJob,
+      extensionVersion: '0.1.6', alarms: fakeAlarms().api, fetch: fetchFn, now: () => 1_000_000, wholeJob,
     });
     await boot.start();
     expect(calls[0].body.max_jobs).toBe(1);
-    expect(runJob).toHaveBeenCalledWith(manifest, { limit: 5 }, expect.objectContaining({ runId: 'fleet-job_9' }));
+    await vi.waitFor(() => expect(wholeJob).toHaveBeenCalledWith(
+      expect.objectContaining({job_id: 'job_9', workflow_hash: hash, params: {limit: 5}}),
+      600_000, expect.any(Function), expect.any(String)));
     await boot.handleAlarm({ name: CHECK_IN_ALARM });
     const second = calls.filter((c) => c.path === '/v1/fleet/poll')[1].body;
     expect(second).toMatchObject({ max_jobs: 0, active_job_ids: ['job_9'] });
@@ -189,7 +191,7 @@ describe('server jobs', () => {
 });
 
 /** A boot with a runner, a scripted poll and a catalog holding the whoami workflows. */
-async function jobBoot(extra: Partial<FleetBootDeps> = {}, runJob: FleetBootDeps['runJob'] = async () => ({ version: 'rzn.run_result', run_id: 'r', workflow_id: 'w', status: 'succeeded' })) {
+async function jobBoot(extra: Partial<FleetBootDeps> = {}, runActivityJob: FleetBootDeps['runActivityJob'] = async () => ({ version: 'rzn.run_result', run_id: 'r', workflow_id: 'w', status: 'succeeded' })) {
   const bodies: any[] = [];
   const catalog = new MemoryCatalogStorage();
   for (const site of ['x', 'reddit', 'linkedin']) {
@@ -202,10 +204,63 @@ async function jobBoot(extra: Partial<FleetBootDeps> = {}, runJob: FleetBootDeps
   const kv = new MemoryKeyValueStore();
   const boot = createFleetBoot({
     account: fakeAccount().api, kv, session: new MemoryKeyValueStore(), catalog,
-    extensionVersion: '0.1.6', alarms: fakeAlarms().api, fetch: fetchFn, runJob, ...extra,
+    extensionVersion: '0.1.6', alarms: fakeAlarms().api, fetch: fetchFn, runActivityJob, wholeJob: async () => {throw new Error('unexpected cloud job')}, ...extra,
   });
   return { boot, bodies, kv, catalog };
 }
+
+it('cloud_needs_explicit_switch and source_guards_independent: ignore unsolicited jobs and drain on disable', async () => {
+  vi.stubGlobal('chrome', {runtime: {id: 'ext', getURL: () => 'chrome-extension://ext/'}});
+  const capacities: number[] = [];
+  const finished: string[] = [];
+  let release!: () => void;
+  const waiting = new Promise<void>(resolve => { release = resolve; });
+  const wholeJob = vi.fn(async (job, _deadline, cancelled) => {
+    await waiting;
+    if (!cancelled()) finished.push(job.job_id);
+    return {workflow_hash: 'h', result_hash: 'r', run_result: {
+      version: 'rzn.run_result', status: 'succeeded' as const, workflow_id: job.workflow_id, run_id: job.job_id,
+    }};
+  });
+  try {
+    const {boot} = await jobBoot({localJobs: true, wholeJob, fetch: (async (url: string, init: RequestInit) => {
+      if (!url.endsWith('/poll')) return Response.json({ok: true});
+      capacities.push(JSON.parse(String(init.body)).max_jobs);
+      return Response.json({device_status: 'active', jobs: [{job_id: 'j' + capacities.length,
+        workflow_id: 'fixture/read', workflow_hash: 'h', lane: 'mine', params: {}, lease_expires_at_ms: Date.now() + 60_000}]});
+    }) as typeof fetch});
+    const toggle = async (source: string, enabled: boolean) => {
+      expect((await boot.handleMessage({method: 'account.set_source', params: {source, enabled}}, OWN_PAGE)).success).toBe(true);
+    };
+    await boot.client.checkIn();
+    expect(await boot.localEnabled()).toBe(true);
+    expect(wholeJob).not.toHaveBeenCalled();
+    await toggle('local', false);
+    expect(await boot.localEnabled()).toBe(false);
+    await toggle('cloud', true);
+    await boot.client.checkIn();
+    await vi.waitFor(() => expect(wholeJob).toHaveBeenCalledOnce());
+    await toggle('cloud', false);
+    release();
+    await boot.jobs!.idle();
+    await boot.client.checkIn();
+    expect(capacities).toEqual([0, 1, 0]);
+    expect(finished).toEqual(['j2']);
+    expect(wholeJob).toHaveBeenCalledOnce();
+  } finally { release(); vi.unstubAllGlobals(); }
+});
+
+it('restored exclusive holds and legacy local steps block claims while held', async () => {
+  const session = new MemoryKeyValueStore();
+  await session.set(GATE_KEY, {holder: serverHolder('interrupted'), until_ms: Date.now() + 600_000});
+  const {boot, bodies} = await jobBoot({session});
+  await boot.client.checkIn();
+  expect(boot.gate.current()?.holder).toBe(serverHolder('interrupted'));
+  boot.gate.release(serverHolder('interrupted'));
+  gateLocalStep(boot.gate, 'cli', Date.now());
+  await boot.client.checkIn();
+  expect(bodies.map(body => body.max_jobs)).toEqual([0, 0]);
+});
 
 describe('added accounts', () => {
   const okResult = (manifest: any, account: string) => ({ version: 'rzn.run_result', run_id: 'r', workflow_id: manifest.id, status: 'succeeded' as const, output: { account } });

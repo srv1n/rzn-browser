@@ -19,12 +19,15 @@ pub mod timer;
 mod base64;
 mod expect_account;
 mod listing;
+mod timing;
 #[cfg(target_arch = "wasm32")]
 mod wasm;
+#[cfg(any(target_arch = "wasm32", test))]
+mod wasm_options;
 
 pub use crate::listing::failure_page;
 
-use crate::failure::{build_failure_context, WorkflowRunFailure};
+use crate::failure::{build_failure_context_for_platform, platform_family, WorkflowRunFailure};
 use crate::params::{apply_parameters, inject_script_params};
 use crate::timer::Timer;
 use anyhow::{anyhow, Context, Result};
@@ -208,17 +211,44 @@ pub async fn execute_workflow(
     workflow: LoadedWorkflow,
     opts: RunOptions,
 ) -> RunResult {
+    execute_workflow_with_platform(transport, sink, timer, workflow, opts, None).await
+}
+
+async fn execute_workflow_with_platform(
+    transport: &dyn StepTransport,
+    sink: &dyn RunEventSink,
+    timer: &dyn Timer,
+    workflow: LoadedWorkflow,
+    opts: RunOptions,
+    host_platform: Option<&str>,
+) -> RunResult {
     let workflow_id = workflow
         .runtime_context
         .as_ref()
         .map(|context| context.workflow_id.clone())
         .unwrap_or_else(|| "rzn.workflow".to_string());
 
-    match run_workflow(transport, sink, timer, &workflow, &opts).await {
+    let mut snapshots = Vec::new();
+    let platform = host_platform.unwrap_or(platform_family());
+    match run_workflow_inner(
+        transport,
+        sink,
+        timer,
+        &workflow,
+        &opts,
+        platform,
+        Some(&mut snapshots),
+    )
+    .await
+    {
         Ok(Some(value)) => run_result_from_output_value(value, &opts.run_id, &workflow_id),
         Ok(None) => run_result_shell(RunStatus::Succeeded, None, &opts.run_id, &workflow_id, None),
         Err(err) => {
-            let timed_out = err.is::<RunDeadlineExceeded>();
+            let wait_code = err
+                .downcast_ref::<timing::WaitFailure>()
+                .map(|error| error.0);
+            let timed_out =
+                err.is::<RunDeadlineExceeded>() || wait_code == Some("readiness_timeout");
             let cancelled = transport.cancelled();
             let mut result = run_result_shell(
                 if timed_out {
@@ -234,15 +264,17 @@ pub async fn execute_workflow(
                 &opts.run_id,
                 &workflow_id,
                 Some(RunError {
-                    code: typed_error_code(&err).unwrap_or_else(|| {
-                        if timed_out {
-                            "execution_deadline_exceeded".to_string()
-                        } else if cancelled {
-                            "run_cancelled".to_string()
-                        } else {
-                            "step_failed".to_string()
-                        }
-                    }),
+                    code: typed_error_code(&err)
+                        .or_else(|| wait_code.map(str::to_owned))
+                        .unwrap_or_else(|| {
+                            if timed_out {
+                                "execution_deadline_exceeded".to_string()
+                            } else if cancelled {
+                                "run_cancelled".to_string()
+                            } else {
+                                "step_failed".to_string()
+                            }
+                        }),
                     message: err.to_string(),
                     step_id: None,
                     retry_hint: None,
@@ -254,6 +286,18 @@ pub async fn execute_workflow(
                     &err,
                     opts.workflow_hash.as_deref().unwrap_or(""),
                 );
+                if let (Some(_), Some(failure)) =
+                    (host_platform, err.downcast_ref::<WorkflowRunFailure>())
+                {
+                    add_debug_field(
+                        &mut result,
+                        "platform",
+                        json!(failure.report_context.platform),
+                    );
+                }
+            }
+            if !snapshots.is_empty() {
+                add_debug_field(&mut result, "snapshots", Value::Array(snapshots));
             }
             result
         }
@@ -268,6 +312,22 @@ pub fn typed_error_code(error: &anyhow::Error) -> Option<String> {
     error
         .downcast_ref::<WorkflowRunFailure>()
         .and_then(|failure| failure.error_code.clone())
+}
+
+fn add_debug_field(result: &mut RunResult, field: &str, value: Value) {
+    let debug = result.debug.get_or_insert_with(|| DebugBundle {
+        trace_id: None,
+        events: Vec::new(),
+        raw: None,
+    });
+    let raw = debug.raw.take();
+    let mut map = match raw {
+        Some(Value::Object(map)) => map,
+        Some(other) => Map::from_iter([("previous".to_owned(), other)]),
+        None => Map::new(),
+    };
+    map.insert(field.to_owned(), value);
+    debug.raw = Some(Value::Object(map));
 }
 
 pub fn run_result_from_output_value(value: Value, run_id: &str, workflow_id: &str) -> RunResult {
@@ -337,16 +397,51 @@ pub async fn run_workflow(
     workflow: &LoadedWorkflow,
     opts: &RunOptions,
 ) -> Result<Option<Value>> {
+    run_workflow_inner(
+        transport,
+        sink,
+        timer,
+        workflow,
+        opts,
+        platform_family(),
+        None,
+    )
+    .await
+}
+
+async fn run_workflow_inner(
+    transport: &dyn StepTransport,
+    sink: &dyn RunEventSink,
+    timer: &dyn Timer,
+    workflow: &LoadedWorkflow,
+    opts: &RunOptions,
+    platform: &str,
+    mut after_step_snapshots: Option<&mut Vec<Value>>,
+) -> Result<Option<Value>> {
     let mut session_id: Option<String> = None;
     let mut final_payload: Option<Value> = None;
     let mut step_outputs: HashMap<String, Value> = HashMap::new();
+    let local_selector = workflow
+        .runtime_context
+        .as_ref()
+        .filter(|_| opts.session.origin.as_deref() == Some("local"))
+        .and_then(|context| context.output_selector_step_id.as_deref())
+        .map(str::trim);
     let mut screenshots: Vec<Value> = Vec::new();
     let mut stopped_page: Option<Value> = None;
+    let run_deadline = opts.deadline.map(|limit| {
+        timer
+            .now_ms()
+            .saturating_add(limit.as_millis().min(u64::MAX as u128) as u64)
+    });
+    let guard = timing::Guard {
+        timer,
+        transport,
+        run_deadline,
+    };
 
     let run = async {
-        if transport.cancelled() {
-            return Err(anyhow!("run cancelled"));
-        }
+        guard.check()?;
         let session_resp = transport
             .call("browser.session_open", session_open_payload(opts), 0)
             .await
@@ -355,9 +450,7 @@ pub async fn run_workflow(
         sink.on_session_open(session_id.as_deref());
 
         for (idx, step) in workflow.steps.iter().enumerate() {
-            if transport.cancelled() {
-                return Err(anyhow!("run cancelled"));
-            }
+            guard.check()?;
             let step_id = step.id();
             let step_type = step.step_type();
             let executor_step = step.executor_step();
@@ -369,19 +462,7 @@ pub async fn run_workflow(
             let rpc_timeout_ms = timeout_ms.saturating_add(rpc_grace_ms).max(timeout_ms);
 
             if should_handle_step_locally(&step_type) {
-                let deadline = timer.now_ms().saturating_add(timeout_ms);
-                loop {
-                    let now = timer.now_ms();
-                    if now >= deadline {
-                        break;
-                    }
-                    if transport.cancelled() {
-                        return Err(anyhow!("run cancelled during {}", step_type));
-                    }
-                    timer
-                        .sleep(Duration::from_millis(50.min(deadline - now)))
-                        .await;
-                }
+                guard.pause(timeout_ms).await?;
                 let response = json!({ "ok": true, "success": true, "waited_ms": timeout_ms });
                 sink.on_step_response(step_id, &step_type, &response);
                 continue;
@@ -396,6 +477,31 @@ pub async fn run_workflow(
             );
             let payload = with_browser_target(payload, opts.session.browser_target.as_ref());
             let payload = with_tab_ref(payload, opts.session.tab_ref.as_deref());
+            if step_type == "wait" {
+                let RuntimeStep::Manifest { step, .. } = step;
+                let spec = timing::Wait::parse(step)?;
+                let response = guard.wait(spec, payload, timeout_ms).await;
+                match response {
+                    Ok(timing) => {
+                        sink.on_step_response(
+                            step_id,
+                            &step_type,
+                            &json!({"success":true,"result":timing}),
+                        );
+                        // Only an explicit output selector should choose timing metadata.
+                        step_outputs.insert(step_id.to_owned(), timing);
+                    }
+                    Err(err) => {
+                        sink.on_step_response(
+                            step_id,
+                            &step_type,
+                            &json!({"success":false,"error_msg":err.to_string()}),
+                        );
+                        return Err(err);
+                    }
+                }
+                continue;
+            }
             // A step that performs an external write may have already applied its
             // side effect (e.g. posted a comment) even when the transport times out
             // before the response comes back. Retrying such a step risks a duplicate
@@ -409,6 +515,7 @@ pub async fn run_workflow(
             let mut transient_retries = 0usize;
             let stop_reason: Option<String>;
             loop {
+                guard.check()?;
                 let response = match transport
                     .call(
                         "browser.execute_step",
@@ -436,12 +543,13 @@ pub async fn run_workflow(
                             "per-step watchdog fired after {}ms; supervisor.execute_step did not return",
                             step_watchdog_ms
                         );
-                        let report_context = build_failure_context(
+                        let report_context = build_failure_context_for_platform(
                             &workflow.report_workflow,
                             Path::new(&opts.workflow_path),
                             &executor_step,
                             idx,
                             &error,
+                            platform,
                         );
                         return Err(anyhow!(WorkflowRunFailure {
                             error_code: None,
@@ -461,12 +569,13 @@ pub async fn run_workflow(
                     }
                     Err(TransportError::Call(err)) => {
                         let error = err.to_string();
-                        let report_context = build_failure_context(
+                        let report_context = build_failure_context_for_platform(
                             &workflow.report_workflow,
                             Path::new(&opts.workflow_path),
                             &executor_step,
                             idx,
                             &error,
+                            platform,
                         );
                         return Err(anyhow!(WorkflowRunFailure {
                             error_code: None,
@@ -479,6 +588,7 @@ pub async fn run_workflow(
                         }));
                     }
                 };
+                guard.check()?;
                 let success = response_success(&response);
 
                 if success {
@@ -488,6 +598,14 @@ pub async fn run_workflow(
                         // base64 payload out of the selected/fallback output.
                         true if step_type == "take_screenshot" => {
                             screenshots.push(hand_over_screenshot(sink, step_id, &response)?)
+                        }
+                        _ if local_selector == Some(step_id)
+                            && response["resolved_browser_target"].is_object()
+                            && response["result"].is_object()
+                            && !is_run_result(&response["run_result"]) =>
+                        {
+                            step_outputs
+                                .insert(step_id.to_owned(), local_selector_output(&response));
                         }
                         _ => record_step_output(
                             step_id,
@@ -539,12 +657,13 @@ pub async fn run_workflow(
                 };
                 let error = response_error_message(&response).unwrap_or("unknown failure");
                 let error_code = response_error_code(&response).map(str::to_string);
-                let report_context = build_failure_context(
+                let report_context = build_failure_context_for_platform(
                     &workflow.report_workflow,
                     Path::new(&opts.workflow_path),
                     &executor_step,
                     idx,
                     error,
+                    platform,
                 );
                 return Err(anyhow!(WorkflowRunFailure {
                     message: format!("step {} ({}) failed", step_id, step_type),
@@ -562,13 +681,18 @@ pub async fn run_workflow(
             }
 
             if opts.snapshot_mode == SnapshotMode::AfterStep {
-                let _ = take_snapshot(
+                let snapshot = take_snapshot(
                     transport,
                     sink,
                     session_id.as_deref(),
                     opts.session.tab_ref.as_deref(),
                 )
                 .await;
+                if let (Some(snapshots), Ok(snapshot)) = (&mut after_step_snapshots, snapshot) {
+                    if let Some(capture) = after_step_capture(step_id, &snapshot) {
+                        snapshots.push(capture);
+                    }
+                }
             }
 
             if let Some(check) = workflow.account_check.as_ref() {
@@ -581,6 +705,7 @@ pub async fn run_workflow(
             }
         }
 
+        guard.check()?;
         let mut output = stopped_page.take().or_else(|| {
             selected_or_fallback_output(
                 workflow.runtime_context.as_ref(),
@@ -599,6 +724,30 @@ pub async fn run_workflow(
                 &screenshots,
             )
         });
+        if let Some(snapshots) = &mut after_step_snapshots {
+            if !snapshots.is_empty() {
+                let workflow_id = workflow
+                    .runtime_context
+                    .as_ref()
+                    .map_or("rzn.workflow", |context| context.workflow_id.as_str());
+                let mut result = match final_payload.take() {
+                    Some(value) => run_result_from_output_value(value, &opts.run_id, workflow_id),
+                    None => run_result_shell(
+                        RunStatus::Succeeded,
+                        None,
+                        &opts.run_id,
+                        workflow_id,
+                        None,
+                    ),
+                };
+                add_debug_field(
+                    &mut result,
+                    "snapshots",
+                    Value::Array(std::mem::take(*snapshots)),
+                );
+                final_payload = Some(serde_json::to_value(result)?);
+            }
+        }
         if let Some(run_result) = final_payload.as_ref() {
             sink.on_result(run_result);
         }
@@ -713,12 +862,35 @@ async fn take_snapshot(
     Ok(response)
 }
 
+fn after_step_capture(step_id: &str, snapshot: &Value) -> Option<Value> {
+    if !response_success(snapshot) {
+        return None;
+    }
+    let mut capture = bounded_snapshot_capture(snapshot, false);
+    if let Some(hash) = find_string_field(snapshot, "dom_hash") {
+        capture.insert("dom_hash".into(), json!(truncate_utf8(hash, 128)));
+    }
+    if capture.is_empty() {
+        return None;
+    }
+    capture.insert("step_id".into(), json!(step_id));
+    Some(Value::Object(capture))
+}
+
 fn bounded_failure_capture(snapshot: &Value) -> Option<Value> {
+    let capture = bounded_snapshot_capture(snapshot, true);
+    (!capture.is_empty()).then_some(Value::Object(capture))
+}
+
+fn bounded_snapshot_capture(snapshot: &Value, include_screenshot: bool) -> Map<String, Value> {
     const MAX_DOM_BYTES: usize = 4 * 1024;
     const MAX_SCREENSHOT_BYTES: usize = 2 * 1024 * 1024;
 
     let mut capture = Map::new();
-    if let Some(screenshot) = find_string_field(snapshot, "screenshot_b64") {
+    if let Some(screenshot) = include_screenshot
+        .then(|| find_string_field(snapshot, "screenshot_b64"))
+        .flatten()
+    {
         capture.insert(
             "screenshot_b64".into(),
             Value::String(truncate_utf8(screenshot, MAX_SCREENSHOT_BYTES)),
@@ -737,7 +909,7 @@ fn bounded_failure_capture(snapshot: &Value) -> Option<Value> {
             );
         }
     }
-    (!capture.is_empty()).then_some(Value::Object(capture))
+    capture
 }
 
 fn find_field<'a>(value: &'a Value, name: &str) -> Option<&'a Value> {
@@ -953,6 +1125,12 @@ fn load_manifest_workflow_for_run(
             issues
         )
     })?;
+    // Reject invalid duration and readiness data before *any* earlier step can act.
+    for step in &executable_manifest.steps {
+        if step.action.kind == rzn_contracts::workflow::WorkflowActionKind::Wait {
+            timing::Wait::parse(step).with_context(|| format!("invalid wait step {}", step.id))?;
+        }
+    }
     let mut steps = executable_manifest
         .steps
         .iter()
@@ -1453,6 +1631,55 @@ pub fn response_error_code(response: &Value) -> Option<&str> {
                 .pointer("/result/result/error/code")
                 .and_then(Value::as_str)
         })
+}
+
+/// Native step RPCs put the broker result in run_result.output before
+/// selection. Local WASM has no intermediate RunResult: retain this same layer
+/// so `$` selects the broker object and `$.result` selects the application data.
+fn local_selector_output(response: &Value) -> Value {
+    let mut output = response["result"].clone();
+    let target = &response["resolved_browser_target"];
+    let Some(instance) = target["browser_instance_id"].as_str() else {
+        return output;
+    };
+    let decorate = |object: &mut Map<String, Value>, fallback: Option<u64>| {
+        for key in ["browser_instance_id", "browser", "bridge_id"] {
+            if let Some(field) = target.get(key).filter(|value| value.is_string()) {
+                object.entry(key).or_insert_with(|| field.clone());
+            }
+        }
+        let tab = ["current_tab_id", "tab_id", "tabId"]
+            .iter()
+            .find_map(|key| object.get(*key).and_then(Value::as_u64));
+        if let Some(id) = tab.or(fallback) {
+            if tab.is_none() {
+                object.entry("current_tab_id").or_insert_with(|| json!(id));
+            }
+            object.entry("tab_id").or_insert_with(|| json!(id));
+            if let Ok(reference) = rzn_contracts::workflow::format_tab_ref(instance, id) {
+                object.entry("tab_ref").or_insert_with(|| json!(reference));
+                if fallback.is_some() || object.contains_key("current_tab_id") {
+                    object
+                        .entry("current_tab_ref")
+                        .or_insert_with(|| json!(reference));
+                }
+            }
+        }
+    };
+    if let Some(object) = output.as_object_mut() {
+        decorate(
+            object,
+            response["current_tab_id"]
+                .as_u64()
+                .or_else(|| response["tab_id"].as_u64()),
+        );
+        if let Some(Value::Array(results)) = object.get_mut("results") {
+            for entry in results.iter_mut().filter_map(Value::as_object_mut) {
+                decorate(entry, None);
+            }
+        }
+    }
+    output
 }
 
 fn record_step_output(

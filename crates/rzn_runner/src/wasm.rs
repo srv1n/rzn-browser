@@ -5,6 +5,8 @@
 //! // step(method, params, timeoutMs) -> Promise<response>   ("browser.session_open", ...)
 //! // onEvent({ type: "step_start", ... })                    (progress, never awaited)
 //! // options: { runId, workflowHash, deadlineMs, snapshotMode, stepRpcGraceMs, source,
+//! //            approvalMode, continueOnTimeout, platform, screenshots,
+//! //            session: { tabRef, retainTabOnClose, origin, jobId, account, site },
 //! //            isCancelled: () => boolean }
 //! ```
 //!
@@ -15,8 +17,8 @@
 
 use crate::timer::{self, JsTimer};
 use crate::{
-    execute_workflow, load_manifest_value, RunEventSink, RunOptions, SessionSpec, SnapshotMode,
-    StepOverrides, StepTransport, TransportError, DEFAULT_STEP_RPC_GRACE_MS,
+    execute_workflow_with_platform, load_manifest_value, RunEventSink, StepTransport,
+    TransportError,
 };
 use anyhow::anyhow;
 use serde_json::{json, Value};
@@ -36,51 +38,29 @@ pub async fn run_workflow(
     let manifest = to_json(&manifest).map_err(js_error)?;
     let params = string_params(&to_json(&params).map_err(js_error)?);
     let options_json = to_json(&options).unwrap_or(Value::Null);
-    let source = options_json
-        .get("source")
-        .and_then(Value::as_str)
-        .unwrap_or("<extension>")
-        .to_string();
-    let workflow = load_manifest_value(manifest, &params, &source).map_err(js_error)?;
+    let opts = crate::wasm_options::run_options(&options_json, params, || {
+        format!("ext-{}", js_sys::Date::now() as u64)
+    });
+    let workflow =
+        load_manifest_value(manifest, &opts.params, &opts.workflow_path).map_err(js_error)?;
     let is_cancelled = js_sys::Reflect::get(&options, &JsValue::from_str("isCancelled"))
         .ok()
         .and_then(|value| value.dyn_into::<js_sys::Function>().ok());
 
-    let opts = RunOptions {
-        run_id: options_json
-            .get("runId")
-            .and_then(Value::as_str)
-            .map(str::to_string)
-            .unwrap_or_else(|| format!("ext-{}", js_sys::Date::now() as u64)),
-        workflow_hash: options_json
-            .get("workflowHash")
-            .and_then(Value::as_str)
-            .map(str::to_string),
-        params,
-        deadline: options_json
-            .get("deadlineMs")
-            .and_then(Value::as_u64)
-            .map(Duration::from_millis),
-        session: SessionSpec::default(),
-        snapshot_mode: match options_json.get("snapshotMode").and_then(Value::as_str) {
-            Some("after_step") => SnapshotMode::AfterStep,
-            Some("on_error") => SnapshotMode::OnError,
-            _ => SnapshotMode::None,
-        },
-        workflow_path: source,
-        screenshots: options_json
-            .get("screenshots")
-            .and_then(Value::as_bool)
-            .unwrap_or(false),
-        step_rpc_grace_ms: options_json
-            .get("stepRpcGraceMs")
-            .and_then(Value::as_u64)
-            .unwrap_or(DEFAULT_STEP_RPC_GRACE_MS),
-        step_overrides: StepOverrides::default(),
+    let session = &options_json["session"];
+    let session_metadata = json!({
+        "account": session["account"].as_str(),
+        "site": session["site"].as_str(),
+    });
+    let transport = JsTransport {
+        step,
+        is_cancelled,
+        session_metadata,
     };
-    let transport = JsTransport { step, is_cancelled };
     let sink = JsSink { on_event };
-    let result = execute_workflow(&transport, &sink, &JsTimer, workflow, opts).await;
+    let platform = options_json["platform"].as_str();
+    let result =
+        execute_workflow_with_platform(&transport, &sink, &JsTimer, workflow, opts, platform).await;
     let text = serde_json::to_string(&result).map_err(|err| js_error(anyhow!(err)))?;
     js_sys::JSON::parse(&text)
 }
@@ -88,6 +68,7 @@ pub async fn run_workflow(
 struct JsTransport {
     step: js_sys::Function,
     is_cancelled: Option<js_sys::Function>,
+    session_metadata: Value,
 }
 
 // wasm32-unknown-unknown runs on one thread: the JS handles never cross threads.
@@ -101,7 +82,15 @@ impl JsTransport {
         params: &Value,
         timeout_ms: u64,
     ) -> Result<Value, String> {
-        let params = js_sys::JSON::parse(&params.to_string()).map_err(js_message)?;
+        let mut payload = params.clone();
+        if method == "browser.session_open" {
+            for key in ["account", "site"] {
+                if let Some(value) = self.session_metadata[key].as_str() {
+                    payload[key] = Value::String(value.to_string());
+                }
+            }
+        }
+        let params = js_sys::JSON::parse(&payload.to_string()).map_err(js_message)?;
         let returned = self
             .step
             .call3(
@@ -123,8 +112,10 @@ impl StepTransport for JsTransport {
     fn cancelled(&self) -> bool {
         self.is_cancelled
             .as_ref()
-            .and_then(|check| check.call0(&JsValue::NULL).ok())
-            .is_some_and(|value| value.is_truthy())
+            .is_some_and(|check| match check.call0(&JsValue::NULL) {
+                Ok(value) => value.as_bool() != Some(false),
+                Err(_) => true,
+            })
     }
 
     async fn call(

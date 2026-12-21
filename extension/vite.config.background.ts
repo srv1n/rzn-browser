@@ -1,10 +1,18 @@
 import { defineConfig } from 'vite';
+import { fixtureBuildSettings, fixtureDefines } from './fixtureBuild';
+import { workTabPolicyRegistry } from './workTabPolicyBuild';
+
+const { documentCapture, offlineFixture, testBridge } = fixtureBuildSettings();
 
 export default defineConfig({
+  plugins: [workTabPolicyRegistry()],
   define: {
+    __RZN_DOCUMENT_CAPTURE__: JSON.stringify(documentCapture),
+    ...fixtureDefines,
+    __RZN_OFFLINE_FIXTURE__: JSON.stringify(offlineFixture),
     __RZN_BUILD_SIGNATURE__: JSON.stringify(process.env.RZN_BUILD_SIGNATURE || 'dev-unknown'),
     __RZN_EXTENSION_TARGET__: JSON.stringify(process.env.RZN_EXTENSION_TARGET || 'unknown'),
-    __RZN_PAGE_TEST_BRIDGE_ENABLED__: JSON.stringify(process.env.RZN_PAGE_TEST_BRIDGE_ENABLED === '1'),
+    __RZN_PAGE_TEST_BRIDGE_ENABLED__: JSON.stringify(testBridge),
   },
   build: {
     target: 'es2020',

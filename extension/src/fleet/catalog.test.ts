@@ -1,8 +1,10 @@
+import { createHash, generateKeyPairSync, sign } from 'node:crypto';
 import { describe, expect, it } from 'vitest';
 import {
   MemoryCatalogStorage,
   MemoryKeyValueStore,
   activeSitePauses,
+  createPublicCatalog,
   isSitePaused,
   manifestContentHash,
   saveSitePauses,
@@ -142,5 +144,152 @@ describe('site pauses', () => {
     expect((await activeSitePauses(kv, 3_000)).map((p) => p.system)).toEqual(['reddit']);
     await saveSitePauses(kv, []);
     expect(await isSitePaused(kv, 'reddit', 3_000)).toBe(false);
+  });
+});
+
+const sha = (text: string) => createHash('sha256').update(text).digest('hex');
+const firstData = { operation: 'read_title', variant: 'original' };
+const repairedData = { operation: 'read_title', variant: 'repair' };
+const otherData = { operation: 'read_count', variant: 'original' };
+const initial = { title: firstData, count: otherData };
+const repaired = { ...initial, title: repairedData };
+const indexPath = '/public/v1/index.json';
+const pathOf = (value: unknown) => '/public/v1/sha256/' + sha(JSON.stringify(value));
+
+async function publicFixture() {
+  const { publicKey, privateKey } = generateKeyPairSync('ed25519');
+  const verificationKey = await crypto.subtle.importKey('spki',
+    new Uint8Array(publicKey.export({ type: 'spki', format: 'der' })), 'Ed25519', false, ['verify']);
+  const storage = new MemoryCatalogStorage();
+  const files = new Map<string, string>();
+  const calls: { path: string; init: RequestInit; bytes: number }[] = [];
+  let time = 100;
+  let offline = false;
+
+  function publish(sequence: number, revisions: Record<string, unknown>, meta: Record<string, unknown> = {}) {
+    const entries = Object.entries(revisions).map(([id, value]) => {
+      files.set(pathOf(value), JSON.stringify(value));
+      return { id, digest: sha(JSON.stringify(value)) };
+    });
+    const payload = JSON.stringify({
+      kind: 'rzn-public-data-v1', sequence, expiresAtMs: 500, minVersion: '1.2', revoked: [], entries, ...meta,
+    });
+    const signature = sign(null, Buffer.from(payload), privateKey).toString('base64');
+    files.set(indexPath, JSON.stringify({ payload, signature }));
+  }
+
+  const start = (extensionVersion = '1.10') => createPublicCatalog({
+    storage, verificationKey, now: () => time, extensionVersion,
+    approved: new Map([
+      ['title', { operation: 'read_title', variants: ['original', 'repair'] }],
+      ['count', { operation: 'read_count', variants: ['original'] }],
+    ]),
+    async request(path, init) {
+      if (offline) throw new Error('offline');
+      const body = files.get(path);
+      if (!body) throw new Error('unexpected public request');
+      const same = path === indexPath && new Headers(init.headers).get('if-none-match') === '"' + sha(JSON.parse(body).payload) + '"';
+      calls.push({ path, init, bytes: same ? 0 : Buffer.byteLength(body) });
+      return same ? new Response(null, { status: 304 }) : new Response(body);
+    },
+  });
+  publish(1, initial);
+  return { storage, calls, files, publish, start, catalog: start(), disconnect() { offline = true; }, expire() { time = 500; } };
+}
+
+describe('signed public data', () => {
+  it('anonymous_delta_only', async () => {
+    const { catalog, calls, publish, files } = await publicFixture();
+    const tag = '"' + sha(JSON.parse(files.get(indexPath)!).payload) + '"';
+    expect(await catalog.refresh()).toEqual({ sequence: 1, downloaded: 2 });
+    expect(await catalog.refresh()).toEqual({ sequence: 1, downloaded: 0 });
+    publish(2, repaired);
+    expect(await catalog.refresh()).toEqual({ sequence: 2, downloaded: 1 });
+    expect(calls.map(c => c.path)).toEqual([
+      indexPath, pathOf(firstData), pathOf(otherData), indexPath, indexPath, pathOf(repairedData),
+    ]);
+    expect(calls[3].bytes).toBe(0);
+    expect(calls[5].bytes).toBe(Buffer.byteLength(JSON.stringify(repairedData)));
+    for (const [i, { init }] of calls.entries()) {
+      expect(init).toEqual({
+        method: 'GET', credentials: 'omit', redirect: 'error', referrerPolicy: 'no-referrer', cache: 'no-store',
+        signal: expect.any(AbortSignal), headers: i === 3 || i === 4 ? { 'If-None-Match': tag } : {},
+      });
+    }
+  });
+
+  it('no_reload_for_data and pinned_digest_survives_swap', async () => {
+    const { catalog, publish, start, disconnect } = await publicFixture();
+    await catalog.refresh();
+    const running = await catalog.pin('title');
+    publish(2, repaired);
+    await catalog.refresh();
+    const next = await catalog.pin('title');
+    expect(next).toMatchObject({ ...repairedData, extensionVersion: '1.10', digest: sha(JSON.stringify(repairedData)) });
+    expect(running).toMatchObject({ ...firstData, extensionVersion: '1.10', digest: sha(JSON.stringify(firstData)) });
+    expect(Object.isFrozen(running)).toBe(true);
+    disconnect();
+    const restarted = start();
+    await expect(restarted.refresh()).rejects.toThrow('offline');
+    expect(await restarted.pin('title')).toEqual(next);
+    await expect(start('1.1').pin('title')).rejects.toThrow('extension update');
+  });
+
+  it('namespace_and_revocation: a bad replacement cannot undo a signed revocation', async () => {
+    const { catalog, storage, publish, files, start } = await publicFixture();
+    const local = { workflow_id: 'title', content_hash: 'private', manifest: { script: 'local only' } };
+    await storage.putWorkflow(local);
+    await catalog.refresh();
+    const running = await catalog.pin('title');
+    expect(running.namespace).toBe('public');
+    expect(await storage.getWorkflow('title')).toEqual(local);
+    publish(2, repaired, { revoked: [running.digest] });
+    files.set(pathOf(repairedData), '{}');
+    await expect(catalog.refresh()).rejects.toThrow('damaged');
+    await expect(start().pin('title')).rejects.toThrow('revoked');
+    await expect(start().pin('count')).resolves.toMatchObject(otherData);
+    publish(1, initial);
+    await expect(start().refresh()).rejects.toThrow('replay');
+    publish(3, initial);
+    await expect(start().refresh()).rejects.toThrow('replay');
+    expect(await storage.getWorkflow('title')).toEqual(local);
+  });
+
+  it('rejects forged metadata, incompatible data, expired indexes and damaged cache bytes', async () => {
+    const { catalog, files, storage, publish, expire } = await publicFixture();
+    await catalog.refresh();
+    publish(2, repaired);
+    files.set(indexPath, files.get(indexPath)!.replace('500', '900'));
+    await expect(catalog.refresh()).rejects.toThrow('signature');
+    publish(2, repaired, { minVersion: '1.11' });
+    await expect(catalog.refresh()).rejects.toThrow('extension update');
+    expect(await catalog.pin('title')).toMatchObject(firstData);
+    const stored = (await storage.readPublic())!;
+    stored.bodies.set(sha(JSON.stringify(firstData)), JSON.stringify(repairedData));
+    await storage.replacePublic(stored.generation, { ...stored, generation: stored.generation + 1 });
+    await expect(catalog.pin('title')).rejects.toThrow('damaged');
+    expire();
+    await expect(catalog.pin('count')).rejects.toThrow('expired');
+    await expect(catalog.refresh()).rejects.toThrow('expired');
+  });
+
+  it('data_cannot_install_code: signed new authority or executable fields need review', async () => {
+    const { catalog, publish } = await publicFixture();
+    await catalog.refresh();
+    const attempts = [
+      { ...otherData, steps: [{ execute_script: 'evil()' }] },
+      { ...otherData, variant: 'extra_fields' },
+      { ...otherData, operation: 'read_title' },
+      { ...otherData, wasm: 'AGFzbQ==' },
+    ];
+    for (const [i, count] of attempts.entries()) {
+      publish(i + 2, { ...repaired, count });
+      await expect(catalog.refresh()).rejects.toThrow('approval required');
+      // The valid first item must not be partially activated.
+      expect(await catalog.pin('title')).toMatchObject(firstData);
+    }
+    publish(6, { title: 'x'.repeat(4097) });
+    await expect(catalog.refresh()).rejects.toThrow('size limit');
+    expect(await catalog.pin('title')).toMatchObject(firstData);
   });
 });

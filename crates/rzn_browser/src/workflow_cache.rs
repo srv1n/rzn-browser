@@ -21,7 +21,7 @@ use std::time::{Duration, SystemTime};
 
 use async_trait::async_trait;
 use serde_json::Value;
-use sha2::{Digest, Sha256};
+
 
 use rzn_contracts::fleet::FleetWorkflowFetchResponse;
 
@@ -36,36 +36,7 @@ use rzn_contracts::fleet::FleetWorkflowFetchResponse;
 /// with it a `Map` is an `IndexMap` that preserves insertion order. The backend
 /// enables `preserve_order`, so relying on serde_json's own ordering would make
 /// the two repos disagree — the explicit sort below is what keeps them equal.)
-pub fn manifest_content_hash(value: &Value) -> String {
-    // `to_vec` over a already-parsed `Value` is effectively infallible; degrade
-    // to hashing empty bytes rather than panic to honor the no-panic constraint.
-    let bytes = serde_json::to_vec(&canonicalize(value)).unwrap_or_default();
-    hex::encode(Sha256::digest(&bytes))
-}
-
-/// Rebuild `value` with every object's keys sorted ascending by byte order,
-/// recursing into nested objects and array elements. This is the canonical form
-/// the content hash is taken over; making it explicit (rather than leaning on
-/// serde_json's default `BTreeMap` ordering) keeps the digest stable across
-/// repos regardless of whether either enables the `preserve_order` feature.
-fn canonicalize(value: &Value) -> Value {
-    match value {
-        Value::Object(map) => {
-            // `String`'s `Ord` compares the underlying UTF-8 bytes, i.e. byte
-            // order. Sorting keys before re-inserting normalizes any
-            // insertion-order-preserving map (e.g. `preserve_order`'s IndexMap).
-            let mut keys: Vec<&String> = map.keys().collect();
-            keys.sort_unstable();
-            let mut sorted = serde_json::Map::new();
-            for key in keys {
-                sorted.insert(key.clone(), canonicalize(&map[key]));
-            }
-            Value::Object(sorted)
-        }
-        Value::Array(items) => Value::Array(items.iter().map(canonicalize).collect()),
-        other => other.clone(),
-    }
-}
+pub use rzn_contracts::job::manifest_content_hash;
 
 /// Errors surfaced by [`WorkflowCache`].
 #[derive(Debug)]
@@ -317,8 +288,7 @@ impl WorkflowCache {
         })?;
         fs::create_dir_all(parent).map_err(CacheError::Io)?;
 
-        let bytes = serde_json::to_vec(&canonicalize(manifest))
-            .map_err(|err| CacheError::Io(io::Error::new(io::ErrorKind::InvalidData, err)))?;
+        let bytes = rzn_contracts::job::canonical_json_bytes(manifest);
 
         let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
         let tmp = parent.join(format!(".tmp-{}-{}.json", std::process::id(), seq));

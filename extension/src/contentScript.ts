@@ -1,6 +1,8 @@
 // Content script for RZN Browser Automation
 // Handles browser automation actions in the page context
 
+import { probeReadiness } from './runner/readiness';
+import { probeScroll } from './runner/scrollProbe';
 import { nativeInput } from './content/native-input';
 import * as cslog from './content-logger';
 import { 
@@ -5981,6 +5983,19 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
         message.req_id && contentLease ? `${message.req_id}:${contentLease}` : message.req_id;
       try {
         throwIfContentRequestCancelled(message, 'execute_step message start');
+        // Only the extension channel can probe a document. Avoid taking a full DOM
+        // snapshot or creating page-visible dedup nodes for each observation.
+        const step = message.payload?.step;
+        if (step?.type === 'probe_readiness' || step?.type === 'probe_scroll') {
+          try {
+            const result = step.type === 'probe_scroll' ? probeScroll(step) : probeReadiness(step.readiness);
+            sendResponse({ req_id: message.req_id, lease_id: contentLease, success: true, result });
+          } catch {
+            sendResponse({ req_id: message.req_id, lease_id: contentLease, success: false,
+              error_code: 'PROBE_FAILED', error_msg: 'Invalid or unavailable document probe' });
+          }
+          return;
+        }
         const response = await executeWithSharedRequestDedup(
           executionCacheRequestId,
           stepFingerprint(message.payload?.step),

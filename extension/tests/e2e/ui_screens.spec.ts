@@ -1,37 +1,39 @@
 // The end-user screens (popup, Account, Settings) in each state, in a headless Chromium with the
-// extension loaded unpacked. The helper is replaced by a fixed answer per method inside the page,
-// so every state renders without a supervisor; capture_pages and account_signin cover the real one.
+// extension loaded unpacked. Helper and Account worker calls get fixed answers inside the page.
+// The capture_pages and account_signin specs cover the real integration.
 // Checks plain words, keyboard use and the collapsed Advanced section. With RZN_UI_SHOTS=<dir> it
 // also writes one screenshot per state there.
 //
-//   bun run build:chromium && RZN_UI_SHOTS=../docs/ui-redesign-2026-11-28 bun x playwright test tests/e2e/ui_screens.spec.ts
-import { chromium, test, expect, type BrowserContext, type Page } from '@playwright/test';
+//   RZN_UI_SHOTS=../docs/ui-redesign-2026-11-28 make test-ext-e2e ARGS='tests/e2e/ui_screens.spec.ts'
+import { chromium, test, expect, type BrowserContext, type Page, type Worker } from '@playwright/test';
 import fs from 'node:fs';
-import os from 'node:os';
 import path from 'node:path';
-import { fileURLToPath } from 'node:url';
+import { browserBundle } from '../fixtures/browserBundle';
 
-const __dirname = path.dirname(fileURLToPath(import.meta.url));
-const extensionDir = path.resolve(__dirname, '../../dist/chromium');
 const shots = process.env.RZN_UI_SHOTS ? path.resolve(process.cwd(), process.env.RZN_UI_SHOTS) : '';
 const banned = /fleet|automation|supervisor|workflow|\bjobs?\b|worker|tenant|enrol/i;
 
 type Answers = Record<string, unknown> & { unreachable?: boolean; tabUrl?: string; tabIcon?: string; errors?: Record<string, string> };
 const snapshot = { supervisor_version: '0.1.6', native_host_connected: true, extension_connected: true, paused: false, now_running: null, fleet: null, recent_runs: [], flagged_workflows: 0 };
 const settings = { run_retention_count: 500, run_retention_days: 30, notifications_enabled: true, notify_on: 'failures_only', fleet_keep_window_on_failure: false, capture_sites: ['lambda.ai'], capture_index: 'reading', capture_source: 'capture', server_url: '' };
-const signedIn = { signed_in: true, enrolled: true, user_email: 'sam@example.com', user_id: 'u1', device_id: 'b7f1c2e4-1d2a-4c55-9e0e-6f1f0c9a77d3', device_name: 'Sam’s MacBook Air', server_url: 'https://app.rzn.ai', fleet: { state: 'polling', last_poll_ms: Date.now() - 42_000 } };
-const signedOut = { signed_in: false, enrolled: false };
+const sources = { cloud: false, local: true };
+const signedIn = { signed_in: true, enrolled: true, user_email: 'sam@example.com', user_id: 'u1', device_id: 'b7f1c2e4-1d2a-4c55-9e0e-6f1f0c9a77d3', device_name: 'Sam’s MacBook Air', server_url: 'https://app.rzn.ai', fleet: { state: 'polling', last_poll_ms: Date.now() - 42_000 }, sources };
+const signedOut = { signed_in: false, enrolled: false, sources };
 // The tab's own icon, as Chrome reports it in favIconUrl.
 const tabIcon = `data:image/svg+xml,${encodeURIComponent('<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16"><rect width="16" height="16" rx="3" fill="#111"/><path d="M5 4h6M8 4v8" stroke="#fff" stroke-width="2"/></svg>')}`;
-const answers = (over: Answers = {}): Answers => ({ tabIcon, 'status.snapshot': snapshot, 'account.status': signedIn, 'settings.get': settings, tabUrl: 'https://www.nytimes.com/2026/11/28/technology/ai-search.html', ...over });
+const answers = (over: Answers = {}): Answers => ({ tabIcon, 'status.snapshot': snapshot, 'account.status': signedIn, 'account.helper': { connected: false }, 'account.get_pool': { available: false }, 'account.get_notify': { on: true }, 'account.get_email_alerts': { available: false }, 'settings.get': settings, tabUrl: 'https://www.nytimes.com/2026/11/28/technology/ai-search.html', ...over });
 
-/** Replace the helper inside the page: every supervisor_rpc gets the fixed answer for its method. */
+/** Replace the helper and Account worker calls with fixed answers in the page under test. */
 function mock(page: Page, a: Answers) {
   return page.addInitScript((a: any) => {
     const state = structuredClone(a); (window as any).__rznCalls = [];
     const runtime: any = chrome.runtime;
     runtime.sendMessage = async (message: any) => {
-      if (message?.cmd === 'fleet_account' && message.method in state) return { success: true, result: state[message.method] };
+      if (message?.cmd === 'fleet_account') {
+        const { method, params } = message;
+        (window as any).__rznCalls.push({ method, params });
+        return method in state ? { success: true, result: state[method] } : { success: false, error: `Unexpected Account method: ${method}` };
+      }
       if (message?.cmd !== 'supervisor_rpc') return { success: true };
       const { method, params } = message.payload; (window as any).__rznCalls.push({ method, params });
       if (state.unreachable) return { success: false, transport_error: true, error: 'native host disconnected' };
@@ -46,11 +48,14 @@ function mock(page: Page, a: Answers) {
 
 let context: BrowserContext; let id = '';
 test.beforeAll(async () => {
-  context = await chromium.launchPersistentContext(fs.mkdtempSync(path.join(os.tmpdir(), 'rzn-ui-')), {
-    headless: process.env.RZN_PW_HEADFUL !== '1', channel: 'chromium', ignoreDefaultArgs: ['--disable-extensions'],
-    args: [`--disable-extensions-except=${extensionDir}`, `--load-extension=${extensionDir}`],
+  expect(fs.existsSync(path.join(browserBundle, 'manifest.json')), `extension bundle at ${browserBundle}`).toBe(true);
+  context = await chromium.launchPersistentContext('', {
+    headless: process.env.RZN_PW_HEADFUL !== '1', channel: process.env.RZN_PW_CHANNEL || 'chromium', ignoreDefaultArgs: ['--disable-extensions'],
+    args: [`--disable-extensions-except=${browserBundle}`, `--load-extension=${browserBundle}`,
+      '--host-resolver-rules=MAP * ~NOTFOUND', '--no-proxy-server', '--disable-background-networking', '--disable-component-update'],
   });
-  const worker = context.serviceWorkers()[0] ?? (await context.waitForEvent('serviceworker', { timeout: 10_000 }));
+  const isBackground = (worker: Worker) => worker.url().endsWith('/background.js');
+  const worker = context.serviceWorkers().find(isBackground) ?? await context.waitForEvent('serviceworker', { predicate: isBackground, timeout: 10_000 });
   id = new URL(worker.url()).host;
   if (shots) fs.mkdirSync(shots, { recursive: true });
 });
@@ -73,6 +78,27 @@ async function shot(page: Page, name: string, element = false) {
   if (shots) element ? await page.locator('body').screenshot({ path: path.join(shots, `${name}.png`) }) : await page.screenshot({ path: path.join(shots, `${name}.png`), fullPage: true });
 }
 const text = (page: Page) => page.locator('body').innerText();
+
+async function checkAccountCopy(page: Page, signedIn: boolean) {
+  const sources = page.locator('[data-source-settings]');
+  await expect(sources.getByRole('heading')).toHaveText('Workflow sources');
+  await expect(sources.getByRole('checkbox', { name: 'Allow local workflows' })).toBeChecked();
+  const take = sources.getByRole('button', { name: 'Take workflows' });
+  if (signedIn) {
+    await expect(sources.locator('[data-cloud-state]')).toHaveText('Cloud workflows are off');
+    await expect(take).toBeVisible();
+  } else {
+    await expect(take).toHaveCount(0);
+  }
+  // Set aside only the intentional copy in the workflow controls and site account warning.
+  const intentional = ['Workflow sources', 'Allow local workflows', 'Accept workflows started from the command line on this computer.'];
+  if (signedIn) {
+    const warning = 'Jobs run in your browser as that account';
+    await expect(page.locator('[data-accounts] [data-disclaimer]')).toContainText(warning);
+    intentional.push('Cloud workflows are off', 'Take workflows', 'Accept workflows from RZN in this browser.', warning);
+  }
+  expect(intentional.reduce((copy, phrase) => copy.replace(phrase, ''), await text(page))).not.toMatch(banned);
+}
 
 test.describe('end-user screens', () => {
   test('popup, signed out: one sign-in action', async () => {
@@ -136,7 +162,7 @@ test.describe('end-user screens', () => {
     await expect(page.locator('.sidebar nav a')).toHaveText(['Account', 'Activity', 'Settings']);
     await expect(page.locator('.sidebar .mark svg')).toBeVisible();
     await expect(page.locator('.sidebar')).toHaveCount(1);
-    expect(await text(page)).not.toMatch(banned);
+    await checkAccountCopy(page, false);
     await shot(page, 'account-signed-out'); await page.close();
   });
 
@@ -153,7 +179,7 @@ test.describe('end-user screens', () => {
     await expect(page.locator('main')).not.toContainText(/Move this browser|Sign out of this computer|helper/);
     // Nothing is read on its own: rendering the page asks no site.
     expect(await page.evaluate(() => (window as any).__rznCalls.filter((c: any) => c.method.includes('check')))).toEqual([]);
-    expect(await text(page)).not.toMatch(banned);
+    await checkAccountCopy(page, true);
     await shot(page, 'account-signed-in'); await page.close();
   });
 
@@ -239,14 +265,17 @@ test.describe('end-user screens', () => {
     await page.locator('[data-param="subreddit"]').fill('NewParents');
     await page.locator('[data-test-run]').click();
     await expect(page.locator('[data-test-status]')).toContainText('succeeded in 6s · 25 items');
-    const call = await page.evaluate(() => (window as any).__rznCalls);
-    expect(call).toBeDefined();
+    const calls = await page.evaluate(() => (window as any).__rznCalls.filter((c: any) => c.method === 'account.test_run'));
+    expect(calls).toEqual([expect.objectContaining({
+      params: expect.objectContaining({ workflow_id: 'reddit/listing', params: { subreddit: 'NewParents', sort: 'top', limit: '25' } }),
+    })]);
     await shot(page, 'activity');
   });
 
   test('With the helper connected, Runs, Workflows and Logs are in the navigation', async () => {
     const page = await dashboard('account', answers({ 'account.helper': { connected: true } }));
     await expect(page.locator('nav')).toContainText('Runs');
+    await expect(page.locator('nav')).toContainText('Workflows');
     await expect(page.locator('nav')).toContainText('Logs');
     await shot(page, 'nav-with-helper');
   });

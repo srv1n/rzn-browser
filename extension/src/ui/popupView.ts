@@ -49,7 +49,7 @@ function siteCard(state:PopupState):string{
 function notices(snapshot:Snapshot,account:Account):string{
   // Login walls are this browser's own: another browser's wall is that browser's to clear.
   const walls=(account.fleet?.login_walls??[]).map(site=>`<section class="notice"><p><b>Sign in to ${esc(site)}</b> so RZN can carry on there.</p><button class="quiet" data-cleared="${esc(site)}">I've signed in</button></section>`).join('');
-  const running=snapshot.now_running?`<section class="notice"><p>RZN is working in a background window.</p><button id="stop" class="quiet">Stop</button></section>`:'';
+  const running=snapshot.now_running?`<section class="notice"><p>${snapshot.now_running.origin === 'agent' ? 'Agent session' : 'RZN is working in a background window.'}</p><button id="stop" class="quiet">Stop</button></section>`:'';
   return walls+running;
 }
 

@@ -319,6 +319,9 @@ async fn run_once(args: &RunArgs, workflow: &str, attempt: Option<(&str, usize)>
         child.arg("--keep-tab-open");
     }
     child.args(["--snapshot", &args.snapshot]);
+    if let Some(seconds) = args.timeout {
+        child.arg("--timeout").arg(seconds.to_string());
+    }
     child
         .arg("--max-download-mib")
         .arg(args.max_download_mib.to_string());
@@ -330,7 +333,18 @@ async fn run_once(args: &RunArgs, workflow: &str, attempt: Option<(&str, usize)>
         });
     }
     child.env("RZN_OUTPUT", "json").kill_on_drop(true);
-    let timeout = run_timeout(&manifest, args.download_dir.is_some());
+    let timeout = args
+        .timeout
+        .map(|seconds| {
+            Duration::from_secs(seconds.saturating_add(30).saturating_add(
+                if args.download_dir.is_some() {
+                    rzn_browser::asset_download::DEFAULT_ASSET_TIMEOUT_SECS
+                } else {
+                    0
+                },
+            ))
+        })
+        .unwrap_or_else(|| run_timeout(&manifest, args.download_dir.is_some()));
     let output = tokio::time::timeout(timeout, child.output())
         .await
         .map_err(|_| "timeout")?

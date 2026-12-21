@@ -72,6 +72,21 @@ The catalog inventory needs the owner’s workflow root; never include its conte
 Physical sleep is a separate release check. Only opt in with `RZN_E2E_MAC_SLEEP=1`
 when the owner is ready to suspend the Mac. A normal green suite does not prove wake behavior.
 
+## Whole-job comparison
+
+Use `RZN_BASE_BROWSER_BIN=/absolute/path/to/base/target/debug/rzn-browser make test-parity`
+with the CLI, native host and test-enabled extension built together at
+`0d2fb52`. Install the Playwright browser first with `make test-ext-e2e-install`
+if the cache is empty. The candidate build uses a new private extension
+directory. Do not replace an executable while a suite is using it.
+
+Each side gets its own Chrome profile, supervisor, native manifest and
+loopback service. Compare the original manifest bytes, canonical output and
+artifact hashes. Browser identities are verified before normalizing profile
+IDs. The result JSON and inventory table are Playwright attachments. The
+write fixture counts actual POSTs, including after cancellation and worker
+interruption. A loopback success does not prove a live account or real sleep.
+
 ## Runtime proof
 
 Build and load the exact extension bundle before a browser smoke. Check the

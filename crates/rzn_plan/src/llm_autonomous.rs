@@ -193,6 +193,10 @@ impl Default for LLMAutonomousOptions {
 }
 
 impl LLMAutonomousPlanner {
+    pub async fn close_agent_session(&mut self) -> PlanResult<()> {
+        self.broker_client.close_agent_session().await
+    }
+
     /// Best-effort recovery for common interstitials (modals/popups/captcha).
     ///
     /// This is intentionally generic and bounded. It runs outside the LLM decision

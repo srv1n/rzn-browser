@@ -2,11 +2,12 @@
 // jobs, test runs started from the Activity page and the account checks (whoami). Service-worker
 // module; the page reads it through `account.activity`.
 //
-// - The newest 200 entries are kept in `chrome.storage.local`; older ones drop off.
-// - Each entry is the outcome only: workflow, times, status, the failure class, step and message,
-//   and how many items the run returned. No page content is stored.
+// - The newest 200 entries under seven days old are kept in `chrome.storage.local`; older ones drop off.
+// - Each entry stores the outcome: workflow, times, status, the failure class, step and scrubbed
+//   message, and how many items the run returned. The run output itself is not stored.
 import type { KeyValueStore } from './catalog';
 import type { RunResultLike } from './contract';
+import { ACTIVITY_TTL_MS, safeFailureClass } from './resultPrivacy';
 
 export const ACTIVITY_KEY = 'fleet.activity';
 export const ACTIVITY_LIMIT = 200;
@@ -18,6 +19,7 @@ export interface ActivityEntry {
   kind: ActivityKind;
   workflow_id: string;
   status: string;
+  delivery?: string;
   started_at_ms: number;
   finished_at_ms: number;
   error_class: string | null;
@@ -25,6 +27,26 @@ export interface ActivityEntry {
   message: string | null;
   /** Items the run returned (the first list in its output), when it returned a list. */
   items: number | null;
+}
+
+function redactedValue(_: string, label: string, value: string): string {
+  const quote = value[0];
+  return quote === '"' || quote === "'" ? `${label}${quote}[redacted]${quote}` : `${label}[redacted]`;
+}
+
+export function failureMessage(value: unknown, errorClass: unknown): string {
+  if (typeof value === 'string' && value) {
+    const safe = value
+      .replace(/(\b(?:authorization|(?:set-)?cookie)["']?[ \t]*[:=][ \t]*)("(?:\\.|[^"\\\r\n])*"?|'(?:\\.|[^'\\\r\n])*'?|[^\r\n]+)/gi, redactedValue)
+      .replace(/(\b(?:device|access|refresh)[ _-]token["']?[ \t]*[:=][ \t]*)("(?:\\.|[^"\\\r\n])*"?|'(?:\\.|[^'\\\r\n])*'?|[^\s,;'"&<>()[\]{}#]+)/gi, redactedValue)
+      .replace(/(\bbearer[ \t]+)[A-Za-z0-9._~+\/-]+=*/gi, '$1[redacted]')
+      .replace(/\b(?:fld_[A-Za-z0-9_-]+|eyJ[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+)/g, '[redacted]');
+    // Scrub the whole message first so the cutoff cannot leave a partial credential.
+    return [...safe].slice(0, 500).join('');
+  }
+  const reason = safeFailureClass(errorClass);
+  if (reason === 'selector_not_found') return 'Page element not found';
+  return reason ? reason.replaceAll('_', ' ') : 'Run failed';
 }
 
 /** The entry for one finished run. */
@@ -39,9 +61,9 @@ export function activityEntry(kind: ActivityKind, id: string, workflowId: string
     status,
     started_at_ms: startedAt,
     finished_at_ms: finishedAt,
-    error_class: failed ? summary?.error_class ?? null : null,
+    error_class: failed ? safeFailureClass(summary?.error_class) : null,
     failing_step: failed && typeof summary?.failing_step_index === 'number' ? summary.failing_step_index : null,
-    message: failed ? [...(summary?.message || error?.message || '')].slice(0, 500).join('') || null : null,
+    message: failed ? failureMessage(summary?.message || error?.message, summary?.error_class) : null,
     items: itemCount(result.output),
   };
 }
@@ -55,18 +77,73 @@ export function itemCount(output: unknown): number | null {
   return null;
 }
 
-export function createActivity(kv: KeyValueStore) {
-  let writing: Promise<void> = Promise.resolve();
-  const list = async () => (await kv.get<ActivityEntry[]>(ACTIVITY_KEY)) ?? [];
+const statuses = new Set(['running', 'succeeded', 'failed', 'timed_out', 'cancelled', 'aborted',
+  'policy_blocked', 'delivered', 'delivery_pending', 'delivery_expired', 'delivery_revoked', 'delivery_refused', 'delivery_quota']);
+const identifier = (value: unknown) =>
+  typeof value === 'string' && /^[A-Za-z0-9_./:-]{1,128}$/.test(value) ? value : '';
+const natural = (value: unknown) => typeof value === 'number' && Number.isSafeInteger(value) && value >= 0 ? value : null;
+
+function scrub(entry: ActivityEntry): ActivityEntry {
   return {
-    /** Newest first. */
-    list,
-    /** Writes one at a time, so two runs finishing together both land. */
-    record(entry: ActivityEntry): Promise<void> {
-      writing = writing.then(async () => {
-        await kv.set(ACTIVITY_KEY, [entry, ...(await list())].slice(0, ACTIVITY_LIMIT));
-      }).catch((error) => console.warn('[fleet] activity not saved:', error));
-      return writing;
+    id: identifier(entry.id),
+    kind: entry.kind === 'check' || entry.kind === 'test' ? entry.kind : 'job',
+    workflow_id: identifier(entry.workflow_id),
+    ...(entry.delivery && statuses.has(entry.delivery) && entry.delivery.startsWith('deliver') ? {delivery: entry.delivery} : {}),
+    status: statuses.has(entry.status) ? entry.status : 'failed',
+    started_at_ms: natural(entry.started_at_ms) ?? 0,
+    finished_at_ms: natural(entry.finished_at_ms) ?? 0,
+    error_class: safeFailureClass(entry.error_class),
+    failing_step: natural(entry.failing_step),
+    message: entry.status === 'succeeded' ? null : failureMessage(entry.message, entry.error_class),
+    items: natural(entry.items),
+  };
+}
+
+interface StoredActivity extends ActivityEntry { scope?: string }
+
+const scrubStored = (entry: StoredActivity): StoredActivity => ({...scrub(entry), ...(entry.scope ? {scope: entry.scope} : {})});
+
+export function createActivity(kv: KeyValueStore, now = Date.now, currentScope?: () => Promise<string | undefined>) {
+  let writing: Promise<unknown> = Promise.resolve();
+  const serial = <T>(fn: () => Promise<T>) => {
+    const next = writing.then(fn);
+    writing = next.catch(() => console.warn('[fleet] activity unavailable'));
+    return next;
+  };
+  const stored = async () => (await kv.get<StoredActivity[]>(ACTIVITY_KEY)) ?? [];
+  const trim = (entries: StoredActivity[]) => {
+    const at = now();
+    return entries.filter(entry => entry && Number.isSafeInteger(entry.finished_at_ms)
+      && entry.finished_at_ms > at - ACTIVITY_TTL_MS && entry.finished_at_ms <= at).slice(0, ACTIVITY_LIMIT);
+  };
+  return {
+    /** Newest first. Project legacy fields for display without rewriting unexpired history. */
+    list: () => serial(async () => {
+      const source = await stored();
+      const entries = trim(source);
+      if (entries.length !== source.length) await kv.set(ACTIVITY_KEY, entries);
+      const scope = await currentScope?.();
+      return entries.filter(entry => entry.scope === scope && (!currentScope || scope)).map(scrub);
+    }),
+    // Delete local summaries only. Never discard the result delivery journal.
+    clearFor: (expected: string) => serial(async () => {
+      if (!expected || !currentScope || await currentScope() !== expected) return false;
+      const rows = trim(await stored());
+      if (await currentScope() !== expected) return false;
+      await kv.set(ACTIVITY_KEY, rows.filter(row => row.scope !== expected).map(scrubStored));
+      return true;
+    }),
+    /** Upsert the latest delivery state for a job and scope without exposing its binding. */
+    record(entry: ActivityEntry, boundScope?: string): Promise<void> {
+      return serial(async () => {
+        const scope = boundScope ?? await currentScope?.();
+        if (currentScope && !scope) return;
+        const next = scrubStored({...entry, scope});
+        const entries = await stored();
+        const prior = entries.filter(item => item && !(next.id && next.id === item.id && next.kind === item.kind && next.scope === item.scope));
+        const rows = trim([next, ...prior]).map(scrubStored);
+        await kv.set(ACTIVITY_KEY, rows);
+      }).catch(() => {});
     },
   };
 }

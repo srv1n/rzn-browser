@@ -56,6 +56,8 @@ help:
 	@echo "  make ads-smoke     - Ads packs live smoke lane (selector-drift check; exits non-zero on degraded output)"
 	@echo "  make schema-check  - Verify actions schema ↔ generated types"
 	@echo "  make test-ext-unit [ARGS='path'] - Run extension Vitest tests"
+	@echo "  make test-whole-job-core - Exercise both transports and WASM with stubbed page steps"
+	@echo "  make test-whole-job-demo - Exercise native and fleet jobs on loopback"
 	@echo "  make test-setup-ext-sync - Verify canonical runtime extension sync"
 	@echo "  make test-release-extension VERSION=1.2.3 - Build and validate the exact release extension path"
 	@echo "  make test-release-install - Verify release installer upgrades and legacy-path refresh"
@@ -122,6 +124,14 @@ build-rust-release:
 	RZN_LOG_ENABLED=1 cargo build --release -p rzn-browser -p rzn-native-host
 
 # Build the Chrome extension for local development.
+.PHONY: build-ext-browser-proof
+build-ext-browser-proof:
+	cd extension && RZN_PAGE_TEST_BRIDGE_ENABLED=1 RZN_OFFLINE_FIXTURE=0 RZN_STANDALONE_FIXTURE=0 RZN_DOCUMENT_CAPTURE=0 bash build.sh chrome "$${RZN_EXTENSION_PROOF_ROOT:?}"
+
+.PHONY: build-ext-production-proof
+build-ext-production-proof:
+	cd extension && RZN_PAGE_TEST_BRIDGE_ENABLED=0 RZN_OFFLINE_FIXTURE=0 RZN_STANDALONE_FIXTURE=0 RZN_DOCUMENT_CAPTURE=0 RZN_BUILD_SIGNATURE=20261214T010203Z bash build.sh chrome "$${RZN_EXTENSION_PROOF_ROOT:?}"
+
 build-ext:
 	@echo "🌐 Building Chrome extension..."
 	cd extension && bun install --frozen-lockfile && bun run build:chrome
@@ -176,9 +186,43 @@ test-ext-e2e-run:
 	cd extension && bun x playwright test --project=chromium-extension --reporter=line $(ARGS)
 
 # Convenience target: build extension and run e2e
-test-ext-e2e: RZN_PAGE_TEST_BRIDGE_ENABLED=1
-test-ext-e2e: build-ext test-ext-e2e-install test-ext-e2e-run
+test-ext-e2e: export RZN_PAGE_TEST_BRIDGE_ENABLED := 1
+test-ext-e2e: export RZN_E2E_NATIVE_JOBS := 1
+# A separately built base stack enables the actual side-by-side comparisons.
+ifneq ($(strip $(RZN_BASE_BROWSER_BIN)),)
+test-ext-e2e: export RZN_E2E_PARITY := 1
+endif
+test-ext-e2e: build-rust build-ext test-ext-e2e-install test-ext-e2e-run
 	@echo "✅ Extension e2e complete"
+
+# One controlled extraction over both transports. Build before Playwright install
+# so the installer uses the repository's pinned browser revision even on a clean clone.
+.PHONY: build-runner-wasm test-whole-job-core test-whole-job-demo
+build-runner-wasm:
+	@$(MAKE) rust ARGS='build -p rzn_runner --target wasm32-unknown-unknown --release'
+	wasm-bindgen --target web --omit-default-module-path --out-dir extension/src/runner/pkg target/wasm32-unknown-unknown/release/rzn_runner.wasm
+
+test-whole-job-demo: export RZN_E2E_NATIVE_JOBS := 1
+test-whole-job-core test-whole-job-demo: export RZN_PAGE_TEST_BRIDGE_ENABLED := 1
+test-whole-job-core: build-ext
+	@$(MAKE) rust ARGS='build -p rzn-browser -p rzn-native-host'
+	@$(MAKE) rust ARGS='test -p rzn-browser -p rzn-native-host'
+	@$(MAKE) test-ext-unit ARGS='src/runner src/fleet/jobs.test.ts src/fleet/boot.test.ts'
+
+test-whole-job-demo: test-whole-job-core
+	@$(MAKE) test-ext-e2e-install
+	@$(MAKE) test-ext-e2e-run ARGS='tests/whole-job-native.spec.ts tests/whole-job-restart.spec.ts tests/extension-fleet-job.spec.ts --workers=1'
+
+# Compare independent stacks against loopback. Never substitute the current
+# binary for the baseline, even if the base build is missing.
+.PHONY: test-parity
+PARITY_WORKERS ?= 1
+test-parity:
+	@test -x "$(RZN_BASE_BROWSER_BIN)" || { echo "Set RZN_BASE_BROWSER_BIN to the 0d2fb52 CLI with its matching host and extension"; exit 1; }
+	@$(MAKE) build-rust
+	@proof=$$(mktemp -d "$${TMPDIR:-/tmp}/rzn-parity.XXXXXX") || exit 1; \
+	 RZN_EXTENSION_PROOF_ROOT="$$proof" $(MAKE) build-ext-browser-proof || exit 1; \
+	 RZN_TEST_BUNDLE="$$proof/dist/chrome" RZN_E2E_NATIVE_JOBS=1 RZN_E2E_PARITY=1 $(MAKE) test-ext-e2e-run ARGS='tests/whole-job-daily.spec.ts tests/write-once.spec.ts tests/whole-job-cli.spec.ts tests/action-coverage.spec.ts tests/whole-job-native.spec.ts tests/whole-job-home.spec.ts --workers=$(PARITY_WORKERS)'
 
 # Verify generated action types match schema
 schema-check:

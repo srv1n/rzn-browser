@@ -1,0 +1,154 @@
+import { afterEach, beforeEach, expect, it, vi } from 'vitest';
+import type { RunOptions } from '../runner';
+import { createFleetBoot } from './boot';
+import { MemoryCatalogStorage, MemoryKeyValueStore, manifestContentHash } from './catalog';
+import type { FleetResultPost, JobRunResult, JsonObject } from './contract';
+import { fixtureRecipientBinding, JOB_RECORD_KEY, PENDING_RESULTS_KEY } from './jobs';
+import { QUEUE_JOURNAL_KEY, type QueueJournal } from './queueJournal';
+
+const { runWithStep } = vi.hoisted(() => ({
+  runWithStep: vi.fn<(manifest: JsonObject, params: JsonObject, options: RunOptions) => Promise<JobRunResult>>(),
+}));
+vi.mock('../runner', () => ({runWithStep, brokerStepFunction: () => vi.fn()}));
+
+const server = 'https://fleet.test';
+const manifest = {id: 'fixture/read', system: 'reddit', params: {properties: {query: {kind: 'string'}}}, steps: []};
+const success: JobRunResult = {version: 'rzn.run_result', workflow_id: manifest.id,
+  run_id: 'fleet-cloud', status: 'succeeded', output: {value: 'answer'}};
+
+beforeEach(() => {
+  vi.useFakeTimers();
+  vi.setSystemTime(1_000_000);
+  runWithStep.mockReset().mockResolvedValue(success);
+});
+afterEach(() => { vi.clearAllTimers(); vi.useRealTimers(); });
+
+async function fixture() {
+  const session = new MemoryKeyValueStore();
+  const kv = new MemoryKeyValueStore();
+  const catalog = new MemoryCatalogStorage();
+  const hash = await manifestContentHash(manifest);
+  await catalog.putWorkflow({workflow_id: manifest.id, content_hash: hash, manifest});
+  const job = {job_id: 'cloud', workflow_id: manifest.id, workflow_hash: hash,
+    params: {query: 'needle'}, lane: 'mine', single_delivery: true,
+    execution_deadline_seconds: 45, lease_expires_at_ms: Date.now() + 90_000};
+  const owner = 'fleet:' + await fixtureRecipientBinding(server, 'first');
+  const posts: FleetResultPost[] = [];
+  let response = 200;
+  const boot = (token = 'first') => createFleetBoot({
+    session, kv, catalog, extensionVersion: 'test', localJobs: true,
+    account: {
+      getDeviceToken: async () => ({server_url: server, device_token: token, device_id: 'd', poll_interval_seconds: 30}),
+      forgetDevice: async () => undefined, handleMessage: async () => ({success: true}),
+    },
+    fetch: async (url, init) => {
+      expect(String(url)).toBe(server + '/v1/fleet/jobs/cloud/result');
+      posts.push(JSON.parse(String(init?.body)));
+      return Response.json({}, {status: response});
+    },
+    jobDispatch: vi.fn(),
+  });
+  return {session, catalog, job, owner, posts, boot, respond: (status: number) => {response = status;}};
+}
+
+async function waiting() {
+  const state = await fixture();
+  const original = state.boot();
+  const queue = original.queue!;
+  await queue.ready;
+  queue.submit({requester: 'local', jobId: 'first', site: 'reddit', account: 'a', payload: {}},
+    () => new Promise(() => {}));
+  await original.jobs!.onAssignments([state.job]);
+  await vi.waitFor(async () => {
+    const saved = await state.session.get<QueueJournal>(QUEUE_JOURNAL_KEY);
+    expect(saved?.entries[0]).toMatchObject({requester: state.owner, reply: {status: 'queued'}});
+  });
+  expect(runWithStep).not.toHaveBeenCalled();
+  return {...state, original};
+}
+
+it('restores a waiting single-delivery cloud job before later local work, without a catalog refetch', async () => {
+  const {catalog, session, job, owner, posts, boot} = await waiting();
+  await catalog.deleteWorkflow(job.workflow_id);
+  await vi.advanceTimersByTimeAsync(10_000);
+  const next = boot();
+  const queue = next.queue!;
+  const desktop = vi.fn();
+  queue.setDurableExecutor(desktop);
+  await queue.ready;
+  expect(queue.waitingFleet(owner, job.job_id)?.params).toEqual(job.params);
+  const later = vi.fn(async () => null);
+  expect(queue.submit({requester: 'local', jobId: 'later', site: 'reddit', account: 'b', payload: {}}, later).status).toBe('queued');
+  await next.jobs!.recover();
+  await next.jobs!.idle();
+  expect(desktop).not.toHaveBeenCalled();
+  expect(runWithStep).toHaveBeenCalledOnce();
+  expect(runWithStep.mock.calls[0][2].deadlineMs).toBeLessThanOrEqual(35_000);
+  expect(later).toHaveBeenCalledOnce();
+  expect(later.mock.invocationCallOrder[0]).toBeGreaterThan(runWithStep.mock.invocationCallOrder[0]);
+  expect(posts).toMatchObject([{job_id: 'cloud', status: 'succeeded', run_result: success}]);
+  expect(await session.get(JOB_RECORD_KEY)).toBeNull();
+});
+
+it('forwards fleet cancellation while waiting, before the blocking site becomes available', async () => {
+  const {original, job, posts, owner} = await waiting();
+  await original.jobs!.onCancellations([job.job_id]);
+  expect(await original.queue!.statusDurable(owner, job.job_id)).toMatchObject({status: 'cancelled'});
+  await original.jobs!.idle();
+  expect(posts).toMatchObject([{job_id: 'cloud', status: 'cancelled'}]);
+  expect(runWithStep).not.toHaveBeenCalled();
+});
+
+it('discards a restored waiting job when the device changed', async () => {
+  const {boot, job, owner, posts} = await waiting();
+  const next = boot('replacement');
+  await next.jobs!.recover();
+  expect(next.queue!.status(owner, job.job_id)).toMatchObject({status: 'cancelled'});
+  expect(runWithStep).not.toHaveBeenCalled();
+  expect(posts).toEqual([]);
+});
+
+it('never reruns a cloud job whose durable claim was running at restart', async () => {
+  const {boot, job, posts} = await fixture();
+  runWithStep.mockImplementation(() => new Promise(() => {}));
+  await boot().jobs!.onAssignments([job]);
+  await vi.waitFor(() => expect(runWithStep).toHaveBeenCalledOnce());
+  await boot().jobs!.recover();
+  expect(runWithStep).toHaveBeenCalledOnce();
+  expect(posts).toMatchObject([{job_id: 'cloud', status: 'aborted',
+    run_result: {failure_summary: {error_class: 'browser_unavailable'}}}]);
+});
+
+it('undeliverable_result_is_visible: a compact failure survives offline retry without the oversized output', async () => {
+  const {boot, job, posts, session, respond} = await fixture();
+  runWithStep.mockResolvedValue({...success, output: {text: 'X'.repeat(600_000)}});
+  const worker = boot();
+  respond(503);
+  await worker.jobs!.onAssignments([job]);
+  await worker.jobs!.idle();
+  expect(posts).toMatchObject([{job_id: 'cloud', status: 'failed', run_result: {error: {code: 'delivery_quota'}}}]);
+  expect(JSON.stringify(await session.get(PENDING_RESULTS_KEY))).not.toContain('X'.repeat(100));
+  const activity = await worker.handleMessage({method: 'account.activity'}, {});
+  expect(activity.result.entries[0]).toMatchObject({id: 'cloud', delivery: 'delivery_quota'});
+  respond(200);
+  await boot().jobs!.recover();
+  expect(posts).toHaveLength(2);
+  expect(posts[1]).toEqual(posts[0]);
+  expect(await session.get(PENDING_RESULTS_KEY)).toEqual({});
+});
+
+it('still reports a delivery failure when session storage rejects the compact receipt', async () => {
+  const {boot, job, posts, session} = await fixture();
+  const set = session.set.bind(session);
+  vi.spyOn(session, 'set').mockImplementation(async (key, value) => {
+    if (key === PENDING_RESULTS_KEY) throw new Error('storage quota exceeded');
+    await set(key, value);
+  });
+  const worker = boot();
+  await worker.jobs!.onAssignments([job]);
+  await worker.jobs!.idle();
+  expect(posts).toMatchObject([{job_id: 'cloud', status: 'failed', run_result: {error: {code: 'delivery_quota'}}}]);
+  expect(posts[0].run_result).not.toHaveProperty('output');
+  const activity = await worker.handleMessage({method: 'account.activity'}, {});
+  expect(activity.result.entries[0]).toMatchObject({id: 'cloud', delivery: 'delivery_quota'});
+});

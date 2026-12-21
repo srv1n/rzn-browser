@@ -59,7 +59,7 @@ const TEST_HTML = `
 test.describe('Extraction - Nested cards', () => {
   test('extracts title, price, first tag from cards', async () => {
     const extensionPath = path.resolve(__dirname, '../../dist/chrome');
-    const userDataDir = path.resolve(__dirname, '../../.pw-user-data');
+    const userDataDir = ''; // Playwright owns a fresh temporary profile for this test.
 
     const context = await chromium.launchPersistentContext(userDataDir, {
       headless: process.env.RZN_PW_HEADFUL !== '1',

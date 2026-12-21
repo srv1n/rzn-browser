@@ -593,6 +593,7 @@ struct RecordingSink {
     stops: Mutex<Vec<String>>,
     sessions: Mutex<Vec<Option<String>>>,
     screenshots: Mutex<Vec<(String, String, Vec<u8>)>>,
+    step_events: Mutex<Vec<Value>>,
 }
 
 impl RunEventSink for RecordingSink {
@@ -601,6 +602,24 @@ impl RunEventSink for RecordingSink {
             .lock()
             .unwrap()
             .push(session_id.map(str::to_string));
+    }
+    fn on_step_start(&self, _idx: usize, _total: usize, step_id: &str, _step_type: &str) {
+        self.step_events
+            .lock()
+            .unwrap()
+            .push(json!({"type":"start","step_id":step_id}));
+    }
+    fn on_step_response(&self, step_id: &str, _step_type: &str, response: &Value) {
+        self.step_events
+            .lock()
+            .unwrap()
+            .push(json!({"type":"response","step_id":step_id,"response":response}));
+    }
+    fn on_snapshot(&self, dom_hash: Option<&str>) {
+        self.step_events
+            .lock()
+            .unwrap()
+            .push(json!({"type":"snapshot","dom_hash":dom_hash}));
     }
     fn on_stop(&self, _step_id: &str, _step_type: &str, reason: &str) {
         self.stops.lock().unwrap().push(reason.to_string());
@@ -958,6 +977,103 @@ fn single_manifest_step(id: &str, external_write: bool) -> LoadedWorkflow {
         runtime_context: None,
         account_check: None,
     }
+}
+
+#[tokio::test]
+async fn wasm_options_reach_run() {
+    let tab_ref = "rzn://browser/chrome-one/tab/42";
+    let opts = wasm_options::run_options(
+        &json!({
+            "runId":"options-run",
+            "approvalMode":"auto-continue",
+            "continueOnTimeout":false,
+            "stepRpcGraceMs":321,
+            "snapshotMode":"after_step",
+            "session":{"tabRef":tab_ref,"retainTabOnClose":true}
+        }),
+        HashMap::new(),
+        || "unused".to_owned(),
+    );
+    let mut workflow = single_manifest_step("unused", false);
+    workflow.steps = vec![manifest_step(
+        "approval",
+        WorkflowActionKind::RequestUserIntervention,
+        json!({ "message": "Review this step" }),
+        &[],
+    )];
+    let step_timeout = workflow.steps[0].timeout_ms();
+    let transport = MockTransport::new(Some("s"), vec![Ok(json!({"success":true}))]);
+    let sink = RecordingSink::default();
+
+    let result = execute_workflow(&transport, &sink, workflow, opts).await;
+
+    assert_eq!(result.status, RunStatus::Succeeded);
+    assert_eq!(result.run_id, "options-run");
+    let step = transport.call_params("browser.execute_step");
+    assert_eq!(step["step"]["approval_mode"], "auto_continue");
+    assert_eq!(step["step"]["continue_on_timeout"], false);
+    assert_eq!(step["timeout_ms"], step_timeout + 321);
+    assert_eq!(step["tab_ref"], tab_ref);
+    assert_eq!(
+        transport.call_params("browser.session_open")["tab_ref"],
+        tab_ref
+    );
+    assert_eq!(
+        transport.call_params("browser.snapshot")["tab_ref"],
+        tab_ref
+    );
+    assert_eq!(
+        transport.call_params("browser.session_close")["tab_ref"],
+        tab_ref
+    );
+    assert_eq!(
+        transport.call_params("browser.session_close")["keep_tab"],
+        true
+    );
+    let raw = result.debug.unwrap().raw.unwrap();
+    assert_eq!(raw["snapshots"][0]["step_id"], "approval");
+    assert_eq!(raw["snapshots"][0]["dom_hash"], "cafebabe");
+    assert!(raw["snapshots"][0]["dom_excerpt"]
+        .as_str()
+        .unwrap()
+        .contains("button#checkout"));
+    let events = sink.step_events.lock().unwrap();
+    assert_eq!(
+        events
+            .iter()
+            .map(|event| event["type"].as_str().unwrap())
+            .collect::<Vec<_>>(),
+        ["start", "response", "snapshot"]
+    );
+}
+
+#[tokio::test]
+async fn hosted_failure_reports_platform_with_on_error_snapshot() {
+    let transport = MockTransport::new(
+        Some("s"),
+        vec![Ok(
+            json!({"success":false,"error_msg":"Selector not found"}),
+        )],
+    );
+    let result = execute_workflow_with_platform(
+        &transport,
+        &RecordingSink::default(),
+        &timer::TokioTimer::default(),
+        single_manifest_step("read", false),
+        wasm_options::run_options(&json!({"snapshotMode":"on_error"}), HashMap::new(), || {
+            "test".to_owned()
+        }),
+        Some("macos"),
+    )
+    .await;
+    assert_eq!(result.status, RunStatus::Failed);
+    let raw = result.debug.unwrap().raw.unwrap();
+    assert_eq!(raw["platform"], "macos");
+    assert!(raw["dom_excerpt"]
+        .as_str()
+        .unwrap()
+        .contains("button#checkout"));
+    assert!(raw.get("snapshots").is_none());
 }
 
 #[tokio::test]
@@ -1864,5 +1980,331 @@ async fn local_and_fleet_carriers_give_the_same_page() {
         let sent = serde_json::to_string(&run_result).expect("body");
         let received: RunResult = serde_json::from_str(&sent).expect("receiver reads it");
         assert_eq!(received.output, Some(local));
+    }
+}
+
+fn wait_manifest(options: Value, timeout_ms: u64) -> Value {
+    json!({
+        "schema_version": "rzn.workflow_manifest",
+        "id": "demo/read", "name":"Read", "version":"1.0.0",
+        "system":"demo", "capability":"demo.read",
+        "runtime": {"actor":"supervisor"}, "side_effects":[{"class":"read_only"}],
+        "steps":[{"id":"view", "timeout_ms": timeout_ms, "action":{
+            "kind":"wait", "options":options, "side_effects":["read_only"]
+        }}],
+        "result":{"output_selector":{"step_id":"view"}}
+    })
+}
+
+fn probe_response(state: &str, token: &str) -> Result<Value, TransportError> {
+    Ok(json!({"success":true, "result":{
+        "state":state, "document_token":token, "href":"https://fixture.test/"
+    }}))
+}
+
+#[test]
+fn reject_invalid_wait_before_dispatch() {
+    for options in [
+        json!({"dwell":{"min_ms":15,"typical_ms":30,"max_ms":25}}),
+        json!({"dwell":{"min_ms":21,"typical_ms":20,"max_ms":25}}),
+        json!({"dwell":{"min_ms":-1,"typical_ms":20,"max_ms":25}}),
+        json!({"dwell":null}),
+        json!({"cooldown_ms":1.5}),
+        json!({"readiness":{"result_selector":".stale"}}),
+        json!({"dwell_ms":20}),
+    ] {
+        let error =
+            load_workflow_value_for_run(wait_manifest(options, 1000), &HashMap::new()).unwrap_err();
+        assert!(
+            error.to_string().contains("invalid wait step view"),
+            "{error}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn stale_to_fresh_or_empty() {
+    let manifest = wait_manifest(
+        json!({"readiness":{
+            "context_selector":"#results","context_attribute":"data-query",
+            "context_value":"new","result_selector":".row","empty_selector":".empty"
+        }}),
+        500,
+    );
+    for state in ["ready", "empty", "partial", "blocked", "unknown"] {
+        let workflow = load_workflow_value_for_run(manifest.clone(), &HashMap::new()).unwrap();
+        let transport = MockTransport::new(
+            Some("s"),
+            vec![
+                probe_response("pending", "one"),
+                probe_response(state, "one"),
+            ],
+        );
+        let result = execute_workflow(
+            &transport,
+            &RecordingSink::default(),
+            workflow,
+            test_opts(SnapshotMode::None),
+        )
+        .await;
+        match state {
+            "ready" | "empty" => {
+                assert_eq!(result.status, RunStatus::Succeeded);
+                let trace = result.output.unwrap();
+                assert_eq!(trace["readiness"], state);
+                assert_eq!(trace["dwell_ms"], 0);
+            }
+            "blocked" => assert_eq!(result.error.unwrap().code, "readiness_blocked"),
+            "partial" => assert_eq!(result.error.unwrap().code, "readiness_partial"),
+            _ => assert_eq!(result.error.unwrap().code, "readiness_probe_failed"),
+        }
+        assert_eq!(transport.execute_count(), 2);
+    }
+    let mut short = manifest;
+    short["steps"][0]["timeout_ms"] = json!(20);
+    let workflow = load_workflow_value_for_run(short, &HashMap::new()).unwrap();
+    let transport = MockTransport::new(Some("s"), vec![probe_response("pending", "one")]);
+    let result = execute_workflow(
+        &transport,
+        &RecordingSink::default(),
+        workflow,
+        test_opts(SnapshotMode::None),
+    )
+    .await;
+    assert_eq!(result.status, RunStatus::TimedOut);
+    assert_eq!(result.error.unwrap().code, "readiness_timeout");
+    assert_eq!(transport.execute_count(), 1);
+}
+
+struct DwellClock {
+    now: Arc<std::sync::atomic::AtomicU64>,
+    sample: f64,
+    samples: std::sync::atomic::AtomicUsize,
+    delay: u64,
+}
+
+impl DwellClock {
+    fn new(sample: f64, delay: u64) -> Self {
+        Self {
+            now: Default::default(),
+            sample,
+            samples: Default::default(),
+            delay,
+        }
+    }
+}
+
+impl Timer for DwellClock {
+    fn now_ms(&self) -> u64 {
+        self.now.load(Ordering::SeqCst)
+    }
+    fn sleep(&self, duration: Duration) -> timer::SleepFuture {
+        let now = self.now.clone();
+        let elapsed = duration.as_millis() as u64 + self.delay;
+        Box::pin(async move {
+            now.fetch_add(elapsed, Ordering::SeqCst);
+        })
+    }
+    fn dwell_sample(&self) -> f64 {
+        self.samples.fetch_add(1, Ordering::SeqCst);
+        self.sample
+    }
+}
+
+#[tokio::test]
+async fn worker_dwell_inactive_tab() {
+    for (sample, expected) in [(0.0, 15000), (0.5, 20000), (1.0, 25000)] {
+        let timer = DwellClock::new(sample, 250);
+        let transport = MockTransport::new(
+            Some("s"),
+            (0..5)
+                .map(|n| probe_response(if n == 0 { "pending" } else { "ready" }, "one"))
+                .collect(),
+        );
+        let guard = timing::Guard {
+            timer: &timer,
+            transport: &transport,
+            run_deadline: None,
+        };
+        let step: WorkflowStep = serde_json::from_value(
+            wait_manifest(
+                json!({
+                    "readiness":{"context_selector":"#results","context_attribute":"data-query",
+                        "context_value":"new","result_selector":".row"},
+                    "dwell":{"min_ms":15000,"typical_ms":20000,"max_ms":25000},
+                    "observation_ms":450,"cooldown_ms":3000
+                }),
+                1000,
+            )["steps"][0]
+                .clone(),
+        )
+        .unwrap();
+        let trace = guard
+            .wait(
+                timing::Wait::parse(&step).unwrap(),
+                json!({"step":manifest_step_to_executor_step(&step)}),
+                1000,
+            )
+            .await
+            .unwrap();
+        assert_eq!(timer.samples.load(Ordering::SeqCst), 1);
+        assert_eq!(trace["readiness_ms"], 350);
+        assert_eq!(trace["selected_dwell_ms"], expected);
+        assert_eq!(trace["dwell_ms"], expected + 250);
+        assert_eq!(trace["dwell_overshoot_ms"], 250);
+        assert_eq!(trace["observation_ms"], 700);
+        assert_eq!(trace["cooldown_ms"], 3250);
+        assert_eq!(transport.execute_count(), 5);
+    }
+}
+
+#[tokio::test]
+async fn worker_loss_ends_attempt() {
+    // Drop during dwell, as on worker termination. There is no checkpoint:
+    // a new authorized invocation must begin with its own first probe.
+    let manifest = wait_manifest(
+        json!({
+            "dwell":{"min_ms":100,"typical_ms":100,"max_ms":100}
+        }),
+        1000,
+    );
+    let transport = MockTransport::new(
+        Some("s"),
+        vec![
+            probe_response("ready", "first"),
+            probe_response("ready", "second"),
+            probe_response("ready", "changed"),
+        ],
+    );
+    let sink = RecordingSink::default();
+    let load = || load_workflow_value_for_run(manifest.clone(), &HashMap::new()).unwrap();
+    {
+        let mut run = std::pin::pin!(execute_workflow(
+            &transport,
+            &sink,
+            load(),
+            test_opts(SnapshotMode::None)
+        ));
+        assert!(futures_util::poll!(run.as_mut()).is_pending());
+    }
+    assert_eq!(transport.execute_count(), 1);
+    let mut expired = test_opts(SnapshotMode::None);
+    expired.deadline = Some(Duration::ZERO);
+    let denied = execute_workflow(&transport, &sink, load(), expired).await;
+    assert_eq!(denied.status, RunStatus::TimedOut);
+    assert_eq!(transport.execute_count(), 1);
+    let restarted =
+        execute_workflow(&transport, &sink, load(), test_opts(SnapshotMode::None)).await;
+    assert_eq!(restarted.error.unwrap().code, "document_changed");
+    assert_eq!(transport.execute_count(), 3);
+    assert!(transport
+        .all_call_params("browser.execute_step")
+        .iter()
+        .all(|p| p["step"]["type"] == "probe_readiness"));
+}
+
+// Drive the run future explicitly to model a suspended worker. Every timer,
+// including cancellation and the outer deadline, observes the same late wake.
+#[derive(Default)]
+struct ManualTimer(Arc<std::sync::atomic::AtomicU64>);
+
+impl Timer for ManualTimer {
+    fn now_ms(&self) -> u64 {
+        self.0.load(Ordering::SeqCst)
+    }
+    fn sleep(&self, duration: Duration) -> timer::SleepFuture {
+        let now = self.0.clone();
+        let due = self.now_ms() + duration.as_millis() as u64;
+        Box::pin(std::future::poll_fn(move |_| {
+            if now.load(Ordering::SeqCst) >= due {
+                std::task::Poll::Ready(())
+            } else {
+                std::task::Poll::Pending
+            }
+        }))
+    }
+}
+
+#[tokio::test]
+async fn late_dwell_recorded_not_failed() {
+    for (budget, wake) in [(500, 600), (2000, 350), (2000, 600)] {
+        let clock = ManualTimer::default();
+        let mut opts = test_opts(SnapshotMode::None);
+        opts.deadline = Some(Duration::from_millis(budget));
+        let mut workflow = single_manifest_step("write_once", true);
+        let wait = wait_manifest(
+            json!({
+                "dwell":{"min_ms":100,"typical_ms":100,"max_ms":100},
+                "cooldown_ms":200
+            }),
+            1000,
+        );
+        workflow.steps.extend(
+            load_workflow_value_for_run(wait, &HashMap::new())
+                .unwrap()
+                .steps,
+        );
+        workflow.steps.push(manifest_step(
+            "next_action",
+            WorkflowActionKind::GetCurrentUrl,
+            json!({}),
+            &[],
+        ));
+        let transport = MockTransport::new(
+            Some("s"),
+            vec![
+                Ok(json!({"success":true})),
+                probe_response("ready", "one"),
+                probe_response("ready", "one"),
+                probe_response("ready", "one"),
+                Ok(json!({"success":true})),
+            ],
+        );
+        let sink = RecordingSink::default();
+        let mut run = std::pin::pin!(crate::execute_workflow(
+            &transport, &sink, &clock, workflow, opts
+        ));
+        assert!(futures_util::poll!(run.as_mut()).is_pending());
+        assert_eq!(transport.execute_count(), 2);
+        clock.0.store(wake, Ordering::SeqCst);
+        if budget == 500 {
+            let std::task::Poll::Ready(result) = futures_util::poll!(run.as_mut()) else {
+                panic!("late deadline did not end run")
+            };
+            assert_eq!(result.status, RunStatus::TimedOut);
+            assert_eq!(transport.execute_count(), 2);
+        } else {
+            assert!(futures_util::poll!(run.as_mut()).is_pending());
+            clock.0.store(wake + 199, Ordering::SeqCst);
+            assert!(futures_util::poll!(run.as_mut()).is_pending());
+            assert_eq!(transport.execute_count(), 3);
+            clock.0.store(wake + 200, Ordering::SeqCst);
+            let std::task::Poll::Ready(result) = futures_util::poll!(run.as_mut()) else {
+                panic!("cooldown did not finish")
+            };
+            assert_eq!(result.status, RunStatus::Succeeded);
+            let events = sink.step_events.lock().unwrap();
+            let wait = events
+                .iter()
+                .find(|event| event["response"]["result"]["selected_dwell_ms"] == 100)
+                .unwrap();
+            assert_eq!(wait["response"]["result"]["dwell_overshoot_ms"], wake - 100);
+            assert_eq!(wait["response"]["result"]["cooldown_ms"], 200);
+            let calls = transport.all_call_params("browser.execute_step");
+            let actions = calls
+                .iter()
+                .map(|p| p["step"]["type"].as_str().unwrap())
+                .collect::<Vec<_>>();
+            assert_eq!(
+                actions,
+                [
+                    "execute_javascript",
+                    "probe_readiness",
+                    "probe_readiness",
+                    "probe_readiness",
+                    "get_current_url"
+                ]
+            );
+        }
     }
 }

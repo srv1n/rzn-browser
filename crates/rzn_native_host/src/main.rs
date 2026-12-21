@@ -40,13 +40,12 @@ use tokio::time::{timeout, Duration, Instant};
 use tracing::{info, warn};
 use uuid::Uuid;
 
-mod cloud;
-
 const CHROME_TO_NATIVE_HOST_MAX_BYTES: usize = 64 * 1024 * 1024; // Chrome protocol limit.
 const NATIVE_HOST_TO_CHROME_MAX_BYTES: usize = 1024 * 1024; // Chrome protocol limit.
 const EXTENSION_CALL_TIMEOUT_MS: u64 = 20000;
 const LOCAL_RUNTIME_PROTOCOL: &str = "rzn.local";
 const SUPERVISOR_EXTENSION_CALL_METHOD: &str = "native_host.extension_call";
+const SUPERVISOR_JOB_MESSAGE_METHOD: &str = "native_host.job_message";
 const SUPERVISOR_SHUTDOWN_METHOD: &str = "native_host.shutdown";
 const STDOUT_HEARTBEAT_INTERVAL_MS: u64 = 20_000;
 const STDOUT_HEARTBEAT_CMD: &str = "native_host_heartbeat";
@@ -66,6 +65,10 @@ const SUPERVISOR_OWNER_STOP_FILENAME: &str = "rzn-supervisor-owner.stop";
 const SUPERVISOR_LAUNCH_GATED_ENV: &str = "RZN_SUPERVISOR_LAUNCH_GATED";
 const SUPERVISOR_LAUNCHD_LABEL: &str = "com.rzn.browser.runtime-owner";
 const UPSTREAM_WRITE_TIMEOUT: Duration = Duration::from_secs(10);
+const UPSTREAM_QUEUE_CAPACITY: usize = 64;
+const UPSTREAM_RESERVED_SLOTS: usize = 8;
+// The supervisor allows 8 KiB for the event itself. Allow room for its binding and envelope.
+const JOB_EVENT_FRAME_MAX_BYTES: usize = 9 * 1024;
 const MAX_INFLIGHT_EXTENSION_CALLS: usize = 128;
 const OVERSIZE_ARTIFACT_MAX_AGE: Duration = Duration::from_secs(24 * 60 * 60);
 const OVERSIZE_ARTIFACT_MAX_FILES: usize = 50;
@@ -144,6 +147,9 @@ struct UpstreamKey {
     socket_path: PathBuf,
     token_path: PathBuf,
 }
+
+// The endpoint manager reserves a key while the connection task installs its writer.
+type ActiveBridges = Arc<Mutex<HashMap<UpstreamKey, Option<mpsc::Sender<Vec<u8>>>>>>;
 
 impl From<&UpstreamEndpoint> for UpstreamKey {
     fn from(value: &UpstreamEndpoint) -> Self {
@@ -703,8 +709,7 @@ async fn connect_supervisor_runtime_inner(
             "chrome_native_messaging": true,
             "extension_rpc": true,
             "accepts_extension_call_method": SUPERVISOR_EXTENSION_CALL_METHOD
-        },
-        "cloud": cloud::native_host_cloud_bridge_status()
+        }
     });
     merge_native_host_launch_metadata(&mut params, launch_context);
 
@@ -1014,6 +1019,84 @@ fn pending_extension_response(value: &Value) -> Option<(String, Value)> {
     }
 }
 
+fn encode_job_notification(mut value: Value) -> Result<Option<(Vec<u8>, bool)>> {
+    if value.get("req_id").is_some() || value.get("task_id").is_some() || value.get("id").is_some()
+    {
+        return Err(anyhow!("job notifications must be unsolicited"));
+    }
+    let payload = value["payload"].take();
+    let Some(fields) = payload.as_object() else {
+        return Err(anyhow!("missing job notification payload"));
+    };
+    let message = &payload["message"];
+    if fields.len() != 2
+        || !payload["requester"]
+            .as_str()
+            .is_some_and(|id| (1..=256).contains(&id.len()))
+        || !message["job_id"]
+            .as_str()
+            .is_some_and(|id| (1..=256).contains(&id.len()))
+    {
+        return Err(anyhow!("invalid job notification requester or job ID"));
+    }
+    let best_effort = match message["type"].as_str() {
+        Some("job_event") => true,
+        Some("job_status_reply" | "job_cancel_reply" | "job_error") => false,
+        _ => return Err(anyhow!("unsupported job notification type")),
+    };
+    let mut notification = json!({
+        "jsonrpc": "2.0",
+        "method": SUPERVISOR_JOB_MESSAGE_METHOD,
+        "params": payload,
+    });
+    let bytes = serde_json::to_vec(&notification)?;
+    if best_effort && bytes.len() > JOB_EVENT_FRAME_MAX_BYTES {
+        return Ok(None);
+    }
+    if bytes.len() <= MAX_FRAME_SIZE {
+        return Ok(Some((bytes, best_effort)));
+    }
+
+    // The browser frame can be larger than the local socket frame. Preserve the
+    // terminal notification and its binding, but discard the oversized result.
+    let job_id = notification["params"]["message"]["job_id"].take();
+    notification["params"]["message"] = json!({
+        "type": "job_error",
+        "job_id": job_id,
+        "code": "result_too_large",
+        "message": "The job result exceeds the local transport limit.",
+    });
+    Ok(Some((serde_json::to_vec(&notification)?, false)))
+}
+
+async fn forward_job_notification(value: Value, active_bridges: &ActiveBridges) -> Result<()> {
+    let writer = {
+        let bridges = active_bridges.lock().await;
+        // A native host is connected to one supervisor. Never broadcast an
+        // unsolicited notification or reopen a socket if that binding is gone.
+        if bridges.len() != 1 {
+            return Ok(());
+        }
+        bridges.values().next().and_then(Option::as_ref).cloned()
+    };
+    let Some(writer) = writer else { return Ok(()) };
+    let Some((bytes, best_effort)) = encode_job_notification(value)? else {
+        return Ok(());
+    };
+    if best_effort {
+        if writer.capacity() > UPSTREAM_RESERVED_SLOTS {
+            let _ = writer.try_send(bytes);
+        }
+        return Ok(());
+    }
+    match timeout(UPSTREAM_WRITE_TIMEOUT, writer.send(bytes)).await {
+        Ok(Ok(())) => Ok(()),
+        _ => Err(anyhow!(
+            "supervisor writer unavailable for terminal job notification"
+        )),
+    }
+}
+
 fn is_cmd_envelope(val: &Value) -> bool {
     val.get("cmd").is_some()
 }
@@ -1246,18 +1329,8 @@ fn rewrite_cancel_target(payload: &mut Value, active_requests: &HashMap<String, 
     }
 }
 
-fn cloud_supervisor_method(cmd: &str) -> Option<&'static str> {
-    match cmd {
-        "cloud_get_status" => Some("cloud.status"),
-        "cloud_set_config" => Some("cloud.set_config"),
-        "cloud_clear_config" => Some("cloud.clear_config"),
-        _ => None,
-    }
-}
-
-fn build_native_control_response(
+fn build_supervisor_rpc_response(
     request: &Value,
-    cmd: &str,
     success: bool,
     result: Value,
     error: Option<String>,
@@ -1267,7 +1340,7 @@ fn build_native_control_response(
         .and_then(|value| value.as_str())
         .unwrap_or("native-host-control");
     let mut response = json!({
-        "cmd": format!("{}_response", cmd),
+        "cmd": "supervisor_rpc_response",
         "req_id": req_id,
         "success": success,
         "result": result
@@ -1287,48 +1360,36 @@ fn build_native_control_response(
     response
 }
 
-async fn forward_supervisor_cloud_control_command(
+async fn forward_supervisor_rpc(
     request: &Value,
     socket_arg: Option<String>,
     token_arg: Option<String>,
-) -> Option<Result<Value>> {
-    let cmd = request.get("cmd").and_then(|value| value.as_str())?;
-    let payload = request.get("payload").cloned().unwrap_or_else(|| json!({}));
-    let method = if cmd == "supervisor_rpc" {
-        match payload.get("method").and_then(Value::as_str) {
-            Some(method) if !method.is_empty() => method.to_string(),
-            _ => {
-                return Some(Ok(build_native_control_response(
-                    request,
-                    cmd,
-                    false,
-                    json!({}),
-                    Some("INVALID_SUPERVISOR_RPC: payload.method is required".to_string()),
-                )))
-            }
-        }
-    } else {
-        cloud_supervisor_method(cmd)?.to_string()
+) -> Result<Value> {
+    let Some(method) = request
+        .pointer("/payload/method")
+        .and_then(Value::as_str)
+        .filter(|method| !method.is_empty())
+    else {
+        return Ok(build_supervisor_rpc_response(
+            request,
+            false,
+            json!({}),
+            Some("INVALID_SUPERVISOR_RPC: payload.method is required".to_string()),
+        ));
     };
-    let params = if cmd == "supervisor_rpc" {
-        payload.get("params").cloned().unwrap_or_else(|| json!({}))
-    } else {
-        payload
-    };
-    let deadline_method = method.clone();
-    let (method, params) = if cmd == "supervisor_rpc" {
-        (
-            "native_host.rpc".to_string(),
-            json!({"method": method, "params": params}),
-        )
-    } else {
-        (method, params)
-    };
-    Some(
-        call_supervisor_client(socket_arg, token_arg, &method, params, &deadline_method)
-            .await
-            .map(|result| build_native_control_response(request, cmd, true, result, None)),
+    let params = request
+        .pointer("/payload/params")
+        .cloned()
+        .unwrap_or_else(|| json!({}));
+    call_supervisor_client(
+        socket_arg,
+        token_arg,
+        "native_host.rpc",
+        json!({"method": method, "params": params}),
+        method,
     )
+    .await
+    .map(|result| build_supervisor_rpc_response(request, true, result, None))
 }
 
 fn handle_native_control_command(value: &Value, bridge_connected: bool) -> Option<Value> {
@@ -1377,8 +1438,7 @@ fn handle_native_control_command(value: &Value, bridge_connected: bool) -> Optio
                     "available": bridge_connected,
                     "bridge_connected": bridge_connected,
                     "status": if bridge_connected { "connected" } else { "disconnected" }
-                },
-                "cloud": cloud::native_host_cloud_bridge_status()
+                }
             }
         })),
         _ => None,
@@ -1390,13 +1450,16 @@ async fn run_upstream_connection(
     stream: LocalSocketStream,
     native_tx: mpsc::Sender<Vec<u8>>,
     native_pending: Arc<Mutex<HashMap<String, oneshot::Sender<Value>>>>,
-    active_bridges: Arc<Mutex<HashSet<UpstreamKey>>>,
+    active_bridges: ActiveBridges,
     shutdown_tx: mpsc::UnboundedSender<String>,
 ) {
     let key = UpstreamKey::from(&endpoint);
     let (mut upstream_reader, upstream_writer) = stream.split();
-    let (upstream_tx, mut upstream_rx) = mpsc::channel::<Vec<u8>>(64);
-    active_bridges.lock().await.insert(key.clone());
+    let (upstream_tx, mut upstream_rx) = mpsc::channel::<Vec<u8>>(UPSTREAM_QUEUE_CAPACITY);
+    active_bridges
+        .lock()
+        .await
+        .insert(key.clone(), Some(upstream_tx.clone()));
 
     let mut writer_task = tokio::spawn(async move {
         let mut writer = upstream_writer;
@@ -1680,7 +1743,16 @@ async fn run_upstream_connection(
         });
     }
 
-    active_bridges.lock().await.remove(&key);
+    {
+        let mut bridges = active_bridges.lock().await;
+        if bridges
+            .get(&key)
+            .and_then(Option::as_ref)
+            .is_some_and(|writer| writer.same_channel(&upstream_tx))
+        {
+            bridges.remove(&key);
+        }
+    }
     session_tasks.abort_all();
     session_tasks.shutdown().await;
     remove_session_pending(&native_pending, &session_wire_req_ids).await;
@@ -1698,7 +1770,7 @@ async fn endpoint_manager_loop(
     launch_context: NativeHostLaunchContext,
     native_tx: mpsc::Sender<Vec<u8>>,
     native_pending: Arc<Mutex<HashMap<String, oneshot::Sender<Value>>>>,
-    active_bridges: Arc<Mutex<HashSet<UpstreamKey>>>,
+    active_bridges: ActiveBridges,
     shutdown_tx: mpsc::UnboundedSender<String>,
 ) {
     let may_spawn_supervisor = socket_arg.is_none() && token_arg.is_none();
@@ -1721,7 +1793,7 @@ async fn endpoint_manager_loop(
             }
 
             let key = UpstreamKey::from(endpoint);
-            let already_connected = active_bridges.lock().await.contains(&key);
+            let already_connected = active_bridges.lock().await.contains_key(&key);
             if already_connected {
                 bridge_connected = true;
                 continue;
@@ -1735,7 +1807,7 @@ async fn endpoint_manager_loop(
                         endpoint.socket_path,
                         endpoint.token_path
                     );
-                    active_bridges.lock().await.insert(key);
+                    active_bridges.lock().await.insert(key, None);
                     bridge_connected = true;
                     tokio::spawn(run_upstream_connection(
                         endpoint.clone(),
@@ -1865,7 +1937,7 @@ async fn main() -> Result<()> {
     let (native_tx, mut native_rx) = mpsc::channel::<Vec<u8>>(128);
     let native_pending: Arc<Mutex<HashMap<String, oneshot::Sender<Value>>>> =
         Arc::new(Mutex::new(HashMap::new()));
-    let active_bridges: Arc<Mutex<HashSet<UpstreamKey>>> = Arc::new(Mutex::new(HashSet::new()));
+    let active_bridges: ActiveBridges = Arc::new(Mutex::new(HashMap::new()));
     let (shutdown_tx, mut shutdown_rx) = mpsc::unbounded_channel::<String>();
 
     let shutdown_tx_writer = shutdown_tx.clone();
@@ -1951,10 +2023,16 @@ async fn main() -> Result<()> {
             };
 
             let control_cmd = cmd_field(&v, "cmd").unwrap_or_default();
-            if control_cmd == "supervisor_rpc" || cloud_supervisor_method(&control_cmd).is_some() {
+            if control_cmd == "job_message" {
+                if let Err(error) = forward_job_notification(v, &active_bridges_native).await {
+                    warn!("Native host dropped a job notification: {}", error);
+                }
+                continue;
+            }
+            if control_cmd == "supervisor_rpc" {
                 let native_tx_control = native_tx_native.clone();
                 let request = v.clone();
-                let active_endpoint = active_bridges_native.lock().await.iter().next().cloned();
+                let active_endpoint = active_bridges_native.lock().await.keys().next().cloned();
                 let control_socket = active_endpoint
                     .as_ref()
                     .map(|endpoint| endpoint.socket_path.to_string_lossy().to_string())
@@ -1964,13 +2042,8 @@ async fn main() -> Result<()> {
                     .map(|endpoint| endpoint.token_path.to_string_lossy().to_string())
                     .or_else(|| token_arg_for_control.clone());
                 tokio::spawn(async move {
-                    let response = forward_supervisor_cloud_control_command(
-                        &request,
-                        control_socket,
-                        control_token,
-                    )
-                    .await
-                    .expect("recognized supervisor control command");
+                    let response =
+                        forward_supervisor_rpc(&request, control_socket, control_token).await;
                     match response {
                         Ok(response) => {
                             if let Ok(bytes) = serde_json::to_vec(&response) {
@@ -1978,11 +2051,8 @@ async fn main() -> Result<()> {
                             }
                         }
                         Err(error) => {
-                            let cmd =
-                                cmd_field(&request, "cmd").unwrap_or_else(|| "cloud".to_string());
-                            let response = build_native_control_response(
+                            let response = build_supervisor_rpc_response(
                                 &request,
-                                &cmd,
                                 false,
                                 json!({}),
                                 Some(error.to_string()),
@@ -2074,6 +2144,62 @@ mod tests {
     use super::*;
     use tokio::fs;
 
+    fn extension_job_message(message: Value) -> Value {
+        json!({
+            "cmd": "job_message",
+            "payload": {"requester": "desktop:requester", "message": message},
+        })
+    }
+
+    #[test]
+    fn oversized_terminal_notification_preserves_job_binding_as_error() {
+        let message = extension_job_message(json!({
+            "type": "job_status_reply",
+            "job_id": "whole-1",
+            "status": "succeeded",
+            "result": {"output": "x".repeat(MAX_FRAME_SIZE)},
+        }));
+        let (bytes, best_effort) = encode_job_notification(message).unwrap().unwrap();
+        assert!(!best_effort);
+        let frame: Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(frame["method"], "native_host.job_message");
+        assert!(frame.get("id").is_none());
+        assert_eq!(frame["params"]["requester"], "desktop:requester");
+        assert_eq!(frame["params"]["message"]["job_id"], "whole-1");
+        assert_eq!(frame["params"]["message"]["type"], "job_error");
+        assert_eq!(frame["params"]["message"]["code"], "result_too_large");
+        assert!(frame["params"]["message"].get("result").is_none());
+    }
+
+    #[tokio::test]
+    async fn busy_writer_reserves_capacity_for_terminal_notifications() {
+        let key = UpstreamKey::from(&UpstreamEndpoint {
+            kind: RuntimeBridgeKind::SupervisorLocal,
+            socket_path: PathBuf::from("test.sock"),
+            token_path: PathBuf::from("test.token"),
+        });
+        let (writer, mut upstream_rx) = mpsc::channel(UPSTREAM_RESERVED_SLOTS + 1);
+        writer.try_send(vec![42]).unwrap();
+        let active = Arc::new(Mutex::new(HashMap::from([(key, Some(writer))])));
+
+        let event = extension_job_message(json!({
+            "type": "job_event", "job_id": "whole-1", "status": "running", "event": {"seq": 1},
+        }));
+        let mut malformed = event.clone();
+        malformed["req_id"] = json!("existing-request");
+        assert!(encode_job_notification(malformed).is_err());
+        forward_job_notification(event, &active).await.unwrap();
+        let terminal = extension_job_message(json!({
+            "type": "job_status_reply", "job_id": "whole-1", "status": "cancelled",
+        }));
+        forward_job_notification(terminal, &active).await.unwrap();
+
+        assert_eq!(upstream_rx.try_recv().unwrap(), vec![42]);
+        let next: Value = serde_json::from_slice(&upstream_rx.try_recv().unwrap()).unwrap();
+        assert_eq!(next["params"]["message"]["status"], "cancelled");
+        assert!(upstream_rx.try_recv().is_err());
+    }
+
     #[cfg(unix)]
     async fn send_test_extension_call(
         stream: &mut LocalSocketStream,
@@ -2138,6 +2264,82 @@ mod tests {
 
     #[cfg(unix)]
     #[tokio::test]
+    async fn job_calls_and_unsolicited_job_messages_share_the_runtime_connection() {
+        use interprocess::local_socket::{traits::tokio::Listener as _, ListenerOptions};
+
+        let socket_path = PathBuf::from(format!("/tmp/rzn-nh-{}.sock", Uuid::new_v4()));
+        let socket_name = || socket_path.clone().to_fs_name::<GenericFilePath>().unwrap();
+        let listener = ListenerOptions::new()
+            .name(socket_name())
+            .create_tokio()
+            .unwrap();
+        let mut supervisor = LocalSocketStream::connect(socket_name()).await.unwrap();
+        let host_stream = listener.accept().await.unwrap();
+        let endpoint = UpstreamEndpoint {
+            kind: RuntimeBridgeKind::SupervisorLocal,
+            socket_path: socket_path.clone(),
+            token_path: socket_path.with_extension("token"),
+        };
+        let (native_tx, mut native_rx) = mpsc::channel(8);
+        let (shutdown_tx, _shutdown_rx) = mpsc::unbounded_channel();
+        let active = Arc::new(Mutex::new(HashMap::new()));
+        let pending = Arc::new(Mutex::new(HashMap::new()));
+        let host_task = tokio::spawn(run_upstream_connection(
+            endpoint,
+            host_stream,
+            native_tx,
+            pending.clone(),
+            active.clone(),
+            shutdown_tx,
+        ));
+
+        for cmd in [
+            "job_submit",
+            "job_status",
+            "job_cancel",
+            "job_artifact_read",
+        ] {
+            let payload = json!({"requester": "desktop:requester", "job_id": "whole-1"});
+            send_test_extension_call(&mut supervisor, cmd, cmd, "request-1", payload.clone()).await;
+            let native_call = next_test_native_message(&mut native_rx).await;
+            assert_eq!(native_call["cmd"], cmd);
+            assert_eq!(native_call["payload"], payload);
+            complete_test_native_message(&pending, &native_call).await;
+            let response = next_test_supervisor_response(&mut supervisor).await;
+            assert_eq!(response["id"], cmd);
+            assert_eq!(response["result"]["req_id"], "request-1");
+        }
+
+        let messages = [
+            json!({"type":"job_event", "job_id":"whole-1", "status":"running", "event":{"seq":1}}),
+            json!({"type":"job_event", "job_id":"whole-1", "status":"running", "event":{"seq":2}}),
+            json!({"type":"job_status_reply", "job_id":"whole-1", "status":"succeeded", "result":{"output":"x".repeat(5 * 1024 * 1024)}}),
+        ];
+        for message in &messages {
+            forward_job_notification(extension_job_message(message.clone()), &active)
+                .await
+                .unwrap();
+        }
+        for message in messages {
+            let frame = next_test_supervisor_response(&mut supervisor).await;
+            assert_eq!(frame["method"], "native_host.job_message");
+            assert_eq!(frame["params"]["requester"], "desktop:requester");
+            assert_eq!(frame["params"]["message"], message);
+            assert!(frame.get("id").is_none());
+        }
+
+        drop(supervisor);
+        timeout(Duration::from_secs(2), host_task)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(active.lock().await.is_empty());
+        drop(listener);
+        let _ = std::fs::remove_file(socket_path);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
     async fn upstream_connection_orders_cancel_and_reaps_only_its_pending_calls() {
         use interprocess::local_socket::{traits::tokio::Listener as _, ListenerOptions};
 
@@ -2157,7 +2359,7 @@ mod tests {
         };
         let pending: Arc<Mutex<HashMap<String, oneshot::Sender<Value>>>> =
             Arc::new(Mutex::new(HashMap::new()));
-        let active = Arc::new(Mutex::new(HashSet::new()));
+        let active = Arc::new(Mutex::new(HashMap::new()));
         let (native_tx, mut native_rx) = mpsc::channel(128);
         let (shutdown_tx, _shutdown_rx) = mpsc::unbounded_channel();
 
@@ -2637,13 +2839,12 @@ mod tests {
 
     #[tokio::test]
     async fn supervisor_rpc_requires_a_method() {
-        let response = forward_supervisor_cloud_control_command(
+        let response = forward_supervisor_rpc(
             &json!({"cmd":"supervisor_rpc","req_id":"rpc-1","payload":{}}),
             None,
             None,
         )
         .await
-        .expect("supervisor_rpc is a control command")
         .expect("missing method is a protocol response, not a transport error");
 
         assert_eq!(
@@ -2933,18 +3134,7 @@ mod tests {
                 .and_then(Value::as_bool),
             Some(true)
         );
-        assert_eq!(
-            response
-                .pointer("/result/cloud/runtime_owner")
-                .and_then(|v| v.as_str()),
-            Some("supervisor")
-        );
-        assert_eq!(
-            response
-                .pointer("/result/cloud/native_host_dispatch")
-                .and_then(|v| v.as_str()),
-            Some("disabled")
-        );
+        assert!(response.pointer("/result/cloud").is_none());
     }
 
     #[test]

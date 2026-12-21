@@ -124,7 +124,7 @@ const DRAFT_LIKE_HTML = `
 test.describe('Static fill_input_field contenteditable e2e', () => {
   test('fills a contenteditable textbox and enables submit', async () => {
     const extensionPath = path.resolve(__dirname, '../../dist/chrome');
-    const userDataDir = path.resolve(__dirname, '../../.pw-user-data');
+    const userDataDir = ''; // Playwright owns a fresh temporary profile for this test.
 
     const context = await chromium.launchPersistentContext(userDataDir, {
       headless: process.env.RZN_PW_HEADFUL !== '1',
@@ -166,7 +166,7 @@ test.describe('Static fill_input_field contenteditable e2e', () => {
 
   test('fills a draft-like contenteditable without flattening its structure', async () => {
     const extensionPath = path.resolve(__dirname, '../../dist/chrome');
-    const userDataDir = path.resolve(__dirname, '../../.pw-user-data');
+    const userDataDir = ''; // Playwright owns a fresh temporary profile for this test.
 
     const context = await chromium.launchPersistentContext(userDataDir, {
       headless: process.env.RZN_PW_HEADFUL !== '1',
@@ -201,7 +201,7 @@ test.describe('Static fill_input_field contenteditable e2e', () => {
 
   test('type_text inserts a single printable character into a draft-like contenteditable', async () => {
     const extensionPath = path.resolve(__dirname, '../../dist/chrome');
-    const userDataDir = path.resolve(__dirname, '../../.pw-user-data');
+    const userDataDir = ''; // Playwright owns a fresh temporary profile for this test.
 
     const context = await chromium.launchPersistentContext(userDataDir, {
       headless: process.env.RZN_PW_HEADFUL !== '1',

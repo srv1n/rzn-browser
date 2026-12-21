@@ -1,0 +1,8 @@
+{
+  "site": "https://old.reddit.com",
+  "home": {
+    "url": "https://old.reddit.com/",
+    "linkSelector": "#header a#header-img[href]",
+    "readySelector": "#siteTable"
+  }
+}

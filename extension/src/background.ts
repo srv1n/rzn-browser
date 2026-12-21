@@ -22,14 +22,26 @@ import { actionSuccess } from './actions/actionResult';
 import { RZN_EVAL_ERROR_KEY, evalErrorFromScriptingResult } from './scriptingEvalResult';
 import { buildScriptEvalBody } from './scriptingEvalBody';
 import { tabNavigationChanged, type TabNavigationState } from './tabNavigation';
-import { RZN_BUILD_SIGNATURE, RZN_EXTENSION_TARGET, RZN_PAGE_TEST_BRIDGE_ENABLED } from './buildInfo';
-import { installRunnerSpike } from './runner'; // BFL-T-0033 extension-runner spike
+import { RZN_BUILD_SIGNATURE, RZN_EXTENSION_TARGET, RZN_PAGE_TEST_BRIDGE_ENABLED, RZN_STANDALONE_FIXTURE } from './buildInfo';
+import { createLocalJobConsumer } from './runner/localConsumer';
+import { resolveWholeJob, runWholeJob } from './runner/jobConsumer';
+import { createAgentSessions } from './runner/agentSessions';
+import { brokerStepFunction as wholeJobSteps, type BrokerSessionLifetime } from './runner';
+declare const __RZN_OFFLINE_FIXTURE__: boolean;
+declare const __RZN_DOCUMENT_CAPTURE__: boolean;
+// Vite sets this only when both the test bridge and document experiment are enabled.
+import { captureOwnedFetch, waitInOwnedDocument } from './runner/documentCapture';
+const isolatedFixture = (typeof __RZN_OFFLINE_FIXTURE__ !== 'undefined' && __RZN_OFFLINE_FIXTURE__);
+import { installOwnedWorkflowTabs } from './runner/ownedTabBrowser';
+import { installRunnerSpike, loadRunner, type ManagedTabGuard } from './runner'; // BFL-T-0033 extension-runner spike
+import { openGrantedFiles } from './fleet/files';
+import { createPublicCatalog, idbCatalogStorage } from './fleet/catalog';
 import { installFleet, UPDATE_BADGE } from './fleet/boot';
 import { installSelfReload } from './fleet/self_reload'; // BFL-T-0049 reloads itself when the version on disk changes
+import { WHOLE_JOBS_VERSION } from './wholeJobProtocol';
 import { installUpdater } from './fleet/updater'; // BFL-T-0052 writes newer releases into its own folder
 import { installExternalVersionReply } from './fleet/external'; // BFL-T-0053 join page asks the version
 import { BROKER_MISSING_RETRY_MS } from './fleet/gate'; // BFL-T-0034/0035/0040 the extension's own fleet client
-import { normalizeCloudServerUrl } from './cloudTransport';
 import {handleFleetRunNotice,installFleetNotificationClickHandler} from './ui/notifications';
 import { FleetWindowRegistry } from './ui/fleetWindow';
 import { badgeForState } from './ui/badge';
@@ -38,7 +50,6 @@ import {
   activeLeaseExpirationsAfterStartup,
   cdpTargetTabIdsToDetachOnStartup,
   normalizePersistedCdpLeases,
-  splitCdpLeasesByExpiry,
   removePersistedCdpLeaseByTab,
   upsertPersistedCdpLease,
   type PersistedCdpLease,
@@ -141,27 +152,13 @@ function ensureCdpLeaseSweepAlarm(): void {
 }
 
 async function sweepPersistedCdpLeases(): Promise<void> {
-  const now = Date.now();
   const leases = await loadPersistedCdpLeases();
-  const { active, expired } = splitCdpLeasesByExpiry(leases, now);
-
-  for (const lease of active) {
-    const current = leaseExpirations.get(lease.tabId) ?? 0;
-    if (lease.expiresAtMs > current) {
-      leaseExpirations.set(lease.tabId, lease.expiresAtMs);
-      ensureLeaseTimer(lease.tabId);
-    }
-  }
-
-  for (const lease of expired) {
-    leaseExpirations.delete(lease.tabId);
-    await frameRouter.detachFromTab(lease.tabId).catch(() => {
-      console.warn(`[CDPLease] Failed to detach expired CDP lease for tab ${lease.tabId}`);
-    });
-  }
-
-  if (expired.length) {
-    await mutatePersistedCdpLeases((current) => splitCdpLeasesByExpiry(current, now).active);
+  // Treat storage as a recovery source, not permission to interrupt an
+  // in-flight command. Both restored and current leases use the same timer.
+  for (const { tabId, expiresAtMs } of leases) {
+    const current = leaseExpirations.get(tabId);
+    if (current === undefined || expiresAtMs > current) leaseExpirations.set(tabId, expiresAtMs);
+    ensureLeaseTimer(tabId);
   }
 }
 
@@ -191,8 +188,12 @@ async function reconcilePersistedCdpLeases(): Promise<void> {
   });
 
   for (const tabId of cdpTargetTabIdsToDetachOnStartup(targets, leases, now)) {
-    await chrome.debugger.detach({ tabId }).catch(() => {
-      console.warn(`[CDPLease] Failed to detach orphaned CDP target for tab ${tabId}`);
+    if (cdpLockQueues.has(tabId)) continue;
+    await withCdpLock(tabId, async () => {
+      if (leaseExpirations.has(tabId) || frameRouter.isAttachedToTab(tabId)) return;
+      await chrome.debugger.detach({ tabId }).catch(() => {
+        console.warn(`[CDPLease] Failed to detach orphaned CDP target for tab ${tabId}`);
+      });
     });
   }
 
@@ -213,6 +214,9 @@ function ensureLeaseTimer(tabId: TabId) {
 }
 
 async function maybeExpireCdpLease(tabId: TabId, intervalId: number): Promise<void> {
+  // Keep the timer armed while a command owns the tab. A queued expiry
+  // could itself time out before a long Runtime.evaluate finishes.
+  if (leaseTimers.get(tabId) !== intervalId || cdpLockQueues.has(tabId)) return;
   const exp = leaseExpirations.get(tabId) ?? 0;
   if (Date.now() <= exp) {
     return;
@@ -554,33 +558,14 @@ const EXTENSION_WORKER_BOOT_ID =
   typeof crypto?.randomUUID === 'function'
     ? `extension-worker-${crypto.randomUUID()}`
     : `extension-worker-${Date.now()}-${Math.random().toString(36).slice(2, 10)}`;
-const CLOUD_ACTOR_CONFIG_CONTRACT = 'rzn.cloud.actor_config';
 const RZN_BRIDGE_PROTOCOL_LEVEL = 9;
-const CLOUD_UI_NATIVE_TIMEOUT_MS = 10_000;
-const CLOUD_UI_PAIRING_TTL_SECS = 600;
+const NATIVE_CONTROL_TIMEOUT_MS = 10_000;
 type NativeControlCallback = {
   responseCmd?: string;
   nativePortEpoch: number;
   resolve: (message: BrokerMessage) => void;
   reject: (error: Error) => void;
   timeoutId: number;
-};
-type CloudActorStatus = {
-  supported: boolean;
-  actor_mode: string;
-  config_path: string;
-  configured: boolean;
-  connected: boolean;
-  actor_id?: string;
-  workspace_id?: string;
-  server_url?: string;
-  websocket_url?: string;
-  paired_at_ms?: number;
-  connect_timeout_ms?: number;
-  request_timeout_ms?: number;
-  last_connected_at_ms?: number;
-  last_ready_at_ms?: number;
-  last_error?: string;
 };
 const nativeControlCallbacks = new Map<string, NativeControlCallback>();
 const timedOutNativeControlRequests = new Set<string>();
@@ -633,6 +618,7 @@ function maybeResolveNativeControlCallback(message: BrokerMessage): boolean {
 }
 
 async function ensureNativeHostConnected(timeoutMs = 1500): Promise<void> {
+  if (RZN_STANDALONE_FIXTURE) throw new Error('Native messaging is disabled in this fixture');
   if (nativePort) return;
   // A live request must not expire while a longer background backoff is pending.
   if (!nativeReconnectSlowMode) {
@@ -660,8 +646,8 @@ async function callNativeHostControl(
   const requestPort = nativePort;
   const requestNativePortEpoch = nativePortEpoch;
 
-  const reqId = `cloud-ui-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
-  const timeoutMs = Math.max(1000, options?.timeoutMs ?? CLOUD_UI_NATIVE_TIMEOUT_MS);
+  const reqId = `native-control-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
+  const timeoutMs = Math.max(1000, options?.timeoutMs ?? NATIVE_CONTROL_TIMEOUT_MS);
   return await new Promise<BrokerMessage>((resolve, reject) => {
     const timeoutId = setTimeout(() => {
       nativeControlCallbacks.delete(reqId);
@@ -704,6 +690,7 @@ async function callNativeHostControl(
 let reconnectTimer: number | null = null;
 let reconnectAttempts = 0;
 let nativeConnectInFlight = false;
+let fixturePortHeldOffline = false;
 let nativeConnectStartedAtMs = 0;
 let nativeReconnectSlowMode = false;
 const RECONNECT_BASE_DELAY_MS = 1000;
@@ -856,6 +843,7 @@ function scheduleReconnectAlarm(delayMs: number) {
 }
 
 function ensureNativeKeepaliveAlarm() {
+  if (RZN_STANDALONE_FIXTURE) return;
   // MV3 service workers can be suspended without an explicit native port disconnect callback.
   // A lightweight periodic alarm gives the extension a chance to wake up and reconnect the
   // native host before the next native-run attaches.
@@ -877,6 +865,7 @@ function ensureNativeKeepaliveAlarm() {
 }
 
 function ensureAutomationBadgeAlarm() {
+  if (RZN_STANDALONE_FIXTURE) return;
   try {
     chrome.alarms?.create?.(AUTOMATION_BADGE_ALARM_NAME, {
       periodInMinutes: AUTOMATION_BADGE_PERIOD_MINUTES,
@@ -887,6 +876,7 @@ function ensureAutomationBadgeAlarm() {
 }
 
 function scheduleReconnect() {
+  if (RZN_STANDALONE_FIXTURE) return;
   // Avoid duplicate timers
   if (reconnectTimer !== null) return;
   // Missing or temporarily forbidden host registration must not strand the
@@ -980,6 +970,7 @@ const WORKFLOW_SESSION_STORAGE_KEY = 'workflow_sessions';
 const fleetWindows = new FleetWindowRegistry();
 
 interface WorkflowSessionState {
+  inWorkerOpen?: boolean;
   workflowTabId?: number;
   currentUrl?: string;
   tabLifecycle?: RetainedWorkflowTabState;
@@ -1315,6 +1306,21 @@ function brokerDispatchCommandName(message: BrokerMessage): string {
   return message.cmd || (message.action === 'perform_task' ? 'execute_workflow' : message.action) || 'unknown';
 }
 
+// Only the native port calls this guard. The worker's own broker and
+// interactive agent actions are not legacy workflow executions.
+function legacyWorkflowRefusal(message: BrokerMessage) {
+  const command = brokerDispatchCommandName(message);
+  const body = message.payload ?? message.data;
+  const workflowStep = command === 'execute_step' && (body?.workflow_id != null || body?.workflow_version != null);
+  const workflowOpen = command === 'session_open' && body?.run_id && ['cli', 'fleet'].includes(body.origin);
+  if (!workflowStep && !workflowOpen && command !== 'execute_workflow' && command !== 'execute_task') return;
+  return {
+    req_id: message.req_id, task_id: message.task_id, success: false,
+    error_code: 'whole_job_required',
+    error_msg: 'This extension requires whole workflow jobs. Update rzn-browser and the native host, then retry.',
+  };
+}
+
 function isBrokerControlPlaneMessage(message: BrokerMessage): boolean {
   return CONTROL_PLANE_BROKER_COMMANDS.has(brokerDispatchCommandName(message));
 }
@@ -1458,7 +1464,7 @@ function scheduleWorkflowSessionPrune(sessionId: string): void {
 
   const pruneIfIdle = () => {
     if (workflowSessions.get(normalized) !== state || state.queue !== queueTail) return;
-    if (state.workflowTabId !== undefined || state.currentUrl || state.tabLifecycle) return;
+    if (state.inWorkerOpen || state.workflowTabId !== undefined || state.currentUrl || state.tabLifecycle) return;
     for (const lease of brokerRequestLeasesById.values()) {
       if (lease.workflowSessionId === normalized) return;
     }
@@ -1511,11 +1517,16 @@ function brokerLeaseIsCurrent(lease: BrokerRequestLease | null): boolean {
   if (nativePortEpochIsStale(lease.nativePortEpoch)) {
     return false;
   }
-  return lease.workflowSessionEpoch === getWorkflowSessionState(lease.workflowSessionId).brokerEpoch;
+  return (inWorkerBrokerLifetimes.get(lease)?.current() ?? true)
+    && lease.workflowSessionEpoch === getWorkflowSessionState(lease.workflowSessionId).brokerEpoch;
 }
+
+const inWorkerBrokerLifetimes = new WeakMap<BrokerRequestLease, BrokerSessionLifetime>();
+const managedBrokerTabGuards = new WeakMap<BrokerRequestLease, ManagedTabGuard>();
 
 function assertBrokerLeaseCurrent(lease: BrokerRequestLease | null, where: string): void {
   if (brokerLeaseIsCurrent(lease)) {
+    if (lease) managedBrokerTabGuards.get(lease)?.assertCurrent();
     return;
   }
   const reason = lease?.cancelReason || 'broker request lease is stale';
@@ -2028,13 +2039,15 @@ async function disposeWorkflowSession(
   const normalized = normalizeSessionId(sessionId);
   const state = workflowSessions.get(normalized);
   const tabId = state?.workflowTabId;
+  const keepWorkerTab = !!state?.inWorkerOpen && keepTab;
+  if (state) state.inWorkerOpen = false;
 
   // Capture ends with the run: detach before the tab is kept, parked or closed.
   await networkCapture.stop(normalized).catch((error) => console.warn('[NetworkCapture] stop failed:', error));
 
   const fleetCleanup = await fleetWindows.closeSession(
     normalized,
-    keepFleetWindow,
+    keepFleetWindow || keepWorkerTab,
   );
 
   // Preserve the epoch and FIFO: deleting state resets the epoch to zero on
@@ -2046,7 +2059,7 @@ async function disposeWorkflowSession(
   });
 
   if (fleetCleanup.handled) {
-    return { closed: fleetCleanup.closed, tabId };
+    return { closed: fleetCleanup.closed, retained: keepWorkerTab && tabId !== undefined && !fleetCleanup.closed, tabId };
   }
 
   if (tabId === undefined) {
@@ -2600,6 +2613,7 @@ function withContentScriptCommand(message: any): any {
 
 // Ensure content script is ready with handshake
 async function ensureContentReady(tabId: number, injectPath = 'contentScript.js', timeoutMs = 5000): Promise<void> {
+  if (__RZN_DOCUMENT_CAPTURE__) throw new Error('The isolated document experiment does not install a content bridge.');
   // 1) Ensure URL is http(s)
   const tab = await chrome.tabs.get(tabId);
   const url = tab.url || tab.pendingUrl || '';
@@ -2833,6 +2847,7 @@ function messageTimeoutForStep(step: any): number {
 }
 
 async function ensureEvalBridgeReady(tabId: number, timeoutMs = 8000): Promise<void> {
+  if (__RZN_DOCUMENT_CAPTURE__) throw new Error('The isolated document experiment does not install an eval bridge.');
   let url = '';
   try {
     const tab = await chrome.tabs.get(tabId);
@@ -3307,7 +3322,8 @@ async function injectedRznScriptingEval(
       const s = scripts[i] as HTMLScriptElement;
       if (s.nonce) return s.nonce;
     }
-    return null;
+    // Kept by scriptNonce.ts for pages that delete their scripts after boot.
+    return (window as any).__rzn_script_nonce || null;
   };
 
   const nonce = findNonce();
@@ -3405,6 +3421,7 @@ async function injectedRznScriptingEval(
 async function runScriptingEval(
   sender: chrome.runtime.MessageSender | undefined,
   message: any,
+  managed?: ManagedTabGuard,
 ): Promise<{
   success: true;
   execution_backend: string;
@@ -3438,8 +3455,9 @@ async function runScriptingEval(
   const beforeNavigation = await readTabNavigationState(tabId);
 
   try {
+    managed?.assertCurrent();
     const scriptEvalPromise: Promise<ScriptEvalSettled> = chrome.scripting.executeScript({
-        target: { tabId },
+        target: managed ? { tabId, documentIds: [managed.documentId] } : { tabId },
         world,
         func: injectedRznScriptingEval,
         args: [script, args, params, wantsReturn, RZN_EVAL_ERROR_KEY],
@@ -3532,6 +3550,7 @@ async function runScriptingEval(
 async function runCdpEval(
   sender: chrome.runtime.MessageSender | undefined,
   message: any,
+  guard?: ManagedTabGuard,
 ): Promise<{
   success: true;
   execution_backend: string;
@@ -3548,27 +3567,25 @@ async function runCdpEval(
     throw new Error('No target tab available for CDP eval');
   }
 
-  await ensureEvalBridgeReady(tabId);
-
-  await withCdpLock(tabId, async () => {
-    await frameRouter.attachToTab(tabId);
-    setCdpLeaseExpiration(tabId, Date.now() + 15_000);
-  });
-
+  const verifyTarget = async () => {
+    if (!guard) return;
+    guard.assertCurrent();
+    const frame = await chrome.webNavigation.getFrame({tabId, frameId:0});
+    if (tabId !== guard.tabId || frame?.documentId !== guard.documentId) {
+      throw new Error('Owned document changed before debugger operation');
+    }
+    guard.assertCurrent();
+  };
+  if (guard) await verifyTarget();
+  else await ensureEvalBridgeReady(tabId);
+  const wantsReturn = message?.return_value !== false;
   const { cdpClient } = await import('./cdp/cdpClient');
-  const sessions = frameRouter.getFrameSessionsForTab(tabId);
-  const target = sessions[0]?.target;
-  if (!target) {
-    throw new Error(`No CDP session available for tab ${tabId}`);
-  }
-
   const script = String(message?.script || '');
   const args = Array.isArray(message?.args) ? message.args : [];
   const params =
     message?.params && typeof message.params === 'object' && !Array.isArray(message.params)
       ? message.params
       : {};
-  const wantsReturn = message?.return_value !== false;
   const body = buildScriptEvalBody(script);
   const expression = `(async () => {
     const __args = ${JSON.stringify(args)};
@@ -3659,13 +3676,18 @@ async function runCdpEval(
     }
   })()`;
 
-  let evalResult: any;
-  try {
-    evalResult = await withCdpLock(tabId, async () => {
+  const evalResult: any = await withCdpLock(tabId, async () => {
+    await verifyTarget();
+    await frameRouter.attachToTab(tabId);
+    try {
+      setCdpLeaseExpiration(tabId, Date.now() + 15_000);
+      const target = frameRouter.getFrameSessionsForTab(tabId)[0]?.target;
+      if (!target) throw new Error(`No CDP session available for tab ${tabId}`);
       const stepTimeoutMs = Number(message?.timeout_ms);
       const cdpTimeout = Number.isFinite(stepTimeoutMs) && stepTimeoutMs > 0
         ? Math.max(30000, Math.min(stepTimeoutMs + 5000, 600000))
         : 30000;
+      await verifyTarget();
       return await cdpClient.evaluate(
         target,
         expression,
@@ -3677,17 +3699,15 @@ async function runCdpEval(
           timeout: cdpTimeout,
         }
       );
-    });
-  } catch (error) {
-    if (isExecutionContextDestroyedError(error)) {
-      throw executionContextDestroyedError(error);
+    } catch (error) {
+      if (isExecutionContextDestroyedError(error)) throw executionContextDestroyedError(error);
+      throw error;
+    } finally {
+      await forceDetachCDP(tabId).catch(() => {
+        console.warn(`Failed to detach CDP from tab ${tabId} after eval`);
+      });
     }
-    throw error;
-  } finally {
-    await forceDetachCDP(tabId).catch(() => {
-      console.warn(`Failed to detach CDP from tab ${tabId} after eval`);
-    });
-  }
+  });
 
   const errorDescription =
     evalResult?.exceptionDetails?.exception?.description ||
@@ -3878,11 +3898,47 @@ async function annotateScreenshotDataUrl(
 
 async function captureScreenshotForTab(
   tabId: number,
-  opts?: { format?: any; quality?: any; selector?: any; fullPage?: any }
+  opts?: { format?: any; quality?: any; selector?: any; fullPage?: any; exactViewport?: boolean }
 ): Promise<string> {
   const selector = typeof opts?.selector === 'string' && opts.selector.trim()
     ? opts.selector.trim()
     : undefined;
+  if (opts?.exactViewport && !selector && !opts.fullPage) {
+    // captureVisibleTab targets the window selection, which can change mid-call.
+    return withCdpLock(tabId, async () => {
+      // Chrome's debugger infobar can shrink the content area on attach.
+      // Preserve the viewport the requester saw, including its bottom edge.
+      const size = await chrome.tabs.get(tabId);
+      const [viewport] = await chrome.scripting.executeScript({
+        target: {tabId, frameIds: [0]},
+        func: () => devicePixelRatio,
+      });
+      const dpr = viewport?.result;
+      if (!size.width || !size.height || !dpr) throw new Error('Missing screenshot viewport dimensions');
+      const id = 'viewport-' + crypto.randomUUID();
+      const handle = await cdpSessionManager.acquire(id, tabId);
+      let overridden = false;
+      try {
+        // A clip taller than the painted surface can tile its first rows at
+        // the bottom. Restore the original CSS viewport before capturing the
+        // surface itself. Do not change the scroll position or activate a tab.
+        await handle.sendCommand('Emulation.setDeviceMetricsOverride', {
+          width: size.width, height: size.height, deviceScaleFactor: dpr, mobile: false,
+        });
+        overridden = true;
+        const format = normalizeScreenshotFormat(opts.format);
+        const shot: any = await handle.sendCommand('Page.captureScreenshot', {
+          format, fromSurface: true, captureBeyondViewport: false,
+          ...(format === 'jpeg' && {quality: clampScreenshotQuality(opts.quality)}),
+        });
+        if (!shot?.data) throw new Error('Chrome returned an empty screenshot');
+        return 'data:image/' + format + ';base64,' + shot.data;
+      } finally {
+        if (overridden) await handle.sendCommand('Emulation.clearDeviceMetricsOverride').catch(() => {});
+        await cdpSessionManager.releaseSession(id);
+      }
+    });
+  }
   if (selector || opts?.fullPage === true) {
     return await withCdpLock(tabId, async () => {
       const sessionId = `screenshot-${tabId}-${Date.now()}`;
@@ -4251,6 +4307,7 @@ function handleNativePortDisconnect(
   console.log('Native host disconnected:', errorMessage);
   logWarn('Native host disconnected', { error: errorMessage, host: brokerHostInUse });
   const disconnectedEpoch = portEpoch;
+  void agentSessions?.stopOwner(String(disconnectedEpoch)).catch(() => logWarn('Agent session cleanup failed'));
   nativePortEpoch += 1;
   lastNativePortDisconnectReason = errorMessage || 'Native host disconnected';
   cancelBrokerLeasesForNativePortEpoch(disconnectedEpoch, errorMessage || 'Native host disconnected');
@@ -4289,6 +4346,7 @@ function handleNativePortDisconnect(
 
 // Connect to native messaging host
 function connectToNative(): void {
+  if (RZN_STANDALONE_FIXTURE || (RZN_PAGE_TEST_BRIDGE_ENABLED && fixturePortHeldOffline)) return;
   initializeBrowserInstanceId();
   const connectNative = chrome.runtime?.connectNative;
   if (typeof connectNative !== 'function') {
@@ -4357,6 +4415,69 @@ function connectToNative(): void {
         if (maybeResolveNativeControlCallback(message)) {
           return;
         }
+        if (message.cmd === 'check_for_update') {
+          if (updater) void updater.check().catch(() => logWarn('Extension update check failed'));
+          port.postMessage({req_id: message.req_id, success: !!updater});
+          return;
+        }
+        const refusal = legacyWorkflowRefusal(message);
+        if (refusal) {
+          port.postMessage(refusal);
+          return;
+        }
+        if (message.payload?.agent_session === true) {
+          const answer = (result: object) => {
+            if (nativePort === port && nativePortEpoch === portEpoch) {
+              port.postMessage({...result, req_id:message.req_id, task_id:message.task_id});
+            }
+          };
+          if (!agentSessions) {
+            answer({success:false, error_code:'session_lost', error_msg:'Agent sessions unavailable'});
+            return;
+          }
+          if (message.data?.session_id != null && message.data.session_id !== message.payload.session_id) {
+            answer({success:false, error_code:'session_lost', error_msg:'Conflicting session identifiers'});
+            return;
+          }
+          void agentSessions.handle(brokerDispatchCommandName(message), {...message.data, ...message.payload},
+            brokerMessageWatchdogMs(message), String(portEpoch)).then(answer, () =>
+              answer({success:false, error_code:'session_lost', error_msg:'Open a new agent session'}));
+          return;
+        }
+        if (typeof message.cmd === 'string' && message.cmd.startsWith('job_')) {
+          const response = {cmd: message.cmd + '_response', req_id: message.req_id};
+          const {requester, ...body} = message.payload ?? {};
+          const send = (reply: object) => {
+            if (nativePort === port) port.postMessage({...response, ...reply});
+          };
+          if (!localJobs || Object.hasOwn(body, 'type')) {
+            send({success: false, error_code: 'invalid_job'});
+            return;
+          }
+          void (async () => {
+            if (message.cmd === 'job_submit' && !await fleet.localEnabled()) {
+              return {type: 'job_error', code: 'local_jobs_disabled', message: 'Local jobs are disabled'};
+            }
+            if (nativePort !== port || portEpoch !== nativePortEpoch) throw new Error('disconnected');
+            if (message.cmd === 'job_artifact_read') {
+              return await localJobs.readArtifactChunk(requester, body.job_id, body.artifact_id, body.offset)
+                ?? {type: 'job_error', code: 'artifact_not_found', message: 'Artifact not available'};
+            }
+            const bridge = message.rzn_bridge?.supervisor_bridge_id;
+            if (typeof requester === 'string' && /^desktop:[0-9a-f]{64}$/.test(requester)
+                && typeof bridge === 'string' && bridge) {
+              // A single native port may serve multiple desktop pairings.
+              localJobBridges.delete(requester);
+              localJobBridges.set(requester, bridge);
+              if (localJobBridges.size > 128) localJobBridges.delete(localJobBridges.keys().next().value!);
+            }
+            return localJobs(requester, {type: message.cmd, ...body});
+          })().then(
+            result => send({success: true, result}),
+            () => send({success: false, error_code: 'invalid_job'}),
+          );
+          return;
+        }
         if(message.cmd==='fleet_run_notice'){void handleFleetRunNotice(message.payload as any);return;}
         // One job at a time: a local run's step is refused while a server job holds the browser.
         const busy = fleet.gateLocalMessage(brokerDispatchCommandName(message), normalizeSessionId(resolveSessionId(message)), brokerMessageWatchdogMs(message));
@@ -4396,7 +4517,7 @@ function connectToNative(): void {
   }
 }
 
-installFleetNotificationClickHandler();
+if (!RZN_STANDALONE_FIXTURE) installFleetNotificationClickHandler();
 
 // Handle delta DOM messages for efficient updates
 function handleDeltaMessage(message: BrokerMessage): void {
@@ -4495,7 +4616,7 @@ async function handleBrokerMessage(
     // the asynchronous browser-instance initialization has populated the memory cache.
     // The one exception is short: claims_fleet_jobs comes from the stored device, read once per
     // worker, so the first ping after a restart already tells the supervisor (BFL-T-0037).
-    await Promise.race([fleet.ready, new Promise((resolve) => setTimeout(resolve, 250))]);
+    await Promise.race([Promise.all([fleet.ready, queueIdentityReady]), new Promise((resolve) => setTimeout(resolve, 250))]);
     sendResponseToBrokerRaw({
       req_id: isOrchestratorFormat ? undefined : requestId,
       task_id: isOrchestratorFormat ? requestId : undefined,
@@ -4508,6 +4629,8 @@ async function handleBrokerMessage(
         extension_target: RZN_EXTENSION_TARGET,
         bridge_contract_version: RZN_BRIDGE_PROTOCOL_LEVEL,
         extension_worker_boot_id: EXTENSION_WORKER_BOOT_ID,
+        extension_queue_id: cachedQueueId,
+        whole_jobs: localJobs ? WHOLE_JOBS_VERSION : undefined,
         ...extensionRuntimePingMetadata(),
         browser_instance_id: getCachedBrowserInstanceId(),
         supervisor_boot_id: message.rzn_bridge?.supervisor_boot_id || null,
@@ -4567,10 +4690,50 @@ async function handleBrokerMessage(
   await loadWorkflowSessionsFromStorage();
   assertBrokerLeaseCurrent(brokerLease, 'after workflow session load');
   const workflowSessionId = normalizeSessionId(sessionId || resolveSessionId(message));
+  const inWorker = brokerLease?.nativePortEpoch === IN_WORKER_PORT_EPOCH;
+  if (brokerDispatchCommandName(message) === 'session_open') {
+    if (inWorker) {
+      getWorkflowSessionState(workflowSessionId).inWorkerOpen = true;
+      rememberFleetSession(message, workflowSessionId);
+    }
+    sendResponseToBrokerRaw({
+      req_id: message.req_id,
+      task_id: message.task_id,
+      success: inWorker,
+      ...(inWorker ? { result: { session_id: workflowSessionId } } : {
+        error_code: 'UNKNOWN_COMMAND', error_msg: 'session_open is handled by the native supervisor',
+      }),
+    }, { lease: brokerLease });
+    return;
+  }
+  if (inWorker && workflowSessionId.startsWith('ext-run-') && brokerDispatchCommandName(message) !== 'session_close'
+      && !getWorkflowSessionState(workflowSessionId).inWorkerOpen) {
+    sendResponseToBrokerRaw({
+      req_id: message.req_id, task_id: message.task_id, success: false,
+      error_code: 'SESSION_NOT_OPEN', error_msg: 'The browser runner session has already ended.',
+    }, { lease: brokerLease });
+    return;
+  }
   rememberFleetSession(message, workflowSessionId);
   let workflowTabId = getWorkflowTabId(workflowSessionId);
   const requestedTabId = resolveRequestedTabId(message);
-  if (requestedTabId !== undefined) {
+  const managedTab = brokerLease ? managedBrokerTabGuards.get(brokerLease) : undefined;
+  const borrowedTab = inWorker && messageUsesExactTabRef(message);
+  if (managedTab) {
+    // The managed registry owns these tab IDs. Never persist them as a legacy
+    // session binding or reattach to one after the registry loses authority.
+    if (requestedTabId !== managedTab.tabId) {
+      sendResponseToBrokerRaw({
+        req_id: message.req_id, task_id: message.task_id, success: false,
+        error_code: 'WORK_TAB_TARGET_NOT_APPROVED', error_msg: 'The request does not target the approved work tab.',
+      }, { lease: brokerLease });
+      return;
+    }
+    workflowTabId = managedTab.tabId;
+  } else if (borrowedTab) {
+    // An instance-scoped tab supplied by the caller is not owned by this run.
+    workflowTabId = requestedTabId;
+  } else if (requestedTabId !== undefined) {
     commitWorkflowTabIdForLease(
       brokerLease,
       (tabId) => {
@@ -4582,6 +4745,7 @@ async function handleBrokerMessage(
     );
   }
   const setSessionWorkflowTabId = (tabId: number | undefined) => {
+    if (managedTab && tabId !== managedTab.tabId) throw createMissingWorkflowTabError(workflowSessionId, 'owned tab changed');
     assertBrokerLeaseCurrent(brokerLease, 'before workflow tab id commit');
     workflowTabId = tabId;
     setWorkflowTabId(workflowSessionId, tabId);
@@ -4960,6 +5124,42 @@ async function handleBrokerMessage(
       let tabId: number | undefined;
       const step = message.payload?.step;
       const stepType = typeof step?.type === 'string' ? step.type : '';
+      if (__RZN_DOCUMENT_CAPTURE__) {
+        const ids = { req_id: isOrchestratorFormat ? undefined : requestId, task_id: isOrchestratorFormat ? requestId : undefined };
+        if (stepType === 'capture_responses' || step?.captured_responses === true) {
+          sendResponseToBroker({ ...ids, success: false, error_code: 'CAPTURE_INCOMPLETE',
+            error_msg: 'Early responses are unavailable before document approval. Only an approved post-grant fetch can be observed.' });
+          return;
+        }
+        // Navigation is handled by the owned-tab registry before dispatch.
+        // No legacy tab selection, content-script fallback or debugger path.
+        if (!managedTab || requestedTabId === undefined ||
+            !['wait_for_element', 'execute_javascript'].includes(stepType) || step.use_cdp_eval) {
+          sendResponseToBroker({ ...ids, success: false, error_code: 'OWNED_DOCUMENT_REQUIRED',
+            error_msg: 'Only reviewed reads on the current owned document are supported.' });
+          return;
+        }
+        if (stepType === 'wait_for_element') {
+          const reply = await guardedBrokerSideEffect(brokerLease, 'wait for approved document selector',
+            () => waitInOwnedDocument(requestedTabId, managedTab, step))
+            .then(() => ({ success: true, result: true }),
+              (e: Error) => ({ success: false, error_code: 'DOCUMENT_WAIT_FAILED', error_msg: e.message }));
+          sendResponseToBroker({ ...ids, ...reply });
+          return;
+        }
+      }
+      if (stepType === 'take_screenshot') {
+        if ((managedTab && isolatedFixture) || (inWorker && workflowTabId === undefined)) {
+          sendResponseToBroker({
+            req_id: isOrchestratorFormat ? undefined : requestId,
+            task_id: isOrchestratorFormat ? requestId : undefined,
+            success: false,
+            error_code: 'SCREENSHOT_TARGET_NOT_APPROVED',
+            error_msg: 'This runner requires an explicitly authorized, tab-scoped screenshot.',
+          });
+          return;
+        }
+      }
       const requiresExistingTab =
         stepType !== 'open_new_tab' &&
         stepType !== 'navigate_to_url' &&
@@ -4973,7 +5173,11 @@ async function handleBrokerMessage(
         sessionMayUseActiveTab(workflowSessionId, prefersCurrentTab);
 
       // First check if we have a stored workflow tab
-      if (workflowTabId !== undefined && requiresExistingTab) {
+      if (borrowedTab) {
+        if (workflowTabId === undefined) throw createMissingWorkflowTabError(workflowSessionId, 'exact execute_step');
+        tabId = await guardedBrokerSideEffect(brokerLease, 'chrome.tabs.get exact step target',
+          () => liveTabOrDefer(workflowTabId, true, (id) => chrome.tabs.get(id)));
+      } else if (workflowTabId !== undefined && requiresExistingTab) {
         try {
           const tab = await guardedBrokerSideEffect(
             brokerLease,
@@ -4999,6 +5203,12 @@ async function handleBrokerMessage(
             'clear inaccessible workflow tab'
           );
         }
+      }
+
+      // A managed job or a tab-scoped screenshot may not select an active tab
+      // or create a provisional tab in place of its original target.
+      if (workflowTabId === undefined && requiresExistingTab && (managedTab || (inWorker && stepType === 'take_screenshot'))) {
+        throw createMissingWorkflowTabError(workflowSessionId, stepType || 'managed execute_step');
       }
 
       // If no workflow tab, either bind to the visible active tab or create a dedicated one.
@@ -5051,7 +5261,7 @@ async function handleBrokerMessage(
             () => ensureContentReady(tabId!, 'contentScript.js', 8000).catch(() => {})
           );
         }
-      } else {
+      } else if (!borrowedTab) {
         tabId = workflowTabId;
       }
 
@@ -5130,11 +5340,12 @@ async function handleBrokerMessage(
 
       if (step?.type === 'capture_responses') { // Without a tab yet it starts on the tab navigate_to_url opens.
         const reply = await guardedBrokerSideEffect(brokerLease, 'capture_responses', async () => {
+          if (managedTab && !managedTab.capture) throw Object.assign(new Error('The work tab does not authorize response capture.'), { code: 'CAPTURE_TARGET_LOST' });
           const liveTabId = await liveTabOrDefer(tabId, messageUsesExactTabRef(message), (id) => chrome.tabs.get(id));
           if (liveTabId === undefined && tabId !== undefined) {
             commitWorkflowTabIdForLease(brokerLease, setSessionWorkflowTabId, undefined, 'clear missing capture tab');
           }
-          return networkCapture.start(workflowSessionId, liveTabId, step as any);
+          return networkCapture.start(workflowSessionId, liveTabId, step as any, managedTab?.capture);
         })
           .then((result) => ({ success: true, result }), (error: any) => ({ success: false, error_code: error?.code || 'CAPTURE_ERROR', error_msg: error?.message || String(error) }));
         sendResponseToBroker({ req_id: isOrchestratorFormat ? undefined : requestId, task_id: isOrchestratorFormat ? requestId : undefined, ...reply } as any);
@@ -5304,7 +5515,10 @@ async function handleBrokerMessage(
       ) {
         try {
           const wantsCdpEval = shouldUseCdpEvalForStep(step);
-          const evalRunner = wantsCdpEval ? runCdpEval : runScriptingEval;
+          if (managedTab && !managedTab.localWorkflow && wantsCdpEval) throw new Error('A managed read cannot attach the debugger.');
+          const evalRunner = (options: any) => wantsCdpEval
+            ? runCdpEval(undefined, options, managedTab)
+            : runScriptingEval(undefined, options, managedTab);
           // `captured_responses: true` hands the script what capture_responses kept.
           const params = step.captured_responses === true
             ? { ...(step.params ?? {}), captured_responses: await networkCapture.read(workflowSessionId) }
@@ -5312,7 +5526,7 @@ async function handleBrokerMessage(
           const evalResponse = await guardedBrokerSideEffect(
             brokerLease,
             `execute ${wantsCdpEval ? 'CDP' : 'scripting'} eval`,
-            () => evalRunner(undefined, {
+            () => evalRunner({
               script: step.script,
               args: step.args,
               params,
@@ -5332,6 +5546,11 @@ async function handleBrokerMessage(
             'chrome.tabs.get after eval',
             () => chrome.tabs.get(tabId!)
           );
+          // Managed tabs are never bound to the legacy session. Preserve the
+          // caller's root-selector metadata from the exact tab we just read.
+          const tabLifecycle = (managedTab ? managedTab.localWorkflow : borrowedTab) ? retainedWorkflowTabLifecyclePayload(
+            updateRetainedWorkflowTabState(undefined, {frozen: (tab as any).frozen, discarded: tab.discarded}),
+          ) : undefined;
           sendResponseToBroker({
             req_id: isOrchestratorFormat ? undefined : requestId,
             task_id: isOrchestratorFormat ? requestId : undefined,
@@ -5340,6 +5559,7 @@ async function handleBrokerMessage(
               success: true,
               world: evalResponse.requested_world,
               execution_backend: evalResponse.execution_backend,
+              ...(tabLifecycle ? {tab_lifecycle: tabLifecycle} : {}),
               result: evalResponse.result,
             },
             current_url: tab.url || '',
@@ -5378,6 +5598,9 @@ async function handleBrokerMessage(
           if (targetTabId === undefined) {
             throw new Error(`Invalid tab_identifier: ${String(tabIdentifier)}`);
           }
+          if (borrowedTab && targetTabId !== workflowTabId) {
+            throw new Error('A step cannot switch away from its exact tab reference.');
+          }
 
           // Validate tab exists
           await guardedBrokerSideEffect(
@@ -5391,12 +5614,9 @@ async function handleBrokerMessage(
             'chrome.tabs.update switch_to_tab',
             () => chrome.tabs.update(targetTabId!, { active: true })
           );
-          commitWorkflowTabIdForLease(
-            brokerLease,
-            setSessionWorkflowTabId,
-            targetTabId,
-            'bind switch_to_tab workflow tab'
-          );
+          if (!borrowedTab) {
+            commitWorkflowTabIdForLease(brokerLease, setSessionWorkflowTabId, targetTabId, 'bind switch_to_tab workflow tab');
+          }
 
           await guardedBrokerSideEffect(
             brokerLease,
@@ -5447,6 +5667,9 @@ async function handleBrokerMessage(
             } as any);
             return;
           }
+          if (borrowedTab && maybeTabId !== workflowTabId) {
+            throw new Error('A step cannot close a tab other than its exact tab reference.');
+          }
 
           const closeResult = await closeExactWorkflowTab(maybeTabId, (targetTabId) =>
             guardedBrokerSideEffect(
@@ -5456,7 +5679,7 @@ async function handleBrokerMessage(
             )
           );
 
-          if (workflowTabId === maybeTabId) {
+          if (getWorkflowTabId(workflowSessionId) === maybeTabId) {
             commitWorkflowTabIdForLease(
               brokerLease,
               setSessionWorkflowTabId,
@@ -5640,6 +5863,7 @@ async function handleBrokerMessage(
             brokerLease,
             'captureScreenshotForTab',
             () => captureScreenshotForTab(tabId, {
+              exactViewport: inWorker,
               format: (step as any).format,
               quality: (step as any).quality,
               selector: (step as any).selector,
@@ -5772,21 +5996,28 @@ async function handleBrokerMessage(
         }
       }
 
-      // Ensure content script is ready before sending message
+      // Managed steps target the verified document, including after a tab reload.
       try {
-        await guardedBrokerSideEffect(
-          brokerLease,
-          'ensureContentReady content-script dispatch',
-          () => ensureContentReady(tabId, 'contentScript.js', 8000)
-        );
+        if (!managedTab) {
+          await guardedBrokerSideEffect(
+            brokerLease,
+            'ensureContentReady content-script dispatch',
+            () => ensureContentReady(tabId, 'contentScript.js', 8000)
+          );
+        }
+        const stepMessage = attachBrokerLeaseToMessage(message, brokerLease);
         const response = await guardedBrokerSideEffect(
           brokerLease,
           'sendMessageTopFrameWithRetry content-script dispatch',
-          () => sendMessageTopFrameWithRetry(tabId, attachBrokerLeaseToMessage(message, brokerLease), {
-            attempts: 3,
-            timeoutMs: messageTimeoutForStep(step),
-            signal: brokerLease?.abortController.signal,
-          })
+          () => managedTab
+            ? withMessageTimeout(chrome.tabs.sendMessage(tabId, withContentScriptCommand(stepMessage), {
+                frameId: 0, documentId: managedTab.documentId,
+              }), messageTimeoutForStep(step), 'managed content script message')
+            : sendMessageTopFrameWithRetry(tabId, stepMessage, {
+                attempts: 3,
+                timeoutMs: messageTimeoutForStep(step),
+                signal: brokerLease?.abortController.signal,
+              }),
         );
         sendResponseToBroker(response, { lease: brokerLease });
       } catch (error: any) {
@@ -5808,7 +6039,7 @@ async function handleBrokerMessage(
         req_id: isOrchestratorFormat ? undefined : requestId,
         task_id: isOrchestratorFormat ? requestId : undefined,
         success: false,
-        error_code: 'CONTENT_SCRIPT_ERROR',
+        error_code: borrowedTab && isExactTabMissingError(error) ? 'TAB_MISSING' : 'CONTENT_SCRIPT_ERROR',
         error_msg: (error as Error).message
       });
     }
@@ -5817,6 +6048,10 @@ async function handleBrokerMessage(
     // Forward to content script for DOM processing - use workflow tab if available
     try {
       let tabId: number;
+      const mustHaveTab = inWorker || !!managedTab;
+      if (mustHaveTab && workflowTabId === undefined) {
+        throw createMissingWorkflowTabError(workflowSessionId, 'snapshot');
+      }
       const mayUseCurrentTab =
         sessionMayUseActiveTab(workflowSessionId) ||
         messageEnvelopeUsesCurrentTab(message) ||
@@ -5834,9 +6069,11 @@ async function handleBrokerMessage(
             tabId = workflowTabId;
             console.log(`Using workflow tab for DOM processing: ${tabId}`);
           } else {
+            if (mustHaveTab) throw createMissingWorkflowTabError(workflowSessionId, 'snapshot');
             commitWorkflowTabIdForLease(brokerLease, setSessionWorkflowTabId, undefined, 'clear missing DOM workflow tab');
           }
         } catch (e) {
+          if (mustHaveTab) throw borrowedTab ? exactTabMissingError(workflowTabId, e) : e;
           commitWorkflowTabIdForLease(brokerLease, setSessionWorkflowTabId, undefined, 'clear inaccessible DOM workflow tab');
         }
       }
@@ -5886,7 +6123,9 @@ async function handleBrokerMessage(
       const targetTab = await guardedBrokerSideEffect(
         brokerLease,
         'chrome.tabs.get DOM request target',
-        () => chrome.tabs.get(tabId)
+        () => chrome.tabs.get(tabId).catch((error) => {
+          throw borrowedTab ? exactTabMissingError(tabId, error) : error;
+        })
       );
       const targetUrl = tabContentTargetUrl(targetTab);
       if (!isContentScriptTargetUrl(targetUrl)) {
@@ -5901,37 +6140,44 @@ async function handleBrokerMessage(
         return;
       }
 
-      // Ensure the content script is injected and responsive before sending
-      await guardedBrokerSideEffect(
-        brokerLease,
-        'ensureContentReady DOM request',
-        () => ensureContentReady(tabId, 'contentScript.js', 8000)
-      );
+      if (!managedTab) {
+        await guardedBrokerSideEffect(
+          brokerLease,
+          'ensureContentReady DOM request',
+          () => ensureContentReady(tabId, 'contentScript.js', 8000)
+        );
+      }
 
       // Target the top-level frame to avoid iframe snapshots (e.g., YouTube embeds)
+      const domMessage = attachBrokerLeaseToMessage(message, brokerLease);
       const response = await guardedBrokerSideEffect(
         brokerLease,
         'sendMessageTopFrameWithRetry DOM request',
-        () => sendMessageTopFrameWithRetry(tabId, attachBrokerLeaseToMessage(message, brokerLease), {
-          attempts: 3,
-          timeoutMs: 8000,
-          signal: brokerLease?.abortController.signal,
-        })
+        () => managedTab
+          ? withMessageTimeout(chrome.tabs.sendMessage(tabId, withContentScriptCommand(domMessage), {
+              frameId: 0, documentId: managedTab.documentId,
+            }), 5000, 'managed DOM request')
+          : sendMessageTopFrameWithRetry(tabId, domMessage, {
+              attempts: 3,
+              timeoutMs: 8000,
+              signal: brokerLease?.abortController.signal,
+            })
       );
-      // Ensure DOM snapshot and hash are properly forwarded
-      if (response.dom_snapshot || response.dom_hash) {
-        response.dom_snapshot = response.dom_snapshot;
-        response.dom_hash = response.dom_hash;
-      }
-      (response as any).current_tab_id = (response as any).current_tab_id ?? tabId;
-      try {
-        (response as any).capabilities = await guardedBrokerSideEffect(
-          brokerLease,
-          'buildCapabilities DOM request',
-          () => buildCapabilities(tabId)
-        );
-      } catch (e) {
-        // Non-fatal; capabilities are best-effort.
+      // process_dom may omit correlation. Bind every reply to the worker's
+      // original request and target, never to identifiers supplied by the page.
+      response.req_id = isOrchestratorFormat ? undefined : requestId;
+      response.task_id = isOrchestratorFormat ? requestId : undefined;
+      response.current_tab_id = tabId;
+      if (!managedTab) {
+        try {
+          (response as any).capabilities = await guardedBrokerSideEffect(
+            brokerLease,
+            'buildCapabilities DOM request',
+            () => buildCapabilities(tabId)
+          );
+        } catch {
+          // Non-fatal; capabilities are best-effort.
+        }
       }
       sendResponseToBroker(response);
     } catch (error) {
@@ -5954,7 +6200,8 @@ async function handleBrokerMessage(
         req_id: isOrchestratorFormat ? undefined : requestId,
         task_id: isOrchestratorFormat ? requestId : undefined,
         success: false,
-        error_code: 'DOM_PROCESSING_ERROR',
+        error_code: borrowedTab && isExactTabMissingError(error) ? 'TAB_MISSING'
+          : (inWorker || managedTab) && isMissingWorkflowTabError(error) ? 'NO_WORKFLOW_TAB' : 'DOM_PROCESSING_ERROR',
         error_msg: (error as Error).message
       });
     }
@@ -6748,10 +6995,12 @@ if (chrome.runtime?.onInstalled?.addListener) {
     ensureNativeKeepaliveAlarm();
     connectToNative();
 
+    if (RZN_STANDALONE_FIXTURE) return;
     // Register content scripts for auto-injection
     try {
       // A registration outlives a self-update, and its old v/<version>/ path goes away: register afresh.
       await chrome.scripting.unregisterContentScripts({ ids: ['rzn_main'] }).catch(() => undefined);
+      if (__RZN_DOCUMENT_CAPTURE__) return;
       await chrome.scripting.registerContentScripts([{
         id: 'rzn_main',
         js: [assetPath('contentScript.js')],
@@ -6772,11 +7021,13 @@ if (chrome.runtime?.onInstalled?.addListener) {
 ensureNativeKeepaliveAlarm();
 
 // Initialize CDP integration with safe defaults
-cdpIntegration.initialize();
-initializeCdpLeaseDurability();
-ensureAutomationBadgeAlarm();
+if (!RZN_STANDALONE_FIXTURE) {
+  cdpIntegration.initialize();
+  initializeCdpLeaseDurability();
+  ensureAutomationBadgeAlarm();
+}
 
-if (chrome.runtime?.onStartup?.addListener) {
+if (!RZN_STANDALONE_FIXTURE && chrome.runtime?.onStartup?.addListener) {
   chrome.runtime.onStartup.addListener(() => {
     initializeCdpLeaseDurability();
     ensureAutomationBadgeAlarm();
@@ -6800,7 +7051,7 @@ if (chrome.debugger?.onDetach?.addListener) {
 }
 
 // Alarm-based reconnect fallback (MV3 timers can be dropped when the SW is suspended).
-if (chrome.alarms?.onAlarm?.addListener) {
+if (!RZN_STANDALONE_FIXTURE && chrome.alarms?.onAlarm?.addListener) {
   chrome.alarms.onAlarm.addListener((alarm) => {
     if (alarm?.name === CDP_LEASE_SWEEP_ALARM_NAME) {
       void sweepPersistedCdpLeases();
@@ -6847,7 +7098,7 @@ if (chrome.alarms?.onAlarm?.addListener) {
   });
 }
 
-if (chrome.runtime?.onConnect?.addListener) {
+if (!RZN_STANDALONE_FIXTURE && chrome.runtime?.onConnect?.addListener) {
   chrome.runtime.onConnect.addListener((port) => {
     if (port.name !== CONTENT_KEEPALIVE_PORT_NAME) {
       return;
@@ -6903,7 +7154,7 @@ if (chrome.runtime?.onConnect?.addListener) {
       });
     });
   });
-} else {
+} else if (!RZN_STANDALONE_FIXTURE) {
   console.warn('[RZN] chrome.runtime.onConnect not available in this context');
 }
 
@@ -6914,12 +7165,17 @@ ensureNativeKeepaliveAlarm();
 void loadWorkflowSessionsFromStorage();
 connectToNative();
 
-if (RZN_PAGE_TEST_BRIDGE_ENABLED) {
+if (RZN_PAGE_TEST_BRIDGE_ENABLED && !RZN_STANDALONE_FIXTURE) {
   // Expose test functions only in explicit dev/test extension builds.
   (globalThis as any).sendTestPing = sendTestPing;
-  (globalThis as any).reconnectNative = connectToNative;
+  (globalThis as any).reconnectNative = () => {
+    fixturePortHeldOffline = false;
+    connectToNative();
+  };
   (globalThis as any).__rznTestCallNativeHostControl = callNativeHostControl;
-  (globalThis as any).__rznTestResetNativeConnection = () => {
+  (globalThis as any).__rznTestResetNativeConnection = (hold = false) => {
+    // Hold an explicit disconnect across alarms until the test requests reconnect.
+    fixturePortHeldOffline = RZN_PAGE_TEST_BRIDGE_ENABLED && hold;
     disconnectNativePort('native reconnect regression setup');
     nativeReconnectSlowMode = false;
     reconnectAttempts = 0;
@@ -6950,7 +7206,7 @@ if (RZN_PAGE_TEST_BRIDGE_ENABLED) {
   (globalThis as any).__rznTestStartBlockedStorageInitialization = () => {
     workflowSessionsLoaded = false;
     workflowSessionsLoadPromise = null;
-    browserBootIdPromise = Promise.resolve('test-browser-boot');
+    browserBootIdPromise = Promise.resolve('fixture-browser-boot');
     resetBrowserInstanceIdCacheForTests();
     void loadWorkflowSessionsFromStorage();
     void ensureBrowserInstanceId();
@@ -7025,7 +7281,7 @@ function waitForTestBrokerResponse(correlationId: string, timeoutMs = 20000): Pr
   });
 }
 
-if (RZN_PAGE_TEST_BRIDGE_ENABLED) {
+if (RZN_PAGE_TEST_BRIDGE_ENABLED && !RZN_STANDALONE_FIXTURE) {
   (globalThis as any).__rznTestHandleBrokerMessage = async (message: any, sessionId?: string) => {
   if (brokerDispatchCommandName(message as BrokerMessage) !== 'ping') {
     await loadWorkflowSessionsFromStorage();
@@ -7112,27 +7368,115 @@ if (RZN_PAGE_TEST_BRIDGE_ENABLED) {
 
 // One broker message handled in this worker with no native host, answered through the same
 // response waiters the test bridge uses: the step function of the extension runner (fleet jobs).
-async function dispatchBrokerMessageInWorker(message: any, sessionId?: string): Promise<any> {
+async function dispatchBrokerMessageInWorker(
+  message: any, sessionId?: string, managed?: ManagedTabGuard, lifetime?: BrokerSessionLifetime,
+): Promise<any> {
   await loadWorkflowSessionsFromStorage();
+  if (lifetime && !lifetime.current()) throw new Error('Browser job session ended before dispatch');
   const { normalizedMessage, correlationId } = normalizeTestBrokerMessage(message);
-  if (sessionId && !extractSessionIdCandidate(normalizedMessage as BrokerMessage)) {
+  if (brokerDispatchCommandName(normalizedMessage) === 'session_open') {
+    const opened = lifetime?.id ?? `ext-run-${createBrokerLeaseId()}`;
+    normalizedMessage.payload = { ...normalizedMessage.payload, session_id: opened };
+    if (normalizedMessage.data) normalizedMessage.data = { ...normalizedMessage.data, session_id: opened };
+  } else if (sessionId && !extractSessionIdCandidate(normalizedMessage as BrokerMessage)) {
     normalizedMessage.payload = { ...(normalizedMessage.payload || {}), session_id: normalizeSessionId(sessionId) };
   }
   const response = waitForTestBrokerResponse(
     correlationId,
     Math.max(20000, brokerMessageWatchdogMs(normalizedMessage as BrokerMessage) + 5000),
   );
-  void dispatchBrokerMessageWithWatchdog(normalizedMessage as BrokerMessage, IN_WORKER_PORT_EPOCH).catch((err) => {
+  void dispatchBrokerMessageWithWatchdog(
+    normalizedMessage as BrokerMessage,
+    IN_WORKER_PORT_EPOCH,
+    managed || lifetime ? async (request, session, lease) => {
+      if (lease && managed) managedBrokerTabGuards.set(lease, managed);
+      if (lease && lifetime) inWorkerBrokerLifetimes.set(lease, lifetime);
+      try {
+        if (lifetime && (session !== lifetime.id || !lifetime.current())) throw new Error('Browser job session ended before dispatch');
+        await handleBrokerMessage(request, session, lease);
+      } catch (error: any) {
+        sendResponseToBrokerRaw({
+          req_id: request.req_id,
+          success: false,
+          error_code: error?.code || 'WORK_TAB_UNAVAILABLE',
+          error_msg: error?.message || String(error),
+        }, { lease });
+      }
+    } : undefined,
+  ).catch((err) => {
     console.error('[RZN] in-worker broker message failed:', err);
   });
   return await response;
 }
 
-installExternalVersionReply(chrome.runtime?.onMessageExternal, () => chrome.runtime.getManifest().version);
+/** Bypass the per-session FIFO: a hung step cannot be asked to close itself. */
+async function abortInWorkerJobSession(sessionId: string, preserveTab: boolean): Promise<boolean> {
+  const state = workflowSessions.get(sessionId);
+  if (!state) return true; // A pending dispatcher is already fenced by its lifetime.
+  const reason = 'browser job ended';
+  state.inWorkerOpen = false;
+  invalidateWorkflowSessionEpoch(sessionId, reason);
+  if (!preserveTab) {
+    for (const lease of brokerRequestLeasesById.values()) {
+      if (lease.nativePortEpoch === IN_WORKER_PORT_EPOCH && lease.workflowSessionId === sessionId) {
+        cancelBrokerRequestLease(lease, reason);
+      }
+    }
+  }
+  // Managed tab closure is confirmed separately by OwnedWorkflowTabs.abort.
+  // Capture/CDP cleanup cannot issue any further page action after this fence
+  // and closing the tab also ends an in-flight debugger command.
+  void releaseCdpSessionResources(sessionId).catch(() => {});
+  if (state.workflowTabId === undefined) {
+    void networkCapture.stop(sessionId).catch(() => {});
+    updateWorkflowSessionMetadata(sessionId, { currentUrl: undefined, tabLifecycle: undefined });
+    scheduleWorkflowSessionPrune(sessionId);
+    return true;
+  }
+  // An unscoped binding is never evidence that we own the tab. Release
+  // metadata without removing it; a dispatched borrowed step must drain.
+  void disposeWorkflowSession(sessionId, true, true).catch(() => {});
+  return preserveTab;
+}
+
+if (!RZN_STANDALONE_FIXTURE) {
+  installExternalVersionReply(chrome.runtime?.onMessageExternal, () => chrome.runtime.getManifest().version);
+}
 // The extension's own fleet account, check-in, server jobs and update notice (src/fleet/boot.ts).
 // No device token (signed out, or the browser is the helper's) means it never checks in.
+const ownedWorkflowTabs = __RZN_DOCUMENT_CAPTURE__ ? installOwnedWorkflowTabs(waitForTabComplete) : undefined;
+// Worker-only fixture seam. No content listener, page message or fleet input
+// can supply a grant, register a site or request a new capture operation.
+if (__RZN_DOCUMENT_CAPTURE__ && ownedWorkflowTabs) {
+  (globalThis as any).__rznDocumentScope = { tabs: ownedWorkflowTabs, capture: captureOwnedFetch.bind(null, ownedWorkflowTabs) };
+}
+if (RZN_PAGE_TEST_BRIDGE_ENABLED) {
+  // Test worker only. Never a page message, personal poll, or claim-time fetch.
+  (globalThis as any).__rznFixtureOpenFiles = openGrantedFiles;
+  (globalThis as any).__rznFixtureCatalog = async (port: number, spki: number[]) => {
+    if (!Number.isInteger(port) || port < 1 || port > 65535) throw new Error('Invalid fixture port');
+    const verificationKey = await crypto.subtle.importKey('spki', new Uint8Array(spki), 'Ed25519', false, ['verify']);
+    return createPublicCatalog({
+      storage: idbCatalogStorage(), verificationKey, extensionVersion: chrome.runtime.getManifest().version,
+      now: Date.now,
+      approved: new Map([
+        ['title', {operation: 'read_title', variants: ['original', 'repair']}],
+        ['count', {operation: 'read_count', variants: ['original']}],
+      ]),
+      request: (path, init) => fetch('http://127.0.0.1:' + port + path, init),
+    });
+  };
+}
+const sharedTabs = !isolatedFixture && !RZN_STANDALONE_FIXTURE
+  ? installOwnedWorkflowTabs(waitForTabComplete, {mode: 'shared'}) : undefined;
+// Only an explicit intervention needs a separately surfaceable window.
+const productionTabs = !isolatedFixture && !RZN_STANDALONE_FIXTURE
+  ? installOwnedWorkflowTabs(waitForTabComplete, {mode: 'production'}) : undefined;
 const fleet = installFleet({
-  dispatch: dispatchBrokerMessageInWorker,
+  ownedTabs: sharedTabs,
+  localJobs: !!productionTabs,
+  dispatch: RZN_STANDALONE_FIXTURE ? undefined : dispatchBrokerMessageInWorker,
+  abortSession: abortInWorkerJobSession,
   brokerConnected: nativeHostConfirmed,
   helperAccountStatus: async (browserInstanceId) => {
     if (!nativePort) return null;
@@ -7140,16 +7484,61 @@ const fleet = installFleet({
     return response?.success ? response.result : null;
   },
 });
-const selfReload = installSelfReload(fleet);
-const updater = installUpdater({ selfReload, updateNeeded: () => fleet.updateNotice().updateNeeded, testOverrides: RZN_PAGE_TEST_BRIDGE_ENABLED });
+let cachedQueueId: string | undefined;
+const queueIdentityReady = !isolatedFixture && fleet.queue
+  ? fleet.queue.queueId().then(id => { cachedQueueId = id; }).catch(() => {})
+  : Promise.resolve();
+const agentSessions = productionTabs && fleet.queue ? createAgentSessions({
+  queue: fleet.queue, tabs: sharedTabs!, enabled: () => fleet.localEnabled(),
+  dispatch: dispatchBrokerMessageInWorker, abortSession: abortInWorkerJobSession,
+}) : null;
+const localJobBridges = new Map<string, string>();
+const localJobs = !isolatedFixture && fleet.queue ? createLocalJobConsumer({
+  queue: fleet.queue,
+  enabled: () => fleet.localEnabled(),
+  onMessage(requester, message) {
+    nativePort?.postMessage({cmd: 'job_message', payload: {requester, message}});
+  },
+  step: (resolved, requester) => wholeJobSteps(dispatchBrokerMessageInWorker, resolved.isCancelled, undefined,
+    sharedTabs && !resolved.job.options.tab_ref ? {
+      tabs: Array.isArray(resolved.manifest.steps) && resolved.manifest.steps.some(step =>
+        (step as any)?.action?.kind === 'request_user_intervention') ? productionTabs! : sharedTabs,
+      requester, source: 'local', site: resolved.site,
+      workflowHash: resolved.job.workflow_hash, account: resolved.account,
+      handOff: resolved.job.options.keep_tab_open,
+    } : undefined, abortInWorkerJobSession, () => ({
+      browser: RZN_EXTENSION_TARGET,
+      browser_instance_id: getCachedBrowserInstanceId(),
+      bridge_id: localJobBridges.get(requester),
+    })),
+}) : null;
+const selfReload = RZN_STANDALONE_FIXTURE ? null : installSelfReload(fleet);
+const updater = selfReload && !isolatedFixture
+  ? installUpdater({ selfReload, updateNeeded: () => fleet.updateNotice().updateNeeded, testOverrides: RZN_PAGE_TEST_BRIDGE_ENABLED })
+  : null;
 
 // BFL-T-0033 extension-runner spike, dev builds only: the WASM runner's steps go through the
 // broker dispatcher above (no native host); see src/runner/index.ts.
-if (RZN_PAGE_TEST_BRIDGE_ENABLED) {
+if (RZN_PAGE_TEST_BRIDGE_ENABLED && !RZN_STANDALONE_FIXTURE) {
+  // Accessible only by the test worker, never through an extension or page message.
+  (globalThis as any).__rznTestJob = async (job: unknown, catalog?: Record<string, unknown>) => {
+    const resolved = catalog
+      ? await resolveWholeJob(job, {source: 'cloud', lane: 'mine', leaseExpiresAtMs: Date.now() + 60_000}, {
+          loadManifest: async (id, hash) => catalog[id + ':' + hash],
+        })
+      : await resolveWholeJob(job, {source: 'local', paired: true});
+    const events: string[] = [];
+    const result = await runWholeJob(resolved, {
+      step: wholeJobSteps(dispatchBrokerMessageInWorker),
+      onEvent: event => { events.push(event.type); },
+    });
+    return {result, events};
+  };
   (globalThis as any).__rznFleet = fleet; // dev builds: tests trigger a check-in without waiting 30 s
   (globalThis as any).__rznUpdater = updater; // dev builds: tests run an update check
   (globalThis as any).__rznNativeHostConfirmed = nativeHostConfirmed;
-  installRunnerSpike((message, sessionId) => (globalThis as any).__rznTestHandleBrokerMessageWithWatchdog(message, sessionId));
+  // A standalone WASM step must survive unrelated native reconnects.
+  installRunnerSpike(dispatchBrokerMessageInWorker);
 }
 
 // Add workflow execution handler
@@ -7222,7 +7611,9 @@ async function executeWorkflow(
   // 2) Fall back to the extension's cached global workflow tab id
   // 3) As a last resort, create/use an active tab depending on step type
   let workflowTabId: number | undefined = undefined;
+  const managedTab = brokerLease ? managedBrokerTabGuards.get(brokerLease) : undefined;
   const setSessionWorkflowTabId = (tabId: number | undefined) => {
+    if (managedTab && tabId !== managedTab.tabId) throw createMissingWorkflowTabError(workflowSessionId, 'owned tab changed');
     assertBrokerLeaseCurrent(brokerLease, 'before workflow tab id commit');
     workflowTabId = tabId;
     setWorkflowTabId(workflowSessionId, tabId);
@@ -8384,172 +8775,6 @@ async function executeWorkflow(
   }
 }
 
-async function fetchCloudJson<T>(input: string, init?: RequestInit): Promise<T> {
-  const controller = new AbortController();
-  const timeoutId = setTimeout(() => controller.abort(), 10_000);
-  if (init?.signal) init.signal.addEventListener('abort', () => controller.abort(), { once: true });
-  try {
-  const response = await fetch(input, {
-    ...init,
-    signal: controller.signal,
-    headers: {
-      'content-type': 'application/json',
-      ...(init?.headers || {}),
-    },
-  });
-  const json = await response.json().catch(() => ({}));
-  if (!response.ok) {
-    throw new Error((json as any)?.error || `Cloud request failed (${response.status})`);
-  }
-  return json as T;
-  } finally {
-    clearTimeout(timeoutId);
-  }
-}
-
-async function getCloudActorStatus(): Promise<CloudActorStatus | null> {
-  const response = await callNativeHostControl('cloud_get_status', {}, {
-    timeoutMs: CLOUD_UI_NATIVE_TIMEOUT_MS,
-  });
-  if (!response.success) {
-    throw new Error(response.error_msg || response.error || 'Failed to load cloud actor status');
-  }
-  return (response.result || null) as CloudActorStatus | null;
-}
-
-async function getCloudUiState(): Promise<any> {
-  let status: CloudActorStatus | null = null;
-  let error: string | undefined;
-  try {
-    status = await getCloudActorStatus();
-  } catch (nativeError: any) {
-    error = nativeError?.message || String(nativeError);
-  }
-
-  return {
-    success: true,
-    nativeHostConnected: nativeHostConfirmed(),
-    nativeHostName: brokerHostInUse,
-    cloudStatus: status,
-    error,
-  };
-}
-
-async function issueCloudPairingCode(payload: any): Promise<any> {
-  const serverUrl = normalizeCloudServerUrl(String(payload?.serverUrl || payload?.server_url || ''));
-  const workspaceId = String(payload?.workspaceId || payload?.workspace_id || 'default').trim() || 'default';
-  const ttlSecs = Math.max(60, Number(payload?.ttlSecs ?? payload?.ttl_secs ?? CLOUD_UI_PAIRING_TTL_SECS));
-  return await fetchCloudJson(`${serverUrl}/v1/pairing-codes`, {
-    method: 'POST',
-    body: JSON.stringify({
-      workspace_id: workspaceId,
-      ttl_secs: ttlSecs,
-    }),
-  });
-}
-
-async function pairCloudActorFromUi(payload: any): Promise<any> {
-  const serverUrl = normalizeCloudServerUrl(String(payload?.serverUrl || payload?.server_url || ''));
-  const actorId = String(payload?.actorId || payload?.actor_id || '').trim();
-  const pairingCode = String(payload?.pairingCode || payload?.pairing_code || '').trim();
-  if (!actorId) {
-    throw new Error('actor_id is required');
-  }
-  if (!pairingCode) {
-    throw new Error('pairing_code is required');
-  }
-
-  const redeemed = await fetchCloudJson<any>(`${serverUrl}/v1/pair/redeem`, {
-    method: 'POST',
-    body: JSON.stringify({
-      pairing_code: pairingCode,
-      actor_id: actorId,
-    }),
-  });
-
-  const controlResponse = await callNativeHostControl(
-    'cloud_set_config',
-    {
-      config: {
-        version: CLOUD_ACTOR_CONFIG_CONTRACT,
-        actor_id: redeemed.actor_id,
-        workspace_id: redeemed.workspace_id,
-        actor_token: redeemed.actor_token,
-        server_url: redeemed.server_url,
-        websocket_url: redeemed.websocket_url,
-        paired_at_ms: redeemed.paired_at_ms,
-        connect_timeout_ms: 15_000,
-        request_timeout_ms: 45_000,
-      },
-    },
-    { timeoutMs: CLOUD_UI_NATIVE_TIMEOUT_MS }
-  );
-  if (!controlResponse.success) {
-    throw new Error(controlResponse.error_msg || controlResponse.error || 'Failed to apply cloud actor config');
-  }
-
-  return {
-    pairing: redeemed,
-    cloudStatus: controlResponse.result,
-  };
-}
-
-async function clearCloudActorFromUi(): Promise<any> {
-  const response = await callNativeHostControl('cloud_clear_config', {}, {
-    timeoutMs: CLOUD_UI_NATIVE_TIMEOUT_MS,
-  });
-  if (!response.success) {
-    throw new Error(response.error_msg || response.error || 'Failed to clear cloud actor config');
-  }
-  return {
-    cloudStatus: response.result || null,
-  };
-}
-
-async function runCloudBrowserCommandFromUi(payload: any): Promise<any> {
-  const serverUrl = normalizeCloudServerUrl(String(payload?.serverUrl || payload?.server_url || ''));
-  const actorId = String(payload?.actorId || payload?.actor_id || '').trim();
-  const cmd = String(payload?.command?.cmd || payload?.cmd || '').trim();
-  const sessionId = String(payload?.sessionId || payload?.session_id || '').trim();
-  const timeoutMs = Math.max(1_000, Number(payload?.timeoutMs ?? payload?.timeout_ms ?? 45_000));
-
-  if (!serverUrl) {
-    throw new Error('server_url is required');
-  }
-  if (!actorId) {
-    throw new Error('actor_id is required');
-  }
-  if (!cmd) {
-    throw new Error('command.cmd is required');
-  }
-
-  let commandPayload = payload?.command?.payload ?? payload?.commandPayload ?? payload?.command_payload;
-  if (typeof commandPayload === 'string') {
-    const trimmed = commandPayload.trim();
-    commandPayload = trimmed ? JSON.parse(trimmed) : undefined;
-  }
-
-  let commandData = payload?.command?.data ?? payload?.commandData ?? payload?.command_data;
-  if (typeof commandData === 'string') {
-    const trimmed = commandData.trim();
-    commandData = trimmed ? JSON.parse(trimmed) : undefined;
-  }
-
-  return await fetchCloudJson(`${serverUrl}/v1/commands/browser`, {
-    method: 'POST',
-    body: JSON.stringify({
-      actor_id: actorId,
-      session_id: sessionId || undefined,
-      timeout_ms: timeoutMs,
-      command: {
-        cmd,
-        payload: commandPayload,
-        data: commandData,
-      },
-    }),
-  });
-}
-
 function runtimeSenderSummary(sender: chrome.runtime.MessageSender): Record<string, any> {
   return {
     id: sender.id || null,
@@ -8622,6 +8847,7 @@ function isWorkflowSessionTab(tabId: number): boolean {
 // Where each tab's current navigation started, so a redirect to another site is seen.
 const captureNavigationStart = new Map<number, string>();
 async function capturePageLoad(details: { tabId: number; frameId: number; url: string }, from?: string, rendered?: boolean): Promise<void> {
+  if (__RZN_DOCUMENT_CAPTURE__) return;
   if (details.frameId !== 0 || !/^https?:/.test(details.url)) return;
   await captureSites.refresh();
   await onPageLoaded({ tabId: details.tabId, frameId: 0, url: details.url, from, rendered }, {
@@ -8637,7 +8863,7 @@ async function capturePageLoad(details: { tabId: number; frameId: number; url: s
   });
 }
 // The owner stopped scrolling a page of posts (watchScroll): read it again from what is rendered.
-if (guardListener(chrome.runtime?.onMessage, 'chrome.runtime.onMessage')) {
+if (!RZN_STANDALONE_FIXTURE && guardListener(chrome.runtime?.onMessage, 'chrome.runtime.onMessage')) {
   chrome.runtime.onMessage.addListener((message, sender) => {
     if (message?.cmd !== RENDERED_MESSAGE) return false;
     const tabId = sender.tab?.id;
@@ -8645,12 +8871,12 @@ if (guardListener(chrome.runtime?.onMessage, 'chrome.runtime.onMessage')) {
     return false;
   });
 }
-if (guardListener(chrome.webNavigation?.onBeforeNavigate, 'chrome.webNavigation.onBeforeNavigate')) {
+if (!RZN_STANDALONE_FIXTURE && guardListener(chrome.webNavigation?.onBeforeNavigate, 'chrome.webNavigation.onBeforeNavigate')) {
   chrome.webNavigation.onBeforeNavigate.addListener((details) => {
     if (details.frameId === 0) captureNavigationStart.set(details.tabId, details.url);
   });
 }
-if (guardListener(chrome.webNavigation?.onCompleted, 'chrome.webNavigation.onCompleted')) {
+if (!RZN_STANDALONE_FIXTURE && guardListener(chrome.webNavigation?.onCompleted, 'chrome.webNavigation.onCompleted')) {
   chrome.webNavigation.onCompleted.addListener((details) => {
     if (details.frameId !== 0) return;
     const from = captureNavigationStart.get(details.tabId);
@@ -8658,13 +8884,34 @@ if (guardListener(chrome.webNavigation?.onCompleted, 'chrome.webNavigation.onCom
     void capturePageLoad(details, from !== details.url ? from : undefined);
   });
 }
-if (guardListener(chrome.webNavigation?.onHistoryStateUpdated, 'chrome.webNavigation.onHistoryStateUpdated')) {
+if (!RZN_STANDALONE_FIXTURE && guardListener(chrome.webNavigation?.onHistoryStateUpdated, 'chrome.webNavigation.onHistoryStateUpdated')) {
   chrome.webNavigation.onHistoryStateUpdated.addListener((details) => { void capturePageLoad(details); });
 }
 
 // Handle native input messages from content script
 if (guardListener(chrome.runtime?.onMessage, 'chrome.runtime.onMessage')) {
   chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
+  if (RZN_STANDALONE_FIXTURE) {
+    const method = message?.method;
+    if (message?.cmd !== 'fleet_account' || (method !== 'account.status' && method !== 'account.helper')) {
+      sendResponse({ success: false, error: 'Only account status is available in this offline fixture' });
+      return false;
+    }
+    void fleet.handleMessage(message, sender).then(async reply => {
+      if (method !== 'account.status' || !reply.success) return reply;
+      // Check the real packaged runner, and report its result through the normal account API.
+      const runnerReady = await loadRunner().then(() => true, (error) => {
+        console.error('[standalone fixture] Runner failed to load:', error);
+        return false;
+      });
+      return { ...reply, result: { ...reply.result, runner_ready: runnerReady } };
+    }).then(sendResponse, () => sendResponse({ success: false, error: 'Account status is unavailable' }));
+    return true;
+  }
+  if (typeof message?.cmd === 'string' && /^(?:demo_)?job_/.test(message.cmd)) {
+    sendResponse({ success: false, error_code: 'native_port_required' });
+    return false;
+  }
   if (message?.cmd === 'fleet_account') {
     void fleet.handleMessage(message, sender).then(sendResponse);
     return true;
@@ -8673,7 +8920,36 @@ if (guardListener(chrome.runtime?.onMessage, 'chrome.runtime.onMessage')) {
     if (!requirePopupSender(message.cmd, sender, sendResponse)) return false;
     const method = message.payload?.method || '<missing>';
     const timeoutMs = method === 'diagnostics.export' ? 65_000 : method === 'logs.tail' ? 35_000 : 12_000;
-    (async()=>{try{const response:any=await callNativeHostControl('supervisor_rpc',message.payload||{}, {timeoutMs});if(method==='status.snapshot')void updateAutomationBadge(response.result);if(method==='settings.set'&&response?.success!==false){captureSites.changed();void captureSites.refresh();}sendResponse(response);}catch(error:any){void updateAutomationBadge(null);sendResponse({success:false,error_code:'SUPERVISOR_UNREACHABLE',transport_error:true,error:`${method}: ${error?.message||String(error)}`});}})();
+    void (async () => {
+      try {
+        const runId = message.payload?.params?.run_id;
+        if (method === 'runs.cancel' && agentSessions?.list().some(session => session.id === runId)) {
+          sendResponse({success:true, result:{ok:await agentSessions.stop(runId), run_id:runId}});
+          return;
+        }
+        const response:any = await callNativeHostControl('supervisor_rpc', message.payload || {}, {timeoutMs});
+        if ((method === 'status.snapshot' || method === 'runs.list') && response?.result) {
+          const sessions = (agentSessions?.list() ?? []).map(session => ({
+            run_id:session.id, workflow_id:'Agent session', origin:'agent', site:session.site,
+            started_at:session.started_at_ms, status:session.status,
+          }));
+          response.result.agent_sessions = sessions;
+          if (method === 'status.snapshot') {
+            response.result.now_running ??= sessions[0] ?? null;
+            void updateAutomationBadge(response.result);
+          }
+        }
+        if (method === 'settings.set' && response?.success !== false) {
+          captureSites.changed();
+          void captureSites.refresh();
+        }
+        sendResponse(response);
+      } catch (error:any) {
+        void updateAutomationBadge(null);
+        sendResponse({success:false, error_code:'SUPERVISOR_UNREACHABLE', transport_error:true,
+          error:method + ': ' + String(error?.message || error)});
+      }
+    })();
     return true;
   }
   // Forward content logs into native logger and console
@@ -8716,70 +8992,6 @@ if (guardListener(chrome.runtime?.onMessage, 'chrome.runtime.onMessage')) {
     } catch (e: any) {
       sendResponse({ ok: false, error: e?.message || String(e) });
     }
-    return true;
-  }
-
-  if (message?.cmd === 'cloud_ui_get_state') {
-    if (!requirePopupSender(message.cmd, sender, sendResponse)) return false;
-    (async () => {
-      try {
-        sendResponse(await getCloudUiState());
-      } catch (error: any) {
-        sendResponse({ success: false, error: error?.message || String(error) });
-      }
-    })();
-    return true;
-  }
-
-  if (message?.cmd === 'cloud_ui_issue_pairing_code') {
-    if (!requirePopupSender(message.cmd, sender, sendResponse)) return false;
-    (async () => {
-      try {
-        const pairing = await issueCloudPairingCode(message.payload || {});
-        sendResponse({ success: true, pairing });
-      } catch (error: any) {
-        sendResponse({ success: false, error: error?.message || String(error) });
-      }
-    })();
-    return true;
-  }
-
-  if (message?.cmd === 'cloud_ui_pair_actor') {
-    if (!requirePopupSender(message.cmd, sender, sendResponse)) return false;
-    (async () => {
-      try {
-        const result = await pairCloudActorFromUi(message.payload || {});
-        sendResponse({ success: true, ...result });
-      } catch (error: any) {
-        sendResponse({ success: false, error: error?.message || String(error) });
-      }
-    })();
-    return true;
-  }
-
-  if (message?.cmd === 'cloud_ui_disconnect_actor') {
-    if (!requirePopupSender(message.cmd, sender, sendResponse)) return false;
-    (async () => {
-      try {
-        const result = await clearCloudActorFromUi();
-        sendResponse({ success: true, ...result });
-      } catch (error: any) {
-        sendResponse({ success: false, error: error?.message || String(error) });
-      }
-    })();
-    return true;
-  }
-
-  if (message?.cmd === 'cloud_ui_run_remote_command') {
-    if (!requirePopupSender(message.cmd, sender, sendResponse)) return false;
-    (async () => {
-      try {
-        const result = await runCloudBrowserCommandFromUi(message.payload || {});
-        sendResponse({ success: true, result });
-      } catch (error: any) {
-        sendResponse({ success: false, error: error?.message || String(error) });
-      }
-    })();
     return true;
   }
 

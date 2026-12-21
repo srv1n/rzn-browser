@@ -1,11 +1,6 @@
 import { chromium, expect, test, type BrowserContext, type Worker } from '@playwright/test';
 import http from 'http';
-import fs from 'fs';
-import path from 'path';
-import { fileURLToPath } from 'url';
-
-const __filename = fileURLToPath(import.meta.url);
-const __dirname = path.dirname(__filename);
+import { browserBundle as extensionPath } from '../fixtures/browserBundle';
 
 function startServer(host: string, html: string): Promise<{ url: string; close: () => Promise<void> }> {
   return new Promise(resolve => {
@@ -32,10 +27,7 @@ async function background(context: BrowserContext): Promise<Worker> {
 test('routes main and cross-origin frames through Chrome targets across navigation and close', async () => {
   const child = await startServer('localhost', '<button>Child frame</button>');
   const parent = await startServer('127.0.0.1', `<button>Main frame</button><iframe src="${child.url}"></iframe>`);
-  const extensionPath = path.resolve(__dirname, '../../dist/chrome');
-  const userDataDir = path.resolve(__dirname, '../../.pw-user-data-frame-routing');
-  fs.rmSync(userDataDir, { recursive: true, force: true });
-  const context = await chromium.launchPersistentContext(userDataDir, {
+  const context = await chromium.launchPersistentContext('', {
     headless: process.env.RZN_PW_HEADFUL !== '1',
     channel: (process.env.RZN_PW_CHANNEL || (process.env.RZN_PW_HEADFUL === '1' ? undefined : 'chromium')) as any,
     args: [`--disable-extensions-except=${extensionPath}`, `--load-extension=${extensionPath}`, '--site-per-process'],
@@ -64,7 +56,7 @@ test('routes main and cross-origin frames through Chrome targets across navigati
     const afterNavigation = await worker.evaluate(id => (globalThis as any).__rznTestFrameRoutes(id), tabId);
     expect(afterNavigation).toContainEqual(expect.objectContaining({ target: { tabId }, url: `${parent.url}?navigated=1` }));
     await page.close();
-    await expect.poll(id => worker.evaluate(tab => (globalThis as any).__rznTestFrameRouterAttached(tab), id), { timeout: 10_000 }).toBe(false);
+    await expect.poll(() => worker.evaluate(tab => (globalThis as any).__rznTestFrameRouterAttached(tab), tabId), { timeout: 10_000 }).toBe(false);
   } finally {
     await context.close();
     await parent.close();

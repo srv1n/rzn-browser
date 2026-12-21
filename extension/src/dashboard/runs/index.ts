@@ -35,13 +35,16 @@ export async function mountRuns(root: HTMLElement, call: RpcClient, route: Dashb
       call<any>('runs.list', { limit: pageSize, offset: page * pageSize, ...(workflow && { workflow_id: workflow }), ...(status && { status }), ...(origin && { origin }) }),
       call<any>('workflows.health', {}).catch(() => ({ workflows: [] })),
     ]);
+    const sessions = (listed.agent_sessions ?? []).map((session: any) =>
+      `<p>Agent session · ${esc(session.site || 'Waiting for a site')} · ${esc(session.status)}
+        <button data-stop-agent="${esc(session.run_id)}">Stop</button></p>`).join('');
     const runs: Run[] = listed.runs || [];
     const visible = runs.filter(run => `${run.workflow_id} ${run.origin} ${run.status} ${run.run_id}`.toLowerCase().includes(text.toLowerCase()));
     const workflows = [...new Set([...(health.workflows || []).map((item: any) => item.workflow_id), ...runs.map(run => run.workflow_id)])].sort();
     const statuses = [...new Set(runs.map(run => run.status))].sort();
     const origins = [...new Set(runs.map(run => originLabel(run.origin)))].sort();
     const total = Number(listed.total || 0);
-    root.innerHTML = `<section><header class="page-header"><div><h1>Runs</h1><p>Recent activity in this browser, including remote tasks.</p></div></header><div class="filters">
+    root.innerHTML = `<section><header class="page-header"><div><h1>Runs</h1><p>Recent activity in this browser, including remote tasks.</p></div></header>${sessions}<div class="filters">
       <label class="control"><span>Workflow</span><select data-filter="workflow">${option('', workflow)}${workflows.map(value => option(value, workflow)).join('')}</select></label>
       <label class="control"><span>Status</span><select data-filter="status">${option('', status)}${statuses.map(value => option(value, status)).join('')}</select></label>
       <label class="control"><span>Origin</span><select data-filter="origin">${option('', origin)}${origins.map(value => option(value, origin)).join('')}</select></label>
@@ -49,6 +52,13 @@ export async function mountRuns(root: HTMLElement, call: RpcClient, route: Dashb
     </div>
     ${total === 0 ? '<div class="empty"><p>No runs yet.</p><a href="#workflows">Run a workflow</a></div>' : `<div class="table-wrap"><table><thead><tr><th>Status</th><th>Workflow</th><th>Origin</th><th>Started</th><th>Duration</th><th>Failing step</th></tr></thead><tbody>${visible.map(run => `<tr data-run="${esc(run.run_id)}"><td><span class="status">${dot(run.status)} ${esc(run.status)}</span></td><td>${esc(run.workflow_id)}</td><td><span class="chip">${esc(originLabel(run.origin))}</span></td><td>${relativeTime(run.started_at)}</td><td>${duration(run.started_at, run.ended_at)}</td><td>${run.status === 'failed' ? esc(run.failing_step_index ?? '—') : '—'}</td></tr>`).join('')}</tbody></table></div>`}
     <nav class="pagination"><button data-page="prev" ${page === 0 ? 'disabled' : ''}>Previous</button><span>Page ${page + 1} of ${Math.max(1, Math.ceil(total / pageSize))}</span><button data-page="next" ${(page + 1) * pageSize >= total ? 'disabled' : ''}>Next</button></nav></section>`;
+    root.querySelectorAll<HTMLButtonElement>('[data-stop-agent]').forEach(button => {
+      button.addEventListener('click', async () => {
+        button.disabled = true;
+        try { await call('runs.cancel', {run_id:button.dataset.stopAgent}); await render(); }
+        catch { button.disabled = false; button.textContent = 'Retry stop'; }
+      });
+    });
     root.querySelectorAll<HTMLSelectElement>('select[data-filter]').forEach(select => select.addEventListener('change', () => {
       if (select.dataset.filter === 'workflow') workflow = select.value;
       if (select.dataset.filter === 'status') status = select.value;

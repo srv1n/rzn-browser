@@ -1,0 +1,177 @@
+[
+  {
+    "type": "job_submit",
+    "job": {
+      "job_id": "job_1",
+      "workflow_id": "fixture/search",
+      "workflow_hash": "33eb7ea2d710e9df6877783e432541fc0835e528f43cf19a01669a2017dc4168",
+      "params": {
+        "query": "hello",
+        "filters": [
+          1,
+          false,
+          null
+        ]
+      },
+      "options": {
+        "deadline_ms": 1720000000100,
+        "snapshot": "after-step",
+        "keep_tab_open": false,
+        "tab_ref": "rzn://browser/chrome/tab/12",
+        "screenshots": true,
+        "approval_mode": "ask_user",
+        "continue_on_timeout": false,
+        "step_rpc_grace_ms": 5000
+      },
+      "manifest": {
+        "schema_version": "rzn.workflow_manifest",
+        "id": "fixture/search",
+        "steps": [
+          {
+            "id": "collect"
+          }
+        ]
+      }
+    }
+  },
+  {
+    "type": "job_status",
+    "job_id": "job_1"
+  },
+  {
+    "type": "job_cancel",
+    "job_id": "job_1"
+  },
+  {
+    "type": "job_submit_reply",
+    "job_id": "job_1",
+    "status": "queued"
+  },
+  {
+    "type": "job_status_reply",
+    "job_id": "job_1",
+    "status": "failed",
+    "result": {
+      "run_result": {
+        "version": "rzn.run_result",
+        "run_id": "job_1",
+        "workflow_id": "fixture/search",
+        "status": "failed",
+        "output": {
+          "entries": [
+            {
+              "title": "Already collected"
+            }
+          ]
+        },
+        "artifacts": [
+          {
+            "id": "capture",
+            "kind": "screenshot",
+            "uri": "file:///capture.png",
+            "label": "Last step",
+            "media_type": "image/png",
+            "byte_count": 123,
+            "sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+          }
+        ],
+        "warnings": [
+          {
+            "code": "partial_output",
+            "message": "One page was collected",
+            "step_id": "collect"
+          }
+        ],
+        "steps": [
+          {
+            "step_id": "collect",
+            "status": "failed",
+            "output": {
+              "partial": true
+            },
+            "error": {
+              "code": "stale_page",
+              "message": "Page changed"
+            },
+            "warnings": [
+              {
+                "code": "wait",
+                "message": "Retried once"
+              }
+            ]
+          }
+        ],
+        "debug": {
+          "trace_id": "trace_1",
+          "events": [
+            {
+              "at_ms": 1720000000099,
+              "message": "Collected one page",
+              "step_id": "collect",
+              "data": {
+                "pages": 1
+              }
+            }
+          ],
+          "raw": {
+            "discarded": []
+          }
+        },
+        "error": {
+          "code": "stale_page",
+          "message": "Page changed",
+          "step_id": "collect",
+          "retry_hint": "retry"
+        },
+        "failure_summary": {
+          "error_class": "page_changed",
+          "failing_step_index": 0,
+          "fingerprint": "fixture_1",
+          "message": "Page changed"
+        }
+      },
+      "workflow_hash": "33eb7ea2d710e9df6877783e432541fc0835e528f43cf19a01669a2017dc4168",
+      "result_hash": "fc1cc65dece7a588ee7adc82db086b78d18e35e9ee2ac20039bc9d143481714a",
+      "artifacts": [
+        {
+          "id": "capture",
+          "kind": "screenshot",
+          "uri": "file:///capture.png",
+          "media_type": "image/png",
+          "byte_count": 123,
+          "sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+        },
+        {
+          "id": "snapshot",
+          "kind": "snapshot",
+          "uri": "file:///snapshot.json"
+        },
+        {
+          "id": "output",
+          "kind": "oversize_output",
+          "uri": "file:///output.json"
+        }
+      ]
+    }
+  },
+  {
+    "type": "job_cancel_reply",
+    "job_id": "job_1",
+    "status": "cancelled"
+  },
+  {
+    "type": "job_event",
+    "job_id": "job_1",
+    "status": "running",
+    "event": {
+      "type": "step_started",
+      "step_id": "collect"
+    }
+  },
+  {
+    "type": "job_error",
+    "job_id": "job_1",
+    "code": "job_too_large",
+    "message": "Job exceeds native frame limit"
+  }
+]

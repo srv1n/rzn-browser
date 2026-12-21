@@ -344,8 +344,8 @@ async fn run_once(
 }
 
 fn workflow_hash(path: &str) -> Result<String> {
-    use sha2::{Digest, Sha256};
-    Ok(hex::encode(Sha256::digest(std::fs::read(path)?)))
+    let value = serde_json::from_slice(&std::fs::read(path)?)?;
+    Ok(rzn_contracts::job::manifest_content_hash(&value))
 }
 
 fn epoch_ms() -> i64 {
@@ -472,7 +472,7 @@ impl StepTransport for CliStepTransport {
 }
 
 /// Prints the exact CLI progress lines the run loop used to emit inline.
-struct CliEventSink;
+pub(crate) struct CliEventSink;
 
 impl RunEventSink for CliEventSink {
     fn on_session_open(&self, session_id: Option<&str>) {
@@ -519,7 +519,7 @@ impl RunEventSink for CliEventSink {
     }
 }
 
-async fn ensure_supervisor_run_ready<F, Fut>(
+pub(crate) async fn ensure_supervisor_run_ready<F, Fut>(
     mut supervisor_call: F,
     browser_target: Option<&Value>,
 ) -> Result<Value>

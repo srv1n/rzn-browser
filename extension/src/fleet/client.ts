@@ -19,8 +19,10 @@ import {
   type FleetJobAssignment,
   type FleetPollRequest,
   type FleetPollResponse,
+  type FleetSitePause,
   type FleetWorkflowFetchResponse,
 } from './contract';
+import { fixtureRecipientBinding } from './jobs';
 
 export const CHECK_IN_ALARM = 'rzn-fleet-check-in';
 /** 30 s, the shortest period Chrome allows for an alarm. */
@@ -67,7 +69,17 @@ export function isStopped(state: FleetClientState): boolean {
 }
 
 export async function readFleetClientState(kv: KeyValueStore): Promise<FleetClientState> {
-  return { ...INITIAL_STATE, ...((await kv.get<FleetClientState>(STATE_KEY)) ?? {}) };
+  const state = { ...INITIAL_STATE, ...((await kv.get<FleetClientState>(STATE_KEY)) ?? {}) };
+  // Older workers saved arbitrary response bodies, including reflected credentials.
+  const reason = state.status === 'stopped_revoked' ? 'device revoked'
+    : state.status === 'stopped_dormant' ? 'device dormant'
+    : state.status === 'no_token' ? 'this browser is not enrolled'
+    : state.status === 'backoff' ? 'check-in failed' : null;
+  if (state.reason !== reason) {
+    state.reason = reason;
+    await kv.set(STATE_KEY, state);
+  }
+  return state;
 }
 
 /** Exponential backoff: `base * 2^(failures-1)`, capped at 5 minutes. */
@@ -92,7 +104,11 @@ export interface AccountsSource {
   force?(system: string): void;
 }
 
+interface Device { origin: string; token: string }
+
 export interface FleetClientDeps {
+  /** Read both fields from a single account record in the service worker. */
+  getCredentials?: () => Promise<Device | null>;
   /** Server origin, e.g. `https://api.rzn.ai`. */
   serverUrl: string | (() => string | Promise<string>);
   /** Device token (`fld_...`); null when this browser is not enrolled. */
@@ -104,12 +120,14 @@ export interface FleetClientDeps {
   /** True while a local run or job holds the browser: no job is requested. Default false. */
   isBusy?: () => boolean | Promise<boolean>;
   /** Jobs this device is running now. Default none. */
-  getActiveJobIds?: () => string[] | Promise<string[]>;
+  getActiveJobIds?: (recipient?: string) => string[] | Promise<string[]>;
   accounts?: AccountsSource;
   /** Ask the server for a job (`max_jobs: 1` when idle). Off until the runner exists. */
   claimJobs?: boolean;
-  onAssignments?: (jobs: FleetJobAssignment[]) => void | Promise<void>;
+  canClaim?: () => Promise<boolean>;
+  onAssignments?: (jobs: FleetJobAssignment[], recipient: string) => void | Promise<void>;
   onCancellations?: (jobIds: string[]) => void | Promise<void>;
+  onSitePauses?: (pauses: FleetSitePause[]) => void;
   cliVersion?: string;
   alarms?: AlarmsApi;
   fetch?: typeof fetch;
@@ -141,10 +159,18 @@ export function createFleetClient(deps: FleetClientDeps): FleetClient {
   const alarms = (): AlarmsApi => deps.alarms ?? (chrome.alarms as unknown as AlarmsApi);
   const startedAt = now();
   let inFlight: Promise<FleetClientState> | null = null;
+  let generation = 0;
+  let paused = false;
 
-  const origin = async () => {
+  const credentials = async (): Promise<Device | null> => {
+    if (deps.getCredentials) {
+      const snapshot = await deps.getCredentials();
+      return snapshot && {origin: snapshot.origin, token: snapshot.token};
+    }
+    const token = await deps.getDeviceToken();
+    if (!token) return null;
     const url = typeof deps.serverUrl === 'function' ? await deps.serverUrl() : deps.serverUrl;
-    return url.replace(/\/+$/, '');
+    return {origin: url.replace(/\/+$/, ''), token};
   };
   const getState = () => readFleetClientState(deps.kv);
   const patch = async (change: Partial<FleetClientState>) => {
@@ -158,8 +184,8 @@ export function createFleetClient(deps: FleetClientDeps): FleetClient {
     return patch({ status, reason, failures: 0, nextAttemptMs: 0 });
   }
 
-  async function post(token: string, body: FleetPollRequest): Promise<FleetPollResponse> {
-    const response = await doFetch(`${await origin()}/v1/fleet/poll`, {
+  async function post({origin, token}: Device, body: FleetPollRequest): Promise<FleetPollResponse> {
+    const response = await doFetch(`${origin}/v1/fleet/poll`, {
       method: 'POST',
       headers: { authorization: `Bearer ${token}`, 'content-type': 'application/json' },
       body: JSON.stringify(body),
@@ -168,47 +194,64 @@ export function createFleetClient(deps: FleetClientDeps): FleetClient {
       const text = await response.text().catch(() => '');
       const err = parseFleetError(text);
       if (err && (err.code === ERROR_CODES.DEVICE_REVOKED || err.code === ERROR_CODES.DEVICE_DORMANT)) {
-        throw new StopError(err.code, err.message);
+        throw new StopError(err.code);
       }
-      throw new Error(`poll 403: ${text}`);
     }
     if (!response.ok) throw new Error(`poll status ${response.status}`);
     return (await response.json()) as FleetPollResponse;
   }
 
-  const fetchManifest: ManifestFetcher = async (workflowId, contentHash) => {
-    const token = await deps.getDeviceToken();
+  async function fetchFrom({origin, token}: Device, workflowId: string, contentHash: string) {
     // A workflow id holds `/` (`x/profile_posts`); the route takes it as one segment.
-    const url = `${await origin()}/v1/fleet/workflows/${workflowId.replace(/\//g, '%2F')}/${contentHash}`;
+    const url = `${origin}/v1/fleet/workflows/${workflowId.replace(/\//g, '%2F')}/${contentHash}`;
     const response = await doFetch(url, { headers: { authorization: `Bearer ${token}` } });
     if (!response.ok) throw new Error(`manifest status ${response.status}`);
     return (await response.json()) as FleetWorkflowFetchResponse;
+  }
+  const fetchManifest: ManifestFetcher = async (workflowId, contentHash) => {
+    const to = await credentials();
+    if (!to) throw new Error('this browser is not enrolled');
+    return fetchFrom(to, workflowId, contentHash);
   };
 
   /** Sync the catalog. A failure is swallowed: the held hash stays old and the next check-in retries. */
-  async function syncCatalogNow(token: string) {
+  async function syncCatalogNow(to: Device, current: () => Promise<boolean>) {
     try {
-      const response = await doFetch(`${await origin()}/v1/fleet/catalog`, {
-        headers: { authorization: `Bearer ${token}` },
+      const response = await doFetch(`${to.origin}/v1/fleet/catalog`, {
+        headers: { authorization: `Bearer ${to.token}` },
       });
       if (!response.ok) return;
-      await syncCatalog((await response.json()) as FleetCatalog, deps.catalog, fetchManifest);
+      const catalog = (await response.json()) as FleetCatalog;
+      if (await current()) await syncCatalog(catalog, deps.catalog, async (id, hash) => {
+        if (!await current()) throw new Error('device changed');
+        return fetchFrom(to, id, hash);
+      });
     } catch {
       // network error: keep what is held
     }
   }
 
   async function run(): Promise<FleetClientState> {
+    const started = generation;
     const state = await getState();
-    if (isStopped(state)) return state;
-    const token = await deps.getDeviceToken();
-    if (!token) return patch({ status: 'no_token', reason: 'this browser is not enrolled' });
+    if (paused || isStopped(state)) return state;
+    const to = await credentials();
+    if (started !== generation) return getState();
+    if (!to) return patch({ status: 'no_token', reason: 'this browser is not enrolled' });
     // A delayed or doubled alarm lands here too: honour the backoff window, else check in now.
     if (now() < state.nextAttemptMs) return state;
 
-    const activeIds = (await deps.getActiveJobIds?.()) ?? [];
-    const busy = (await deps.isBusy?.()) ?? false;
+    const current = async () => {
+      const latest = await credentials();
+      return started === generation && latest?.origin === to.origin && latest.token === to.token;
+    };
+    const recipient = await fixtureRecipientBinding(to.origin, to.token);
+    const activeIds = (await deps.getActiveJobIds?.(recipient)) ?? [];
     const cleared = (await deps.kv.get<string[]>(SITES_CLEARED_KEY)) ?? [];
+    const accounts = (await deps.accounts?.list()) ?? [];
+    const catalogHash = await heldCatalogHash(deps.catalog);
+    const busy = (await deps.isBusy?.()) ?? false;
+    const accepting = deps.claimJobs && (!deps.canClaim || await deps.canClaim());
     const request: FleetPollRequest = {
       health: {
         browser_running: true,
@@ -218,33 +261,36 @@ export function createFleetClient(deps: FleetClientDeps): FleetClient {
         extension_version: deps.extensionVersion,
         uptime_seconds: Math.max(0, Math.floor((now() - startedAt) / 1000)),
         running_job_ids: activeIds,
-        accounts: (await deps.accounts?.list()) ?? [],
+        accounts,
       },
       active_job_ids: activeIds,
-      max_jobs: deps.claimJobs && !busy && activeIds.length === 0 ? 1 : 0,
-      catalog_hash: await heldCatalogHash(deps.catalog),
+      max_jobs: accepting && !busy && activeIds.length === 0 ? 1 : 0,
+      catalog_hash: catalogHash,
       sites_cleared: cleared,
     };
 
     let response: FleetPollResponse;
     try {
-      response = await post(token, request);
+      if (!await current()) return getState();
+      response = await post(to, request);
     } catch (error) {
+      if (!await current()) return getState();
       if (error instanceof StopError) {
-        const status = error.code === ERROR_CODES.DEVICE_DORMANT ? 'stopped_dormant' : 'stopped_revoked';
-        return stopWith(status, error.message || error.code);
+        return error.code === ERROR_CODES.DEVICE_DORMANT
+          ? stopWith('stopped_dormant', 'device dormant') : stopWith('stopped_revoked', 'device revoked');
       }
       const failures = state.failures + 1;
       // A device holding a job retries at the normal cadence: a blip must not look like a dead device.
       const delay = activeIds.length > 0 ? CHECK_IN_PERIOD_MS : backoffMs(CHECK_IN_PERIOD_MS, failures);
       return patch({
         status: 'backoff',
-        reason: error instanceof Error ? error.message : String(error),
+        reason: 'check-in failed',
         failures,
         nextAttemptMs: now() + delay,
       });
     }
 
+    if (!await current()) return getState();
     if (response.device_status === 'revoked') return stopWith('stopped_revoked', 'device revoked');
     if (response.device_status === 'dormant') return stopWith('stopped_dormant', 'device dormant');
 
@@ -252,10 +298,14 @@ export function createFleetClient(deps: FleetClientDeps): FleetClient {
       const pending = (await deps.kv.get<string[]>(SITES_CLEARED_KEY)) ?? [];
       await deps.kv.set(SITES_CLEARED_KEY, pending.filter((s) => !cleared.includes(s)));
     }
-    if (response.catalog_changed) await syncCatalogNow(token);
+    if (response.catalog_changed) await syncCatalogNow(to, current);
+    if (!await current()) return getState();
+    deps.onSitePauses?.(response.sites_paused ?? []);
     await saveSitePauses(deps.kv, response.sites_paused ?? []);
+    if (!await current()) return getState();
     if (response.cancellations?.length) await deps.onCancellations?.(response.cancellations);
-    if (deps.claimJobs && response.jobs?.length) await deps.onAssignments?.(response.jobs);
+    if (accepting && response.jobs?.length && (!deps.canClaim || await deps.canClaim())) await deps.onAssignments?.(response.jobs, recipient);
+    if (!await current()) return getState();
 
     const next = await patch({
       status: 'online',
@@ -281,9 +331,12 @@ export function createFleetClient(deps: FleetClientDeps): FleetClient {
 
   const checkIn = () => {
     // One check-in at a time: a late alarm and a manual trigger must not overlap.
-    inFlight ??= run().finally(() => {
-      inFlight = null;
-    });
+    if (!inFlight) {
+      const started = generation;
+      inFlight = run().finally(() => {
+        if (started === generation) inFlight = null;
+      });
+    }
     return inFlight;
   };
 
@@ -300,6 +353,9 @@ export function createFleetClient(deps: FleetClientDeps): FleetClient {
     checkIn,
     getState,
     async resume() {
+      paused = false;
+      generation++;
+      inFlight = null;
       await patch({ status: 'idle', reason: null, failures: 0, nextAttemptMs: 0 });
       await ensureAlarm();
       await checkIn();
@@ -309,6 +365,9 @@ export function createFleetClient(deps: FleetClientDeps): FleetClient {
       if (!pending.includes(system)) await deps.kv.set(SITES_CLEARED_KEY, [...pending, system]);
     },
     async stop() {
+      paused = true;
+      generation++;
+      inFlight = null;
       await alarms().clear(CHECK_IN_ALARM);
       await patch({ status: 'idle', reason: null });
     },
@@ -317,11 +376,8 @@ export function createFleetClient(deps: FleetClientDeps): FleetClient {
 }
 
 class StopError extends Error {
-  constructor(
-    readonly code: string,
-    message: string,
-  ) {
-    super(message);
+  constructor(readonly code: string) {
+    super(code);
   }
 }
 

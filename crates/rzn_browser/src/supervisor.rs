@@ -4,10 +4,6 @@ use interprocess::local_socket::{
     traits::tokio::{Listener as _, Stream as _},
     GenericFilePath, ListenerOptions, ToFsName,
 };
-use rzn_contracts::browser::{
-    BrowserActionResult, Capabilities, CloudBrowserCommand, CloudCommandEnvelope,
-    CloudCommandResult, CLOUD_CONTRACT,
-};
 use rzn_contracts::workflow::{
     format_tab_ref, parse_tab_ref, Artifact, ArtifactKind, DebugBundle, DebugEvent, RunError,
     RunResult, RunStatus, RunWarning, SideEffectClass, RUN_RESULT_CONTRACT,
@@ -36,12 +32,14 @@ use uuid::Uuid;
 
 use crate::run_store::{RunListFilter, RunStore};
 use crate::settings::SettingsStore;
-use crate::supervisor_cloud::{self, CloudDispatchRequest, SupervisorCloudActor};
 use crate::supervisor_control::SupervisorControl;
-use crate::workflow_runner::{
-    execute_workflow, load_workflow_for_run, LoadedWorkflow, RunEventSink, RunOptions, SessionSpec,
-    SnapshotMode, StepTransport, TransportError,
-};
+
+#[path = "supervisor_job_artifacts.rs"]
+mod job_artifacts;
+
+#[path = "supervisor_jobs.rs"]
+mod jobs;
+pub(crate) use jobs::{job_version_error, WHOLE_JOBS_VERSION};
 
 #[path = "supervisor_capture.rs"]
 mod capture;
@@ -193,19 +191,18 @@ pub(crate) struct SupervisorClientStatus {
     pub result: Value,
 }
 
-// FLA-T-0003: `pub(crate)` so the in-process fleet loop's `StepTransport` can
-// drive the same dispatch funnel the CLI/cloud paths use. Fields stay private.
+// The in-process fleet loop and CLI share this dispatch funnel. Fields stay private.
 pub(crate) struct SupervisorState {
     config: SupervisorConfig,
     paths: SupervisorPaths,
     supervisor_boot_id: String,
     bridge_epoch_counter: AtomicU64,
     native_bridges: Mutex<HashMap<String, NativeHostBridge>>,
+    job_routes: jobs::Routes,
     native_bridge_pending: Mutex<HashMap<String, PendingNativeCall>>,
     native_bridge_health: Mutex<HashMap<String, NativeBridgeHealth>>,
     recent_native_bridge_disconnects: Mutex<VecDeque<RecentNativeBridgeDisconnect>>,
     last_registered_bridge_id: Mutex<Option<String>>,
-    cloud_actor: Option<SupervisorCloudActor>,
     sessions: Arc<Mutex<HashMap<String, BrowserSessionRecord>>>,
     mcp_cancelled: Mutex<HashMap<String, Instant>>,
     run_store: RunStore,
@@ -216,22 +213,12 @@ pub(crate) struct SupervisorState {
     shutdown: AtomicBool,
 }
 
-struct LocalRunGuard {
-    state: Arc<SupervisorState>,
-    run_id: String,
-}
-
-impl Drop for LocalRunGuard {
-    fn drop(&mut self) {
-        self.state.control.end_run_if(Some(&self.run_id));
-    }
-}
-
 struct SessionOpenGuard {
     sessions: Arc<Mutex<HashMap<String, BrowserSessionRecord>>>,
     session_id: String,
     bridge: Option<NativeHostBridge>,
     supervisor_boot_id: String,
+    agent_session: bool,
     armed: bool,
 }
 
@@ -250,6 +237,7 @@ impl Drop for SessionOpenGuard {
         let session_id = self.session_id.clone();
         let bridge = self.bridge.clone();
         let supervisor_boot_id = self.supervisor_boot_id.clone();
+        let agent_session = self.agent_session;
         tokio::spawn(async move {
             if let Some(bridge) = bridge {
                 let request = json!({
@@ -258,7 +246,7 @@ impl Drop for SessionOpenGuard {
                     "method":"native_host.extension_call",
                     "params":{
                         "cmd":"session_close",
-                        "payload":{"session_id":session_id},
+                        "payload":{"session_id":session_id,"agent_session":agent_session},
                         "req_id":format!("orphan-close-{}", Uuid::new_v4()),
                         "timeout_ms":2_000,
                         "supervisor_bridge_id":bridge.id,
@@ -271,7 +259,6 @@ impl Drop for SessionOpenGuard {
                         log::warn!(
                             "orphan session close could not be queued for {session_id}: {error:#}"
                         );
-                        return;
                     }
                 }
             }
@@ -394,6 +381,7 @@ struct NativeHostBridgeMetadata {
     extension_build_signature: Option<Value>,
     bridge_contract_version: Option<u64>,
     extension_worker_boot_id: Option<String>,
+    extension_queue_id: Option<String>,
     browser_diagnostics: Option<Value>,
     /// The extension checks in and claims server jobs itself (BFL-T-0037): the fleet loop skips
     /// this browser. Read from every ping, so a later hello without it brings the loop back.
@@ -556,6 +544,11 @@ impl NativeHostBridgeMetadata {
             .and_then(Value::as_str)
             .filter(|value| !value.trim().is_empty())
             .map(str::to_string);
+        self.extension_queue_id = ping_response
+            .pointer("/result/extension_queue_id")
+            .and_then(Value::as_str)
+            .filter(|id| !id.trim().is_empty())
+            .map(str::to_owned);
         self.browser_diagnostics = ping_response
             .pointer("/result/browser_diagnostics")
             .filter(|value| !value.is_null())
@@ -816,6 +809,10 @@ impl BrowserSessionLifecycle {
 
     fn is_fleet(&self) -> bool {
         self.origin.as_deref() == Some("fleet")
+    }
+
+    fn is_agent(&self) -> bool {
+        !matches!(self.origin.as_deref(), Some("fleet" | "fleet_whoami"))
     }
 
     fn add_to(&self, params: &mut Value) {
@@ -1534,11 +1531,11 @@ impl SupervisorState {
             supervisor_boot_id,
             bridge_epoch_counter: AtomicU64::new(0),
             native_bridges: Mutex::new(HashMap::new()),
+            job_routes: jobs::Routes::default(),
             native_bridge_pending: Mutex::new(HashMap::new()),
             native_bridge_health: Mutex::new(HashMap::new()),
             recent_native_bridge_disconnects: Mutex::new(VecDeque::new()),
             last_registered_bridge_id: Mutex::new(None),
-            cloud_actor: None,
             sessions: Arc::new(Mutex::new(HashMap::new())),
             mcp_cancelled: Mutex::new(HashMap::new()),
             run_store,
@@ -1548,12 +1545,6 @@ impl SupervisorState {
             token: OnceLock::new(),
             shutdown: AtomicBool::new(false),
         }
-    }
-
-    fn with_cloud_actor(config: SupervisorConfig, cloud_actor: SupervisorCloudActor) -> Self {
-        let mut state = Self::new(config);
-        state.cloud_actor = Some(cloud_actor);
-        state
     }
 
     async fn native_bridge_count(&self) -> usize {
@@ -1635,143 +1626,6 @@ impl SupervisorState {
             }
         }
         Err(anyhow!("workflow not found: {workflow_id}"))
-    }
-
-    async fn start_local_run(
-        self: &Arc<Self>,
-        workflow_id: &str,
-        raw_params: Value,
-    ) -> Result<Value> {
-        if self.control.paused() {
-            return Err(anyhow!(AUTOMATION_PAUSED_MESSAGE));
-        }
-        let path = self.resolve_local_workflow(workflow_id)?;
-        if let Some(note) = crate::fleet_catalog::paused_note(&path) {
-            tracing::warn!("{note}");
-        }
-        let params: HashMap<String, String> = raw_params
-            .as_object()
-            .into_iter()
-            .flatten()
-            .map(|(k, v)| {
-                (
-                    k.clone(),
-                    v.as_str()
-                        .map(str::to_string)
-                        .unwrap_or_else(|| v.to_string()),
-                )
-            })
-            .collect();
-        let workflow = load_workflow_for_run(&path.to_string_lossy(), &params)?;
-        let resolved_id = workflow
-            .runtime_context
-            .as_ref()
-            .map(|x| x.workflow_id.clone())
-            .unwrap_or_else(|| workflow_id.to_string());
-        let total = workflow.steps.len();
-        let run_id = format!("local-{}", Uuid::new_v4());
-        let started_at = chrono::Utc::now().timestamp_millis();
-        if let Err(current) = self.control.try_begin_run(
-            run_id.clone(),
-            resolved_id.clone(),
-            "local_cli".into(),
-            total,
-        ) {
-            if current.run_id == crate::supervisor_control::SUPERVISOR_SHUTTING_DOWN_RUN_ID {
-                return Err(anyhow!("supervisor is shutting down for maintenance"));
-            }
-            return Err(anyhow!(
-                "a run is already in progress: {} ({}ms elapsed); cancel with `rzn-browser supervisor call runs.cancel --params '{{\"run_id\":\"{}\"}}'`",
-                current.run_id,
-                current.started.elapsed().as_millis(),
-                current.run_id
-            ));
-        }
-        let guard = LocalRunGuard {
-            state: self.clone(),
-            run_id: run_id.clone(),
-        };
-        let response_run_id = run_id.clone();
-        tokio::spawn(async move {
-            if let Err(error) = guard
-                .state
-                .finish_local_run(
-                    path,
-                    raw_params,
-                    params,
-                    workflow,
-                    run_id,
-                    resolved_id,
-                    started_at,
-                )
-                .await
-            {
-                log::warn!("local workflow finalization failed: {error:#}");
-            }
-        });
-        Ok(json!({"run_id":response_run_id}))
-    }
-
-    async fn finish_local_run(
-        &self,
-        path: PathBuf,
-        raw_params: Value,
-        params: HashMap<String, String>,
-        workflow: LoadedWorkflow,
-        run_id: String,
-        resolved_id: String,
-        started_at: i64,
-    ) -> Result<()> {
-        let transport = ControlTransport { state: self };
-        let sink = ControlSink {
-            control: &self.control,
-        };
-        let opts = RunOptions {
-            run_id: run_id.clone(),
-            workflow_hash: workflow_file_hash(&path).ok(),
-            params,
-            deadline: Some(LOCAL_RUN_DEADLINE),
-            session: SessionSpec {
-                origin: Some("local_cli".to_string()),
-                ..SessionSpec::default()
-            },
-            snapshot_mode: SnapshotMode::OnError,
-            workflow_path: path.to_string_lossy().into_owned(),
-            artifacts_dir: Some(self.run_store.artifacts_dir(&run_id)),
-        };
-        let mut result = execute_workflow(&transport, &sink, workflow, opts).await;
-        // A browser step may itself return a RunResult-shaped payload. The
-        // local supervisor owns this run's identity, so nested transport IDs
-        // must not replace the ID announced to the UI and progress tracker.
-        result.run_id = run_id.clone();
-        result.workflow_id = resolved_id.clone();
-        if result.status != rzn_contracts::workflow::RunStatus::Succeeded
-            && result.failure_summary.is_none()
-        {
-            let error = result.error.as_ref();
-            result.failure_summary = Some(crate::workflow_health::failure_summary(
-                &workflow_file_hash(&path).unwrap_or_default(),
-                None,
-                error.map_or("unknown", |e| e.code.as_str()),
-                error.map_or("workflow failed", |e| e.message.as_str()),
-            ));
-        }
-        let hash = workflow_file_hash(&path).ok();
-        if let Err(error) = self.run_store.append(crate::run_store::AppendRun {
-            origin: "local_cli",
-            workflow_hash: hash.as_deref(),
-            started_at,
-            ended_at: chrono::Utc::now().timestamp_millis(),
-            params: &raw_params,
-            result: &result,
-        }) {
-            log::warn!("failed to persist completed local run {run_id}: {error:#}");
-            return Ok(());
-        }
-        if let Err(error) = self.control.refresh_snapshot_cache(&self.run_store) {
-            log::warn!("failed to refresh run snapshot cache for {run_id}: {error:#}");
-        }
-        Ok(())
     }
 
     async fn current_native_bridge(&self) -> Option<NativeHostBridge> {
@@ -2240,6 +2094,7 @@ impl SupervisorState {
                 self.start_local_run(
                     &id,
                     params.get("params").cloned().unwrap_or_else(|| json!({})),
+                    params.get("browser_target").cloned(),
                 )
                 .await
             }
@@ -2256,8 +2111,12 @@ impl SupervisorState {
                     .run_store
                     .read_params(id)?
                     .ok_or_else(|| anyhow!("stored params not found: {id}"))?;
-                self.start_local_run(&record.workflow_id, replay_params)
-                    .await
+                self.start_local_run(
+                    &record.workflow_id,
+                    replay_params,
+                    params.get("browser_target").cloned(),
+                )
+                .await
             }
             "capture.page" => capture::page(self, params).await,
             "capture.flush" => capture::flush(self).await,
@@ -2282,6 +2141,9 @@ impl SupervisorState {
     // FLA-T-0003: `pub(crate)` so the fleet loop's in-process transport can call it.
     pub(crate) async fn dispatch(&self, method: &str, params: Value) -> Result<Value> {
         match method {
+            "job.submit" | "job.status" | "job.cancel" | "job.events" => {
+                self.dispatch_job(method, params).await
+            }
             "runtime.hello" | "runtime.status" => Ok(self.runtime_status().await),
             "browser.targets" => Ok(self.browser_targets().await),
             "browser.cancel_pending" => Err(anyhow!(
@@ -2344,14 +2206,40 @@ impl SupervisorState {
                 self.control.end_run_if(Some(run_id));
                 Ok(json!({"ok": true}))
             }
-            "runtime.ensure_ready" => self.ensure_ready(params).await,
-            "runtime.heal" => self.runtime_heal(params).await,
-            "cloud.status" => Ok(self.cloud_status().await),
-            "cloud.set_config" => self.cloud_set_config(params).await,
-            "cloud.clear_config" => self.cloud_clear_config().await,
+            "runtime.ensure_ready" | "runtime.heal" => {
+                // Only workflow clients request a whole-job preflight. Keep
+                // the raw ping in the reply for the CLI's own version check.
+                let job_preflight = params.get("whole_jobs").is_some();
+                let ready = if method == "runtime.ensure_ready" {
+                    self.ensure_ready(params).await?
+                } else {
+                    self.runtime_heal(params).await?
+                };
+                if job_preflight {
+                    let _ = self.check_job_version(&ready).await;
+                }
+                Ok(ready)
+            }
             // FLA-T-0003, BFL-T-0027: fleet loops (one per browser) and the Account page.
-            m if m.starts_with("fleet.") => Box::pin(crate::supervisor_fleet::fleet_rpc(m, &params)).await,
-            m if m.starts_with("account.") => Box::pin(crate::fleet_cli::signin::account_rpc(m, &params)).await,
+            "fleet.status" => Ok(crate::supervisor_control::scrubbed_fleet_status(
+                &crate::supervisor_fleet::fleet_status_rpc(&params),
+                &crate::supervisor_control::DiagnosticScrubber::open(&self.paths.app_base),
+            )),
+            m if m.starts_with("fleet.") => {
+                Box::pin(crate::supervisor_fleet::fleet_rpc(m, &params)).await
+            }
+            "account.status" => {
+                let mut status =
+                    Box::pin(crate::fleet_cli::signin::account_rpc(method, &params)).await?;
+                status["fleet"] = crate::supervisor_control::scrubbed_fleet_status(
+                    &status["fleet"],
+                    &crate::supervisor_control::DiagnosticScrubber::open(&self.paths.app_base),
+                );
+                Ok(status)
+            }
+            m if m.starts_with("account.") => {
+                Box::pin(crate::fleet_cli::signin::account_rpc(m, &params)).await
+            }
             "runs.list" => {
                 let filter: RunListFilter =
                     serde_json::from_value(params).context("invalid runs.list filters")?;
@@ -2368,13 +2256,19 @@ impl SupervisorState {
                         Ok(json!({ "ok": true, "record": record, "result": result }))
                     }
                     None => {
-                        let running = self.control.running_run(run_id);
+                        let running = self
+                            .job_routes
+                            .active()
+                            .await
+                            .into_iter()
+                            .find(|run| run["run_id"] == run_id)
+                            .unwrap_or_else(|| self.control.running_run(run_id));
                         if running.get("run_id").and_then(Value::as_str) == Some(run_id) {
                             Ok(json!({"ok":true,"record":{
                                 "run_id":run_id,
                                 "workflow_id":running["workflow_id"],
                                 "origin":running["origin"],
-                                "status":"running",
+                                "status":running.get("status").and_then(Value::as_str).unwrap_or("running"),
                                 "elapsed_ms":running["elapsed_ms"],
                                 "step_index":running["step_index"],
                                 "step_total":running["step_total"]
@@ -2400,6 +2294,9 @@ impl SupervisorState {
             ),
             "automation.resume" => self.control.resume(),
             "runs.cancel" => {
+                if let Some(result) = self.cancel_whole_job(&params).await? {
+                    return Ok(result);
+                }
                 let pending_guard = self.native_bridge_pending.lock().await;
                 let mut result = self
                     .control
@@ -2456,20 +2353,34 @@ impl SupervisorState {
                     .ok_or_else(|| anyhow!("missing run_id"))?;
                 crate::supervisor_control::failure_context(&self.paths.app_base, id)
             }
-            "status.snapshot" => crate::supervisor_control::status_snapshot(
-                &self.run_store,
-                &self.control,
-                self.has_native_bridge().await,
-                self.has_extension_connection().await,
-                crate::supervisor_fleet::fleet_status_rpc(&json!({})),
-            ),
+            "status.snapshot" => {
+                let mut snapshot = crate::supervisor_control::status_snapshot(
+                    &self.run_store,
+                    &self.control,
+                    self.has_native_bridge().await,
+                    self.has_extension_connection().await,
+                    crate::supervisor_fleet::fleet_status_rpc(&json!({})),
+                )?;
+                self.add_job_snapshot(&mut snapshot).await;
+                Ok(snapshot)
+            }
             "status.snapshot.refresh" => {
                 self.control.refresh_snapshot_cache(&self.run_store)?;
                 Ok(json!({"ok": true}))
             }
-            "logs.tail" => Ok(
-                json!({"entries":self.control.logs.tail(params.get("limit").and_then(Value::as_u64).unwrap_or(100) as usize,params.get("level").and_then(Value::as_str),params.get("component").and_then(Value::as_str),params.get("run_id").and_then(Value::as_str))}),
-            ),
+            "logs.tail" => {
+                let entries = self.control.logs.tail(
+                    params.get("limit").and_then(Value::as_u64).unwrap_or(100) as usize,
+                    params.get("level").and_then(Value::as_str),
+                    params.get("component").and_then(Value::as_str),
+                    params.get("run_id").and_then(Value::as_str),
+                );
+                let scrubber =
+                    crate::supervisor_control::DiagnosticScrubber::open(&self.paths.app_base);
+                Ok(
+                    json!({"entries": crate::supervisor_control::diagnostic_logs(entries, &scrubber)}),
+                )
+            }
             "diagnostics.export" => crate::supervisor_control::export_diagnostics(
                 &self.paths.app_base,
                 &self.run_store,
@@ -2574,8 +2485,7 @@ impl SupervisorState {
             "native_host_bridge": {
                 "connected": self.has_native_bridge().await,
                 "health": self.native_bridge_health_json().await
-            },
-            "cloud": self.cloud_status().await
+            }
         })
     }
 
@@ -3275,41 +3185,33 @@ impl SupervisorState {
         }))
     }
 
-    async fn cloud_status(&self) -> Value {
-        let native_host_bridge_connected = self.has_native_bridge().await;
-        match self.cloud_actor.as_ref() {
-            Some(actor) => actor.status(native_host_bridge_connected).await,
-            None => supervisor_cloud::disabled_status(native_host_bridge_connected),
-        }
-    }
-
-    async fn cloud_set_config(&self, params: Value) -> Result<Value> {
-        let Some(actor) = self.cloud_actor.as_ref() else {
-            return Err(anyhow!(
-                "Supervisor cloud actor is not started in this process"
-            ));
-        };
-        let native_host_bridge_connected = self.has_native_bridge().await;
-        actor
-            .apply_config_value(params, native_host_bridge_connected)
-            .await
-    }
-
-    async fn cloud_clear_config(&self) -> Result<Value> {
-        let Some(actor) = self.cloud_actor.as_ref() else {
-            return Err(anyhow!(
-                "Supervisor cloud actor is not started in this process"
-            ));
-        };
-        let native_host_bridge_connected = self.has_native_bridge().await;
-        actor.clear_config(native_host_bridge_connected).await
-    }
-
     async fn try_dispatch_supervisor_browser_tool(
         &self,
         name: &str,
         params: Value,
     ) -> Result<Option<Value>> {
+        const UPDATE_CLI: &str =
+            "Please update rzn-browser and its native host to run whole workflow jobs, then retry.";
+        // An old CLI ignores a missing session ID but stops on transport
+        // errors. Refuse before it can open a tab.
+        if name == "browser.session_open"
+            && params["origin"] == "cli"
+            && !params["run_id"].is_null()
+        {
+            return Err(anyhow!("whole_job_required: {UPDATE_CLI}"));
+        }
+        if name == "browser.execute_step"
+            && (!params["workflow_id"].is_null() || !params["workflow_version"].is_null())
+        {
+            return Ok(Some(with_run_result(
+                name,
+                json!({
+                    "ok":false, "success":false, "error_code":"whole_job_required",
+                    "error":UPDATE_CLI, "error_msg":UPDATE_CLI
+                }),
+                true,
+            )));
+        }
         if let Some(blocked) = enforce_manifest_side_effect_policy(name, &params) {
             return Ok(Some(blocked));
         }
@@ -3320,7 +3222,7 @@ impl SupervisorState {
             "browser.targets" => Ok(Some(self.browser_targets().await)),
             "browser.poll_events" => self.try_poll_events(params).await,
             "browser.snapshot" => {
-                self.try_call_native_bridge("get_dom_snapshot", params)
+                self.try_agent_bridge("get_dom_snapshot", params, None, None)
                     .await
             }
             "browser.execute_step" => self.try_execute_step(params).await,
@@ -3347,6 +3249,7 @@ impl SupervisorState {
     async fn try_session_open(&self, params: Value) -> Result<Option<Value>> {
         let mut params = params;
         let lifecycle = BrowserSessionLifecycle::from_session_open(&params);
+        let agent_session = lifecycle.is_agent();
         let target = normalized_bridge_target_from_params(&mut params)?;
         let Some(resolved_target) = self.resolve_native_bridge_target(&target, true).await? else {
             return Ok(None);
@@ -3374,10 +3277,10 @@ impl SupervisorState {
         let mut guard = SessionOpenGuard {
             sessions: self.sessions.clone(),
             session_id: session_id.clone(),
-            bridge: requested_url
-                .as_ref()
-                .map(|_| resolved_target.bridge.clone()),
+            bridge: (agent_session || requested_url.is_some())
+                .then(|| resolved_target.bridge.clone()),
             supervisor_boot_id: self.supervisor_boot_id.clone(),
+            agent_session,
             armed: true,
         };
         self.sessions
@@ -3389,6 +3292,50 @@ impl SupervisorState {
                 "browser.session_open",
                 json!({
                     "ok":false,"success":false,"error_code":"REQUEST_CANCELLED","error":"request cancelled before session open"
+                }),
+                true,
+            )));
+        }
+        if agent_session {
+            let mut request = json!({"session_id":session_id,"agent_session":true});
+            if let Some(url) = &requested_url {
+                request["url"] = json!(url);
+            }
+            for key in ["idle_timeout_ms", "idleTimeoutMs", "tab_ref", "tab_id", "current_tab_id", "mcp_request_id"] {
+                if let Some(value) = params.get(key) {
+                    request[key] = value.clone();
+                }
+            }
+            let Some(extension) = self.try_call_native_bridge("session_open", request).await? else {
+                return Ok(None);
+            };
+            if !response_success(&extension) {
+                self.sessions.lock().await.remove(&session_id);
+                guard.disarm();
+                let mut response = extension;
+                response["ok"] = json!(false);
+                if response.get("error").is_none() {
+                    response["error"] = response["error_msg"].clone();
+                }
+                return Ok(Some(response));
+            }
+            let queued = extension["result"].clone();
+            if queued["session_id"].as_str() != Some(&session_id) {
+                return Err(anyhow!("Extension returned an invalid agent session acknowledgment; update the extension and retry"));
+            }
+            if self.mcp_request_cancelled(&params).await {
+                return Ok(Some(with_run_result("browser.session_open", bridge_cancelled_response("session_open"), true)));
+            }
+            guard.disarm();
+            return Ok(Some(with_run_result(
+                "browser.session_open",
+                json!({
+                    "ok":true,
+                    "session_id":session_id,
+                    "queue_position":queued["queue_position"],
+                    "url":requested_url.unwrap_or_default(),
+                    "browser_session":session_record.target_json(),
+                    "resolved_browser_target":resolved_target_json
                 }),
                 true,
             )));
@@ -3450,6 +3397,7 @@ impl SupervisorState {
             session_id: session_id.clone(),
             bridge: None,
             supervisor_boot_id: self.supervisor_boot_id.clone(),
+            agent_session: false,
             armed: true,
         };
 
@@ -3459,11 +3407,14 @@ impl SupervisorState {
             .await
             .get(&session_id)
             .map(|session| session.lifecycle.clone());
-        if let Some(lifecycle) = lifecycle.filter(BrowserSessionLifecycle::is_fleet) {
+        if let Some(lifecycle) = lifecycle.as_ref().filter(|lifecycle| lifecycle.is_fleet()) {
             lifecycle.add_to(&mut params);
             let failed = params.get("outcome").and_then(Value::as_str) == Some("failed");
             params["keep_window"] =
                 Value::Bool(failed && self.settings.get().fleet_keep_window_on_failure);
+        }
+        if lifecycle.as_ref().is_some_and(BrowserSessionLifecycle::is_agent) {
+            params["agent_session"] = json!(true);
         }
 
         // Best-effort: ask the extension to close the dedicated tab/window so
@@ -3550,7 +3501,7 @@ impl SupervisorState {
                 true,
             )));
         }
-        match self.try_call_native_bridge("execute_step", params).await {
+        match self.try_agent_bridge("execute_step", params, None, None).await {
             Ok(value) => Ok(value),
             Err(err) if is_native_bridge_transient_dispatch_error(&err.to_string()) => {
                 let message = err.to_string();
@@ -3585,7 +3536,10 @@ impl SupervisorState {
                 cmd
             ));
         }
-        let payload = params.get("payload").cloned().unwrap_or_else(|| json!({}));
+        let mut payload = params.get("payload").cloned().unwrap_or_else(|| json!({}));
+        if let Some(session_id) = session_id_from_params(&params) {
+            payload["session_id"] = json!(session_id);
+        }
         let data = Some(static_command_forward_data(&params));
         let timeout_ms_override = params
             .get("timeout_ms")
@@ -3599,13 +3553,11 @@ impl SupervisorState {
             .map(str::to_string);
 
         let Some(response) = self
-            .try_call_native_bridge_raw_with_target(
+            .try_agent_bridge(
                 cmd,
                 payload,
                 data,
-                timeout_ms_override,
-                req_id_override,
-                target,
+                Some((target, timeout_ms_override, req_id_override)),
             )
             .await?
         else {
@@ -3613,6 +3565,60 @@ impl SupervisorState {
         };
 
         Ok(Some(with_run_result(cmd, response, true)))
+    }
+
+    async fn try_agent_bridge(
+        &self,
+        cmd: &str,
+        mut payload: Value,
+        mut data: Option<Value>,
+        routing: Option<(BridgeTarget, Option<u64>, Option<String>)>,
+    ) -> Result<Option<Value>> {
+        let session_id = session_id_from_params(&payload)
+            .or_else(|| data.as_ref().and_then(session_id_from_params));
+        let lifecycle = if let Some(id) = &session_id {
+            self.sessions.lock().await.get(id).map(|session| session.lifecycle.clone())
+        } else {
+            None
+        };
+        if let Some(id) = &session_id {
+            if lifecycle.is_none() {
+                return Ok(Some(with_run_result(cmd, json!({
+                    "ok":false,"success":false,"error_code":"session_lost",
+                    "error":"Open a new browser session before retrying.",
+                    "error_msg":"Open a new browser session before retrying."
+                }), true)));
+            }
+            payload["session_id"] = json!(id);
+        }
+        if lifecycle.as_ref().is_none_or(BrowserSessionLifecycle::is_agent) {
+            payload["agent_session"] = json!(true);
+            if let Some(data) = data.as_mut() {
+                data["agent_session"] = json!(true);
+                if let Some(id) = &session_id {
+                    data["session_id"] = json!(id);
+                }
+            }
+        }
+
+        let (mut target, timeout, req_id) = match routing {
+            Some(routing) => routing,
+            None => (normalized_bridge_target_from_params(&mut payload)?, None, None),
+        };
+        if target == BridgeTarget::Default {
+            if let Some(id) = &session_id {
+                target = BridgeTarget::SessionId(id.clone());
+            }
+        }
+        let result = self.try_call_native_bridge_raw_with_target(cmd, payload, data, timeout, req_id, target).await?;
+        if let Some(value) = &result {
+            if value["error_code"] == "session_lost" {
+                if let Some(id) = &session_id {
+                    self.sessions.lock().await.remove(id);
+                }
+            }
+        }
+        Ok(result)
     }
 
     async fn try_call_native_bridge(&self, cmd: &str, params: Value) -> Result<Option<Value>> {
@@ -3700,7 +3706,13 @@ impl SupervisorState {
         let bridge = resolved_target.bridge.clone();
         let resolved_target_json = resolved_target.to_json();
         let mut active_resolved_target_json = resolved_target_json.clone();
-        inject_resolved_browser_target(&mut payload, resolved_target_json.clone());
+        // Job contracts are strict: routing metadata belongs to the transport.
+        if !matches!(
+            cmd,
+            "job_submit" | "job_status" | "job_cancel" | "job_artifact_read"
+        ) {
+            inject_resolved_browser_target(&mut payload, resolved_target_json.clone());
+        }
         let mut active_bridge_id = bridge.id.clone();
         let mut active_bridge_epoch = bridge.epoch;
 
@@ -3747,6 +3759,9 @@ impl SupervisorState {
             .and_then(value_id_string)
             .unwrap_or_default();
         let bytes = serde_json::to_vec(&request)?;
+        if cmd == "job_submit" {
+            rzn_contracts::job::check_job_frame_size(bytes.len())?;
+        }
         let cancelled = self.mcp_cancelled.lock().await;
         let mut pending = self.native_bridge_pending.lock().await;
         if mcp_request_id
@@ -3941,6 +3956,10 @@ impl SupervisorState {
         };
 
         if let Some(error) = response.get("error") {
+            if matches!(cmd, "job_submit" | "job_status" | "job_cancel") && error["code"] == -32006
+            {
+                return Ok(Some(bridge_queue_full_response(cmd, &active_bridge_id)));
+            }
             let error_message = native_host_bridge_error_message(error);
             if let Some(cause) = native_host_bridge_transport_error_cause(error) {
                 let step_timeout = cmd != "ping" && cause == READINESS_CAUSE_ZOMBIE_NATIVE_HOST;
@@ -3967,6 +3986,14 @@ impl SupervisorState {
             return Err(anyhow!("Native-host extension bridge error: {}", error));
         }
         let mut result = response.get("result").cloned().unwrap_or(response);
+        if matches!(
+            cmd,
+            "job_submit" | "job_status" | "job_cancel" | "job_artifact_read"
+        ) {
+            // The strict JobMessage (and its hashed result fields) cannot carry
+            // browser metadata or a synthetic native step RunResult.
+            return Ok(Some(result));
+        }
         inject_resolved_browser_target(&mut result, active_resolved_target_json);
         inject_tab_ref_from_browser_target(&mut result);
         inherit_run_context_from_params(&mut result, &payload);
@@ -4063,6 +4090,7 @@ impl SupervisorState {
         };
 
         self.drain_native_bridge_pending(id).await;
+        self.job_routes.disconnected(id).await;
         self.mark_sessions_for_disconnected_bridge(id).await;
         let disconnected_health = self.native_bridge_health.lock().await.remove(id);
         if let Some(mut health) = disconnected_health {
@@ -4553,107 +4581,8 @@ impl SupervisorState {
         }
         false
     }
-
-    async fn dispatch_cloud_command_to_extension(
-        &self,
-        envelope: &CloudCommandEnvelope,
-        default_request_timeout_ms: u64,
-    ) -> CloudCommandResult {
-        match self
-            .dispatch_cloud_command_to_extension_inner(envelope, default_request_timeout_ms)
-            .await
-        {
-            Ok(result) => result,
-            Err(error) => cloud_error_command_result(envelope, error.to_string()),
-        }
-    }
-    async fn dispatch_cloud_command_to_extension_inner(
-        &self,
-        envelope: &CloudCommandEnvelope,
-        default_request_timeout_ms: u64,
-    ) -> Result<CloudCommandResult> {
-        let command = envelope
-            .payload
-            .command
-            .as_ref()
-            .ok_or_else(|| anyhow!("browser_command payload missing command object"))?;
-        let payload = cloud_command_payload(envelope, command);
-        let timeout_ms = supervisor_cloud::compute_request_timeout_ms(
-            envelope.deadline_ms,
-            default_request_timeout_ms,
-            EXTENSION_BRIDGE_GRACE_MS,
-        );
-        let Some(response) = self
-            .try_call_native_bridge_raw(
-                command.cmd.as_str(),
-                payload,
-                command.data.clone(),
-                Some(timeout_ms),
-                Some(envelope.command_id.clone()),
-            )
-            .await?
-        else {
-            return Err(anyhow!(
-                "Native-host bridge is not connected for cloud command"
-            ));
-        };
-        Ok(cloud_command_result_from_response(envelope, response))
-    }
 }
 
-struct ControlTransport<'a> {
-    state: &'a SupervisorState,
-}
-#[async_trait::async_trait]
-impl StepTransport for ControlTransport<'_> {
-    fn cancelled(&self) -> bool {
-        self.state.control.cancel_requested()
-    }
-
-    async fn call(
-        &self,
-        method: &str,
-        params: Value,
-        timeout_ms: u64,
-    ) -> std::result::Result<Value, TransportError> {
-        if method == "browser.execute_step" && self.state.control.cancel_requested() {
-            return Err(TransportError::Call(anyhow!("run cancelled before step")));
-        }
-        let call = self.state.dispatch(method, params);
-        tokio::pin!(call);
-        if method == "browser.execute_step" {
-            let cancelled = async {
-                while !self.state.control.cancel_requested() {
-                    tokio::time::sleep(Duration::from_millis(50)).await;
-                }
-            };
-            tokio::pin!(cancelled);
-            let watchdog = tokio::time::sleep(Duration::from_millis(timeout_ms));
-            tokio::pin!(watchdog);
-            return tokio::select! {
-                result = &mut call => result.map_err(TransportError::Call),
-                _ = &mut cancelled => Err(TransportError::Call(anyhow!("run cancelled during step"))),
-                _ = &mut watchdog, if timeout_ms > 0 => Err(TransportError::Timeout),
-            };
-        }
-        if timeout_ms == 0 {
-            call.await.map_err(TransportError::Call)
-        } else {
-            match tokio::time::timeout(Duration::from_millis(timeout_ms), call).await {
-                Ok(v) => v.map_err(TransportError::Call),
-                Err(_) => Err(TransportError::Timeout),
-            }
-        }
-    }
-}
-struct ControlSink<'a> {
-    control: &'a SupervisorControl,
-}
-impl RunEventSink for ControlSink<'_> {
-    fn on_step_start(&self, idx: usize, total: usize, _id: &str, _kind: &str) {
-        self.control.step(idx, total);
-    }
-}
 fn workflow_file_hash(path: &Path) -> Result<String> {
     Ok(hex::encode(Sha256::digest(std::fs::read(path)?)))
 }
@@ -4874,132 +4803,6 @@ pub(crate) fn fleet_run_notice_payload(
         payload["error_class"] = json!(class);
     }
     payload
-}
-
-fn cloud_command_payload(envelope: &CloudCommandEnvelope, command: &CloudBrowserCommand) -> Value {
-    let mut payload = command.payload.clone().unwrap_or_else(|| json!({}));
-    if let Some(obj) = payload.as_object_mut() {
-        obj.entry("session_id".to_string())
-            .or_insert_with(|| Value::String(envelope.session_id.clone()));
-    } else {
-        payload = json!({
-            "session_id": envelope.session_id.clone(),
-            "value": payload
-        });
-    }
-    payload
-}
-
-fn cloud_command_result_from_response(
-    envelope: &CloudCommandEnvelope,
-    response: Value,
-) -> CloudCommandResult {
-    let success = response_success(&response)
-        || response
-            .pointer("/result/success")
-            .and_then(|value| value.as_bool())
-            .unwrap_or(false);
-    let error_message = response
-        .get("error_msg")
-        .and_then(|value| value.as_str())
-        .or_else(|| response.get("error").and_then(|value| value.as_str()))
-        .or_else(|| {
-            response
-                .pointer("/error/message")
-                .and_then(|value| value.as_str())
-        })
-        .map(str::to_string);
-    let capabilities = response
-        .get("capabilities")
-        .or_else(|| response.pointer("/result/capabilities"))
-        .cloned()
-        .and_then(|value| serde_json::from_value::<Capabilities>(value).ok());
-    CloudCommandResult {
-        version: CLOUD_CONTRACT.to_string(),
-        message_type: "command.result".to_string(),
-        actor_id: envelope.actor_id.clone(),
-        run_id: envelope.run_id.clone(),
-        session_id: envelope.session_id.clone(),
-        command_id: envelope.command_id.clone(),
-        lease_id: envelope.lease_id.clone(),
-        success,
-        finished_at_ms: now_ms(),
-        trace_id: envelope.trace_id.clone(),
-        result: Some(BrowserActionResult {
-            success,
-            error_code: response
-                .get("error_code")
-                .or_else(|| response.pointer("/error/code"))
-                .and_then(|value| value.as_str())
-                .map(str::to_string),
-            error: error_message.clone(),
-            current_url: response
-                .get("current_url")
-                .or_else(|| response.pointer("/result/current_url"))
-                .and_then(|value| value.as_str())
-                .map(str::to_string),
-            current_tab_id: response
-                .get("current_tab_id")
-                .or_else(|| response.pointer("/result/current_tab_id"))
-                .and_then(|value| value.as_u64())
-                .and_then(|value| u32::try_from(value).ok()),
-            current_tab_ref: current_tab_ref_from_response(&response),
-            dom_hash: response
-                .get("dom_hash")
-                .or_else(|| response.pointer("/result/dom_hash"))
-                .and_then(|value| value.as_str())
-                .map(str::to_string),
-            dom_snapshot: None,
-            capabilities,
-            raw: Some(response),
-        }),
-        error: error_message,
-    }
-}
-
-fn current_tab_ref_from_response(response: &Value) -> Option<String> {
-    response
-        .get("current_tab_ref")
-        .or_else(|| response.get("tab_ref"))
-        .or_else(|| response.pointer("/result/current_tab_ref"))
-        .or_else(|| response.pointer("/result/tab_ref"))
-        .and_then(Value::as_str)
-        .map(str::to_string)
-}
-
-fn cloud_error_command_result(
-    envelope: &CloudCommandEnvelope,
-    error: impl Into<String>,
-) -> CloudCommandResult {
-    let error = error.into();
-    CloudCommandResult {
-        version: CLOUD_CONTRACT.to_string(),
-        message_type: "command.result".to_string(),
-        actor_id: envelope.actor_id.clone(),
-        run_id: envelope.run_id.clone(),
-        session_id: envelope.session_id.clone(),
-        command_id: envelope.command_id.clone(),
-        lease_id: envelope.lease_id.clone(),
-        success: false,
-        finished_at_ms: now_ms(),
-        trace_id: envelope.trace_id.clone(),
-        result: Some(BrowserActionResult {
-            success: false,
-            error_code: Some("SUPERVISOR_CLOUD_ERROR".to_string()),
-            error: Some(error.clone()),
-            current_url: None,
-            current_tab_id: None,
-            current_tab_ref: None,
-            dom_hash: None,
-            dom_snapshot: None,
-            capabilities: None,
-            raw: Some(json!({
-                "runtime_owner": "supervisor",
-                "error": error
-            })),
-        }),
-        error: Some(error),
-    }
 }
 
 pub(crate) fn run_result_for_tool(tool_name: &str, response: &Value) -> Value {
@@ -5552,7 +5355,7 @@ fn sorted_strings(values: HashSet<String>) -> Vec<String> {
     values
 }
 
-fn now_ms() -> u64 {
+pub(super) fn now_ms() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|duration| duration.as_millis() as u64)
@@ -6038,8 +5841,7 @@ pub(crate) fn process_is_live(pid: u32) -> bool {
 }
 
 pub(crate) async fn serve(config: SupervisorConfig) -> Result<SupervisorServeReport> {
-    // Own this app base before recovering durable command receipts or starting
-    // any actor. A losing concurrent launch must not mutate the owner's state.
+    // A losing concurrent launch must not mutate the owner's state.
     let paths = SupervisorPaths::for_config(&config);
     let is_watcher_child = std::env::var_os(SUPERVISOR_WATCH_CHILD_ENV).is_some();
     let launch_gate_held = std::env::var_os(SUPERVISOR_LAUNCH_GATED_ENV).is_some();
@@ -6059,9 +5861,7 @@ pub(crate) async fn serve(config: SupervisorConfig) -> Result<SupervisorServeRep
     std::fs::create_dir_all(&paths.run_dir)?;
     let _process_lock = acquire_supervisor_process_lock(&paths)?;
     drop(transition);
-    let (cloud_dispatch_tx, cloud_dispatch_rx) = mpsc::unbounded_channel::<CloudDispatchRequest>();
-    let cloud_actor = supervisor_cloud::spawn_cloud_actor(cloud_dispatch_tx);
-    let state = Arc::new(SupervisorState::with_cloud_actor(config, cloud_actor));
+    let state = Arc::new(SupervisorState::new(config));
     if std::env::var_os(SUPERVISOR_WATCH_CHILD_ENV).is_some() {
         let state = state.clone();
         tokio::spawn(async move {
@@ -6104,10 +5904,6 @@ pub(crate) async fn serve(config: SupervisorConfig) -> Result<SupervisorServeRep
             .with(tracing_subscriber::fmt::layer().with_writer(std::io::stderr))
             .try_init();
     }
-    tokio::spawn(handle_cloud_dispatch_requests(
-        state.clone(),
-        cloud_dispatch_rx,
-    ));
     {
         let state = state.clone();
         tokio::spawn(async move {
@@ -6968,26 +6764,6 @@ const AUTOMATION_PAUSED_MESSAGE: &str = "automation is paused (the pause persist
 /// wedge the writer forever while frames pile up in the unbounded queue.
 const NATIVE_BRIDGE_WRITE_TIMEOUT: Duration = Duration::from_secs(10);
 
-async fn handle_cloud_dispatch_requests(
-    state: Arc<SupervisorState>,
-    mut rx: mpsc::UnboundedReceiver<CloudDispatchRequest>,
-) {
-    // Each command gets its own task: bridge calls are matched by request id, so one slow
-    // browser command must not hold later ones in the queue until their deadlines expire.
-    while let Some(request) = rx.recv().await {
-        let state = state.clone();
-        tokio::spawn(async move {
-            let result = state
-                .dispatch_cloud_command_to_extension(
-                    &request.envelope,
-                    request.default_request_timeout_ms,
-                )
-                .await;
-            let _ = request.respond_to.send(result);
-        });
-    }
-}
-
 /// Drains a bridge's outbound queue. Returns when the queue closes, a write fails, or a write
 /// exceeds `write_timeout`; on timeout the bridge is cleared so pending calls fail fast.
 async fn run_native_bridge_writer<W: tokio::io::AsyncWrite + Unpin>(
@@ -7106,6 +6882,27 @@ async fn handle_native_bridge_connection(
             Ok(value) => value,
             Err(_) => continue,
         };
+        if value["method"] == "native_host.job_message" && value.get("id").is_none() {
+            // Artifact fetches use this same socket. Process terminal frames
+            // off the reader; progress stays ordered and does no bridge I/O.
+            if value["params"]["message"]["type"] == "job_event" {
+                let _ = state
+                    .receive_job_message(&bridge_id, bridge_epoch, &value["params"])
+                    .await;
+            } else {
+                let state = state.clone();
+                let bridge_id = bridge_id.clone();
+                tokio::spawn(async move {
+                    if let Err(error) = state
+                        .receive_job_message(&bridge_id, bridge_epoch, &value["params"])
+                        .await
+                    {
+                        log::warn!("discarded native job notification: {error}");
+                    }
+                });
+            }
+            continue;
+        }
         if state
             .complete_native_bridge_response(&bridge_id, bridge_epoch, &value)
             .await
@@ -7740,6 +7537,9 @@ fn supervisor_request_timeout_ms(method: &str, params: &Value) -> u64 {
                     })
             })
         });
+    if matches!(method, "job.submit" | "runs.start" | "runs.replay") {
+        return supervisor_request_timeout_ms("runtime.heal", &json!({})) + REQUEST_TIMEOUT_MS;
+    }
     let default_timeout_ms = if method == "runtime.heal" {
         let probe_timeout_ms =
             bridge_probe_timeout_ms(params).saturating_add(BRIDGE_PROBE_TIMEOUT_GRACE_MS);
@@ -7795,6 +7595,646 @@ mod tests {
     use super::*;
     use tokio::io::AsyncWriteExt;
 
+    pub(super) mod whole_jobs {
+        use super::*;
+        use rzn_contracts::job::manifest_content_hash;
+
+        pub(in crate::supervisor) fn state() -> SupervisorState {
+            paired_state("paired")
+        }
+
+        fn paired_state(token: &str) -> SupervisorState {
+            let state = SupervisorState::new(SupervisorConfig {
+                app_base: Some(PathBuf::from(format!(
+                    "/tmp/rzj-{}",
+                    &Uuid::new_v4().to_string()[..8]
+                ))),
+            });
+            state.token.set(token.into()).unwrap();
+            state
+        }
+
+        fn request(id: &str, target: Value) -> Value {
+            let manifest = json!({"id":"example/read","steps":[]});
+            json!({"browser_target":target,"job":{"job_id":id,"workflow_id":manifest["id"],
+                "workflow_hash":manifest_content_hash(&manifest),"params":{"page":3},"options":{},
+                "manifest":manifest}})
+        }
+
+        pub(in crate::supervisor) async fn connect(
+            state: &SupervisorState,
+            id: &str,
+        ) -> mpsc::UnboundedReceiver<Vec<u8>> {
+            let (tx, rx) = mpsc::unbounded_channel();
+            register_bridge_with_identity_for_test(
+                state,
+                id,
+                tx,
+                &format!("profile-{id}"),
+                id,
+                "chrome-extension://aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa/",
+            )
+            .await;
+            rx
+        }
+
+        pub(in crate::supervisor) async fn submit(
+            state: &SupervisorState,
+            id: &str,
+            bridge: &str,
+            target: Value,
+            rx: &mut mpsc::UnboundedReceiver<Vec<u8>>,
+        ) -> Value {
+            let responder = acknowledge(state, bridge, rx);
+            let (reply, payload) =
+                tokio::join!(state.dispatch("job.submit", request(id, target)), responder);
+            assert_eq!(reply.unwrap()["status"], "running");
+            assert_eq!(payload["job"]["job_id"], id);
+            payload
+        }
+
+        pub(in crate::supervisor) async fn acknowledge(
+            state: &SupervisorState,
+            bridge: &str,
+            rx: &mut mpsc::UnboundedReceiver<Vec<u8>>,
+        ) -> Value {
+            reply_to_admission(state, bridge, rx, false).await
+        }
+
+        async fn reply_to_admission(
+            state: &SupervisorState,
+            bridge: &str,
+            rx: &mut mpsc::UnboundedReceiver<Vec<u8>>,
+            queue_full: bool,
+        ) -> Value {
+            let mut pinged = false;
+            loop {
+                let raw = timeout(Duration::from_secs(2), rx.recv())
+                    .await
+                    .unwrap()
+                    .unwrap();
+                let frame: Value = serde_json::from_slice(&raw).unwrap();
+                let params = &frame["params"];
+                if params["cmd"] == "ping" {
+                    let mut response = current_bridge_ping_response(frame["id"].clone(), "test");
+                    response["result"]["result"]["browser_instance_id"] =
+                        json!(format!("profile-{bridge}"));
+                    response["result"]["result"]["extension_target"] = json!(bridge);
+                    response["result"]["result"]["extension_queue_id"] = json!("queue");
+                    assert!(complete_bridge_response_for_test(state, bridge, &response).await);
+                    pinged = true;
+                    continue;
+                }
+                assert!(pinged);
+                assert_eq!(params["cmd"], "job_submit");
+                let payload = &params["payload"];
+                assert_eq!(payload.as_object().unwrap().len(), 2);
+                let id = &payload["job"]["job_id"];
+                assert!(payload["requester"]
+                    .as_str()
+                    .unwrap()
+                    .starts_with("desktop:"));
+                let response = if queue_full {
+                    // The native host rejected this frame before sending it to the extension.
+                    json!({"id":frame["id"],"error":{"code":-32006,"message":"queue full"}})
+                } else {
+                    json!({"id":frame["id"],"result":{"success":true,
+                        "result":{"type":"job_submit_reply","job_id":id,"status":"running"}}})
+                };
+                assert!(complete_bridge_response_for_test(state, bridge, &response).await);
+                break payload.clone();
+            }
+        }
+
+        async fn version_probe(
+            state: &SupervisorState,
+            rx: &mut mpsc::UnboundedReceiver<Vec<u8>>,
+            version: Option<u64>,
+            expect_update: bool,
+        ) {
+            let frame: Value = serde_json::from_slice(&rx.recv().await.unwrap()).unwrap();
+            assert_eq!(frame["params"]["cmd"], "ping");
+            let mut reply = current_bridge_ping_response(frame["id"].clone(), "worker-build");
+            let result = &mut reply["result"]["result"];
+            result["browser_instance_id"] = json!("profile-chrome");
+            result["extension_queue_id"] = json!("queue");
+            if let Some(version) = version {
+                result["whole_jobs"] = json!(version);
+            } else {
+                result.as_object_mut().unwrap().remove("whole_jobs");
+            }
+            assert!(complete_bridge_response_for_test(state, "chrome", &reply).await);
+            if expect_update {
+                let update: Value = serde_json::from_slice(&rx.recv().await.unwrap()).unwrap();
+                assert_eq!(update["params"]["cmd"], "check_for_update");
+                let unsupported = json!({"id":update["id"],"result":{"success":false,"error_code":"UNKNOWN_COMMAND"}});
+                assert!(complete_bridge_response_for_test(state, "chrome", &unsupported).await);
+            }
+        }
+
+        #[tokio::test]
+        async fn old_extension_clear_error() {
+            let state = state();
+            let mut chrome = connect(&state, "chrome").await;
+            let mut edge = connect(&state, "edge").await;
+            let target = json!({"bridge_id":"chrome"});
+            let (reply, ()) = timeout(Duration::from_secs(5), async {
+                tokio::join!(
+                    crate::cli_jobs::ensure_job_ready(
+                        |method, params| state.dispatch(method, params),
+                        Some(&target),
+                    ),
+                    version_probe(&state, &mut chrome, None, true)
+                )
+            })
+            .await
+            .expect("old extension must fail within five seconds");
+            let message = reply.unwrap_err().to_string();
+            assert!(message.contains("update the extension") && message.contains("retry"));
+            assert!(
+                message.contains("worker-build") && message.contains("whole_jobs not advertised")
+            );
+            assert!(chrome.try_recv().is_err() && edge.try_recv().is_err());
+
+            // Generic readiness for interactive clients neither requires
+            // whole jobs nor triggers an update check.
+            let (interactive, ()) = tokio::join!(
+                state.dispatch("runtime.ensure_ready", json!({"browser_target":target})),
+                version_probe(&state, &mut chrome, None, false)
+            );
+            assert_eq!(interactive.unwrap()["ready"], true);
+            assert!(chrome.try_recv().is_err() && edge.try_recv().is_err());
+        }
+
+        #[tokio::test]
+        async fn contract_version_mismatch() {
+            for (version, update, guidance) in [
+                (0, true, "update the extension"),
+                (2, false, "update rzn-browser"),
+            ] {
+                let state = state();
+                let mut chrome = connect(&state, "chrome").await;
+                let target = json!({"bridge_id":"chrome"});
+                let (reply, ()) = timeout(Duration::from_secs(5), async {
+                    tokio::join!(
+                        state.dispatch("job.submit", request("version", target)),
+                        version_probe(&state, &mut chrome, Some(version), update)
+                    )
+                })
+                .await
+                .unwrap();
+                let reply = reply.unwrap();
+                assert_eq!(reply["code"], "version_mismatch");
+                let message = reply["message"].as_str().unwrap();
+                assert!(message.contains("whole_jobs 1"));
+                assert!(message.contains(&format!("whole_jobs {version}")));
+                assert!(message.contains(guidance));
+                assert!(chrome.try_recv().is_err());
+            }
+        }
+
+        #[tokio::test]
+        async fn old_cli_clear_error() {
+            let state = state();
+            let mut chrome = connect(&state, "chrome").await;
+            let error = state
+                .dispatch(
+                    "browser.session_open",
+                    json!({
+                        "origin":"cli", "run_id":"old-cli"
+                    }),
+                )
+                .await
+                .unwrap_err()
+                .to_string();
+            assert!(error.contains("whole_job_required") && error.contains("update rzn-browser"));
+            let step = state
+                .dispatch(
+                    "browser.execute_step",
+                    json!({
+                        "workflow_id":"example/read","step":{"type":"open_new_tab"}
+                    }),
+                )
+                .await
+                .unwrap();
+            assert_eq!(step["error_code"], "whole_job_required");
+            assert!(step["error_msg"]
+                .as_str()
+                .unwrap()
+                .contains("update rzn-browser"));
+            assert!(chrome.try_recv().is_err());
+        }
+
+        #[tokio::test]
+        async fn dashboard_and_capture_use_whole_jobs_dashboard() {
+            let state = Arc::new(state());
+            let mut chrome = connect(&state, "chrome").await;
+            let dir = state.paths.app_base.join("workflow_cache/example/read");
+            std::fs::create_dir_all(&dir).unwrap();
+            let manifest = json!({"id":"example/read","steps":[{"id":"read"}]});
+            std::fs::write(dir.join("manifest.json"), manifest.to_string()).unwrap();
+            let epoch = state.native_bridges.lock().await["chrome"].epoch;
+            let mut previous = Value::Null;
+            for method in ["runs.start", "runs.replay"] {
+                let params = if method == "runs.start" {
+                    json!({"workflow_id":"example/read","params":{"page":"3"}})
+                } else {
+                    json!({"run_id":previous})
+                };
+                let (reply, payload) = tokio::join!(
+                    state.dispatch_shared(method, params),
+                    acknowledge(&state, "chrome", &mut chrome)
+                );
+                let run = reply.unwrap()["run_id"].clone();
+                assert_ne!(run, previous);
+                assert_eq!(payload["job"]["job_id"], run);
+                assert_eq!(payload["job"]["params"], json!({"page":"3"}));
+                assert_eq!(payload["job"]["manifest"], manifest);
+                state
+                    .receive_job_message(
+                        "chrome",
+                        epoch,
+                        &json!({"requester":payload["requester"],
+                    "message":{"type":"job_status_reply","job_id":run,"status":"cancelled"}}),
+                    )
+                    .await
+                    .unwrap();
+                previous = run;
+            }
+            assert!(chrome.try_recv().is_err());
+        }
+
+        #[tokio::test]
+        async fn job_routes_to_selected_browser() {
+            let state = state();
+            let mut chrome = connect(&state, "chrome").await;
+            let mut edge = connect(&state, "edge").await;
+            submit(
+                &state,
+                "first",
+                "chrome",
+                json!({"browser":"chrome"}),
+                &mut chrome,
+            )
+            .await;
+            submit(
+                &state,
+                "second",
+                "edge",
+                json!({"browser_instance_id":"profile-edge"}),
+                &mut edge,
+            )
+            .await;
+            let conflict = state
+                .dispatch("job.submit", request("first", json!({"bridge_id":"edge"})))
+                .await
+                .unwrap();
+            assert_eq!(conflict["code"], "job_conflict");
+            state.clear_native_bridge("chrome").await;
+            let missing = state
+                .dispatch("job.cancel", json!({"job_id":"first"}))
+                .await
+                .unwrap();
+            assert_eq!(missing["code"], "browser_disconnected");
+            assert!(edge.try_recv().is_err());
+        }
+
+        #[tokio::test]
+        async fn job_backpressure_does_not_claim_a_browser() {
+            let state = state();
+            let mut chrome = connect(&state, "chrome").await;
+            let (reply, _) = tokio::join!(
+                state.dispatch(
+                    "job.submit",
+                    request("retry", json!({"bridge_id":"chrome"}))
+                ),
+                reply_to_admission(&state, "chrome", &mut chrome, true),
+            );
+            assert_eq!(reply.unwrap()["code"], "backpressure");
+            let status = state
+                .dispatch("job.status", json!({"job_id":"retry"}))
+                .await
+                .unwrap();
+            assert_eq!(status["code"], "job_not_found");
+            assert!(chrome.try_recv().is_err());
+
+            let mut edge = connect(&state, "edge").await;
+            submit(
+                &state,
+                "retry",
+                "edge",
+                json!({"bridge_id":"edge"}),
+                &mut edge,
+            )
+            .await;
+            assert!(chrome.try_recv().is_err());
+        }
+
+        #[tokio::test]
+        async fn job_requesters_are_distinct_between_pairings() {
+            let first = paired_state("first");
+            let second = paired_state("second");
+            let mut first_rx = connect(&first, "chrome").await;
+            let mut second_rx = connect(&second, "chrome").await;
+            let (first_payload, second_payload) = tokio::join!(
+                submit(
+                    &first,
+                    "job",
+                    "chrome",
+                    json!({"bridge_id":"chrome"}),
+                    &mut first_rx
+                ),
+                submit(
+                    &second,
+                    "job",
+                    "chrome",
+                    json!({"bridge_id":"chrome"}),
+                    &mut second_rx
+                ),
+            );
+            assert_ne!(first_payload["requester"], second_payload["requester"]);
+        }
+
+        #[tokio::test]
+        async fn job_reconnect_follows_the_queue_and_never_resubmits() {
+            let state = state();
+            let mut chrome = connect(&state, "chrome").await;
+            let payload = submit(
+                &state,
+                "a",
+                "chrome",
+                json!({"bridge_id":"chrome"}),
+                &mut chrome,
+            )
+            .await;
+            state.clear_native_bridge("chrome").await;
+            let repeat = state
+                .dispatch("job.submit", request("a", json!({"bridge_id":"chrome"})))
+                .await
+                .unwrap();
+            assert_eq!(repeat["status"], "running");
+            let batch = state
+                .dispatch("job.events", json!({"job_id":"a"}))
+                .await
+                .unwrap();
+            assert_eq!(batch["messages"][0]["code"], "browser_disconnected");
+            let mut replacement = connect(&state, "new").await;
+            let mut ping = current_bridge_ping_response(json!("ping"), "test");
+            let meta = &mut ping["result"]["result"];
+            meta["browser_instance_id"] = json!("profile-chrome");
+            meta["extension_worker_boot_id"] = json!("new-worker");
+            meta["extension_queue_id"] = json!("queue");
+            state
+                .record_native_bridge_ping_success("new", &ping["result"], 1)
+                .await;
+            let responder = async {
+                let frame: Value = serde_json::from_slice(
+                    &timeout(Duration::from_secs(2), replacement.recv())
+                        .await
+                        .unwrap()
+                        .unwrap(),
+                )
+                .unwrap();
+                assert_eq!(frame["params"]["cmd"], "job_status");
+                assert_eq!(
+                    frame["params"]["payload"]["requester"],
+                    payload["requester"]
+                );
+                let response = json!({"id":frame["id"],"result":{"success":true,
+                    "result":{"type":"job_status_reply","job_id":"a","status":"running"}}});
+                assert!(complete_bridge_response_for_test(&state, "new", &response).await);
+            };
+            let (reply, ()) = tokio::join!(
+                state.dispatch("job.status", json!({"job_id":"a"})),
+                responder
+            );
+            assert_eq!(reply.unwrap()["status"], "running");
+            ping["result"]["result"]["extension_queue_id"] = json!("other-queue");
+            state
+                .record_native_bridge_ping_success("new", &ping["result"], 1)
+                .await;
+            let result = state
+                .dispatch("job.status", json!({"job_id":"a"}))
+                .await
+                .unwrap();
+            assert_eq!(result["status"], "interrupted");
+            let cancelled = state
+                .dispatch("job.cancel", json!({"job_id":"a"}))
+                .await
+                .unwrap();
+            assert_eq!(cancelled["status"], "interrupted");
+            assert!(replacement.try_recv().is_err());
+        }
+
+        #[tokio::test]
+        async fn whole_job_recorded_in_run_store() {
+            let state = state();
+            let mut chrome = connect(&state, "chrome").await;
+            let payload = submit(
+                &state,
+                "job",
+                "chrome",
+                json!({"bridge_id":"chrome"}),
+                &mut chrome,
+            )
+            .await;
+            let epoch = state.native_bridges.lock().await["chrome"].epoch;
+            let run = json!({"version":RUN_RESULT_CONTRACT,"run_id":"job","workflow_id":"example/read",
+                "status":"failed","error":{"code":"fixture","message":"missing title"}});
+            let mut params = json!({"requester":payload["requester"],
+                "message":{"type":"job_status_reply","job_id":"job","status":"failed",
+                    "result":{"run_result":run,"artifacts":[],"workflow_hash":payload["job"]["workflow_hash"],
+                    "result_hash":"bad"}}});
+            assert!(state
+                .receive_job_message("chrome", epoch, &params)
+                .await
+                .is_err());
+            assert!(state.run_store.get("job").unwrap().is_none());
+            params["message"]["result"]["result_hash"] = json!(manifest_content_hash(&run));
+            let mut mismatched = params.clone();
+            mismatched["message"]["result"]["run_result"]["run_id"] = json!("another");
+            let wrong_run_hash =
+                manifest_content_hash(&mismatched["message"]["result"]["run_result"]);
+            mismatched["message"]["result"]["result_hash"] = json!(wrong_run_hash);
+            assert!(state
+                .receive_job_message("chrome", epoch, &mismatched)
+                .await
+                .is_err());
+            assert!(state.run_store.get("job").unwrap().is_none());
+            for _ in 0..2 {
+                state
+                    .receive_job_message("chrome", epoch, &params)
+                    .await
+                    .unwrap();
+            }
+            let list = state.dispatch("runs.list", json!({})).await.unwrap();
+            assert_eq!(list["total"], 1);
+            let result = state
+                .dispatch("runs.get", json!({"run_id":"job"}))
+                .await
+                .unwrap();
+            assert_eq!(result["result"]["error"]["code"], "fixture");
+            let failure = state
+                .dispatch("runs.get_failure_context", json!({"run_id":"job"}))
+                .await
+                .unwrap();
+            assert!(failure.to_string().contains("missing title"));
+            assert_eq!(
+                state.run_store.read_params("job").unwrap().unwrap(),
+                json!({"page":3})
+            );
+        }
+
+        #[tokio::test]
+        async fn events_stream_to_requester() {
+            let state = state();
+            let mut chrome = connect(&state, "chrome").await;
+            let payload = submit(
+                &state,
+                "a",
+                "chrome",
+                json!({"bridge_id":"chrome"}),
+                &mut chrome,
+            )
+            .await;
+            let epoch = state.native_bridges.lock().await["chrome"].epoch;
+            for index in 0..3 {
+                let params = json!({"requester":payload["requester"],
+                    "message":{"type":"job_event","job_id":"a","status":"running","event":{"index":index}}});
+                state
+                    .receive_job_message("chrome", epoch, &params)
+                    .await
+                    .unwrap();
+            }
+            let batch = state
+                .dispatch("job.events", json!({"job_id":"a","after":1}))
+                .await
+                .unwrap();
+            assert_eq!(batch["cursor"], 3);
+            assert_eq!(batch["messages"][0]["event"]["index"], 1);
+            assert_eq!(batch["messages"][1]["event"]["index"], 2);
+        }
+
+        #[tokio::test]
+        async fn events_scoped_to_requester() {
+            let state = state();
+            let mut chrome = connect(&state, "chrome").await;
+            let payload = submit(
+                &state,
+                "a",
+                "chrome",
+                json!({"bridge_id":"chrome"}),
+                &mut chrome,
+            )
+            .await;
+            let _edge = connect(&state, "edge").await;
+            let epoch = state.native_bridges.lock().await["chrome"].epoch;
+            let other = state.native_bridges.lock().await["edge"].epoch;
+            let mut params = json!({"requester":payload["requester"],
+                "message":{"type":"job_event","job_id":"a","status":"running","event":{"index":0}}});
+            assert!(state
+                .receive_job_message("chrome", epoch + 1, &params)
+                .await
+                .is_err());
+            assert!(state
+                .receive_job_message("edge", other, &params)
+                .await
+                .is_err());
+            params["requester"] = json!("another");
+            assert!(state
+                .receive_job_message("chrome", epoch, &params)
+                .await
+                .is_err());
+            assert!(state
+                .dispatch("job.events", json!({"job_id":"a","requester":"another"}))
+                .await
+                .is_err());
+        }
+
+        #[tokio::test]
+        async fn popup_stop_cancels_job() {
+            let state = state();
+            let mut chrome = connect(&state, "chrome").await;
+            submit(
+                &state,
+                "running",
+                "chrome",
+                json!({"bridge_id":"chrome"}),
+                &mut chrome,
+            )
+            .await;
+            let snapshot = state.dispatch("status.snapshot", json!({})).await.unwrap();
+            let run_id = &snapshot["now_running"]["run_id"];
+            assert_eq!(run_id, "running");
+            let responder = async {
+                let request: Value = serde_json::from_slice(
+                    &timeout(Duration::from_secs(2), chrome.recv())
+                        .await
+                        .unwrap()
+                        .unwrap(),
+                )
+                .unwrap();
+                assert_eq!(request["params"]["cmd"], "job_cancel");
+                assert_eq!(request["params"]["payload"]["job_id"], "running");
+                assert!(complete_bridge_response_for_test(&state,"chrome",&json!({"id":request["id"],
+                    "result":{"success":true,"result":{"type":"job_cancel_reply","job_id":"running","status":"cancelled"}}})).await);
+            };
+            let (reply, ()) = tokio::join!(
+                state.dispatch("runs.cancel", json!({"run_id":run_id})),
+                responder
+            );
+            assert_eq!(reply.unwrap()["ok"], true);
+            assert_eq!(
+                state.run_store.get("running").unwrap().unwrap().1.status,
+                RunStatus::Cancelled
+            );
+            assert!(
+                state.dispatch("status.snapshot", json!({})).await.unwrap()["now_running"]
+                    .is_null()
+            );
+        }
+
+        #[cfg(unix)]
+        #[tokio::test]
+        async fn job_rpc_requires_pairing() {
+            let state = Arc::new(state());
+            prepare_paths(&state.paths).unwrap();
+            let name = state
+                .paths
+                .socket_path
+                .clone()
+                .to_fs_name::<GenericFilePath>()
+                .unwrap();
+            let listener = ListenerOptions::new()
+                .name(name.clone())
+                .create_tokio()
+                .unwrap();
+            let mut chrome = connect(&state, "chrome").await;
+            for method in ["job.submit", "job.status", "job.cancel", "job.events"] {
+                let server_state = state.clone();
+                let check = async {
+                    let stream = listener.accept().await.unwrap();
+                    assert!(handle_connection(stream, server_state).await.is_err());
+                };
+                let client = async {
+                    let mut stream = LocalSocketStream::connect(name.clone()).await.unwrap();
+                    let spoof = json!({"type":"rzn_local_handshake","v":1,"token":"wrong","method":method,
+                        "params":request("spoof",json!({"bridge_id":"chrome"}))});
+                    write_frame(&mut stream, &serde_json::to_vec(&spoof).unwrap())
+                        .await
+                        .unwrap();
+                    let rejected: Value =
+                        serde_json::from_slice(&read_required_frame(&mut stream).await.unwrap())
+                            .unwrap();
+                    assert_eq!(rejected["ok"], false);
+                    assert!(rejected.get("result").is_none());
+                };
+                tokio::join!(check, client);
+            }
+            assert!(chrome.try_recv().is_err());
+        }
+    }
+
     fn test_config() -> SupervisorConfig {
         SupervisorConfig {
             app_base: Some(PathBuf::from("/tmp/rzn-supervisor-test")),
@@ -7839,7 +8279,6 @@ mod tests {
             .env(CHILD_APP_BASE_ENV, &app_base)
             .env("RZN_APP_BASE_DIR", &app_base)
             .env("HOME", &app_base)
-            .env_remove("RZN_CLOUD_CONFIG_PATH")
             .env(SUPERVISOR_LAUNCH_GATED_ENV, "1")
             .spawn()
             .unwrap());
@@ -8165,6 +8604,7 @@ mod tests {
                 "success": true,
                 "result": {
                     "pong": true,
+                    "whole_jobs": WHOLE_JOBS_VERSION,
                     "extension_build_signature": build,
                     "bridge_contract_version": EXPECTED_EXTENSION_BRIDGE_BROWSER_CONTRACT,
                     "extension_id": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
@@ -8206,6 +8646,39 @@ mod tests {
         state
             .complete_native_bridge_response(bridge_id, bridge_epoch, value)
             .await
+    }
+
+    async fn acknowledge_agent_open_for_test(
+        state: &SupervisorState,
+        bridge_id: &str,
+        request: Value,
+    ) {
+        assert_eq!(request["params"]["cmd"], "session_open");
+        assert_eq!(request["params"]["payload"]["agent_session"], true);
+        let session_id = request["params"]["payload"]["session_id"].as_str().unwrap();
+        assert!(!session_id.is_empty());
+        let reply = json!({
+            "jsonrpc":"2.0","id":request["id"],
+            "result":{"success":true,"result":{"session_id":session_id,"queue_position":1}}
+        });
+        assert!(complete_bridge_response_for_test(state, bridge_id, &reply).await);
+    }
+
+    async fn open_agent_session_for_test(
+        state: &SupervisorState,
+        bridge_id: &str,
+        rx: &mut mpsc::UnboundedReceiver<Vec<u8>>,
+        params: Value,
+    ) -> Value {
+        let (opened, ()) = timeout(Duration::from_secs(5), async {
+            tokio::join!(state.dispatch("browser.session_open", params), async {
+                let request = serde_json::from_slice(&rx.recv().await.unwrap()).unwrap();
+                acknowledge_agent_open_for_test(state, bridge_id, request).await;
+            })
+        }).await.expect("agent session open completed");
+        let opened = opened.unwrap();
+        assert_eq!(opened["queue_position"], 1);
+        opened
     }
 
     async fn register_bridge_with_target_for_test(
@@ -9236,62 +9709,6 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn cloud_dispatch_requests_run_concurrently() {
-        use rzn_contracts::browser::{CloudCommandKind, CloudCommandPayload};
-        let state = Arc::new(SupervisorState::new(test_config()));
-        let (bridge_tx, mut bridge_rx) = mpsc::unbounded_channel::<Vec<u8>>();
-        state
-            .register_native_bridge("cloud-bridge".to_string(), bridge_tx)
-            .await;
-        let (dispatch_tx, dispatch_rx) = mpsc::unbounded_channel::<CloudDispatchRequest>();
-        tokio::spawn(handle_cloud_dispatch_requests(state.clone(), dispatch_rx));
-        let mut responses = Vec::new();
-        for command_id in ["cmd-1", "cmd-2"] {
-            let (respond_to, response_rx) = oneshot::channel();
-            responses.push(response_rx);
-            dispatch_tx
-                .send(CloudDispatchRequest {
-                    envelope: CloudCommandEnvelope {
-                        version: CLOUD_CONTRACT.to_string(),
-                        message_type: "command.execute".to_string(),
-                        actor_id: "actor-1".to_string(),
-                        run_id: "run-1".to_string(),
-                        // Empty session resolves to the default (sole) bridge.
-                        session_id: String::new(),
-                        command_id: command_id.to_string(),
-                        lease_id: "lease-1".to_string(),
-                        deadline_ms: now_ms() + 30_000,
-                        trace_id: None,
-                        parent_command_id: None,
-                        planner_step_index: None,
-                        payload: CloudCommandPayload {
-                            kind: CloudCommandKind::BrowserCommand,
-                            command: Some(CloudBrowserCommand {
-                                cmd: "get_current_url".to_string(),
-                                payload: Some(json!({})),
-                                data: None,
-                            }),
-                            side_effecting: Some(false),
-                            idempotency_policy: None,
-                            metadata: None,
-                        },
-                    },
-                    default_request_timeout_ms: 30_000,
-                    respond_to,
-                })
-                .expect("queue cloud dispatch");
-        }
-        // Serial dispatch would hold cmd-2 until cmd-1 answers; both must reach the bridge first.
-        for _ in 0..2 {
-            timeout(Duration::from_secs(5), bridge_rx.recv())
-                .await
-                .expect("both cloud commands reach the bridge without a reply")
-                .expect("bridge frame");
-        }
-        drop(responses);
-    }
-
-    #[tokio::test]
     async fn browser_tool_dispatch_retries_after_reconnect_readiness() {
         let state = Arc::new(SupervisorState::new(test_config()));
         let state_for_bridge = state.clone();
@@ -9302,14 +9719,15 @@ mod tests {
             state_for_bridge
                 .register_native_bridge("late-bridge".to_string(), tx)
                 .await;
-            let bytes = rx.recv().await.expect("readiness ping frame");
-            let request: Value = serde_json::from_slice(&bytes).expect("readiness ping json");
-            let id = request.get("id").cloned().expect("request id");
-            let response = current_bridge_ping_response(id, "fresh-build");
-            assert!(
-                complete_bridge_response_for_test(&state_for_bridge, "late-bridge", &response)
-                    .await
-            );
+            let request: Value = serde_json::from_slice(&rx.recv().await.unwrap()).unwrap();
+            let request = if request["params"]["cmd"] == "ping" {
+                let response = current_bridge_ping_response(request["id"].clone(), "fresh-build");
+                assert!(complete_bridge_response_for_test(&state_for_bridge, "late-bridge", &response).await);
+                serde_json::from_slice(&rx.recv().await.unwrap()).unwrap()
+            } else {
+                request
+            };
+            acknowledge_agent_open_for_test(&state_for_bridge, "late-bridge", request).await;
         });
 
         let response = state
@@ -11852,6 +12270,51 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn agent_session_callers_route_open_steps_snapshot_and_close() {
+        let state = SupervisorState::new(test_config());
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        state.register_native_bridge("agent-bridge".into(), tx).await;
+        let url = "http://127.0.0.1:4321/fixture";
+        let exercise = async {
+            let open = state.dispatch("browser.session_open", json!({"url":url,"idle_timeout_ms":9000})).await.unwrap();
+            let id = open["session_id"].as_str().unwrap();
+            assert_eq!(open["queue_position"], 1);
+            let step = state.dispatch("browser.execute_step", json!({"session_id":id,"step":{"type":"get_current_url"}})).await.unwrap();
+            assert_eq!(step["result"]["url"], url);
+            let snapshot = state.dispatch("browser.snapshot", json!({"session_id":id})).await.unwrap();
+            assert_eq!(snapshot["result"]["dom_hash"], "fixture-hash");
+            let observe = state.dispatch("browser.static_command", json!({"cmd":"observe","data":{"session_id":id},"payload":{}})).await.unwrap();
+            assert_eq!(observe["result"]["candidate_count"], 1);
+            let closed = state.dispatch("browser.session_close", json!({"session_id":id})).await.unwrap();
+            assert_eq!(closed["tab_closed"], true);
+            let stale = state.dispatch("browser.execute_step", json!({"session_id":id,"step":{"type":"get_current_url"}})).await.unwrap();
+            assert_eq!(stale["error_code"], "session_lost");
+        };
+        let worker = async {
+            let opening: Value = serde_json::from_slice(&rx.recv().await.unwrap()).unwrap();
+            assert_eq!(opening["params"]["payload"]["url"], url);
+            assert_eq!(opening["params"]["payload"]["idle_timeout_ms"], 9000);
+            let id = opening["params"]["payload"]["session_id"].clone();
+            acknowledge_agent_open_for_test(&state, "agent-bridge", opening).await;
+            for (command, result) in [
+                ("execute_step", json!({"url":url})),
+                ("get_dom_snapshot", json!({"dom_hash":"fixture-hash"})),
+                ("observe", json!({"candidate_count":1})),
+                ("session_close", json!({"tab_closed":true})),
+            ] {
+                let request: Value = serde_json::from_slice(&rx.recv().await.unwrap()).unwrap();
+                assert_eq!(request["params"]["cmd"], command);
+                assert_eq!(request["params"]["payload"]["agent_session"], true);
+                assert_eq!(request["params"]["payload"]["session_id"], id);
+                let reply = json!({"jsonrpc":"2.0","id":request["id"],"result":{"success":true,"result":result}});
+                assert!(complete_bridge_response_for_test(&state,"agent-bridge",&reply).await);
+            }
+        };
+        timeout(Duration::from_secs(5), async { tokio::join!(exercise, worker); }).await.unwrap();
+        assert!(rx.try_recv().is_err(), "a closed session must not reach the worker");
+    }
+
+    #[tokio::test]
     async fn fleet_session_lifecycle_reaches_extension_and_resolves_keep_window() {
         let state = Arc::new(SupervisorState::new(test_config()));
         state
@@ -11976,10 +12439,7 @@ mod tests {
             .expect("fleet close joins")
             .expect("fleet close succeeds");
 
-        let local = state
-            .dispatch("browser.session_open", json!({}))
-            .await
-            .expect("local session opens");
+        let local = open_agent_session_for_test(&state, "chrome-bridge", &mut chrome_rx, json!({})).await;
         let local_session_id = local
             .get("session_id")
             .and_then(Value::as_str)
@@ -12037,11 +12497,7 @@ mod tests {
         )
         .await;
 
-        let session_open = state
-            .try_dispatch_supervisor_browser_tool("browser.session_open", json!({}))
-            .await
-            .expect("session open succeeds")
-            .expect("session response");
+        let session_open = open_agent_session_for_test(&state, "chrome-bridge", &mut chrome_rx, json!({})).await;
         let session_id = session_open
             .get("session_id")
             .and_then(Value::as_str)
@@ -12350,10 +12806,7 @@ mod tests {
         )
         .await;
 
-        let opened = state
-            .dispatch("browser.session_open", json!({ "browser": "chrome" }))
-            .await
-            .expect("session open succeeds");
+        let opened = open_agent_session_for_test(&state, "chrome-bridge", &mut chrome_rx, json!({"browser":"chrome"})).await;
         let session_id = opened
             .get("session_id")
             .and_then(Value::as_str)
@@ -12447,10 +12900,7 @@ mod tests {
         )
         .await;
 
-        let chrome_opened = state
-            .dispatch("browser.session_open", json!({ "browser": "chrome" }))
-            .await
-            .expect("chrome session opens");
+        let chrome_opened = open_agent_session_for_test(&state, "chrome-bridge", &mut chrome_rx, json!({"browser":"chrome"})).await;
         assert_eq!(
             chrome_opened
                 .pointer("/resolved_browser_target/browser")
@@ -12462,10 +12912,7 @@ mod tests {
             .and_then(Value::as_str)
             .expect("chrome session id")
             .to_string();
-        let edge_opened = state
-            .dispatch("browser.session_open", json!({ "browser": "edge" }))
-            .await
-            .expect("edge session opens");
+        let edge_opened = open_agent_session_for_test(&state, "edge-bridge", &mut edge_rx, json!({"browser":"edge"})).await;
         assert_eq!(
             edge_opened
                 .pointer("/resolved_browser_target/browser")
@@ -12684,7 +13131,7 @@ mod tests {
         let state = Arc::new(SupervisorState::new(test_config()));
         let chrome_origin = "chrome-extension://aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa/";
         let conflicting_origin = "chrome-extension://bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb/";
-        let (retired_chrome_tx, _retired_chrome_rx) = mpsc::unbounded_channel::<Vec<u8>>();
+        let (retired_chrome_tx, mut retired_chrome_rx) = mpsc::unbounded_channel::<Vec<u8>>();
         register_bridge_with_identity_for_test(
             &state,
             "chrome-retired",
@@ -12695,10 +13142,7 @@ mod tests {
         )
         .await;
 
-        let opened = state
-            .dispatch("browser.session_open", json!({ "browser": "chrome" }))
-            .await
-            .expect("chrome session opens");
+        let opened = open_agent_session_for_test(&state, "chrome-retired", &mut retired_chrome_rx, json!({"browser":"chrome"})).await;
         let session_id = opened
             .get("session_id")
             .and_then(Value::as_str)
@@ -13188,8 +13632,9 @@ mod tests {
                 .dispatch("browser.session_open", json!({"url":"https://example.com"}))
                 .await
         });
-        let navigation: Value = serde_json::from_slice(&bridge_rx.recv().await.unwrap()).unwrap();
-        let orphan_id = navigation
+        let opening: Value = serde_json::from_slice(&bridge_rx.recv().await.unwrap()).unwrap();
+        assert_eq!(opening["params"]["cmd"], "session_open");
+        let orphan_id = opening
             .pointer("/params/payload/session_id")
             .and_then(Value::as_str)
             .unwrap()
@@ -13213,10 +13658,7 @@ mod tests {
             Some(&json!(orphan_id))
         );
 
-        let session = state
-            .dispatch("browser.session_open", json!({}))
-            .await
-            .unwrap();
+        let session = open_agent_session_for_test(&state, "session-bridge", &mut bridge_rx, json!({})).await;
         let session_id = session
             .pointer("/result/session_id")
             .or_else(|| session.get("session_id"))

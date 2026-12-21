@@ -11,7 +11,6 @@ import {
   interruptedPost,
   loadJobManifest,
   type JobRunnerDeps,
-  type RunJobOptions,
 } from './jobs';
 
 const SERVER = 'https://fleet.example.test';
@@ -55,15 +54,13 @@ function setup(extra: Partial<JobRunnerDeps> = {}, statuses?: Array<number | Err
   const server = resultServer(statuses);
   const session = new MemoryKeyValueStore();
   const clock = { t: 1_000_000 };
-  const runs: Array<{ manifest: unknown; params: Record<string, unknown>; options: RunJobOptions }> = [];
+  const runs: Array<{ assignment: FleetJobAssignment; deadline: number }> = [];
   const runner = createJobRunner({
     session,
-    serverUrl: async () => SERVER,
-    getDeviceToken: async () => 'fld_token',
-    loadManifest: async () => LISTING,
-    run: async (manifest, params, options) => {
-      runs.push({ manifest, params, options });
-      return succeeded(options.runId);
+    getCredentials: async () => ({origin: SERVER, token: 'fld_token'}),
+    wholeJob: async (assignment, deadline) => {
+      runs.push({assignment, deadline});
+      return {run_result: succeeded('fleet-' + assignment.job_id)};
     },
     fetch: server.fetchFn,
     now: () => clock.t,
@@ -80,7 +77,7 @@ describe('result hook for the failure notice', () => {
         seen.push([id, status]);
         throw new Error('hook broke');
       },
-      run: async (_m, _p, options) => ({ ...succeeded(options.runId), status: 'failed', error: { code: 'x', message: 'y' } }),
+      wholeJob: async assignment => ({run_result: {...succeeded('fleet-' + assignment.job_id), status: 'failed', error: {code: 'x', message: 'y'}}}),
     });
     await runner.onAssignments([job()]);
     await runner.idle();
@@ -94,14 +91,14 @@ describe('A1: claim, run, post', () => {
     let release!: () => void;
     const gate = new Promise<void>((resolve) => (release = resolve));
     const { runner, server, session, runs } = setup({
-      run: async (manifest, params, options) => {
-        runs.push({ manifest, params, options });
+      wholeJob: async (assignment, deadline) => {
+        runs.push({assignment, deadline});
         await gate;
-        return succeeded(options.runId);
+        return {run_result: succeeded('fleet-' + assignment.job_id)};
       },
     });
     await runner.onAssignments([job()]);
-    expect(await session.get(JOB_RECORD_KEY)).toEqual({
+    expect(await session.get(JOB_RECORD_KEY)).toMatchObject({
       job_id: 'job_1',
       workflow_id: 'reddit/listing',
       workflow_hash: 'sha256:abc',
@@ -113,9 +110,7 @@ describe('A1: claim, run, post', () => {
 
     release();
     await runner.idle();
-    expect(runs[0].manifest).toBe(LISTING);
-    expect(runs[0].params).toEqual({ subreddit: 'NewParents', expect_account: 'alice' });
-    expect(runs[0].options).toMatchObject({ runId: 'fleet-job_1', workflowHash: 'sha256:abc', deadlineMs: 120_000 });
+    expect(runs).toEqual([{assignment: job(), deadline: 120_000}]);
     expect(server.posts).toHaveLength(1);
     const [post] = server.posts;
     expect(post.path).toBe('/v1/fleet/jobs/job_1/result');
@@ -129,46 +124,40 @@ describe('A1: claim, run, post', () => {
   });
 
   it('takes one job at a time', async () => {
-    const { runner, runs } = setup();
-    await runner.onAssignments([job(), job({ job_id: 'job_2' })]);
-    await runner.onAssignments([job({ job_id: 'job_3' })]);
-    await runner.idle();
-    expect(runs.map((r) => r.options.runId)).toEqual(['fleet-job_1']);
+    const wholeJob = vi.fn(async () => new Promise<never>(() => {}));
+    const {runner} = setup({wholeJob});
+    await Promise.all([runner.onAssignments([job(), job({job_id: 'job_2'})]),
+      runner.onAssignments([job({job_id: 'job_3'})])]);
+    await vi.waitFor(() => expect(wholeJob).toHaveBeenCalledOnce());
+    expect(runner.activeJobIds()).toEqual(['job_1']);
   });
 
-  it('a workflow it cannot load fails with the helper code and a failure summary', async () => {
-    const { runner, server, runs } = setup({ loadManifest: async () => { throw new Error('manifest status 404'); } });
+  it('a rejected whole job fails with the helper code and a failure summary', async () => {
+    const {runner, server} = setup({wholeJob: async () => { throw new Error('catalog_lookup_failed'); }});
     await runner.onAssignments([job()]);
     await runner.idle();
-    expect(runs).toHaveLength(0);
     const body = server.posts[0].body;
     expect(body.status).toBe('failed');
-    expect(body.error).toBe('workflow cache/fetch failed: manifest status 404');
-    expect(body.run_result.error).toEqual({ code: 'fleet_execution_error', message: 'workflow cache/fetch failed: manifest status 404' });
+    expect(body.error).toBe('catalog_lookup_failed');
+    expect(body.run_result.error).toEqual({ code: 'fleet_execution_error', message: 'catalog_lookup_failed' });
     expect(body.run_result.failure_summary).toMatchObject({ error_class: 'unknown', failing_step_index: null });
   });
 
-  it('a manifest the runner refuses fails as a load failure', async () => {
-    const { runner, server } = setup({ run: async () => { throw new Error('missing required param subreddit'); } });
-    await runner.onAssignments([job()]);
-    await runner.idle();
-    expect(server.posts[0].body.error).toBe('workflow load failed: missing required param subreddit');
-  });
-
   it('a cancellation from the server ends the job cancelled', async () => {
-    let seen: RunJobOptions | undefined;
+    let seen: (() => boolean) | undefined;
     let release!: () => void;
     const gate = new Promise<void>((resolve) => (release = resolve));
     const { runner, server } = setup({
-      run: async (_m, _p, options) => {
-        seen = options;
+      wholeJob: async (assignment, _deadline, cancelled) => {
+        seen = cancelled;
         await gate;
-        return { version: 'rzn.run_result', run_id: options.runId, workflow_id: 'reddit/listing', status: options.isCancelled() ? 'cancelled' : 'succeeded' };
+        return {run_result: {...succeeded('fleet-' + assignment.job_id), status: cancelled() ? 'cancelled' : 'succeeded'}};
       },
     });
     await runner.onAssignments([job()]);
+    await vi.waitFor(() => expect(seen).toBeDefined());
     runner.onCancellations(['other']);
-    expect(seen!.isCancelled()).toBe(false);
+    expect(seen!()).toBe(false);
     runner.onCancellations(['job_1']);
     release();
     await runner.idle();
@@ -181,7 +170,7 @@ describe('A1: claim, run, post', () => {
       const keepalive = vi.fn();
       let release!: () => void;
       const gate = new Promise<void>((resolve) => (release = resolve));
-      const { runner } = setup({ keepalive, run: async (_m, _p, o) => { await gate; return succeeded(o.runId); } });
+      const { runner } = setup({ keepalive, wholeJob: async assignment => { await gate; return {run_result: succeeded('fleet-' + assignment.job_id)}; } });
       await runner.onAssignments([job()]);
       await vi.advanceTimersByTimeAsync(KEEPALIVE_MS * 3);
       expect(keepalive).toHaveBeenCalledTimes(3);
@@ -201,7 +190,7 @@ describe('A2: expect_account', () => {
     const wall = 'auth wall: reddit account is bob, expected alice';
     const summary = { error_class: 'auth_wall', failing_step_index: 2, fingerprint: 'f00d', message: wall };
     const { runner, server } = setup({
-      run: async (_m, _p, o) => ({ version: 'rzn.run_result', run_id: o.runId, workflow_id: 'reddit/listing', status: 'failed', error: { code: 'auth_wall', message: wall }, failure_summary: summary }),
+      wholeJob: async assignment => ({run_result: {...succeeded('fleet-' + assignment.job_id), status: 'failed', error: {code: 'auth_wall', message: wall}, failure_summary: summary}}),
     });
     await runner.onAssignments([job()]);
     await runner.idle();
@@ -214,16 +203,14 @@ describe('A2: expect_account', () => {
 
 describe('A3: a worker restart mid-job', () => {
   it('posts an aborted browser_unavailable result on restart and clears the record', async () => {
-    const first = setup({ run: () => new Promise(() => {}) });
+    const first = setup({ wholeJob: () => new Promise(() => {}) });
     await first.runner.onAssignments([job()]);
     // The worker dies here. A new worker on the same session storage:
     const server = resultServer();
     const second = createJobRunner({
       session: first.session,
-      serverUrl: async () => SERVER,
-      getDeviceToken: async () => 'fld_token',
-      loadManifest: async () => LISTING,
-      run: async () => succeeded('x'),
+      getCredentials: async () => ({origin: SERVER, token: 'fld_token'}),
+      wholeJob: async () => ({run_result: succeeded('x')}),
       fetch: server.fetchFn,
       now: () => 1_500_000,
     });
@@ -247,7 +234,7 @@ describe('A3: a worker restart mid-job', () => {
     await runner.onAssignments([job()]);
     await runner.idle();
     const server = resultServer();
-    const next = createJobRunner({ session, serverUrl: async () => SERVER, getDeviceToken: async () => 'fld_token', loadManifest: async () => LISTING, run: async () => succeeded('x'), fetch: server.fetchFn, now: () => 1_100_000 });
+    const next = createJobRunner({ session, getCredentials: async () => ({origin: SERVER, token: 'fld_token'}), wholeJob: async () => ({run_result: succeeded('x')}), fetch: server.fetchFn, now: () => 1_100_000 });
     await next.recover();
     expect(server.posts.map((p) => p.body.status)).toEqual(['succeeded']);
   });
@@ -261,6 +248,25 @@ describe('A3: a worker restart mid-job', () => {
 });
 
 describe('A4: result post failures', () => {
+  it('does not post the held result twice when a check-in overlaps delivery', async () => {
+    let acknowledge!: () => void;
+    const waiting = new Promise<void>(resolve => { acknowledge = resolve; });
+    const post = vi.fn(async () => new Response('{}')).mockImplementationOnce(async () => {
+      await waiting;
+      return new Response('{}');
+    });
+    const { runner } = setup({ fetch: post });
+    await runner.onAssignments([job()]);
+    await vi.waitFor(() => expect(post).toHaveBeenCalledOnce());
+    await runner.flushPending();
+    const interrupt = runner.interrupt();
+    acknowledge();
+    await interrupt;
+    await runner.idle();
+    await runner.flushPending();
+    expect(post).toHaveBeenCalledOnce();
+  });
+
   it('a 409 is dropped without a retry loop', async () => {
     const { runner, server, session } = setup({}, [409]);
     await runner.onAssignments([job()]);
@@ -276,7 +282,7 @@ describe('A4: result post failures', () => {
     const { runner, server, session, clock } = setup({}, [new Error('offline'), 503, 200]);
     await runner.onAssignments([job()]);
     await runner.idle();
-    expect(Object.keys((await session.get<Record<string, unknown>>(PENDING_RESULTS_KEY))!)).toEqual(['job_1']);
+    expect(Object.values((await session.get<Record<string, FleetResultPost>>(PENDING_RESULTS_KEY))!).map(post => post.job_id)).toEqual(['job_1']);
     await runner.flushPending();
     expect(server.posts).toHaveLength(2);
     await runner.flushPending();

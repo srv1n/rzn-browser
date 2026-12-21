@@ -47,7 +47,9 @@ impl fmt::Display for WorkflowRunFailure {
 impl Error for WorkflowRunFailure {}
 
 pub fn platform_family() -> &'static str {
-    if cfg!(target_os = "macos") {
+    if cfg!(target_arch = "wasm32") {
+        "unknown"
+    } else if cfg!(target_os = "macos") {
         "macos"
     } else if cfg!(target_os = "windows") {
         "windows"
@@ -62,6 +64,24 @@ pub fn build_failure_context(
     step: &Value,
     step_index: usize,
     raw_error: &str,
+) -> WorkflowFailureReportContext {
+    build_failure_context_for_platform(
+        workflow,
+        workflow_path,
+        step,
+        step_index,
+        raw_error,
+        platform_family(),
+    )
+}
+
+pub(super) fn build_failure_context_for_platform(
+    workflow: &Value,
+    workflow_path: &Path,
+    step: &Value,
+    step_index: usize,
+    raw_error: &str,
+    platform: &str,
 ) -> WorkflowFailureReportContext {
     let step_type = step.get("type").and_then(Value::as_str).unwrap_or("step");
     let system = derive_system(workflow, workflow_path);
@@ -90,7 +110,7 @@ pub fn build_failure_context(
         step,
         error: normalize_workflow_error(raw_error, step_type),
         app_version: env!("CARGO_PKG_VERSION").to_string(),
-        platform: platform_family().to_string(),
+        platform: platform.to_owned(),
     }
 }
 

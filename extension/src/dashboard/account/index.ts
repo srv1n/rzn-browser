@@ -5,6 +5,8 @@
 // The helper only adds the Advanced tools. Codes remain for headless machines
 // (`rzn-browser fleet enroll`).
 import { markSvg } from '../../ui/brand';
+import { RZN_STANDALONE_FIXTURE } from '../../buildInfo';
+import type { SourceSettingsView, WorkflowSource } from '../../fleet/sourceSettings';
 import { friendly } from '../../ui/errors';
 import { DashboardRoute, esc, RpcClient } from '../shared';
 import { DEFAULT_SERVER_URL as DEFAULT_SERVER, serverUrl, signIn } from './signin';
@@ -14,20 +16,33 @@ import { accountsCard, newAccountsView, wireAccounts, type FleetAccounts } from 
 
 type SignIn = (server: string, call: RpcClient) => Promise<unknown>;
 
+function sourcesCard(sources: SourceSettingsView, signedIn: boolean): string {
+  const cloud = sources.cloud;
+  const cloudControl = signedIn ? `<div class="device-row"><div class="device-text"><b data-cloud-state>${cloud ? 'Taking cloud workflows' : 'Cloud workflows are off'}</b><p class="muted small">Accept workflows from RZN in this browser. When off, the browser still checks in.</p></div><button class="${cloud ? 'secondary' : 'primary'}" data-cloud-source>${cloud ? 'Stop taking workflows' : 'Take workflows'}</button></div>` : '';
+  return `<div class="card" data-source-settings><div class="card-head"><h2>Workflow sources</h2></div>${cloudControl}<label class="check"><input type="checkbox" data-local-source ${sources.local ? 'checked' : ''}> <b>Allow local workflows</b></label><p class="muted small">Accept workflows started from the command line on this computer.</p></div>`;
+}
+
 /**
  * `call` answers the `account.*` methods: the extension's own worker (`standaloneCall`) in the
  * dashboard. `settings` reads the server override (Settings, under Advanced); it defaults to `call`.
  */
 export async function mountAccount(root: HTMLElement, call: RpcClient, _route: DashboardRoute, options: { signIn?: SignIn; settings?: RpcClient } = {}): Promise<() => void> {
+  if (RZN_STANDALONE_FIXTURE) {
+    const status = await call<{ runner_ready?: boolean }>('account.status', {});
+    root.innerHTML = `<section class="narrow"><div class="card welcome"><span class="welcome-mark">${markSvg(44)}</span><h1>Standalone mode</h1><p class="lede" role="status">${status.runner_ready ? 'Ready for offline checks.' : 'The workflow runner could not start.'}</p><p class="muted small">This fixture runs offline without a desktop helper, account, or site permissions.</p></div></section>`;
+    return () => {};
+  }
   const startSignIn = options.signIn || ((server: string, rpc: RpcClient) => signIn(server, rpc));
   const settingsCall = options.settings || call;
   const view = newAccountsView();
-  let timer: ReturnType<typeof setTimeout> | undefined; let disposed = false; let busy = false; let shown = '';
+  let timer: ReturnType<typeof setTimeout> | undefined; let disposed = false; let busy = false; let shown = ''; let renderVersion = 0;
   // The page refreshes every 5 s; replacing unchanged markup would drop keyboard focus.
   const show = (html: string): boolean => { if (html === shown) return false; shown = html; root.innerHTML = html; return true; };
   const render = async (message = ''): Promise<void> => {
-    if (busy) return;
+    if (busy || disposed) return;
+    const version = ++renderVersion;
     const [accountResult, settingsResult] = await Promise.allSettled([call<any>('account.status', {}), settingsCall<any>('settings.get', {})]);
+    if (busy || disposed || version !== renderVersion) return;
     if (accountResult.status === 'rejected') {
       const { title, line } = friendly(accountResult.reason, 'RZN account');
       if (!show(`<section class="narrow"><div class="card empty"><h1>${esc(title)}</h1><p class="lede">${esc(line)}</p><div class="actions"><button class="primary" data-retry>Try again</button></div></div></section>`)) return;
@@ -45,13 +60,14 @@ export async function mountAccount(root: HTMLElement, call: RpcClient, _route: D
     const selfUpdate = account.self_update?.manual ? `<div data-self-update class="banner warn" role="status"><p><b>Update RZN.</b> RZN ${esc(account.self_update.manual)} is out, and this browser can't update itself. Get it from the join page, replace the rzn-extension folder, then press Reload on the Extensions page.</p><a class="button primary" data-self-update-link href="https://app.rzn.ai/join" target="_blank" rel="noopener">Update RZN</a></div>` : '';
     const error = message || account.notice ? `<p data-error class="alert bad" role="alert">${esc(message || account.notice)}</p>` : '';
     const who = account.user_email || account.user_id || '';
+    const sources = account.sources ? sourcesCard(account.sources, account.signed_in === true && !stopped) : '';
     let html: string;
     if (!account.signed_in && account.machine_signed_in) {
       // Signed in to RZN, but this browser's device was removed in the app (fleet/boot.ts forgets it).
-      html = `<section class="narrow"><div class="card welcome"><span class="welcome-mark">${markSvg(44)}</span><h1>Reconnect this browser</h1><p class="lede">You're signed in to RZN as ${esc(who || 'your account')}, but this browser was disconnected. Reconnect it to keep working here.</p>${error}<div class="actions"><button class="primary large" data-add-browser>Reconnect this browser</button></div></div></section>`;
+      html = `<section class="narrow"><div class="card welcome"><span class="welcome-mark">${markSvg(44)}</span><h1>Reconnect this browser</h1><p class="lede">You're signed in to RZN as ${esc(who || 'your account')}, but this browser was disconnected. Reconnect it to keep working here.</p>${error}<div class="actions"><button class="primary large" data-add-browser>Reconnect this browser</button></div></div>${sources}</section>`;
     } else if (!account.signed_in) {
       const custom = server !== DEFAULT_SERVER ? `<p class="muted small">Using the server ${esc(server.replace(/^https?:\/\//, ''))}. Change it in Settings, under Advanced.</p>` : '';
-      html = `<section class="narrow"><div class="card welcome"><span class="welcome-mark">${markSvg(44)}</span><h1>Sign in to RZN</h1><p class="lede">Connect this browser to your RZN account to save the pages you choose and keep them searchable.</p>${error}<div class="actions"><button class="primary large" data-sign-in>Sign in to RZN</button></div><p class="muted small">A sign-in page opens in a new tab. You come back here when you're done.</p>${custom}</div></section>`;
+      html = `<section class="narrow"><div class="card welcome"><span class="welcome-mark">${markSvg(44)}</span><h1>Sign in to RZN</h1><p class="lede">Connect this browser to your RZN account to save the pages you choose and keep them searchable.</p>${error}<div class="actions"><button class="primary large" data-sign-in>Sign in to RZN</button></div><p class="muted small">A sign-in page opens in a new tab. You come back here when you're done.</p>${custom}</div>${sources}</section>`;
     } else {
       const status = stopped ? `<span class="chip ${revoked ? 'bad' : 'warn'}">${revoked ? 'Signed out from the app' : 'Inactive'}</span>` : '<span class="chip ok">Connected</span>';
       const fa: FleetAccounts | undefined = account.fleet_accounts;
@@ -59,17 +75,31 @@ export async function mountAccount(root: HTMLElement, call: RpcClient, _route: D
         // The first sign-in lands here: the person adds accounts before anything is read or run.
         const email: EmailAlertsView = await readEmailAlerts(call);
         const pool = await readPool(call);
-        html = `<section class="narrow"><header class="page-head"><h1>Add your accounts</h1><p class="lede">You are signed in to RZN as ${esc(who)}. Choose the site accounts RZN may use in this browser. Nothing is read until you press Check.</p></header>${error}${pool ? poolConsentCard(pool) : ''}${accountsCard(fa, view, !pool)}${typeof account.notify === 'boolean' ? `<div class="card"><label class="check"><input type="checkbox" data-notify ${account.notify ? 'checked' : ''}> <b>Notify me when RZN needs me</b></label><p class="muted small">A browser notification, at most once a day for each thing, when a site needs you to sign in again or RZN needs your attention. You can change this in Settings.</p></div>` : ''}${emailAlertsCard(email)}<div class="actions"><button class="primary large" data-finish-setup>Done</button></div></section>`;
+        html = `<section class="narrow"><header class="page-head"><h1>Add your accounts</h1><p class="lede">You are signed in to RZN as ${esc(who)}. Choose the site accounts RZN may use in this browser. Press Check to read the name on a site account.</p></header>${error}${sources}${pool ? poolConsentCard(pool) : ''}${accountsCard(fa, view, !pool)}${typeof account.notify === 'boolean' ? `<div class="card"><label class="check"><input type="checkbox" data-notify ${account.notify ? 'checked' : ''}> <b>Notify me when RZN needs me</b></label><p class="muted small">A browser notification, at most once a day for each thing, when a site needs you to sign in again or RZN needs your attention. You can change this in Settings.</p></div>` : ''}${emailAlertsCard(email)}<div class="actions"><button class="primary large" data-finish-setup>Done</button></div></section>`;
       } else {
         const pool = stopped ? null : await readPool(call);
         const banner = stopped ? `<div class="banner ${revoked ? 'bad' : 'warn'}" role="status"><p><b>This browser is ${revoked ? 'signed out from the app' : 'inactive'}.</b> Sign in again to keep saving pages.</p><button class="primary" data-sign-in>Sign in again</button></div>` : '';
         const initial = (who.match(/[a-z0-9]/i)?.[0] || '?').toUpperCase();
         html = `<section class="narrow"><header class="page-head"><h1>Account</h1></header>${banner}${update}${selfUpdate}${error}
 <div class="card user"><span class="avatar lg">${esc(initial)}</span><div class="user-text"><span class="label">Signed in as</span><span class="user-email">${esc(who)}</span><span class="muted small">This browser: ${esc(account.device_name || 'this browser')} · ${esc(server.replace(/^https?:\/\//, ''))}</span></div>${status}<button data-sign-out title="Sign out of RZN in this browser only">Sign out</button></div>
-${pool ? poolAccountCard(pool) : ''}${fa ? accountsCard(fa, view) : ''}</section>`;
+${sources}${pool ? poolAccountCard(pool) : ''}${fa ? accountsCard(fa, view) : ''}</section>`;
       }
     }
-    if (!show(html)) return;
+    if (busy || disposed || version !== renderVersion || !show(html)) return;
+    const setSource = async (source: WorkflowSource, enabled: boolean, control: HTMLInputElement | HTMLButtonElement, revert?: () => void) => {
+      if (busy) { revert?.(); return; }
+      busy = true;
+      control.disabled = true;
+      let error = '';
+      try { await call('account.set_source', { source, enabled }); }
+      catch (cause) { revert?.(); error = `Couldn't change workflow sources. ${friendly(cause, 'RZN account').line}`; }
+      finally { control.disabled = false; busy = false; }
+      await render(error);
+    };
+    const cloudButton = root.querySelector<HTMLButtonElement>('[data-cloud-source]');
+    cloudButton?.addEventListener('click', () => setSource('cloud', account.sources?.cloud !== true, cloudButton));
+    const localBox = root.querySelector<HTMLInputElement>('[data-local-source]');
+    localBox?.addEventListener('change', () => setSource('local', localBox.checked, localBox, () => { localBox.checked = account.sources?.local !== false; }));
     root.querySelector('[data-sign-in]')?.addEventListener('click', async () => {
       busy = true;
       try { if (account.enrolled) await call('account.sign_out', {}); await startSignIn(server, call); busy = false; await render(); }

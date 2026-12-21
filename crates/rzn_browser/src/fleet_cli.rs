@@ -1,9 +1,9 @@
 //! FLA-T-0005: operator-facing `rzn-browser fleet {enroll,status,disable}` CLI.
 //!
 //! These commands write and read `fleet_config.json` (the device identity the
-//! supervisor's fleet poll loop, FLA-T-0003, consumes). Persistence mirrors the
-//! `cloud pair` precedent (`cloud.rs`): version-tagged config written 0600 via the
-//! `rzn_core::secure_files` helpers, atomically replaced through a temp+rename.
+//! supervisor's fleet poll loop, FLA-T-0003, consumes). The version-tagged config
+//! is written with 0600 permissions via `rzn_core::secure_files` and replaced
+//! atomically by renaming a temporary file.
 //!
 //! Config shape (shared contract with FLA-T-0003; one device per browser profile, spec 14.3):
 //! ```json
@@ -519,10 +519,8 @@ async fn run_status(args: FleetStatusArgs) -> Result<()> {
     let token = config.any_device().map_or("", |d| d.1);
     let self_result = fetch_device_self(&client, &config.server_url, token).await;
     let server_reachable = self_result.is_ok();
-    if let Err(err) = &self_result {
-        if !args.json {
-            eprintln!("warning: could not reach fleet server: {err:#}");
-        }
+    if !server_reachable && !args.json {
+        eprintln!("warning: could not reach fleet server");
     }
     let device_self = self_result.ok();
 
@@ -580,7 +578,7 @@ fn build_status_report(
         server_reachable,
         device_status: device_self.map(|view| device_status_str(&view.status).to_string()),
         last_seen_at_ms: device_self.and_then(|view| view.last_seen_at_ms),
-        loop_state,
+        loop_state: crate::supervisor_control::fleet_status_view(&loop_state),
     }
 }
 
@@ -767,8 +765,7 @@ fn fleet_http_client() -> Result<reqwest::Client> {
         .context("build fleet HTTP client")
 }
 
-/// Validate + normalize the fleet server URL: https required except for loopback
-/// (mirrors the cloud transport rule in `cloud.rs`).
+/// Validate and normalize the fleet server URL. HTTPS is required except for loopback.
 fn normalize_fleet_server_url(server: &str) -> Result<String> {
     let mut url =
         Url::parse(server.trim()).with_context(|| format!("invalid --server URL {server}"))?;
@@ -1241,7 +1238,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(dir);
     }
 
-    // A1/A4: server URL validation matches the cloud loopback-vs-https rule.
+    // A1/A4: only loopback URLs can use HTTP.
     #[test]
     fn server_url_validation_rules() {
         assert_eq!(

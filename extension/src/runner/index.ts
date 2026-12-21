@@ -9,16 +9,31 @@
 // check-in and claiming are not wired here.
 
 import initRunner, { runWorkflow } from './pkg/rzn_runner.js';
+import { runScroll } from './scroll';
 import { assetURL } from '../assetPath';
+import { ensureBrowserInstanceId } from '../browserInstanceId';
+import { createFileStore } from '../fleet/files';
+import { createStandaloneSink } from '../fleet/files_sink';
+import { parseCaptureSpec, type CaptureFence, type CaptureSpec } from '../networkCapture';
+import { defaultWorkTabPolicy, type OwnedWorkflowTabs, type OwnedWorkTabScope, WorkTabError } from '../workflowTabLifecycle';
 
 export const RUNNER_WASM_PATH = 'runner/rzn_runner_bg.wasm';
 export const RUNNER_SPIKE_MESSAGE = 'rzn_runner_spike_run';
 export const RUNNER_LOAD_FAILED = 'RUNNER_WASM_LOAD_FAILED';
 
 /** The background's broker dispatcher: handles one broker message and resolves with its response. */
-export type BrokerDispatch = (message: any, sessionId: string) => Promise<any>;
+export type ManagedTabGuard = { localWorkflow?: boolean; tabId: number; documentId: string; assertCurrent: () => void; capture?: CaptureFence };
+export interface BrokerSessionLifetime {
+  readonly id: string;
+  current(): boolean;
+}
+export type BrokerDispatch = (
+  message: any, sessionId: string, managed?: ManagedTabGuard, lifetime?: BrokerSessionLifetime,
+) => Promise<any>;
 export type StepFunction = (method: string, params: any, timeoutMs: number) => Promise<any>;
+export type AbortableStepFunction = StepFunction & { abort?: () => Promise<boolean> };
 export type RunnerEvent = { type: string; [key: string]: unknown };
+export type RunnerEventSink = (event: RunnerEvent) => void | string;
 
 export interface RunOptions {
   runId?: string;
@@ -26,10 +41,21 @@ export interface RunOptions {
   deadlineMs?: number;
   snapshotMode?: 'none' | 'after_step' | 'on_error';
   stepRpcGraceMs?: number;
-  /** Hand screenshots to the event callback (type 'screenshot', with bytes); it answers with their reference. */
+  approvalMode?: string;
+  continueOnTimeout?: boolean;
+  platform?: string;
+  /** Store screenshots in OPFS unless disabled or the screenshot event callback supplies a reference. */
   screenshots?: boolean;
   source?: string;
   isCancelled?: () => boolean;
+  session?: {
+    origin?: string;
+    jobId?: string;
+    account?: string;
+    site?: string;
+    tabRef?: string;
+    retainTabOnClose?: boolean;
+  };
 }
 
 export class RunnerLoadError extends Error {
@@ -80,32 +106,329 @@ export async function runWithStep(
   params: Record<string, unknown>,
   options: RunOptions,
   step: StepFunction,
-  onEvent: (event: RunnerEvent) => void | string = () => {},
+  onEvent?: RunnerEventSink,
 ): Promise<any> {
   await loadRunner();
-  return await runWorkflow(manifest, params, options, step, onEvent);
+  return await runLoadedWorkflow(manifest, params, options, step, onEvent);
+}
+
+async function hostPlatform(): Promise<string | undefined> {
+  const os = (await globalThis.chrome?.runtime?.getPlatformInfo?.().catch(() => undefined))?.os;
+  return os === 'mac' ? 'macos' : os === 'win' ? 'windows' : os;
+}
+
+async function runLoadedWorkflow(
+  manifest: unknown,
+  params: Record<string, unknown>,
+  options: RunOptions,
+  step: StepFunction,
+  onEvent?: RunnerEventSink,
+): Promise<any> {
+  const screenshots = options.screenshots ?? true;
+  const effective = {
+    ...options,
+    platform: options.platform ?? await hostPlatform(),
+    screenshots,
+    ...(screenshots && { runId: options.runId ?? `ext-${crypto.randomUUID()}` }),
+  };
+  const files = effective.screenshots && effective.runId
+    ? createStandaloneSink(createFileStore(), effective.runId) : undefined;
+  let result: any;
+  try {
+    result = await runWorkflow(manifest, params, effective, step, (event: RunnerEvent) => {
+      const reference = onEvent?.(event);
+      if (event.type === 'screenshot') {
+        return typeof reference === 'string' && reference ? reference : files?.onEvent(event);
+      }
+    });
+  } finally {
+    const saved = await files?.flush();
+    if (result?.status === 'succeeded' && saved?.dropped.length) {
+      throw new Error(`Screenshot could not be stored: ${saved.dropped[0].reason}`);
+    }
+  }
+  return result;
+}
+
+async function withExactTab(params: any) {
+  if (params?.tab_ref == null) return params;
+  const { tab_ref, ...rest } = params;
+  const match = typeof tab_ref === 'string' && /^rzn:\/\/browser\/([^/]+)\/tab\/(\d+)$/.exec(tab_ref);
+  const tabId = match ? Number(match[2]) : NaN;
+  if (!match || !Number.isSafeInteger(tabId) || match[1] !== await ensureBrowserInstanceId()) {
+    throw new WorkTabError('INVALID_TAB_REF', 'The tab reference must name an exact tab in this browser instance.');
+  }
+  return { ...rest, current_tab_id: tabId, tab_id: tabId, tab_ref_target: true };
+}
+
+const pageNavigationSteps = new Set([
+  'execute_javascript', 'eval_main_world', 'eval_isolated_world',
+  'click_element', 'dbl_click_element', 'submit_input', 'press_key', 'press_special_key',
+]);
+
+function matchesNavigationUrl(url: string, pattern: string): boolean {
+  if (!pattern.includes('*')) return url.includes(pattern);
+  const pieces = pattern.split(/\*+/);
+  const first = pieces.shift()!;
+  const last = pieces.pop()!;
+  if (!url.startsWith(first) || !url.endsWith(last)) return false;
+  const end = url.length - last.length;
+  let offset = first.length;
+  for (const piece of pieces) {
+    const found = url.indexOf(piece, offset);
+    if (found < 0) return false;
+    offset = found + piece.length;
+  }
+  return offset <= end;
 }
 
 /**
  * The step function the extension gives the runner: the same broker commands the native
  * supervisor sends over the native host, handed straight to the background's dispatcher.
  */
-export function brokerStepFunction(dispatch: BrokerDispatch): StepFunction {
-  return async (method, params, _timeoutMs) => {
+export function brokerStepFunction(
+  dispatch: BrokerDispatch,
+  isCancelled = () => false,
+  managed?: { tabs: OwnedWorkflowTabs; scope: OwnedWorkTabScope },
+  owned?: { tabs: OwnedWorkflowTabs; source: 'fleet' | 'local'; requester: string; site: string;
+    workflowHash: string; account?: string; handOff?: boolean },
+  abortSession?: (sessionId: string, preserveTab: boolean) => Promise<boolean>,
+  localTarget?: () => { browser: string; browser_instance_id: string | null; bridge_id?: string },
+): AbortableStepFunction {
+  let failed = false;
+  let revoked = false;
+  let unownedOperation = false;
+  let aborting: Promise<boolean> | undefined;
+  let opening = false;
+  let ownedSessionId: string | undefined;
+  let deferredCapture: (CaptureSpec & {type: 'capture_responses'}) | undefined;
+  const controlledId = abortSession && 'ext-run-' + crypto.randomUUID();
+  const runEnded = () => new WorkTabError('WORK_TAB_RUN_ENDED', 'The browser job no longer owns its slot.');
+  const unapprovedTab = () => new WorkTabError('WORK_TAB_TARGET_NOT_APPROVED', 'The job may only use its managed work tab.');
+  const call = (cmd: string, payload: any, sessionId: string, guard?: ManagedTabGuard) => {
+    const lifetime = controlledId ? {
+      id: controlledId,
+      current: () => !revoked && (cmd === 'session_close' || !isCancelled()),
+    } : undefined;
+    if (lifetime && !lifetime.current()) throw runEnded();
+    const message = { cmd, req_id: 'ext-' + crypto.randomUUID(), payload };
+    return lifetime ? dispatch(message, sessionId, guard, lifetime) : dispatch(message, sessionId, guard);
+  };
+
+  const step: AbortableStepFunction = async (method, params, timeoutMs) => {
     const sessionId = typeof params?.session_id === 'string' ? params.session_id : '';
+    if (revoked || (method !== 'browser.session_open' &&
+        ((controlledId && sessionId !== controlledId) || (owned && sessionId !== ownedSessionId)))) throw runEnded();
     switch (method) {
-      case 'browser.session_open':
-        // The supervisor only mints an id here; the extension opens the tab on the first step.
-        return { ok: true, session_id: `ext-run-${crypto.randomUUID()}` };
-      case 'browser.execute_step':
-        return await dispatch({ cmd: 'execute_step', req_id: `ext-step-${crypto.randomUUID()}`, payload: params }, sessionId);
-      case 'browser.session_close':
-        return await dispatch({ cmd: 'session_close', req_id: `ext-close-${crypto.randomUUID()}`, payload: params }, sessionId);
+      case 'browser.session_open': {
+        if (isCancelled()) throw runEnded();
+        if (owned && (params?.origin !== owned.source || params?.site !== owned.site ||
+            params?.tab_ref != null || params?.current_tab_id != null)) throw unapprovedTab();
+        if (managed) {
+          const { scope } = managed;
+          if (params?.origin !== scope.source || params?.account !== scope.account || params?.site !== scope.policy.site) {
+            throw new WorkTabError('WORK_TAB_SCOPE_MISMATCH', 'The browser runner did not receive its approved tab scope.');
+          }
+          if (params?.tab_ref != null || params?.current_tab_id != null || params?.use_current_tab) throw unapprovedTab();
+        }
+        const payload = await withExactTab(params);
+        if (isCancelled()) throw runEnded();
+        if (controlledId && opening) throw runEnded();
+        opening = true;
+        const response = await call('session_open', payload, '');
+        const newId = response?.result?.session_id ?? response?.session_id;
+        if (response?.success === false || response?.ok === false || typeof newId !== 'string' || !newId.trim()) {
+          throw new WorkTabError(response?.error_code || 'SESSION_OPEN_FAILED', response?.error_msg || 'The browser did not open a workflow session.');
+        }
+        if (controlledId && newId !== controlledId) throw runEnded();
+        if (isCancelled() || revoked) {
+          if (!revoked) await call('session_close', { session_id: newId, keep_tab: true }, newId).catch(() => {});
+          throw runEnded();
+        }
+        managed?.tabs.open(newId, managed.scope, isCancelled);
+        if (owned) ownedSessionId = newId;
+        return { success: true, session_id: newId };
+      }
+      case 'browser.execute_step': {
+        const execute = async (payload: any) => {
+          if (isCancelled()) throw runEnded();
+          const step = payload?.step;
+          if (owned && !managed) {
+            // The runner sets envelope use_current_tab for every step of a requires_existing_session
+            // manifest. An owned job binds a fresh tab here and dispatchOwned forces it false, so the
+            // envelope hint can never reach the user's tab; only explicit tab targets are refused.
+            if (payload?.tab_ref != null || payload?.current_tab_id != null ||
+                payload?.tab_id != null || payload?.tab_ref_target || step?.use_current_tab) throw unapprovedTab();
+            if (step?.type === 'capture_responses') {
+              if (step.stop === true) {
+                const stopped = deferredCapture !== undefined;
+                deferredCapture = undefined;
+                return { success: true, result: { stopped, session_id: sessionId } };
+              }
+              const backend = step.backend == null || step.backend === '' ? 'page' : step.backend;
+              if (backend !== 'page' && backend !== 'cdp') {
+                throw new WorkTabError('CAPTURE_SPEC_INVALID', 'backend must be "page" (default) or "cdp"');
+              }
+              let urlPattern: string;
+              try { urlPattern = parseCaptureSpec(step).urlPattern; }
+              catch (error) { throw new WorkTabError('CAPTURE_SPEC_INVALID', String(error instanceof Error ? error.message : error)); }
+              deferredCapture = { type: 'capture_responses', url_pattern: urlPattern, backend,
+                resource_types: step.resource_types, methods: step.methods, max_responses: step.max_responses,
+                max_body_bytes: step.max_body_bytes, max_total_bytes: step.max_total_bytes };
+              return { success: true, result: { capturing: false, pending: true, tab_id: null, url_pattern: urlPattern,
+                ...(backend === 'page' && { backend }) } };
+            }
+            // Bind only to the first resolved navigation, never the active user tab.
+            if (!['navigate_to_url', 'open_new_tab'].includes(step?.type) || typeof step.url !== 'string') throw unapprovedTab();
+            let origin: string;
+            try { origin = new URL(step.url).origin; } catch { throw unapprovedTab(); }
+            const policy = defaultWorkTabPolicy(origin);
+            managed = {tabs: owned.tabs, scope: {
+              system: owned.site, source: owned.source, requesterId: owned.requester,
+              account: owned.account || 'profile', workflowHash: owned.workflowHash, policy,
+            }};
+            managed.tabs.open(sessionId, managed.scope, isCancelled);
+          }
+          if (!managed) {
+            const target = await withExactTab(payload);
+            if (isCancelled()) throw runEnded();
+            unownedOperation = true;
+            return call('execute_step', target, sessionId);
+          }
+
+          if ((!owned && payload?.use_current_tab) || payload?.tab_ref || step?.use_current_tab ||
+              (!owned && ['open_new_tab', 'close_current_tab', 'switch_to_tab', 'take_screenshot'].includes(step?.type))) {
+            throw unapprovedTab();
+          }
+          const dispatchOwned = (body: any, guard: ManagedTabGuard) => {
+            const capture = body?.step?.type === 'capture_responses'
+              ? managed!.tabs.captureFence(sessionId, guard.tabId, guard.documentId) : undefined;
+            return call('execute_step', { ...body, use_current_tab: false, current_tab_id: guard.tabId, tab_ref_target: true },
+              sessionId, { ...guard, localWorkflow: owned?.source === 'local', capture });
+          };
+          const capture = deferredCapture;
+          if (owned && capture && ['navigate_to_url', 'open_new_tab'].includes(step?.type)) {
+            const nav = await managed.tabs.navigate(sessionId, step.url, timeoutMs, async guard => {
+              const result = await dispatchOwned({ session_id: sessionId, step: capture }, guard);
+              if (result?.success !== true || result?.result?.capturing !== true || result.result.tab_id !== guard.tabId) {
+                throw new WorkTabError(result?.error_code || 'CAPTURE_ATTACH_FAILED',
+                  result?.error_msg || 'Response capture could not be attached to the approved work tab.');
+              }
+            });
+            deferredCapture = undefined;
+            return step.type === 'open_new_tab'
+              ? { success: true, result: nav, current_tab_id: nav.tabId }
+              : { success: true, result: true, current_url: nav.url, current_tab_id: nav.tabId };
+          }
+          if (owned && ['open_new_tab', 'close_current_tab', 'switch_to_tab'].includes(step?.type)) {
+            const identifier = step.tab_identifier ?? step.tab_id;
+            let id: number | undefined;
+            if (identifier === 'workflow' || identifier === 'current_workflow') {
+              id = (await managed.tabs.current(sessionId)).tabId;
+            } else if (identifier !== undefined) {
+              if (!/^[0-9]+$/.test(String(identifier)) || !Number.isSafeInteger(Number(identifier))) throw unapprovedTab();
+              id = Number(identifier);
+            }
+            if (step.type === 'switch_to_tab' && id === undefined) throw unapprovedTab();
+            const target = step.type === 'open_new_tab'
+              ? await managed.tabs.openNewTab(sessionId, step.url, timeoutMs)
+              : step.type === 'switch_to_tab' ? await managed.tabs.switchToTab(sessionId, id!)
+              : await managed.tabs.closeCurrentTab(sessionId, id);
+            return {success: true, result: target, current_tab_id: target.tabId};
+          }
+          if (step?.type === 'navigate_to_url') {
+            const nav = await managed.tabs.navigate(sessionId, step.url, timeoutMs);
+            return { success: true, result: nav.skipped ? { skipped: true, reason: 'verified_owned_document', url: nav.url } : true, current_url: nav.url, current_tab_id: nav.tabId };
+          }
+          if (owned && step?.type === 'wait_for_navigation') {
+            const pattern = typeof step.url_pattern === 'string' ? step.url_pattern.trim() : '';
+            const page = await managed.tabs.forWorkflowStep(sessionId, timeoutMs, {
+              matchesUrl: pattern ? url => matchesNavigationUrl(url, pattern) : undefined,
+            });
+            return { success: true, result: { url: page.url, url_pattern: pattern || null } };
+          }
+          const executeOwned = (guard: ManagedTabGuard) => dispatchOwned(payload, guard);
+          if (capture && step?.type === 'capture_responses') {
+            const reply = await executeOwned(await managed.tabs.current(sessionId));
+            if (reply?.success === true) deferredCapture = undefined;
+            return reply;
+          }
+          if (owned && step.type === 'request_user_intervention' && ['ask','prompt','ask_user'].includes(step.approval_mode ?? 'ask_user')) {
+            payload = {...payload, step: {...step, timeout_ms: Math.min(timeoutMs, step.timeout_ms ?? timeoutMs)}};
+            await managed.tabs.forWorkflowStep(sessionId, timeoutMs);
+            return managed.tabs.withUserIntervention(sessionId, executeOwned);
+          }
+          const mayNavigate = pageNavigationSteps.has(step?.type) && Array.isArray(step.side_effects) &&
+            step.side_effects.some((effect: unknown) => effect === 'browser_state' || effect === 'external_write');
+          const guard = owned ? await managed.tabs.forWorkflowStep(sessionId, timeoutMs, { mayNavigate })
+            : await managed.tabs.current(sessionId);
+          if (owned && step.use_cdp === true && ['type_text', 'click_element'].includes(step.type)) {
+            return managed.tabs.withAutomatedInput(sessionId, () => executeOwned(guard));
+          }
+          return executeOwned(guard);
+        };
+        try {
+          const result = params?.step?.type === 'infinite_scroll' && params.step.progress
+            ? await runScroll(params, timeoutMs, execute, isCancelled)
+            : await execute(params);
+          if (result?.success === false || result?.ok === false) failed = true;
+          // Only the paired local adapter supplies the browser context. The
+          // runner applies it to the selected step, never to the script data.
+          if (localTarget && result?.result && typeof result.result === 'object') {
+            return { ...result, resolved_browser_target: localTarget() };
+          }
+          return result;
+        } catch (error) {
+          failed = true;
+          if (error instanceof WorkTabError) return { success: false, error_code: error.code, error_msg: error.message };
+          throw error;
+        }
+      }
+      case 'browser.snapshot': {
+        if (isCancelled()) throw runEnded();
+        if (owned && !managed) throw unapprovedTab();
+        const request = { ...params, options: { highlightElements: false } };
+        if (!managed) {
+          const payload = await withExactTab(request);
+          if (isCancelled()) throw runEnded();
+          unownedOperation = true;
+          return await call('get_dom_snapshot', payload, sessionId);
+        }
+        if (params?.tab_ref != null || params?.current_tab_id != null || params?.use_current_tab) throw unapprovedTab();
+        const guard = owned ? await managed.tabs.forWorkflowStep(sessionId, timeoutMs) : await managed.tabs.current(sessionId);
+        return await call('get_dom_snapshot', { ...request, current_tab_id: guard.tabId, tab_ref_target: true }, sessionId, guard);
+      }
+      case 'browser.session_close': {
+        const park = params?.outcome !== 'failed' && !failed && !isCancelled();
+        const finish = owned ? managed?.tabs.finish(sessionId, park, owned.handOff === true && !isCancelled())
+          : managed?.tabs.finish(sessionId, params?.keep_tab === true && park);
+        try {
+          const payload = managed ? { session_id: sessionId, keep_tab: true } : await withExactTab(params);
+          return await call('session_close', payload, sessionId);
+        } finally {
+          await finish;
+        }
+      }
       default:
-        // browser.snapshot is best-effort in the runner; the spike runs with snapshots off.
         throw new Error(`${method} is not available in the extension runner`);
     }
   };
+  if (abortSession && controlledId) {
+    step.abort = () => {
+      if (aborting) return aborting;
+      revoked = true;
+      // Revoke both sides before awaiting either cleanup: owned navigation
+      // bypasses the broker, whereas dispatched page steps use a broker lease.
+      let broker: Promise<boolean>;
+      try { broker = abortSession(controlledId, !owned && !managed); }
+      catch { broker = Promise.resolve(false); }
+      const tab = managed?.tabs.abort(controlledId) ?? Promise.resolve(true);
+      aborting = Promise.all([broker, tab]).then(([sessionClosed, tabsClosed]) =>
+        sessionClosed && tabsClosed && !unownedOperation, () => false);
+      return aborting;
+    };
+  }
+  return step;
 }
 
 /**
@@ -115,8 +438,6 @@ export function brokerStepFunction(dispatch: BrokerDispatch): StepFunction {
  * broker runs are untouched either way.
  */
 export function installRunnerSpike(dispatch: BrokerDispatch): void {
-  const step = brokerStepFunction(dispatch);
-
   const run = async (message: any) => {
     let load: { loadMs: number; cached: boolean };
     try {
@@ -127,12 +448,12 @@ export function installRunnerSpike(dispatch: BrokerDispatch): void {
     const events: string[] = [];
     const started = performance.now();
     try {
-      const result = await runWorkflow(
+      const result = await runLoadedWorkflow(
         message.manifest,
         message.params || {},
         { source: 'extension-spike', ...(message.options || {}) },
-        step,
-        (event: RunnerEvent) => events.push(event.type),
+        brokerStepFunction(dispatch),
+        (event) => { events.push(event.type); },
       );
       return { ok: true, result, events, load_ms: load.loadMs, load_cached: load.cached, run_ms: performance.now() - started };
     } catch (error: any) {

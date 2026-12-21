@@ -159,10 +159,10 @@ coordinator for jobs, fetch workflow data, run locally, post results.
 
 | Path | Role |
 | --- | --- |
-| [`crates/rzn_browser`](../../crates/rzn_browser/) | CLI, supervisor, workflow catalog, saved runs, cloud, and fleet. |
+| [`crates/rzn_browser`](../../crates/rzn_browser/) | CLI, supervisor, workflow catalog, saved runs and fleet. |
 | [`crates/rzn_native_host`](../../crates/rzn_native_host/) | Browser native-messaging transport to the supervisor. |
 | [`crates/rzn_core`](../../crates/rzn_core/) | Framing, runtime paths, secure files, and generated action types. |
-| [`crates/rzn_contracts`](../../crates/rzn_contracts/) | Workflow, result, cloud, and fleet data shapes. |
+| [`crates/rzn_contracts`](../../crates/rzn_contracts/) | Workflow, result and fleet data shapes. |
 | [`crates/rzn_plan`](../../crates/rzn_plan/) | Planning, LLM providers, and recovery helpers. |
 | [`crates/rzn_sdk`](../../crates/rzn_sdk/) | Rust embedding APIs and native-host helpers. |
 | [`crates/rzn_plugin_devkit`](../../crates/rzn_plugin_devkit/) | Plugin scaffolding tool. |
@@ -172,22 +172,20 @@ coordinator for jobs, fetch workflow data, run locally, post results.
 
 ## Coordination layers
 
-Cloud and fleet are separate control paths that reuse the same local runtime.
+Cloud jobs come from fleet. Local and personal cloud work are independent opt-ins.
 
 ```mermaid
 flowchart TD
-  cloud["Cloud control plane<br/>(paired actor, WebSocket)"] --> sup
-  fleet["Fleet coordinator<br/>(enroll, poll, fetch, post)"] --> sup
-  local["rzn-browser run"] --> sup
-  sup["supervisor"] --> bridge["native host + extension"] --> page["web page"]
+  local["rzn-browser run"] --> sup["Supervisor and native host"]
+  sup --> queue["Extension site queue"]
+  fleet["Fleet check-in"] --> queue
+  queue --> runner["Extension WASM runner"] --> page["Work tab"]
 ```
 
-- **Cloud** pairs an actor and dispatches commands over its own connection.
-- **Fleet** enrolls a device, polls for jobs, fetches workflow data, and posts
-  results.
-
-Both paths call the same local browser runtime on a machine that the operator
-owns. Neither path runs a remote browser.
+The native bridge submits a complete job and receives its progress and result.
+The signed-in extension polls fleet directly, verifies the workflow revision,
+and posts the outcome to that job's endpoint. This route needs no local helper.
+Both routes use the browser on the operator's machine.
 
 ## Authority boundaries
 

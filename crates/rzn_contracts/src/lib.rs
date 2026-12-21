@@ -5,4 +5,5 @@
 pub mod browser;
 pub mod fleet;
 pub mod listing;
+pub mod job;
 pub mod workflow;

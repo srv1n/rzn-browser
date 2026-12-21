@@ -164,3 +164,6 @@ export function parseFleetError(body: string): FleetError | null {
   }
   return null;
 }
+
+export * from './jobContract';
+export { manifestContentHash } from './manifestHash';

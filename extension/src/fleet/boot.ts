@@ -8,18 +8,20 @@
 // - A revoked device is forgotten (the session stays), so the Account page offers "Add this browser".
 // - After each check-in the update notice is recomputed, stored and shown on the toolbar badge.
 
+import { createFleetConsumer } from '../runner/fleetConsumer';
+import { createSourceSettings } from './sourceSettings';
 import * as account from './account';
 import { chromeKeyValueStore, idbCatalogStorage, type CatalogStorage, type KeyValueStore } from './catalog';
 import { BusyError, createAccountsList, NoWhoamiError, TOP_SITES } from './accounts_list';
 import { CHECK_IN_ALARM, createFleetClient, type AlarmsApi, type FleetClient, type FleetClientDeps, type FleetClientState } from './client';
 import { NO_NOTICE, updateNoticeFor, type UpdateNotice } from './version';
-import { createJobRunner, loadJobManifest, type JobRunner, type JobRunnerDeps } from './jobs';
+import { createJobRunner, fixtureRecipientBinding, type JobRunner, type JobRunnerDeps } from './jobs';
+import { createSiteQueue, type SiteQueue } from './queue';
 import {
   brokerRetryDue,
   clearBrokerMissing,
   createJobGate,
   gateLocalStep,
-  isLocalHold,
   localHolder,
   noteBrokerMissing,
   serverHolder,
@@ -65,6 +67,13 @@ export interface AccountApi {
   handleMessage(message: any, sender: { id?: string; url?: string }): Promise<{ success: boolean; result?: any; error?: string }>;
 }
 
+interface ActivityRunOptions {
+  runId: string;
+  workflowHash: string;
+  deadlineMs: number;
+  isCancelled: () => boolean;
+}
+
 export interface FleetBootDeps {
   account: AccountApi;
   kv: KeyValueStore;
@@ -75,8 +84,15 @@ export interface FleetBootDeps {
   alarms?: AlarmsApi;
   fetch?: typeof fetch;
   now?: () => number;
-  /** Runs a server job's manifest. Present means this browser claims jobs (it has a device token only when signed in via the extension). */
-  runJob?: JobRunnerDeps['run'];
+  /** Reads a catalog workflow for an Activity test run or account check. */
+  runActivityJob?: (manifest: unknown, params: Record<string, unknown>, options: ActivityRunOptions) => Promise<RunResultLike>;
+  localJobs?: boolean;
+  jobDispatch?: BrokerDispatch;
+  abortSession?: (sessionId: string, preserveTab: boolean) => Promise<boolean>;
+  ownedTabs?: import('../workflowTabLifecycle').OwnedWorkflowTabs;
+  storageReady?: Promise<void>;
+  /** Unit seam for the authenticated poll and delivery adapter. Production supplies jobDispatch. */
+  wholeJob?: JobRunnerDeps['wholeJob'];
   /** `chrome.storage.session` in the extension: the running job and the results not yet taken. */
   session?: KeyValueStore;
   keepalive?: () => unknown;
@@ -104,6 +120,8 @@ export interface FleetBoot {
   jobs: JobRunner | null;
   /** One job at a time across server jobs and local runs. */
   gate: JobGate;
+  localEnabled(): Promise<boolean>;
+  queue?: SiteQueue;
   /** For the bridge hello: this extension is signed in and enrolled itself, so it claims for its browser. */
   claimsFleetJobs(): boolean;
   /** Resolves once `claimsFleetJobs()` reflects the stored device (read at worker start). */
@@ -134,25 +152,61 @@ export function createFleetBoot(deps: FleetBootDeps): FleetBoot {
 
   const session = deps.session ?? deps.kv;
   const gate = createJobGate(session, deps.now);
+  const sources = deps.localJobs || deps.jobDispatch ? createSourceSettings(deps.kv) : undefined;
+  const enabled = async (source: 'local' | 'cloud') => {
+    if (!sources) return true;
+    try {
+      await deps.storageReady;
+      return (await sources.view())[source];
+    } catch { return false; }
+  };
+  const dispatch = deps.jobDispatch;
+  const queue = deps.wholeJob || dispatch || deps.localJobs ? createSiteQueue(gate, deps.kv, deps.now, {session}) : undefined;
+  const wholeJob = dispatch && queue ? createFleetConsumer({
+    queue,
+    catalog: deps.catalog, fetchManifest: (id, hash) => client.fetchManifest(id, hash),
+    stepFor: resolved => brokerStepFunction(dispatch, resolved.isCancelled, undefined, deps.ownedTabs && {
+      tabs: deps.ownedTabs, source: 'fleet', requester: resolved.job.job_id,
+      site: resolved.site, account: resolved.account, workflowHash: resolved.job.workflow_hash,
+    }, deps.abortSession),
+    now: deps.now,
+    run: fleetRunWithFiles(deps.helperConnected ?? (() => false)),
+  }) : deps.wholeJob;
   let enrolled = false;
   const serverUrl = async () => (await deps.account.getDeviceToken())?.server_url ?? '';
   const emailAlerts = deps.emailAlerts ?? createEmailAlerts({ getDeviceToken: () => deps.account.getDeviceToken(), fetch: deps.fetch });
   const pool = deps.pool ?? createPool({ kv: deps.kv, getDeviceToken: () => deps.account.getDeviceToken(), fetch: deps.fetch, now: deps.now });
   const getDeviceToken = async () => (await deps.account.getDeviceToken())?.device_token ?? null;
-  const activity = deps.activity ?? createActivity(deps.kv);
-  const jobs = deps.runJob
+  const getCredentials = async () => {
+    const credentials = await deps.account.getDeviceToken();
+    return credentials ? {origin: credentials.server_url.replace(/\/+$/, ''), token: credentials.device_token} : null;
+  };
+  const activityScope = wholeJob && (async () => {
+    const to = await getCredentials();
+    return to ? fixtureRecipientBinding(to.origin, to.token) : undefined;
+  });
+  const expiryAlarm = 'rzn-whole-job-expiry';
+  let activityView: {scope: string; nonce: string} | undefined;
+  const activity = deps.activity ?? createActivity(deps.kv, deps.now, activityScope);
+  const jobs = wholeJob
     ? createJobRunner({
         session,
         gate,
-        serverUrl,
-        getDeviceToken,
-        loadManifest: (id, hash) => loadJobManifest(deps.catalog, client.fetchManifest, id, hash),
-        run: deps.runJob,
+        getCredentials,
+        wholeJob,
+        queue,
         keepalive: deps.keepalive,
         onResult: async (workflowId, status, done) => {
-          await activity.record(activityEntry('job', done.job_id, workflowId, status, done.started_at_ms, done.finished_at_ms, done.result));
+          await activity.record(activityEntry('job', done.job_id, workflowId, status, done.started_at_ms, done.finished_at_ms, done.result), done.recipient);
           await pool.record(workflowId, status);
           await deps.notify?.jobResult(workflowId, status);
+        },
+        onDelivery: async (post, status) => {
+          if (!post.recipient) return;
+          const finished = post.finished_at_ms ?? deps.now?.() ?? Date.now();
+          const entry = activityEntry('job', post.job_id, post.run_result.workflow_id, post.status,
+            post.started_at_ms ?? finished, finished, post.run_result);
+          await activity.record({...entry, delivery: status}, post.recipient);
         },
         fetch: deps.fetch,
         now: deps.now,
@@ -186,7 +240,7 @@ export function createFleetBoot(deps: FleetBootDeps): FleetBoot {
     }
     const started = now();
     try {
-      const result = await deps.runJob!(held.manifest, params, { runId, workflowHash: held.content_hash, deadlineMs, isCancelled: () => false });
+      const result = await deps.runActivityJob!(held.manifest, params, { runId, workflowHash: held.content_hash, deadlineMs, isCancelled: () => false });
       await activity.record(activityEntry(kind, runId, workflowId, result.status, started, now(), result));
       return result;
     } finally {
@@ -224,7 +278,7 @@ export function createFleetBoot(deps: FleetBootDeps): FleetBoot {
       output: text.length > TEST_OUTPUT_CHARS ? `${text.slice(0, TEST_OUTPUT_CHARS)}\n… cut at ${TEST_OUTPUT_CHARS} characters` : text,
     };
   }
-  const accounts = jobs ? createAccountsList({
+  const accounts = deps.runActivityJob ? createAccountsList({
         kv: deps.kv,
         runWhoami,
         now: deps.now,
@@ -232,18 +286,26 @@ export function createFleetBoot(deps: FleetBootDeps): FleetBoot {
         onDifferent: (system) => deps.notify?.differentAccount(system),
       }) : undefined;
 
+  // An alarm that wakes the worker can arrive while start() is awaiting storage.
+  // Complete orphan recovery before a new poll can replace the active record.
+  let recovery: Promise<void> | undefined;
+  const recoverJobs = () => recovery ??= jobs?.recover() ?? Promise.resolve();
   const client: FleetClient = createFleetClient({
     serverUrl,
     getDeviceToken,
+    getCredentials,
     claimJobs: jobs !== null,
+    canClaim: () => enabled("cloud"),
     accounts,
-    // A local run holding the browser: claim nothing and report busy.
+    // A scoped local job does not monopolize unrelated sites.
     isBusy: async () => {
       await gate.ready;
-      return (jobs?.isRunning() ?? false) || isLocalHold(gate.current());
+      if (queue) await queue.ready;
+      return (jobs?.isRunning() ?? false) || (queue ? !queue.canPoll() : gate.hasExclusiveHold());
     },
-    getActiveJobIds: () => jobs?.activeJobIds() ?? [],
-    onAssignments: jobs ? (assigned) => jobs.onAssignments(assigned) : undefined,
+    onSitePauses: queue?.updatePauses,
+    getActiveJobIds: recipient => jobs?.activeJobIds(recipient) ?? [],
+    onAssignments: jobs ? (assigned, recipient) => jobs.onAssignments(assigned, recipient) : undefined,
     onCancellations: jobs ? (ids) => jobs.onCancellations(ids) : undefined,
     catalog: deps.catalog,
     kv: deps.kv,
@@ -270,14 +332,16 @@ export function createFleetBoot(deps: FleetBootDeps): FleetBoot {
   /** Claiming for this browser: a runner, a stored device, and no revoke/dormant stop. */
   async function refreshEnrolled(state?: FleetClientState) {
     const status = (state ?? (await client.getState())).status;
-    enrolled = jobs !== null && !!(await deps.account.getDeviceToken()) && status !== 'stopped_revoked' && status !== 'stopped_dormant';
+    enrolled = jobs !== null && await enabled('cloud') && !!(await deps.account.getDeviceToken()) && status !== 'stopped_revoked' && status !== 'stopped_dormant';
   }
   // Read at construction, so the first ping after a worker restart already answers correctly.
   const ready = refreshEnrolled().catch(() => undefined);
 
   async function settle(state: FleetClientState) {
     if (state.status === 'stopped_revoked' && (await deps.account.getDeviceToken())) {
+      await sources?.set('cloud', false);
       await deps.account.forgetDevice();
+      await jobs?.revoke();
     }
     await refreshEnrolled(state);
     if (state.status === 'stopped_revoked' || state.status === 'stopped_dormant') {
@@ -331,6 +395,8 @@ export function createFleetBoot(deps: FleetBootDeps): FleetBoot {
     client,
     jobs,
     gate,
+    queue,
+    localEnabled: () => enabled('local'),
     claimsFleetJobs: () => enrolled,
     ready,
     gateLocalMessage(cmd, sessionId, stepBudgetMs) {
@@ -346,7 +412,11 @@ export function createFleetBoot(deps: FleetBootDeps): FleetBoot {
     brokerFound: () => clearBrokerMissing(session),
     async start() {
       // A job on record from a worker that died is reported before this worker asks for another.
-      await jobs?.recover();
+      if (jobs) {
+        const alarms = deps.alarms ?? globalThis.chrome?.alarms;
+        if (alarms && !await alarms.get(expiryAlarm)) await alarms.create(expiryAlarm, {periodInMinutes: 1});
+      }
+      await recoverJobs();
       notice = (await deps.kv.get<UpdateNotice>(UPDATE_NOTICE_KEY)) ?? NO_NOTICE;
       if (notice.updateNeeded) {
         // A reload with a newer manifest clears the notice before the next check-in.
@@ -356,12 +426,28 @@ export function createFleetBoot(deps: FleetBootDeps): FleetBoot {
       await settle(await client.getState());
     },
     async handleAlarm(alarm) {
+      if (jobs && alarm.name === expiryAlarm) {
+        await jobs.expirePending();
+        return true;
+      }
       if (alarm.name !== CHECK_IN_ALARM) return false;
+      await recoverJobs();
       await settle(await client.checkIn());
       await jobs?.flushPending();
       return true;
     },
     async handleMessage(message, sender) {
+      if (sources && message?.method === 'account.set_source') {
+        const allowed = await deps.account.handleMessage({method: 'account.status'}, sender);
+        if (!allowed.success) return allowed;
+        await deps.storageReady;
+        if (message.params?.source === 'cloud' && message.params.enabled === true && !await deps.account.getDeviceToken()) {
+          return {success: false, error: 'Sign in before taking workflows.'};
+        }
+        const response = await sources.handleMessage(message, sender);
+        if (response.success) await refreshEnrolled();
+        return response;
+      }
       if (message?.method === 'account.sign_in' || message?.method === 'account.add_browser') {
         const browserId = typeof message?.params?.browser_instance_id === 'string' ? message.params.browser_instance_id : '';
         const helper = browserId ? await deps.helperAccountStatus?.(browserId).catch(() => null) : null;
@@ -379,15 +465,35 @@ export function createFleetBoot(deps: FleetBootDeps): FleetBoot {
         try { return { success: true, result: message.method === 'account.set_pool' ? await pool.setJoined(message.params?.join === true) : await pool.view() }; }
         catch (cause) { return { success: false, error: cause instanceof Error ? cause.message : 'Something went wrong.' }; }
       }
-      if (message?.method === 'account.activity' || message?.method === 'account.test_run' || message?.method === 'account.helper') {
+      if (message?.method === 'account.activity' || message?.method === 'account.clear_activity' || message?.method === 'account.test_run' || message?.method === 'account.helper') {
         const allowed = await deps.account.handleMessage({ method: 'account.status' }, sender);
         if (!allowed.success) return allowed;
         const helper = deps.helperConnected?.() ?? false;
         if (message.method === 'account.helper') return { success: true, result: { connected: helper } };
-        if (message.method === 'account.activity') {
-          return { success: true, result: { entries: await activity.list(), workflows: jobs ? await testableWorkflows() : [], running: jobs?.isRunning() ?? false, helper } };
+        if (message.method === 'account.clear_activity') {
+          const view = activityView;
+          if (!view || message.params?.nonce !== view.nonce || !await activity.clearFor(view.scope)) {
+            return {success: false, error: 'Refresh Activity before clearing local history.'};
+          }
+          activityView = undefined;
+          return {success: true, result: {cleared: true}};
         }
-        if (!jobs) return { success: false, error: 'This browser does not run workflows itself.' };
+        if (message.method === 'account.activity' && activityScope) {
+          const scope = await activityScope();
+          const [entries, workflows] = await Promise.all([activity.list(), deps.runActivityJob ? testableWorkflows() : []]);
+          if (!scope || scope !== await activityScope()) {
+            activityView = undefined;
+            const revoked = (await client.getState()).status === 'stopped_revoked';
+            return {success: true, result: {entries: [], workflows: [], running: false, helper, scoped: true, revoked}};
+          }
+          if (activityView?.scope !== scope) activityView = {scope, nonce: crypto.randomUUID()};
+          return {success: true, result: {entries, workflows, running: jobs?.isRunning() ?? false,
+            helper, scoped: true, clearNonce: activityView.nonce}};
+        }
+        if (message.method === 'account.activity') {
+          return { success: true, result: { entries: await activity.list(), workflows: deps.runActivityJob ? await testableWorkflows() : [], running: jobs?.isRunning() ?? false, helper } };
+        }
+        if (!deps.runActivityJob) return { success: false, error: 'This browser does not run workflows itself.' };
         try { return { success: true, result: await testRun(String(message.params?.workflow_id ?? ''), message.params?.params ?? {}) }; }
         catch (cause) { return { success: false, error: cause instanceof Error ? cause.message : 'Something went wrong.' }; }
       }
@@ -407,6 +513,15 @@ export function createFleetBoot(deps: FleetBootDeps): FleetBoot {
         if (!allowed.success) return allowed;
         return await siteCall(message.method, message.params ?? {});
       }
+      // Sign-out can wait for remote revocation. Stop work and drop payloads
+      // as soon as the sender has passed the account page check.
+      if (message?.method === 'account.sign_out') {
+        const allowed = await deps.account.handleMessage({method: 'account.status'}, sender);
+        if (!allowed.success) return allowed;
+        await sources?.set('cloud', false);
+        enrolled = false;
+        await Promise.all([client.stop(), jobs?.revoke()]);
+      }
       const reply = await deps.account.handleMessage(message, sender);
       if (!reply.success) return reply;
       switch (message?.method) {
@@ -414,6 +529,7 @@ export function createFleetBoot(deps: FleetBootDeps): FleetBoot {
           const state = await client.getState();
           reply.result = {
             ...reply.result,
+            ...(sources && {sources: await sources.view()}),
             fleet: { state: state.status, reason: state.reason, last_check_in_ms: state.lastCheckInMs },
             accounts: (await accounts?.list()) ?? [],
             fleet_accounts: accounts ? { added: await accounts.added(), sites: await catalogSites(), setup_done: await accounts.setupDone() } : undefined,
@@ -426,12 +542,13 @@ export function createFleetBoot(deps: FleetBootDeps): FleetBoot {
         }
         case 'account.sign_in':
         case 'account.add_browser':
+          await sources?.set('cloud', false);
           // A new device token: clear any revoke/dormant stop and check in now.
+          await jobs?.revoke();
           await client.resume().catch(() => undefined);
           await settle(await client.getState());
           break;
         case 'account.sign_out':
-          await client.stop();
           enrolled = false;
           break;
       }
@@ -473,18 +590,16 @@ function findStringField(value: unknown, key: string): string | null {
 }
 
 /**
- * A server job's run in this browser: the WASM runner over the background's broker dispatcher.
- * Standalone, screenshots go to the origin-private file store and `upload_file` is refused; with a
- * broker connected files are the helper's business, so screenshots stay off.
+ * Preserve the fleet runner's file handling in both the shared cloud consumer and
+ * read-only diagnostics. The extension can run with no desktop helper.
  */
-export function extensionJobRun(dispatch: BrokerDispatch, brokerConnected: () => boolean): JobRunnerDeps['run'] {
-  return async (manifest, params, options) => {
-    const step = brokerStepFunction(dispatch);
-    const base = { ...options, source: 'fleet' };
-    if (brokerConnected()) return await runWithStep(manifest, params, { ...base, screenshots: false }, step);
-    const sink = createStandaloneSink(createFileStore(), options.runId);
+function fleetRunWithFiles(helperConnected: () => boolean): typeof runWithStep {
+  return async (manifest, params, options, step, onEvent) => {
+    const base = {...options, source: 'fleet'};
+    if (helperConnected()) return runWithStep(manifest, params, {...base, screenshots: false}, step, onEvent);
+    const sink = createStandaloneSink(createFileStore(), options.runId!, onEvent);
     try {
-      return await runWithStep(manifest, params, { ...base, screenshots: true }, refuseUploadStandalone(step), sink.onEvent);
+      return await runWithStep(manifest, params, {...base, screenshots: true}, refuseUploadStandalone(step), sink.onEvent);
     } finally {
       await sink.flush();
     }
@@ -497,15 +612,25 @@ export function extensionJobRun(dispatch: BrokerDispatch, brokerConnected: () =>
  */
 export function installFleet(extra: Partial<FleetBootDeps> & { dispatch?: BrokerDispatch; brokerConnected?: () => boolean } = {}): FleetBoot {
   const { dispatch, brokerConnected, ...rest } = extra;
+  // No content script may access stored fleet credentials or held results.
+  const cloudDispatch = extra.ownedTabs ? dispatch : undefined;
+  const accessReady = cloudDispatch ? account.restrictFixtureStorage() : Promise.resolve();
+  void accessReady.catch(() => console.warn('[fleet] storage protection unavailable'));
+  const run = fleetRunWithFiles(brokerConnected ?? (() => false));
   const boot = createFleetBoot({
-    runJob: dispatch ? extensionJobRun(dispatch, brokerConnected ?? (() => false)) : undefined,
+    storageReady: accessReady,
+    jobDispatch: cloudDispatch,
+    runActivityJob: dispatch ? (manifest, params, options) => run(manifest, params, options, brokerStepFunction(dispatch, options.isCancelled)) : undefined,
     helperConnected: brokerConnected,
     session: chrome.storage?.session ? chromeKeyValueStore(chrome.storage.session) : undefined,
     keepalive: () => chrome.runtime.getPlatformInfo?.(),
     account: extra.account ?? {
-      getDeviceToken: account.getDeviceToken,
+      getDeviceToken: async () => { await accessReady; return account.getDeviceToken(); },
       forgetDevice: account.forgetDevice,
-      handleMessage: account.handleFleetAccountMessage,
+      handleMessage: async (message, sender) => {
+        try { await accessReady; } catch { return {success: false, error: 'fleet storage unavailable'}; }
+        return account.handleFleetAccountMessage(message, sender);
+      },
     },
     kv: extra.kv ?? chromeKeyValueStore(),
     notify: extra.notify ?? chromeNotifier(),

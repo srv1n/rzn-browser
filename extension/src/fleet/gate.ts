@@ -1,7 +1,6 @@
-// One job at a time across server jobs and local runs (BFL-T-0037; backend
-// docs/plans/browser-fleet/extension-runner.md section 3.1).
-//
-// The gate has one holder: `server:<job_id>` (a fleet job this extension claimed) or
+// Whole jobs reserve independent site slots. Legacy unscoped runs require exclusive access.
+// The lease and session-storage rules below describe the legacy hold only.
+// The legacy gate has one holder: `server:<job_id>` (a fleet job this extension claimed) or
 // `local:<session_id>` (a run the CLI or desktop app drives over the native broker). Every hold
 // has a lease; a holder that vanishes (a dropped broker, a dead worker) frees the gate when its
 // lease ends, never later. The hold is mirrored to `chrome.storage.session`, so a restarted worker
@@ -14,6 +13,7 @@
 //
 // Also here: the slow retry of a native host that is not installed (standalone browsers).
 
+import { createSiteSlots, type SiteNavigation } from './siteSlots';
 import type { KeyValueStore } from './catalog';
 
 export const GATE_KEY = 'fleet.gate';
@@ -35,11 +35,23 @@ export const localHolder = (sessionId: string) => `local:${sessionId}`;
 export const isServerHold = (hold: GateHold | null) => !!hold?.holder.startsWith('server:');
 export const isLocalHold = (hold: GateHold | null) => !!hold?.holder.startsWith('local:');
 
+/** Whole jobs use a capability, not a reusable job ID, to release and check their lease. */
+export interface Reservation {
+  current(): boolean;
+  release(): void;
+  /** Scoped slots can fence immediately without freeing a draining site. */
+  fence?(): void;
+  tryVisit?(destination: string): SiteNavigation | null;
+}
+
 export interface JobGate {
   /** Resolves once the hold on record (if any) has been read. */
   ready: Promise<void>;
   /** The live hold, or null. An expired hold is dropped here. */
   current(): GateHold | null;
+  reserve(holder: string, untilMs: number, site?: string): Reservation | null;
+  hasExclusiveHold(): boolean;
+  available(site?: string): boolean;
   /** Take or renew the gate for `holder` until `untilMs`; refused while someone else holds it. */
   acquire(holder: string, untilMs: number): AcquireResult;
   /** Free the gate if `holder` holds it. */
@@ -47,34 +59,87 @@ export interface JobGate {
 }
 
 export function createJobGate(kv: KeyValueStore, now: () => number = Date.now): JobGate {
+  // Unscoped legacy operations require the entire profile. Scoped jobs
+  // share the profile but keep their own site until execution settles.
+  const slots = createSiteSlots(now);
+  const scoped = new Set<GateHold>();
   let hold: GateHold | null = null;
+  let reserved: GateHold | null = null;
   // A write issued before the record is read must not be overwritten by it.
   let touched = false;
-  const persist = () => {
+  const persist = (): Promise<void> => {
     touched = true;
-    void kv.set(GATE_KEY, hold).catch(() => undefined);
+    // Mark an explicitly acquired broker session named "queue" so it can
+    // be distinguished from the old queue singleton on the next restore.
+    const queueHold = hold?.holder === localHolder('queue');
+    const stored = queueHold ? reserved ? null : {...hold, owner: 'broker'} : hold;
+    return kv.set(GATE_KEY, stored).catch(() => undefined);
   };
   const ready = kv
-    .get<GateHold | null>(GATE_KEY)
-    .then((stored) => {
-      if (!touched && stored && typeof stored.holder === 'string' && typeof stored.until_ms === 'number') hold = stored;
+    .get<(GateHold & {owner?: string}) | null>(GATE_KEY)
+    .then(async (stored) => {
+      if (touched || !stored || typeof stored.holder !== 'string' || typeof stored.until_ms !== 'number') return;
+      if (stored.holder === localHolder('queue') && stored.owner !== 'broker') {
+        // Earlier builds persisted a local queue singleton whose old worker
+        // could no longer own it after restart.
+        await persist();
+        return;
+      }
+      hold = {holder: stored.holder, until_ms: stored.until_ms};
     })
     .catch(() => undefined);
 
   function current(): GateHold | null {
     if (hold && hold.until_ms <= now()) {
       hold = null;
+      reserved = null;
       persist();
     }
-    return hold;
+    return hold ?? scoped.values().next().value ?? null;
   }
 
   return {
     ready,
     current,
+    hasExclusiveHold() { current(); return hold !== null; },
+    available(site) {
+      current();
+      return !hold && slots.available(site);
+    },
+    reserve(holder, untilMs, site) {
+      if (site !== undefined) {
+        current();
+        if (hold || !Number.isSafeInteger(untilMs) || untilMs <= now()) return null;
+        const slot = slots.tryAcquire(site, untilMs);
+        if (!slot) return null;
+        const token = {holder, until_ms: untilMs};
+        scoped.add(token);
+        return {
+          current: () => slot.current(),
+          fence: () => slot.fence(),
+          tryVisit: destination => slot.tryVisit(destination),
+          release() {
+            scoped.delete(token);
+            slot.release();
+          },
+        };
+      }
+      if (current() || !Number.isSafeInteger(untilMs) || untilMs <= now()) return null;
+      const token = { holder, until_ms: untilMs };
+      reserved = hold = token;
+      persist();
+      return {
+        current: () => current() === token,
+        release() {
+          if (current() !== token) return;
+          reserved = hold = null;
+          persist();
+        },
+      };
+    },
     acquire(holder, untilMs) {
       const live = current();
-      if (live && live.holder !== holder) {
+      if (live && (scoped.size || reserved || live.holder !== holder)) {
         return { ok: false, held_by: live.holder, remaining_ms: Math.max(0, live.until_ms - now()) };
       }
       hold = { holder, until_ms: untilMs };
@@ -82,7 +147,7 @@ export function createJobGate(kv: KeyValueStore, now: () => number = Date.now): 
       return { ok: true };
     },
     release(holder) {
-      if (current()?.holder !== holder) return;
+      if (scoped.size || current()?.holder !== holder || reserved) return;
       hold = null;
       persist();
     },
@@ -123,9 +188,9 @@ export async function waitForGate(
 ): Promise<boolean> {
   await gate.ready;
   for (;;) {
+    if (isCancelled() || now() >= Math.min(deadlineMs, untilMs)) return false;
     if (gate.acquire(holder, untilMs).ok) return true;
-    if (isCancelled() || now() >= deadlineMs) return false;
-    await new Promise((resolve) => setTimeout(resolve, pollMs));
+    await new Promise((resolve) => setTimeout(resolve, Math.min(pollMs, deadlineMs - now(), untilMs - now())));
   }
 }
 

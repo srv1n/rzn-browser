@@ -240,6 +240,30 @@ afterEach(() => {
 });
 
 describe('page capture backend', () => {
+  it('pins capture operations to approved documents and disarms without visiting a replacement', async () => {
+    const calls: Array<[string, string | undefined]> = [];
+    const page = new PageCapture({ exec: async (_, func, __, documentId) => {
+      calls.push([func.name, documentId]);
+      return undefined;
+    } });
+    let current = true;
+    let revoke!: () => void;
+    await page.start('s1', 7, { url_pattern: PATTERN }, {
+      current: () => current, documentId: 'blank',
+      permitsUrl: url => url.startsWith('https://x.com/'),
+      allowsDocument: (url, doc) => current && url === 'https://x.com/home' && doc === 'owned',
+      onRevoke: handler => { revoke = handler; return () => {}; },
+    });
+    page.onDocument(7, 0, 'https://x.com/home', 'owned');
+    page.onDocument(7, 0, 'https://personal.test/', 'replacement');
+    current = false;
+    revoke();
+    page.onDocument(7, 0, 'https://x.com/home', 'replacement');
+    page.onBeforeNavigate(7, 0);
+    await expect(page.read('s1')).rejects.toMatchObject({ code: 'CAPTURE_NOT_STARTED' });
+    expect(calls).toEqual([['armInPage', 'blank'], ['armInPage', 'owned'], ['disarmInPage', 'owned']]);
+  });
+
   it('spans navigations: collects the page being left, arms the next, numbers them in order', async () => {
     const t = tabs();
     expect(await t.page.start('s1', undefined, { url_pattern: PATTERN })).toMatchObject({ pending: true, backend: 'page' });

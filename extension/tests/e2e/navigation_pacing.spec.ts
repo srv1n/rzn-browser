@@ -1,5 +1,5 @@
 import { chromium, test, expect } from '@playwright/test';
-import fs from 'fs';
+import { wakeBackground } from '../fixtures/wake-background';
 import http from 'http';
 import path from 'path';
 import { fileURLToPath } from 'url';
@@ -36,18 +36,13 @@ function startServer(): Promise<{ port: number; close: () => Promise<void> }> {
 test('navigate_to_url stays in the page on the same site and stops on a bot check', async () => {
   test.setTimeout(90_000);
   const extensionPath = path.resolve(__dirname, '../../dist/chrome');
-  const userDataDir = path.resolve(__dirname, '../../.pw-user-data-navigation-pacing');
-  fs.rmSync(userDataDir, { recursive: true, force: true });
-
-  const context = await chromium.launchPersistentContext(userDataDir, {
+  const context = await chromium.launchPersistentContext('', {
     headless: process.env.RZN_PW_HEADFUL !== '1',
     channel: (process.env.RZN_PW_CHANNEL || (process.env.RZN_PW_HEADFUL === '1' ? undefined : 'chromium')) as any,
     args: [`--disable-extensions-except=${extensionPath}`, `--load-extension=${extensionPath}`],
   });
   const srv = await startServer();
-  const worker =
-    context.serviceWorkers().find((w) => w.url().includes('background')) ||
-    (await context.waitForEvent('serviceworker'));
+  const worker = await wakeBackground(context);
   await expect.poll(() => worker.evaluate(() => typeof (globalThis as any).__rznTestHandleBrokerMessage), {
     timeout: 10000,
   }).toBe('function');

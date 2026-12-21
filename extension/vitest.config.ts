@@ -1,6 +1,8 @@
 import { defineConfig } from 'vitest/config';
+import { workTabPolicyRegistry } from './workTabPolicyBuild';
 
 export default defineConfig({
+  plugins: [workTabPolicyRegistry()],
   test: {
     // Unit tests only. Playwright e2e specs live under tests/e2e and should be
     // run via `bun x playwright test`.
