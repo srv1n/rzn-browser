@@ -4270,7 +4270,7 @@ const actionHandlers = {
     for (const button of allButtons) {
       if (shouldStop()) break;
       const text = button.textContent?.trim();
-      if (text === 'X' || text === '×' || text === 'x') {
+      if ((text === 'X' || text === '×' || text === 'x') && !describeDismissTarget(button).inEntry) {
         await tryClickDismiss(button);
       }
     }
