@@ -93,6 +93,8 @@ export interface WorkTabPage {
   documentId: string;
   account: string | null;
   dirty: boolean;
+  /** False only when Chrome says nobody has clicked or typed in this document. */
+  userTouched?: boolean;
   challenge?: boolean;
   blocked: boolean;
   homeReady: boolean;
@@ -678,7 +680,8 @@ export class OwnedWorkflowTabs {
     const page = await this.check(tab);
     this.assertOwns(run, tab);
     if (!page) throw tabUnavailable();
-    this.verifyPage(page, run);
+    // A new document may fill its own fields; without a user gesture that is not a draft.
+    this.verifyPage(page, run, page.userTouched === false);
     await this.commitPage(run, tab, page);
     return page;
   }
@@ -732,8 +735,8 @@ export class OwnedWorkflowTabs {
             if (!markIsCurrent()) continue;
             if (!page || page.url !== committed.url || page.documentId !== committed.documentId) throw tabUnavailable();
             // The same in-flight form remains editable after history.pushState.
-            // Never carry that allowance across a document boundary.
-            this.verifyPage(page, run, !!tab.token && tab.page?.documentId === page.documentId);
+            // A new document gets it only if its fields were filled without any user gesture.
+            this.verifyPage(page, run, page.userTouched === false || (!!tab.token && tab.page?.documentId === page.documentId));
             if (tab.page?.documentId === page.documentId) tab.page = page;
             else await this.commitPage(run, tab, page, markIsCurrent);
             tab.expectedUrl = page.url;

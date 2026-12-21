@@ -489,6 +489,19 @@ describe('owned whole-job tab lifecycle', () => {
     expect(f.pages.get(1)?.url).toBe(feed);
   });
 
+  it.each([[false, true], [true, false], [undefined, false]])(
+    'accepts a new document that filled its own fields only when no user touched it (%s)', async (userTouched, accepted) => {
+      const f = setup(false, true);
+      await f.visit('run');
+      await f.tabs.forWorkflowStep('run', 100, { mayNavigate: true });
+      f.tabs.navigationStarted(10, otherFeed);
+      f.patch(10, { url: otherFeed, documentId: 'new-document', dirty: true, userTouched });
+      f.tabs.documentCommitted(10, otherFeed, 'new-document');
+      const next = f.tabs.forWorkflowStep('run', 100);
+      if (accepted) await expect(next).resolves.toMatchObject({ documentId: 'new-document' });
+      else await expect(next).rejects.toMatchObject({ code: 'WORK_TAB_DIRTY' });
+    });
+
   it.each(['unarmed change', 'off-site redirect', 'token loss', 'user took the window', 'document mismatch'])(
     'does not hand off authority after %s', async failure => {
       const f = setup(false, true);
