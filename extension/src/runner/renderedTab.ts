@@ -7,9 +7,8 @@ import { frameRouter } from '../cdp/frameRouter';
 const held = new Set<number>();
 
 /** `render: true` in workflows/<system>/policies/work-tab.json. */
-export function needsRendering(url: string): boolean {
-  const origin = new URL(url).origin;
-  return Object.values(workTabPolicies).some(policy => policy.render === true && policy.site === origin);
+export function needsRendering(site: string): boolean {
+  return Object.values(workTabPolicies).some(policy => policy.render === true && policy.site === site);
 }
 
 export const isRendered = (tabId: number): boolean => held.has(tabId);

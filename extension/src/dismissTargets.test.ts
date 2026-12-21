@@ -11,6 +11,14 @@ describe('dismiss_popups targets', () => {
     expect(isDismissTarget(button('btn-ok', 'Unfollow @LangChain', 'Following'))).toBe(false);
   });
 
+  test('never hides an entry of the page, such as a job or a suggested person', () => {
+    expect(isDismissTarget(button('', 'Dismiss Rust Engineer job'))).toBe(false);
+    expect(isDismissTarget(button('', 'Hide post by Ada'))).toBe(false);
+    expect(isDismissTarget({ ...button('', 'Dismiss'), inEntry: true })).toBe(false);
+    expect(isDismissTarget(button('', 'Dismiss'))).toBe(true);
+    expect(isDismissTarget(button('', 'Dismiss Job search smarter with Premium'))).toBe(true);
+  });
+
   test('ignores words that only contain a dismiss word', () => {
     for (const name of ['stroke-current', 'bookmark-btn', 'token-list', 'enclosed', 'unacceptable']) {
       expect(isDismissTarget(button(name))).toBe(false);

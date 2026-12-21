@@ -105,7 +105,7 @@ export interface OwnedTabBrowser {
   readonly closeAfterRun?: boolean;
   /** Ownership of the tab ended, by takeover, hand-off or close. */
   released?(tabId: number): void;
-  create(url: string, source?: string): Promise<{ id?: number; windowId?: number }>;
+  create(url: string, job?: { source: string; site: string }): Promise<{ id?: number; windowId?: number }>;
   check(tabId: number, windowId: number, url: string, policy: WorkTabPolicy, token?: string): Promise<WorkTabPage | null>;
   clickHome?(tabId: number, windowId: number, page: WorkTabPage, policy: WorkTabPolicy, assertOwned: () => void, token?: string): Promise<(WorkTabPage & { homeClicked: boolean }) | null>;
   mark?(tabId: number, windowId: number, page: WorkTabPage, token: string, assertOwned: () => void): Promise<boolean>;
@@ -136,6 +136,8 @@ export const OWNED_TAB_IDLE_MS = 5 * 60_000;
 export const MAX_IDLE_OWNED_TABS = 3;
 
 type OwnedTab = {
+  /** Why the job lost this tab, for the error the run reports. */
+  lost?: string;
   id: number;
   windowId: number;
   expectedUrl: string;
@@ -168,8 +170,11 @@ export class WorkTabError extends Error {
   constructor(readonly code: string, message: string) { super(message); }
 }
 
-function tabUnavailable() {
-  return new WorkTabError('WORK_TAB_UNAVAILABLE', 'The owned tab is closed, changed, or no longer available.');
+/** How long a page in a closeAfterRun tab may keep moving before the run gives up on it. */
+const UNSETTLED_PAGE_MS = 5_000;
+
+function tabUnavailable(why?: string) {
+  return new WorkTabError('WORK_TAB_UNAVAILABLE', `The owned tab is closed, changed, or no longer available${why ? ` (${why})` : ''}.`);
 }
 
 function homeUnverified() {
@@ -242,13 +247,14 @@ export class OwnedWorkflowTabs {
     });
   }
 
-  relinquish(tabId: number): void {
+  relinquish(tabId: number, why?: string): void {
     // Chrome can report activation before tabs.create resolves with the new ID.
     for (const events of this.creating) events.add(tabId);
     this.restoring?.tabs.add(tabId);
     const tab = this.tabs.get(tabId);
     if (!tab) return;
     this.tabs.delete(tabId);
+    tab.lost = why;
     tab.owner?.members.delete(tab);
     this.browser.released?.(tabId);
     this.revokeCapture(tab);
@@ -276,7 +282,7 @@ export class OwnedWorkflowTabs {
     if (!tab || tab.expectedUrl === url || this.redirected(tab, url)) return;
     const navigation = this.pageNavigation(tab, url);
     if (navigation) navigation.observed = true;
-    else this.relinquish(tabId);
+    else this.relinquish(tabId, 'its address changed outside the job');
   }
 
   navigationStarted(tabId: number, url: string): void {
@@ -287,7 +293,7 @@ export class OwnedWorkflowTabs {
     if (navigation) {
       navigation.observed = true;
       navigation.committed = undefined;
-    } else this.relinquish(tabId);
+    } else this.relinquish(tabId, 'a navigation outside the job started');
   }
 
   documentCommitted(tabId: number, url: string, documentId: string | undefined): void {
@@ -298,7 +304,7 @@ export class OwnedWorkflowTabs {
     if (navigation && documentId) {
       navigation.observed = true;
       navigation.committed = { url, documentId };
-    } else this.relinquish(tabId);
+    } else this.relinquish(tabId, 'a page the job did not open replaced its page');
   }
 
   /** A site may redirect while the job's own navigation settles: follow it within the origin. */
@@ -326,7 +332,7 @@ export class OwnedWorkflowTabs {
 
   private assertOwns(run: ManagedRun, tab: OwnedTab): void {
     this.assertRun(run);
-    if (this.tabs.get(tab.id) !== tab || tab.owner !== run) throw tabUnavailable();
+    if (this.tabs.get(tab.id) !== tab || tab.owner !== run) throw tabUnavailable(tab.lost);
   }
 
   private revokeCapture(tab: OwnedTab): void {
@@ -572,7 +578,7 @@ export class OwnedWorkflowTabs {
     run.creating.add(creating);
     let tab: OwnedTab | undefined;
     try {
-      const fresh = await this.browser.create(url, run.scope.source);
+      const fresh = await this.browser.create(url, { source: run.scope.source, site: run.scope.policy.site });
       if (typeof fresh.id !== 'number' || typeof fresh.windowId !== 'number') throw tabUnavailable();
       tab = { id: fresh.id, windowId: fresh.windowId, expectedUrl: url, transitioning: true, owner: run, policy: run.scope.policy };
       run.targets.add(tab);
@@ -724,6 +730,17 @@ export class OwnedWorkflowTabs {
     const tab = run?.tab;
     if (!run || !tab) throw tabUnavailable();
     const deadline = this.now() + timeoutMs;
+    // The page of a tab that closes with its run may move again (a redirect, history.replaceState)
+    // between a check and Chrome's event for it. One failed check there proves nothing: look again
+    // for a few seconds. A tab the user took has left `tabs` and still fails at once.
+    let unsettledSince: number | undefined;
+    const settling = async () => {
+      if (!this.browser.closeAfterRun) return false;
+      unsettledSince ??= this.now();
+      if (this.now() - unsettledSince >= UNSETTLED_PAGE_MS || this.now() >= deadline) return false;
+      await new Promise(resolve => setTimeout(resolve, 100));
+      return true;
+    };
     try {
       while (this.now() < deadline) {
         this.assertOwns(run, tab);
@@ -744,7 +761,10 @@ export class OwnedWorkflowTabs {
             const page = await this.browser.check(tab.id, tab.windowId, committed.url, tab.policy, tab.token).catch(() => null);
             this.assertOwns(run, tab);
             if (!markIsCurrent()) continue;
-            if (!page || page.url !== committed.url || page.documentId !== committed.documentId) throw tabUnavailable();
+            if (!page || page.url !== committed.url || page.documentId !== committed.documentId) {
+              if (await settling()) continue;
+              throw tabUnavailable('the new page could not be verified');
+            }
             // The same in-flight form remains editable after history.pushState.
             // Never carry that allowance across a document boundary.
             this.verifyPage(page, run, !!tab.token && tab.page?.documentId === page.documentId);
@@ -758,7 +778,10 @@ export class OwnedWorkflowTabs {
           const page = await this.check(tab);
           this.assertOwns(run, tab);
           if (tab.pageNavigation?.observed) continue;
-          if (!page || page.documentId !== tab.page?.documentId) throw tabUnavailable();
+          if (!page || page.documentId !== tab.page?.documentId) {
+            if (await settling()) continue;
+            throw tabUnavailable('its page could not be verified');
+          }
           this.verifyPage(page, run, !!tab.token);
           if (!options.matchesUrl || options.matchesUrl(page.url)) {
             if (options.mayNavigate && tab.token) tab.pageNavigation = { observed: false, expiresAt: this.browser.closeAfterRun ? Infinity : deadline };

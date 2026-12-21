@@ -81,12 +81,12 @@ export function installOwnedWorkflowTabs(
   const tabs = new OwnedWorkflowTabs({
     closeAfterRun: options.mode === 'shared',
     released: tabId => { void stopRendering(tabId); },
-    create: options.mode === 'shared' ? async (url, source) => {
+    create: options.mode === 'shared' ? async (url, job) => {
       const target = await chrome.windows.getLastFocused({ windowTypes: ['normal'] });
       if (target.id == null || target.incognito || target.state === 'minimized') return {};
       const tab = await chrome.tabs.create({ windowId: target.id, active: false, url });
       // Assigned (fleet) reads never attach the debugger.
-      if (source === 'local' && tab.id !== undefined && needsRendering(url)) await keepRendered(tab.id);
+      if (job?.source === 'local' && tab.id !== undefined && needsRendering(job.site)) await keepRendered(tab.id);
       return tab;
     } : dedicated ? async url => {
       const window = await chrome.windows.create({ url, focused: false, type: 'normal' });
@@ -201,19 +201,19 @@ export function installOwnedWorkflowTabs(
 
   chrome.tabs.onActivated.addListener(({ tabId, windowId }) => {
     if (dedicated) tabs.selectionChanged(windowId, tabId);
-    else tabs.relinquish(tabId);
+    else tabs.relinquish(tabId, 'it was selected in its window');
   });
   if (dedicated) {
     chrome.windows.onFocusChanged.addListener(windowId => { if (windowId >= 0 && !surfaced.has(windowId)) tabs.relinquishWindow(windowId); });
     chrome.windows.onRemoved.addListener(windowId => tabs.relinquishWindow(windowId));
     chrome.tabs.onCreated.addListener(tab => { if (tab.id !== undefined) tabs.selectionChanged(tab.windowId, tab.id); });
   }
-  chrome.tabs.onMoved.addListener((tabId) => tabs.relinquish(tabId));
-  chrome.tabs.onRemoved.addListener((tabId) => tabs.relinquish(tabId));
-  chrome.tabs.onDetached.addListener((tabId) => tabs.relinquish(tabId));
-  chrome.tabs.onReplaced.addListener((_, oldTabId) => tabs.relinquish(oldTabId));
+  chrome.tabs.onMoved.addListener((tabId) => tabs.relinquish(tabId, 'it was moved'));
+  chrome.tabs.onRemoved.addListener((tabId) => tabs.relinquish(tabId, 'it was closed'));
+  chrome.tabs.onDetached.addListener((tabId) => tabs.relinquish(tabId, 'it was moved to another window'));
+  chrome.tabs.onReplaced.addListener((_, oldTabId) => tabs.relinquish(oldTabId, 'Chrome replaced it'));
   chrome.tabs.onUpdated.addListener((tabId, change) => {
-    if (change.discarded || (change as chrome.tabs.TabChangeInfo & { frozen?: boolean }).frozen) tabs.relinquish(tabId);
+    if (change.discarded || (change as chrome.tabs.TabChangeInfo & { frozen?: boolean }).frozen) tabs.relinquish(tabId, 'Chrome suspended it');
     if (change.url) tabs.addressChanged(tabId, change.url);
   });
   chrome.webNavigation.onBeforeNavigate.addListener(d => {
