@@ -254,7 +254,10 @@ export function brokerStepFunction(
           if (isCancelled()) throw runEnded();
           const step = payload?.step;
           if (owned && !managed) {
-            if (payload?.use_current_tab || payload?.tab_ref != null || payload?.current_tab_id != null ||
+            // The runner sets envelope use_current_tab for every step of a requires_existing_session
+            // manifest. An owned job binds a fresh tab here and dispatchOwned forces it false, so the
+            // envelope hint can never reach the user's tab; only explicit tab targets are refused.
+            if (payload?.tab_ref != null || payload?.current_tab_id != null ||
                 payload?.tab_id != null || payload?.tab_ref_target || step?.use_current_tab) throw unapprovedTab();
             if (step?.type === 'capture_responses') {
               if (step.stop === true) {

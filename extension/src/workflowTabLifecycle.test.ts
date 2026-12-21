@@ -398,6 +398,37 @@ describe('owned whole-job tab lifecycle', () => {
     expect(f.closed).toEqual([10]);
   });
 
+  it('runs a requires_existing_session job in its own tab, never the active one', async () => {
+    const f = setup(false, true);
+    const sent: any[] = [];
+    const owned = { tabs: f.tabs, requester: 'paired', source: 'local' as const, site: 'linkedin', workflowHash: 'h' };
+    const runner = brokerStepFunction(async (message, _, guard) => {
+      if (message.cmd === 'session_open') return { success: true, result: { session_id: 'run' } };
+      sent.push({ payload: message.payload, tabId: guard?.tabId });
+      return { success: true, result: true };
+    }, undefined, undefined, owned);
+    // The runner marks every step of a requires_existing_session manifest with use_current_tab.
+    const step = (action: object, extra: object = {}) =>
+      runner('browser.execute_step', { session_id: 'run', step: action, use_current_tab: true, ...extra }, 100);
+    await runner('browser.session_open', { origin: 'local', site: 'linkedin' }, 100);
+    await expect(step({ type: 'navigate_to_url', url: feed })).resolves.toMatchObject({ success: true, current_tab_id: 10 });
+    await expect(step({ type: 'execute_javascript', script: 'x' })).resolves.toMatchObject({ success: true });
+    expect(sent).toEqual([expect.objectContaining({
+      tabId: 10, payload: expect.objectContaining({ use_current_tab: false, current_tab_id: 10 }) })]);
+    await expect(step({ type: 'execute_javascript', script: 'x', use_current_tab: true }))
+      .resolves.toMatchObject({ success: false, error_code: 'WORK_TAB_TARGET_NOT_APPROVED' });
+    expect(f.created).toEqual([10]);
+    expect(f.pages.get(1)?.url).toBe(feed);
+
+    const fresh = brokerStepFunction(async () => ({ success: true, result: { session_id: 'run' } }),
+      undefined, undefined, { ...owned, tabs: setup(false, true).tabs });
+    await fresh('browser.session_open', { origin: 'local', site: 'linkedin' }, 100);
+    for (const extra of [{ tab_ref: 'rzn://browser/b/tab/1' }, { current_tab_id: 1 }, { tab_id: 1 }]) {
+      await expect(fresh('browser.execute_step', { session_id: 'run', step: { type: 'navigate_to_url', url: feed }, ...extra }, 100))
+        .resolves.toMatchObject({ success: false, error_code: 'WORK_TAB_TARGET_NOT_APPROVED' });
+    }
+  });
+
   it('waits for a same-origin redirect from a browser-state script, then pins the resulting document', async () => {
     const f = setup(false, true);
     const start = 'https://old.reddit.com/';
