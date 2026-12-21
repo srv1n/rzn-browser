@@ -1,0 +1,39 @@
+// Chrome does not draw a tab nobody has selected: no scroll or intersection events, so lazy sections
+// and endless lists stay empty. Emulated focus makes Chrome treat this one tab as shown, without
+// selecting it or moving the window. It lasts as long as the debugger stays attached.
+import { workTabPolicies } from 'virtual:rzn-work-tab-policies';
+import { frameRouter } from '../cdp/frameRouter';
+
+const held = new Set<number>();
+
+/** `render: true` in workflows/<system>/policies/work-tab.json. */
+export function needsRendering(url: string): boolean {
+  const origin = new URL(url).origin;
+  return Object.values(workTabPolicies).some(policy => policy.render === true && policy.site === origin);
+}
+
+export const isRendered = (tabId: number): boolean => held.has(tabId);
+
+export async function keepRendered(tabId: number): Promise<void> {
+  if (held.has(tabId)) return;
+  held.add(tabId);
+  frameRouter.holdAttachment(tabId);
+  try {
+    await chrome.debugger.attach({ tabId }, '1.3');
+    await chrome.debugger.sendCommand({ tabId }, 'Emulation.setFocusEmulationEnabled', { enabled: true });
+  } catch (error) {
+    // The job can still read what an undrawn tab loads.
+    console.warn(`[RenderedTab] tab ${tabId} stays undrawn:`, error);
+    await stopRendering(tabId);
+  }
+}
+
+export async function stopRendering(tabId: number): Promise<void> {
+  if (!held.delete(tabId)) return;
+  if (await frameRouter.releaseAttachment(tabId)) await chrome.debugger.detach({ tabId }).catch(() => {});
+}
+
+if (typeof chrome !== 'undefined') {
+  chrome.tabs?.onRemoved?.addListener(tabId => { void stopRendering(tabId); });
+  chrome.debugger?.onDetach?.addListener(({ tabId }) => { if (tabId !== undefined) void stopRendering(tabId); });
+}

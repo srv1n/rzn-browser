@@ -93,8 +93,6 @@ export interface WorkTabPage {
   documentId: string;
   account: string | null;
   dirty: boolean;
-  /** False only when Chrome says nobody has clicked or typed in this document. */
-  userTouched?: boolean;
   challenge?: boolean;
   blocked: boolean;
   homeReady: boolean;
@@ -102,8 +100,12 @@ export interface WorkTabPage {
 }
 
 export interface OwnedTabBrowser {
+  /** The tab sits unselected in the user's window and closes with its run. Selecting it ends ownership,
+   * so until then its edits and same-site navigations are the page's or the job's, never the user's. */
   readonly closeAfterRun?: boolean;
-  create(url: string): Promise<{ id?: number; windowId?: number }>;
+  /** Ownership of the tab ended, by takeover, hand-off or close. */
+  released?(tabId: number): void;
+  create(url: string, source?: string): Promise<{ id?: number; windowId?: number }>;
   check(tabId: number, windowId: number, url: string, policy: WorkTabPolicy, token?: string): Promise<WorkTabPage | null>;
   clickHome?(tabId: number, windowId: number, page: WorkTabPage, policy: WorkTabPolicy, assertOwned: () => void, token?: string): Promise<(WorkTabPage & { homeClicked: boolean }) | null>;
   mark?(tabId: number, windowId: number, page: WorkTabPage, token: string, assertOwned: () => void): Promise<boolean>;
@@ -248,6 +250,7 @@ export class OwnedWorkflowTabs {
     if (!tab) return;
     this.tabs.delete(tabId);
     tab.owner?.members.delete(tab);
+    this.browser.released?.(tabId);
     this.revokeCapture(tab);
     for (const [key, parked] of this.parked) {
       if (parked !== tab) continue;
@@ -270,7 +273,7 @@ export class OwnedWorkflowTabs {
   addressChanged(tabId: number, url: string): void {
     const tab = this.tabs.get(tabId);
     if (!tab) this.restoring?.tabs.add(tabId);
-    if (!tab || tab.expectedUrl === url) return;
+    if (!tab || tab.expectedUrl === url || this.redirected(tab, url)) return;
     const navigation = this.pageNavigation(tab, url);
     if (navigation) navigation.observed = true;
     else this.relinquish(tabId);
@@ -279,7 +282,7 @@ export class OwnedWorkflowTabs {
   navigationStarted(tabId: number, url: string): void {
     const tab = this.tabs.get(tabId);
     if (!tab) this.restoring?.tabs.add(tabId);
-    if (!tab || (tab.transitioning && tab.expectedUrl === url)) return;
+    if (!tab || (tab.transitioning && tab.expectedUrl === url) || this.redirected(tab, url)) return;
     const navigation = this.pageNavigation(tab, url);
     if (navigation) {
       navigation.observed = true;
@@ -290,7 +293,7 @@ export class OwnedWorkflowTabs {
   documentCommitted(tabId: number, url: string, documentId: string | undefined): void {
     const tab = this.tabs.get(tabId);
     if (!tab) this.restoring?.tabs.add(tabId);
-    if (!tab || (tab.expectedUrl === url && (tab.transitioning || tab.page?.documentId === documentId))) return;
+    if (!tab || (tab.expectedUrl === url && (tab.transitioning || tab.page?.documentId === documentId)) || this.redirected(tab, url)) return;
     const navigation = this.pageNavigation(tab, url);
     if (navigation && documentId) {
       navigation.observed = true;
@@ -298,9 +301,18 @@ export class OwnedWorkflowTabs {
     } else this.relinquish(tabId);
   }
 
+  /** A site may redirect while the job's own navigation settles: follow it within the origin. */
+  private redirected(tab: OwnedTab, url: string): boolean {
+    const target = this.browser.closeAfterRun && tab.transitioning && tab.owner && canonicalUrl(url, tab.policy.site);
+    if (!target) return false;
+    tab.expectedUrl = target;
+    return true;
+  }
+
   private pageNavigation(tab: OwnedTab, url: string): OwnedTab['pageNavigation'] {
-    const navigation = tab.pageNavigation;
     const run = tab.owner;
+    const navigation = tab.pageNavigation ??= this.browser.closeAfterRun && tab.token
+      ? { observed: false, expiresAt: Infinity } : undefined;
     if (!navigation || !run || run.tab !== tab || run.closed || run.isCancelled() || tab.transitioning ||
         navigation.expiresAt <= this.now() || !canonicalUrl(url, tab.policy.site)) return;
     return navigation;
@@ -365,7 +377,7 @@ export class OwnedWorkflowTabs {
     if (page.blocked || (page.url !== 'about:blank' && !run.scope.policy.profileScoped && page.account !== run.scope.account)) {
       throw new WorkTabError('WORK_TAB_ACCOUNT_UNVERIFIED', 'Verify the site account or clear the site access prompt before retrying.');
     }
-    if (page.dirty && !allowDirty) throw new WorkTabError('WORK_TAB_DIRTY', 'The work tab contains edits and has been left untouched.');
+    if (page.dirty && !allowDirty && !this.browser.closeAfterRun) throw new WorkTabError('WORK_TAB_DIRTY', 'The work tab contains edits and has been left untouched.');
   }
 
   private persist(): Promise<void> {
@@ -560,7 +572,7 @@ export class OwnedWorkflowTabs {
     run.creating.add(creating);
     let tab: OwnedTab | undefined;
     try {
-      const fresh = await this.browser.create(url);
+      const fresh = await this.browser.create(url, run.scope.source);
       if (typeof fresh.id !== 'number' || typeof fresh.windowId !== 'number') throw tabUnavailable();
       tab = { id: fresh.id, windowId: fresh.windowId, expectedUrl: url, transitioning: true, owner: run, policy: run.scope.policy };
       run.targets.add(tab);
@@ -680,8 +692,7 @@ export class OwnedWorkflowTabs {
     const page = await this.check(tab);
     this.assertOwns(run, tab);
     if (!page) throw tabUnavailable();
-    // A new document may fill its own fields; without a user gesture that is not a draft.
-    this.verifyPage(page, run, page.userTouched === false);
+    this.verifyPage(page, run);
     await this.commitPage(run, tab, page);
     return page;
   }
@@ -735,8 +746,8 @@ export class OwnedWorkflowTabs {
             if (!markIsCurrent()) continue;
             if (!page || page.url !== committed.url || page.documentId !== committed.documentId) throw tabUnavailable();
             // The same in-flight form remains editable after history.pushState.
-            // A new document gets it only if its fields were filled without any user gesture.
-            this.verifyPage(page, run, page.userTouched === false || (!!tab.token && tab.page?.documentId === page.documentId));
+            // Never carry that allowance across a document boundary.
+            this.verifyPage(page, run, !!tab.token && tab.page?.documentId === page.documentId);
             if (tab.page?.documentId === page.documentId) tab.page = page;
             else await this.commitPage(run, tab, page, markIsCurrent);
             tab.expectedUrl = page.url;
@@ -750,7 +761,7 @@ export class OwnedWorkflowTabs {
           if (!page || page.documentId !== tab.page?.documentId) throw tabUnavailable();
           this.verifyPage(page, run, !!tab.token);
           if (!options.matchesUrl || options.matchesUrl(page.url)) {
-            if (options.mayNavigate && tab.token) tab.pageNavigation = { observed: false, expiresAt: deadline };
+            if (options.mayNavigate && tab.token) tab.pageNavigation = { observed: false, expiresAt: this.browser.closeAfterRun ? Infinity : deadline };
             const pinned = tab.page;
             const assertCurrent = () => {
               this.assertOwns(run, tab);
@@ -893,7 +904,7 @@ export class OwnedWorkflowTabs {
     if (handOff && !run.isCancelled()) { this.relinquish(tab.id); return; }
     const page = await this.check(tab);
     if (run.aborting) return;
-    if (!page || !tab.page || page.documentId !== tab.page.documentId || page.dirty ||
+    if (!page || !tab.page || page.documentId !== tab.page.documentId || (page.dirty && !this.browser.closeAfterRun) ||
         page.challenge || page.blocked || (!run.scope.policy.profileScoped && page.url !== 'about:blank' && page.account !== run.scope.account)) {
       this.relinquish(tab.id);
       return;
@@ -916,7 +927,7 @@ export class OwnedWorkflowTabs {
     const page = await this.check(tab);
     if (this.tabs.get(tab.id) !== tab) return;
     this.relinquish(tab.id);
-    if (!page || !tab.page || page.documentId !== tab.page.documentId || page.dirty ||
+    if (!page || !tab.page || page.documentId !== tab.page.documentId || (page.dirty && !this.browser.closeAfterRun) ||
         page.challenge || page.blocked || page.account !== tab.page.account) return;
     await (tab.closing ??= closeExactWorkflowTab(tab.id, id => this.browser.close(id))).catch(() => undefined);
   }

@@ -67,7 +67,7 @@ const defaultScope: OwnedWorkTabScope = {
   workflowHash: 'reviewed-digest', policy: listingWorkTabPolicy,
 };
 
-function setup(takeOverDuringCreation = false, persistent = false) {
+function setup(takeOverDuringCreation = false, persistent = false, shared = false) {
   let now = 0;
   let tabId = 10;
   let documentId = 0;
@@ -88,6 +88,7 @@ function setup(takeOverDuringCreation = false, persistent = false) {
   const windows = new Map<number, number>();
   let stored: readonly ParkedWorkTab[] | undefined;
   const browser: OwnedTabBrowser = {
+    closeAfterRun: shared,
     create: async url => {
       const id = tabId++;
       pages.set(id, cleanPage(url));
@@ -489,18 +490,25 @@ describe('owned whole-job tab lifecycle', () => {
     expect(f.pages.get(1)?.url).toBe(feed);
   });
 
-  it.each([[false, true], [true, false], [undefined, false]])(
-    'accepts a new document that filled its own fields only when no user touched it (%s)', async (userTouched, accepted) => {
-      const f = setup(false, true);
-      await f.visit('run');
-      await f.tabs.forWorkflowStep('run', 100, { mayNavigate: true });
-      f.tabs.navigationStarted(10, otherFeed);
-      f.patch(10, { url: otherFeed, documentId: 'new-document', dirty: true, userTouched });
-      f.tabs.documentCommitted(10, otherFeed, 'new-document');
-      const next = f.tabs.forWorkflowStep('run', 100);
-      if (accepted) await expect(next).resolves.toMatchObject({ documentId: 'new-document' });
-      else await expect(next).rejects.toMatchObject({ code: 'WORK_TAB_DIRTY' });
-    });
+  it('follows a same-site page change in an unselected shared tab until the user selects it', async () => {
+    const f = setup(false, true, true);
+    await f.visit('run');
+    f.tabs.navigationStarted(10, otherFeed);
+    f.patch(10, { url: otherFeed, documentId: 'redirected', dirty: true });
+    f.tabs.documentCommitted(10, otherFeed, 'redirected');
+    await expect(f.tabs.forWorkflowStep('run', 100)).resolves.toMatchObject({ documentId: 'redirected', url: otherFeed });
+    await f.tabs.finish('run', false);
+    expect(f.closed).toEqual([10]);
+
+    await f.visit('taken');
+    f.tabs.navigationStarted(11, 'https://other.example/');
+    await expect(f.tabs.forWorkflowStep('taken', 100)).rejects.toMatchObject({ code: 'WORK_TAB_UNAVAILABLE' });
+    await f.visit('selected');
+    f.tabs.relinquish(12);
+    f.tabs.navigationStarted(12, otherFeed);
+    await expect(f.tabs.forWorkflowStep('selected', 100)).rejects.toMatchObject({ code: 'WORK_TAB_UNAVAILABLE' });
+    expect(f.closed).toEqual([10]);
+  });
 
   it.each(['unarmed change', 'off-site redirect', 'token loss', 'user took the window', 'document mismatch'])(
     'does not hand off authority after %s', async failure => {

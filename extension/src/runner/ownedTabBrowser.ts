@@ -1,6 +1,7 @@
 import { createOwnedInactiveTab } from '../ui/fleetWindow';
 import { isAlreadyMissingTabError, OwnedWorkflowTabs, WorkTabError } from '../workflowTabLifecycle';
 import { inspectWorkPage } from './homePolicy';
+import { isRendered, keepRendered, needsRendering, stopRendering } from './renderedTab';
 
 const SWEEP_ALARM = 'rzn_owned_work_tabs_sweep';
 const PARKED_TABS_KEY = 'rzn_owned_work_tabs_v1';
@@ -16,7 +17,7 @@ type WorkPageInjection = chrome.scripting.InjectionResult<ReturnType<typeof insp
 
 // This function runs in the isolated world of the exact main document. The
 // token is only ownership evidence alongside tab, window, document, and URL.
-function pageOwnership(expectedUrl: string, token: string, action: 'verify' | 'mark' | 'pause-input' | 'resume-input'): boolean {
+function pageOwnership(expectedUrl: string, token: string, action: 'verify' | 'mark' | 'pause-input' | 'resume-input', focusEmulated = false): boolean {
   if (window.top !== window || location.href !== expectedUrl) return false;
   // A late iframe can put the tab back in "loading" long after the top
   // document completed. Only a pinned, previously marked document qualifies.
@@ -26,6 +27,8 @@ function pageOwnership(expectedUrl: string, token: string, action: 'verify' | 'm
   try {
     if (action === 'mark') {
       sessionStorage.setItem(key, token);
+      // Emulated focus says nothing about the user; selecting the tab still ends ownership.
+      if (focusEmulated) return true;
       const relinquish = (event: Event) => {
         if (!event.isTrusted || isolated.rznWorkTabInputPaused === token ||
             (event.type !== 'focus' && !document.hasFocus())) return;
@@ -71,16 +74,20 @@ export function installOwnedWorkflowTabs(
     const [main] = await chrome.scripting.executeScript({
       target: { tabId, documentIds: [documentId] },
       func: pageOwnership,
-      args: [url, token, action],
+      args: [url, token, action, isRendered(tabId)],
     }) as Array<chrome.scripting.InjectionResult<boolean> & { documentId?: string }>;
     return main?.frameId === 0 && main.documentId === documentId && main.result === true;
   };
   const tabs = new OwnedWorkflowTabs({
     closeAfterRun: options.mode === 'shared',
-    create: options.mode === 'shared' ? async url => {
+    released: tabId => { void stopRendering(tabId); },
+    create: options.mode === 'shared' ? async (url, source) => {
       const target = await chrome.windows.getLastFocused({ windowTypes: ['normal'] });
       if (target.id == null || target.incognito || target.state === 'minimized') return {};
-      return chrome.tabs.create({ windowId: target.id, active: false, url });
+      const tab = await chrome.tabs.create({ windowId: target.id, active: false, url });
+      // Assigned (fleet) reads never attach the debugger.
+      if (source === 'local' && tab.id !== undefined && needsRendering(url)) await keepRendered(tab.id);
+      return tab;
     } : dedicated ? async url => {
       const window = await chrome.windows.create({ url, focused: false, type: 'normal' });
       const tab = window?.tabs?.[0];

@@ -73,7 +73,6 @@ export function inspectWorkPage(policy: WorkTabPolicy, click?: { url: string; ac
     url: location.href,
     account,
     dirty,
-    userTouched: typeof navigator === 'undefined' ? undefined : navigator.userActivation?.hasBeenActive,
     challenge: !!document.querySelector(policy.challengeSelector),
     blocked: !!document.querySelector(policy.blockedSelector),
     ready: !!document.querySelector(policy.readySelector),
