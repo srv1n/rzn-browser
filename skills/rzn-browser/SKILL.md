@@ -14,6 +14,7 @@ browser state.
 | Task | Route |
 | --- | --- |
 | Run a known workflow | Inspect its help, then run it with the requested parameters. |
+| Read a news article, press release or blog post | `rzn-browser run web article --param url=<url>`. Use a slower page reader only if the result has `truncated`, or you need links, images or embedded posts. |
 | Find a workflow | `rzn-browser workflow list <system>`; list everything only if the system is unknown. |
 | No suitable workflow | Consider bounded `llm-auto` with a configured provider. |
 | Create or repair workflow JSON | Read [workflow authoring](references/workflow-authoring.md). |

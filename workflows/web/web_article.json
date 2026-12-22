@@ -1,0 +1,123 @@
+{
+  "schema_version": "rzn.workflow_manifest",
+  "id": "web/article",
+  "name": "Web: Read an article by URL",
+  "version": "1.0.0",
+  "system": "web",
+  "capability": "web.article",
+  "summary": "Open a news article or press release by URL and return its full text as one rzn.item/v2, usually without scrolling.",
+  "description": "The default for static news articles, press releases and blog posts. Opens the URL, reads the rendered article at once and returns when nothing says text is missing. Only when the text looks incomplete (shorter than the page's own metadata declares, still loading, cut or very short) does it scroll the same tab to load the rest, for at most about 20 seconds. An article still incomplete after that carries `truncated`. Returns text, not links, images or embedded posts. To read a page that is already open, use web/page.",
+  "params": {
+    "properties": {
+      "url": {
+        "kind": "string",
+        "required": true,
+        "description": "The article's full URL."
+      }
+    },
+    "additional_params": false
+  },
+  "side_effects": [
+    {
+      "class": "browser_state",
+      "idempotency": "safe_retry",
+      "confirmation_required": false,
+      "scopes": [
+        "*"
+      ]
+    },
+    {
+      "class": "read_only",
+      "idempotency": "safe_retry",
+      "confirmation_required": false,
+      "scopes": []
+    }
+  ],
+  "runtime": {
+    "actor": "supervisor",
+    "requires_cdp": false,
+    "requires_existing_session": false,
+    "timeout_ms": 100000
+  },
+  "steps": [
+    {
+      "id": "open",
+      "name": "Open the article",
+      "action": {
+        "kind": "navigate_to_url",
+        "inputs": {
+          "url": "{url}"
+        },
+        "side_effects": [
+          "browser_state"
+        ]
+      },
+      "timeout_ms": 60000
+    },
+    {
+      "id": "read",
+      "name": "Read the article; scroll only if text looks missing",
+      "action": {
+        "kind": "execute_javascript",
+        "inputs": {
+          "world": "main",
+          "script": "// Read the rendered article at once; scroll (as page/deep_read does) only while the text looks incomplete.\nconst started = performance.now(); const LOOK_MS = 3000; const BUDGET_MS = 22000; const ENOUGH = 900;\n// Chrome slows chained timers in a background tab to one a minute; the message breaks the chain.\nconst sleep = (ms) => new Promise((r) => setTimeout(() => { const c = new MessageChannel(); c.port1.onmessage = () => { c.port1.close(); r(); }; c.port2.postMessage(0); }, ms));\nconst squash = (s) => String(s || '').replace(/\\s+/g, ' ').trim();\nconst norm = (raw) => { const u = new URL(raw); u.hash = ''; let t = u.toString(); if (u.pathname !== '/' && !u.search && t.endsWith('/')) t = t.slice(0, -1); return t; };\nconst meta = (...names) => { for (const n of names) { const el = document.querySelector(`meta[property=\"${n}\"], meta[name=\"${n}\"]`); const v = el && squash(el.getAttribute('content')); if (v) return v; } return null; };\nconst iso = (s) => { const d = s ? new Date(s) : null; return d && !isNaN(d) ? d.toISOString().replace('.000Z', 'Z') : null; };\nconst ldAll = () => { const out = []; for (const s of document.querySelectorAll('script[type=\"application/ld+json\"]')) { try { const stack = [JSON.parse(s.textContent || 'null')]; while (stack.length) { const x = stack.pop(); if (!x || typeof x !== 'object') continue; if (Array.isArray(x)) { stack.push(...x); continue; } out.push(x); if (x['@graph']) stack.push(x['@graph']); } } catch (e) {} } return out; };\nconst isArticle = (x) => [].concat(x['@type'] || []).some((t) => /Article|BlogPosting|Report/.test(String(t)));\nconst ldName = (v) => { const one = Array.isArray(v) ? v[0] : v; return typeof one === 'string' ? one : (one && one.name) || null; };\n\nconst SKIP = 'nav, footer, aside, form, button, select, dialog, script, style, noscript, template, svg, iframe, figure, [role=\"navigation\"], [role=\"banner\"], [role=\"contentinfo\"], [role=\"complementary\"], [role=\"dialog\"], [aria-hidden=\"true\"], [hidden]';\nconst BLOCK = 'address, article, blockquote, dd, div, dl, dt, h1, h2, h3, h4, h5, h6, header, hr, li, main, ol, p, pre, section, table, ul';\nconst shown = (el) => typeof el.checkVisibility !== 'function' || el.checkVisibility();\n// A table inside a figure is content; a figure with a picture is not.\nconst skipped = (el) => (el.matches(SKIP) && !(el.tagName === 'FIGURE' && el.querySelector('table')))\n  || (el.tagName === 'HEADER' && !el.closest('article') && !el.querySelector('h1')) || !shown(el);\nconst inline = (el) => { let t = ''; for (const n of el.childNodes) { if (n.nodeType === 3) t += n.data; else if (n.nodeType === 1 && !skipped(n)) t += n.tagName === 'BR' ? ' ' : inline(n); } return t; };\nconst readBlocks = (root) => {\n  const blocks = []; const heads = []; let run = '';\n  const push = (kind, raw, level) => {\n    const text = kind === 'code' ? String(raw || '').trim() : squash(raw);\n    if (text.length < 2 || blocks.length >= 4000) return;\n    if (kind === 'heading') { heads.length = Math.max(0, level - 1); heads[level - 1] = text; }\n    const path = (kind === 'heading' ? heads.slice(0, -1) : heads).filter(Boolean);\n    const block = { id: 'b' + blocks.length, kind, text }; if (path.length) block.path = path; blocks.push(block);\n  };\n  const flush = (kind) => { const t = run; run = ''; push(kind, t); };\n  // Every visible text node lands in one block, whether the site uses <p>, bare <div> or <br><br>.\n  const walk = (el, kind) => {\n    let breaks = 0;\n    for (const n of el.childNodes) {\n      if (n.nodeType === 3) { if (n.data.trim()) breaks = 0; run += n.data; continue; }\n      if (n.nodeType !== 1 || skipped(n)) continue;\n      const tag = n.tagName;\n      if (tag === 'BR') { run += ' '; if (++breaks === 2) flush(kind); continue; }\n      breaks = 0;\n      if (!n.matches(BLOCK)) { if (n.querySelector(BLOCK)) walk(n, kind); else run += inline(n); continue; }\n      flush(kind);\n      if (/^H[1-6]$/.test(tag)) push('heading', inline(n), Number(tag[1]));\n      else if (tag === 'PRE') push('code', n.innerText);\n      else if (tag === 'TABLE' && !n.querySelector('table, p + p, ul, ol')) { for (const tr of n.rows) push('table_row', [...tr.cells].map((c) => squash(c.innerText)).filter(Boolean).join(' | ')); }\n      else { const k = tag === 'LI' ? 'list_item' : tag === 'BLOCKQUOTE' ? 'quote' : kind; walk(n, k); flush(k); }\n    }\n  };\n  walk(root, 'paragraph'); flush('paragraph');\n  return blocks;\n};\nconst size = (blocks) => blocks.reduce((n, b) => n + b.text.length, 0);\n// Long blocks only: a page of link cards must not outweigh the article.\nconst prose = (blocks) => blocks.reduce((n, b) => n + (b.kind !== 'heading' && b.text.length >= 60 ? b.text.length : 0), 0);\n\nconst pick = () => {\n  const roots = [...document.querySelectorAll('[itemprop~=\"articleBody\"], article, main, [role=\"main\"]')].filter(shown);\n  const read = roots.map((el) => { const blocks = readBlocks(el); return { el, blocks, prose: prose(blocks) }; });\n  const most = Math.max(0, ...read.map((r) => r.prose));\n  if (most < 200) { const blocks = readBlocks(document.body); if (!roots.length || prose(blocks) > most * 2) return { el: document.body, blocks }; }\n  const body = read.filter((r) => r.el.matches('[itemprop~=\"articleBody\"]') && r.prose >= ENOUGH).sort((a, b) => b.prose - a.prose)[0];\n  // Otherwise the tightest container that still holds most of the prose.\n  return body || read.filter((r) => r.prose >= most * 0.7).sort((a, b) => size(a.blocks) - size(b.blocks))[0];\n};\nconst challenge = () => /just a moment|verification required|attention required|verify you are human|access denied|pardon our interruption/i.test(document.title || '')\n  || !!document.querySelector('iframe[src*=\"captcha-delivery.com\"], #challenge-form, #challenge-running, #cf-challenge-running');\n// Why the text may be incomplete. `proved`: it is as long as the copy in the page's own metadata.\nconst doubt = (got) => {\n  const chars = size(got.blocks); const lds = ldAll().filter(isArticle);\n  const own = Math.max(0, ...lds.map((x) => { const v = [].concat(x.articleBody || '')[0]; return typeof v === 'string' ? squash(new DOMParser().parseFromString(v, 'text/html').body.textContent).length : 0; }));\n  if (own >= 400 && chars < own * 0.85) return { why: 'shorter_than_declared' };\n  const words = Math.max(0, ...lds.map((x) => Number(x.wordCount) || 0));\n  if (words >= 80 && got.blocks.reduce((n, b) => n + b.text.split(' ').length, 0) < words * 0.75) return { why: 'shorter_than_declared' };\n  if (own >= 400) return { proved: true };\n  if (lds.some((x) => /^false$/i.test(String(x.isAccessibleForFree))) && [...document.querySelectorAll('[class*=\"paywall\" i], [id*=\"paywall\" i]')].some(shown)) return { why: 'paywall' };\n  if ([...got.el.querySelectorAll('button, [role=\"button\"]')].some((b) => shown(b) && /^(continue reading|read more|(read|show|view)( the)? full (article|story|text|release))\\W*$/i.test(squash(b.innerText)))) return { why: 'text_collapsed' };\n  if ([...got.el.querySelectorAll('[aria-busy=\"true\"], [class*=\"skeleton\" i]')].some(shown)) return { why: 'still_loading' };\n  const last = [...got.blocks].reverse().find((b) => b.kind === 'paragraph' && b.text.length > 60);\n  if (last && /(\\u2026|\\.\\.\\.)$/.test(last.text)) return { why: 'text_cut' };\n  if (prose(got.blocks) < ENOUGH) return { why: 'short' };\n  return {};\n};\n\nlet got = pick(); let state = doubt(got); let mode = 'fast'; let before = -1; let bottom = 0;\nwhile (!state.proved && performance.now() - started < BUDGET_MS) {\n  if (challenge() && prose(got.blocks) < ENOUGH) break;\n  // Nothing in doubt and the text did not grow since the last look: done.\n  if (!state.why && size(got.blocks) === before) break;\n  before = size(got.blocks);\n  if (state.why && performance.now() - started > LOOK_MS) {\n    mode = 'deep';\n    window.scrollBy(0, Math.round(window.innerHeight * 0.8));\n    bottom = window.scrollY + window.innerHeight >= (document.scrollingElement || document.documentElement).scrollHeight - 5 ? bottom + 1 : 0;\n  }\n  await sleep(mode === 'deep' ? 600 : 250);\n  // Once an article is long enough keep its container, so the next story of an endless page is not added.\n  got = got.el.isConnected && prose(got.blocks) >= ENOUGH ? { el: got.el, blocks: readBlocks(got.el) } : pick();\n  state = doubt(got);\n  if (size(got.blocks) !== before) bottom = 0;\n  if (bottom >= 3) break;\n}\nconst blocks = got.blocks;\nif (prose(blocks) < ENOUGH) {\n  const status = (performance.getEntriesByType('navigation')[0] || {}).responseStatus || 0;\n  if (challenge()) throw new Error('site_challenge: ' + location.hostname + ' is showing a bot check (\"' + document.title + '\"). Solve it by hand in that tab; runs for this site pause for 15 minutes.');\n  if (status >= 400) throw new Error('page_unavailable: HTTP ' + status + ' at ' + location.href);\n}\nif (!blocks.length) throw new Error('no readable text on ' + location.href);\n// A short page read to its bottom without growing is simply short.\nconst cut = !state.why || (state.why === 'short' && bottom >= 3) ? null : state.why;\n\nconst lds = ldAll(); const ordered = [...lds.filter(isArticle), ...lds.filter((x) => !isArticle(x))];\nconst ldGet = (k) => { for (const x of ordered) if (x[k]) return x[k]; return null; };\nconst url = norm(location.href); const host = location.hostname.replace(/^www\\./, '');\nconst site = { name: meta('og:site_name') || ldName(ldGet('publisher')) || host, id: host, url: location.origin };\nconst authorName = meta('author', 'article:author') || ldName(ldGet('author'));\nconst author = authorName && !/^https?:/.test(authorName) ? { name: authorName } : site;\nconst timeEl = got.el.querySelector('time[datetime]') || document.querySelector('time[datetime]');\nconst published = iso(meta('article:published_time', 'og:published_time', 'date', 'dc.date')) || iso(ldGet('datePublished')) || iso(timeEl && timeEl.getAttribute('datetime'));\nconst title = meta('og:title') || squash(document.title) || squash((document.querySelector('h1') || {}).textContent);\nconst all = blocks.map((b) => b.text + '\\n').join('');\nlet h = 0x811c9dc5; for (let i = 0; i < all.length; i++) { h ^= all.charCodeAt(i); h = Math.imul(h, 0x01000193) >>> 0; }\nconst robots = String(meta('robots') || '').toLowerCase();\nconst declaredPublic = !!(document.querySelector('link[rel=\"canonical\"]') || meta('og:url')) && !robots.includes('noindex');\nconst fields = { read_mode: mode }; const description = meta('description', 'og:description'); if (description) fields.description = description;\nconst keywords = meta('keywords'); if (keywords) fields.keywords = keywords.split(',').map((k) => k.trim()).filter(Boolean);\nreturn { type: 'rzn.item/v2', key: 'web:page:' + url, kind: 'page', url, ...(title ? { title } : {}), author, ...(published ? { published_at: published } : {}), published_in: site,\n  marker: 'text:' + h.toString(16) + ':' + all.length, audience: declaredPublic ? 'public' : 'restricted', fields, blocks,\n  ...(cut ? { truncated: { reason: cut, returned_blocks: blocks.length } } : {}) };"
+        },
+        "side_effects": [
+          "read_only"
+        ]
+      },
+      "timeout_ms": 29000
+    }
+  ],
+  "result": {
+    "contract": "rzn.item/v2",
+    "artifact_policy": {
+      "prefer_downloads": false
+    },
+    "include_debug": false,
+    "output_schema": {
+      "type": "object",
+      "description": "rzn.item/v2 (schema/rzn.item.v2.json): one page, key web:page:<normalized URL>, kind page.",
+      "required": [
+        "type",
+        "key",
+        "kind",
+        "url",
+        "author",
+        "published_at",
+        "published_in",
+        "blocks"
+      ],
+      "properties": {
+        "type": {
+          "const": "rzn.item/v2"
+        }
+      }
+    },
+    "output_selector": {
+      "step_id": "read",
+      "path": "$.result"
+    }
+  },
+  "help": {
+    "summary": "Open a news article or press release by URL and return its full text as one rzn.item/v2, usually without scrolling.",
+    "parameters": {
+      "url": "The article's full URL."
+    },
+    "examples": [
+      "rzn-browser run web article --param url=https://example.com/news/story"
+    ],
+    "returns": [
+      "rzn.item/v2 with the same key, title, author, published_at, published_in, marker and audience rules as web/page.",
+      "Blocks in page order: heading, paragraph, list_item, quote, code and table_row (cells joined with ' | '); the headings above a block in path.",
+      "fields.read_mode: fast (read as it stood) or deep (the page was scrolled first).",
+      "truncated.reason when text is still missing: shorter_than_declared, text_collapsed, text_cut, still_loading, paywall or short. Absent otherwise."
+    ],
+    "notes": [
+      "Read-only; makes no request of its own.",
+      "A bot check fails the run as site_challenge and an HTTP error page as page_unavailable; neither is returned as an article.",
+      "A page that loads more paragraphs on scroll without declaring its length or showing a placeholder can be taken for complete."
+    ]
+  }
+}

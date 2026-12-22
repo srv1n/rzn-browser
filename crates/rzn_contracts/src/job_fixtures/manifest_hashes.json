@@ -98,6 +98,7 @@
   "sci/sci-judgements-open.json": "599cb25e1f55fb98443a283a10ddd19fc8f12485edab782d5203bf42c46e6f2b",
   "sciencedirect/sciencedirect-paper-access.json": "03efd51de7a637de6b0634e4d2817be3869a27d3bb0582dac6a63c5fb3b73756",
   "sciencedirect/sciencedirect-search.json": "1fdf124edd7d78e4b2460059abedc1b663f88fab30f0d2ee97dd461ba12b6b69",
+  "web/web_article.json": "4de87dc0075a6302b588ffb998486ea47549136c6a548fe4d7f9f18a51ad47aa",
   "web/web_links.json": "769b152d0903fb5940aa51160b2464f464f3aec6595931397a7342d719779f38",
   "web/web_page.json": "47257ce537a598c1c5e9dd8f3ad06ab104a03502645a703454659a8428fa986f",
   "x/x_create_post.json": "891df78df252b01664b1a872d7da3042954e8a05ce84e546ef87f427eef7c4ed",
