@@ -156,6 +156,8 @@ async function launch(name: string, extDir: string, downloads: string): Promise<
     `--user-data-dir=${profile}`, process.env.RZN_PW_HEADFUL === '1' ? '' : '--headless=new', '--no-first-run', '--use-mock-keychain',
     '--password-store=basic', '--no-default-browser-check', '--remote-debugging-port=0',
     '--disable-background-networking', `--proxy-server=http://${new URL(bucket.base).host}`,
+    // Playwright launches pass this too: GitHub's Ubuntu runners forbid the namespaces Chromium's Linux sandbox needs.
+    process.platform === 'linux' ? '--no-sandbox' : '',
     `--disable-extensions-except=${extDir}`, `--load-extension=${extDir}`, 'about:blank',
   ].filter(Boolean), { stdio: 'ignore' });
   browsers.push(child);

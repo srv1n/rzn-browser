@@ -43,7 +43,10 @@ function gate() {
   return {response, release};
 }
 
-async function start(native: Native, name: string, steps: Step[], outputId: string, outputPath: string, requiresCdp = false) {
+// An ordinary job closes its work tab when it finishes. Tests that inspect the
+// tab afterwards pass keepTabOpen, which hands the tab back to the user.
+async function start(native: Native, name: string, steps: Step[], outputId: string, outputPath: string, requiresCdp = false,
+  keepTabOpen = false) {
   const workflow = await native.writeManifest(name, {
     schema_version: 'rzn.workflow_manifest', id: `loopback/${name}`, name, version: '1.0.0',
     system: 'loopback', capability: `loopback.${name}`,
@@ -53,7 +56,8 @@ async function start(native: Native, name: string, steps: Step[], outputId: stri
     steps, result: {contract: 'none', include_debug: false, output_selector: {step_id: outputId, path: outputPath}},
   });
   return native.startCli(['run', workflow, '--app-base', native.appBase,
-    '--browser-instance', native.target.browser_instance_id, '--snapshot', 'none', '--timeout', '60']);
+    '--browser-instance', native.target.browser_instance_id, '--snapshot', 'none', '--timeout', '60',
+    ...(keepTabOpen ? ['--keep-tab-open'] : [])]);
 }
 
 function succeeded(outcome: CliOutcome, steps: Step[]) {
@@ -107,7 +111,7 @@ function expectScope(events: DebuggerEvent[], tabId: number, commands: string[])
 
 async function expectDetached(worker: Worker, events: DebuggerEvent[], tabId: number) {
   expect(events).toContainEqual({operation: 'detach', tabId});
-  // The tab is still open. A fresh extension command must be rejected by Chrome,
+  // The handed-off tab is still open. A fresh extension command must be rejected by Chrome,
   // so mere observation of an attempted detach is not enough to pass.
   const result = await worker.evaluate(async tabId => {
     const tab = await chrome.tabs.get(tabId);
@@ -150,7 +154,7 @@ test('cdp_scoped_to_job_tab: strict CSP eval uses and releases only its work tab
           return {marker: document.querySelector('main').textContent, gate: gate.kind};`,
       }, ['read_only', 'network_access']),
     ];
-    const job = await start(native, 'scoped-cdp-eval', steps, 'cdp-read', '$.result', true);
+    const job = await start(native, 'scoped-cdp-eval', steps, 'cdp-read', '$.result', true, true);
     try {
       await expect.poll(() => heldRequests, {timeout: 15_000}).toBe(1);
       expect(job.child.exitCode).toBeNull();
@@ -203,7 +207,7 @@ test('capture_responses and same_origin_request keep only the work tab response'
           ({path: new URL(url).pathname + new URL(url).search, method, status, json}));`,
       }),
     ];
-    const job = await start(native, 'scoped-cdp-capture', steps, 'output', '$.result', true);
+    const job = await start(native, 'scoped-cdp-capture', steps, 'output', '$.result', true, true);
     try {
       await expect.poll(() => requests, {timeout: 15_000}).toEqual(['GET /api/owned?page=2']);
       const owned = await tabAt(native.worker, origin + '/work');
@@ -286,7 +290,7 @@ test('step_kind_coverage: scoped tabs, forms, CDP input, scrolling, and policy c
       step('settle', 'wait_for_timeout', {timeout_ms: 50}, ['read_only'], 50),
       step('receipt', 'get_element_text', {selector: '#receipt'}),
     ];
-    const job = await start(native, 'covered-actions', steps, 'receipt', '$', true);
+    const job = await start(native, 'covered-actions', steps, 'receipt', '$', true, true);
     const result = succeeded(await job.done, steps);
     expect(result.output).toMatchObject({text: 'filled:typed:submitted'});
     expect(result.artifacts).toEqual([expect.objectContaining({id: 'screenshot', kind: 'screenshot', media_type: 'image/png'})]);
@@ -345,7 +349,10 @@ test('step_kind_coverage: supplemental switch_to_tab and press_special_key', asy
     const receipt = step('read-keys', 'get_element_text', {selector: '#log'});
     // Seed a clean parked tab so its real browser ID is available to the next
     // job. That job adopts it before opening a sibling and switching back.
-    const seed = [navigate(first), receipt];
+    // Only a job with an intervention step parks its tab (in a dedicated
+    // window); an ordinary job closes its tab when it finishes.
+    const approve = step('approve', 'request_user_intervention', {approval_mode: 'auto_continue', message: 'Loopback approval policy'}, ['browser_state']);
+    const seed = [navigate(first), receipt, approve];
     const opened = await start(native, name, seed, 'read-keys', '$');
     expect(succeeded(await opened.done, seed).output).toMatchObject({text: 'first'});
     const original = await tabAt(native.worker, first);
@@ -356,6 +363,7 @@ test('step_kind_coverage: supplemental switch_to_tab and press_special_key', asy
       step('switch-back', 'switch_to_tab', {tab_identifier: original}, ['browser_state']),
       step('escape', 'press_special_key', {key: 'Escape', selector: '#key'}, ['browser_state']),
       receipt,
+      approve,
     ];
     const job = await start(native, name, steps, 'read-keys', '$');
     expect(succeeded(await job.done, steps).output).toMatchObject({text: 'first:keydown:Escape:keyup:Escape'});

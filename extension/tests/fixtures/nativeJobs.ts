@@ -46,7 +46,7 @@ function isolatedEnvironment(dir: string): Record<string, string> {
   };
 }
 
-async function attachWorker(context: BrowserContext, url: string): Promise<Worker> {
+export async function attachWorker(context: BrowserContext, url: string): Promise<Worker> {
   const page = await context.newPage();
   const cdp = await context.newCDPSession(page);
   const targets = await cdp.send('Target.getTargets');
@@ -163,8 +163,8 @@ export async function startNativeJobs({ normalBackgroundScheduling = false, loop
     await stop(launched);
   }
 
-  async function registerBrowser(context: BrowserContext, afterBridge?: string) {
-    let worker = await wakeBackground(context);
+  async function registerBrowser(context: BrowserContext, afterBridge?: string, reselect?: number) {
+    let worker = await wakeBackground(context, reselect);
     // After stopWorker Chromium can swap execution contexts without Playwright
     // replacing its Worker handle. Address the live extension target directly.
     if (afterBridge && !await worker.evaluate(() => !!chrome.runtime.id).catch(() => false)) {
@@ -223,9 +223,9 @@ export async function startNativeJobs({ normalBackgroundScheduling = false, loop
     }
   }
 
-  async function refreshBrowser(afterBridge = browser?.target.bridge_id) {
+  async function refreshBrowser(afterBridge = browser?.target.bridge_id, reselect?: number) {
     if (!browser) throw Error('The fixture browser is stopped');
-    return browser = await registerBrowser(browser.context, afterBridge);
+    return browser = await registerBrowser(browser.context, afterBridge, reselect);
   }
 
   async function stopBrowser() {

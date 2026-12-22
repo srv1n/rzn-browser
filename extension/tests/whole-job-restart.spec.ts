@@ -110,6 +110,10 @@ async function restartWorker(native: NativeJobs) {
   const old = native.worker;
   const target = native.target;
   const previousBoot = await workerBootId(native);
+  // Closing a selected tab makes Chrome select a neighbour, which can be the
+  // inactive shared work tab of the resumed job; selecting it ends ownership.
+  // Both this page and the fixture's wake page give the selection back.
+  const selected = await old.evaluate(async () => (await chrome.tabs.query({ active: true, lastFocusedWindow: true }))[0]?.id);
   const page = await native.context.newPage();
   try {
     await page.goto(new URL('manifest.json', native.extensionOrigin).href);
@@ -133,9 +137,10 @@ async function restartWorker(native: NativeJobs) {
     // An extension event starts the worker on demand after Chrome confirmed the old one stopped.
     await page.evaluate(() => chrome.runtime.sendMessage({ cmd: 'fleet_account', method: 'account.status' }));
   } finally {
+    if (selected !== undefined) await page.evaluate(id => chrome.tabs.update(id, { active: true }), selected).catch(() => {});
     await page.close();
   }
-  await native.refreshBrowser(target.bridge_id);
+  await native.refreshBrowser(target.bridge_id, selected);
   expect(native.target.browser_instance_id).toBe(target.browser_instance_id);
   expect(native.target.bridge_id).not.toBe(target.bridge_id);
   expect(await workerBootId(native)).not.toBe(previousBoot);

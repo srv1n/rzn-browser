@@ -104,6 +104,8 @@ test('CLI and helper-free fleet run the same pinned Reddit listing', async () =>
       '-days', '1', '-subj', '/CN=old.reddit.com']);
     fixture = https.createServer({key: await fs.readFile(key), cert: await fs.readFile(cert)}, (req, res) => {
       if (req.url === '/favicon.ico') { res.writeHead(404).end(); return; }
+      // The account probe page below is not a listing request.
+      if (req.url === '/account-probe') { res.writeHead(200, {'content-type': 'text/html'}).end('<!doctype html><title>probe</title>'); return; }
       requests.push(req.url ?? '/');
       if (req.url !== listingPath) { res.writeHead(404).end(); return; }
       const reply = () => {
@@ -217,15 +219,27 @@ test('CLI and helper-free fleet run the same pinned Reddit listing', async () =>
       });
     })).toBe(false);
     const accountAccess = await worker.evaluate(async () => {
-      const [tab] = await chrome.tabs.query({url: 'https://old.reddit.com/*'});
-      const [probe] = await chrome.scripting.executeScript({target: {tabId: tab.id!}, func: async () => {
-        const readable = async (area: 'local' | 'session') => {
-          try { return Boolean((await chrome.storage[area].get('rzn_fleet_account')).rzn_fleet_account); }
-          catch { return false; }
-        };
-        return [await readable('local'), await readable('session')];
-      }});
-      return probe.result;
+      // The fleet run closed its work tab (shared tabs close with their run): probe a page of the same site.
+      const tab = await chrome.tabs.create({url: 'https://old.reddit.com/account-probe', active: false});
+      try {
+        await new Promise<void>(resolve => {
+          const done = (id: number, info: chrome.tabs.TabChangeInfo) => {
+            if (id !== tab.id || info.status !== 'complete') return;
+            chrome.tabs.onUpdated.removeListener(done);
+            resolve();
+          };
+          chrome.tabs.onUpdated.addListener(done);
+          void chrome.tabs.get(tab.id!).then(t => { if (t.status === 'complete' && t.url?.endsWith('/account-probe')) done(t.id!, {status: 'complete'}); });
+        });
+        const [probe] = await chrome.scripting.executeScript({target: {tabId: tab.id!}, func: async () => {
+          const readable = async (area: 'local' | 'session') => {
+            try { return Boolean((await chrome.storage[area].get('rzn_fleet_account')).rzn_fleet_account); }
+            catch { return false; }
+          };
+          return [await readable('local'), await readable('session')];
+        }});
+        return probe.result;
+      } finally { await chrome.tabs.remove(tab.id!); }
     });
     expect(accountAccess).toEqual([false, false]);
     await history.getByRole('button', {name: 'Clear local history'}).click();

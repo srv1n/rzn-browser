@@ -58,7 +58,8 @@ document.addEventListener('DOMContentLoaded', () => setTimeout(async () => {
   await first; await other;
   window.__fixtureDone = true;
 }, 200));
-</script></head><body><main>${withCards ? cards.map(cardHtml).join('') : ''}</main></body></html>`;
+</script></head><body><nav><a data-testid="AppTabBar_Profile_Link" href="/reader_account">Profile</a></nav>
+<main>${withCards ? cards.map(cardHtml).join('') : ''}</main></body></html>`;
 }
 
 async function routeX(context: BrowserContext) {
@@ -201,13 +202,17 @@ test.describe('legacy workflow comparison', () => {
 
     const postUrl = 'https://x.com/jack/status/1790000000000000002';
     const open = await runWorkflow(worker, 'pw-x-open', 'x_open', { url: postUrl, args: { wait: [pageDone], s5: [postUrl] } });
-    // x/open's sample is older than its mapping step; the expected output is that step run on the fixture.
-    const g = globalThis as any;
-    const saved = g.location;
-    g.location = { pathname: new URL(postUrl).pathname, href: postUrl };
-    const AsyncFunction = Object.getPrototypeOf(async function () {}).constructor;
-    const expected = await new AsyncFunction('arg0', 'params', '"use strict";' + step(workflow('x_open'), 's5').inputs.script)(postUrl, { captured_responses: postPage });
-    g.location = saved;
+    // x/open's sample is older than its mapping step; the expected output is that step run on the
+    // fixture post page (it reads the page's signed-in account as well as the captured batches).
+    const reference = await context.newPage();
+    let expected: unknown;
+    try {
+      await reference.goto(postUrl);
+      expected = await reference.evaluate(async ({ script, arg0, params }) => {
+        const AsyncFunction = Object.getPrototypeOf(async function () {}).constructor;
+        return new AsyncFunction('arg0', 'params', '"use strict";' + script)(arg0, params);
+      }, { script: step(workflow('x_open'), 's5').inputs.script, arg0: postUrl, params: { captured_responses: postPage } });
+    } finally { await reference.close(); }
     expect(open).toEqual(expected);
 
     expect(await attaches()).toBe(0);
@@ -222,7 +227,7 @@ test.describe('legacy workflow comparison', () => {
     expect(search).toEqual(sampleOutput('x_search_posts'));
 
     const exported = await runWorkflow(worker, 'pw-x-export', 'x_export_account', {
-      args: { s1: ['jack', '2026-11-01', '2026-11-30'], wait: [searchDone], s3: ['jack', '2026-11-01', '2026-11-30', '250', '800'], s4: ['jack', '2026-11-01', '2026-11-30', '250'] },
+      args: { s1: ['jack', '2026-11-01', '2026-11-30'], wait: [searchDone], s3_1: ['jack', '250', ''], s4: ['jack', '2026-11-01', '2026-11-30', '250'] },
     });
     const ok = exported.posts.filter((p: any) => p.status === 'ok').map((p: any) => p.id);
     // Every post of @jack in the window the captured SearchTimeline batches carried (the repost is not his).

@@ -123,6 +123,12 @@ async function run(native: NativeJobs, system: Site, id: string, url: string) {
       { id: 'read', timeout_ms: 10_000, action: { kind: 'extract_structured_data', inputs: {
         item_selector: 'main', fields: [{ name: 'screen', selector: '[data-screen]' }],
       }, side_effects: ['read_only'] } },
+      // Ordinary jobs close their shared-window tab on completion. An
+      // intervention step runs the job in a dedicated window that parks its
+      // clean tab, which is the only path that warm-resets through Home.
+      { id: 'continue', timeout_ms: 10_000, action: { kind: 'request_user_intervention', inputs: {
+        approval_mode: 'auto_continue', message: 'Fixture approval policy',
+      }, side_effects: ['browser_state'] } },
     ],
     result: { output_selector: { step_id: 'read', path: '$.result' } },
   };

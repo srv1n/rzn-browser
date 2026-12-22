@@ -78,8 +78,10 @@ export class FakeFleet {
   }
 }
 
+// Every listing page says how it stopped and whose session produced it (b4f3aae); the fixture
+// page is the last one and names no signed-in user.
 export const listingGolden = {
-  type: 'rzn.items/v2', listing: 'feed', next_cursor: null,
+  type: 'rzn.items/v2', listing: 'feed', next_cursor: null, stop_reason: 'exhausted', account: { context: 'unknown' },
   items: ['aaa111', 'bbb222'].map(id => {
     const url = `https://www.reddit.com/r/NewParents/comments/${id}/post_${id}/`;
     return {

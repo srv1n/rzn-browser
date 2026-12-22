@@ -13,7 +13,10 @@ const parkedKey = 'rzn_owned_work_tabs_v1';
 const tokenKey = '__rzn_owned_work_tab_v1';
 const maxIdle = 3;
 
-async function startSite(system: string, sampleTimers = false) {
+// Ordinary jobs run in a shared window and close their tab when they finish.
+// Only a manifest with a request_user_intervention step runs in a dedicated
+// window whose clean tab is parked for reuse, so the parking tests opt in.
+async function startSite(system: string, sampleTimers = false, parks = false) {
   const hits: string[] = [];
   const held = new Set<ServerResponse>();
   let samples: { visibility: string; intervals: number[] } | undefined;
@@ -67,6 +70,7 @@ async function startSite(system: string, sampleTimers = false) {
       step('open', 'navigate_to_url', { url: '{url}', wait: 'domcontentloaded' }, 'browser_state'),
       ...(sampleTimers ? [step('wait', 'wait_for_element', { selector: '#released', timeout_ms: 15_000 }, 'read_only')] : []),
       step('read', 'extract_structured_data', { item_selector: 'main', fields: [{ name: 'system', selector: 'span' }] }, 'read_only'),
+      ...(parks ? [step('continue', 'request_user_intervention', { approval_mode: 'auto_continue', message: 'Fixture approval policy' }, 'browser_state')] : []),
     ],
     result: { output_selector: { step_id: 'read', path: '$.result' } },
   };
@@ -265,8 +269,8 @@ test('tabs_after_restart: readopt matching ownership; leave wrong tokens, addres
   const sites: Site[] = [];
   let native: NativeJobs | undefined;
   try {
-    const a = await startSite('tab-token-fixture'); sites.push(a);
-    const b = await startSite('tab-address-fixture'); sites.push(b);
+    const a = await startSite('tab-token-fixture', false, true); sites.push(a);
+    const b = await startSite('tab-address-fixture', false, true); sites.push(b);
     const browser = native = await startNativeJobs();
     const { page: personal, state: person } = await selectPersonal(browser, a.url);
     await personal.evaluate(() => sessionStorage.setItem('personal-draft-fixture', 'unchanged'));
@@ -320,7 +324,7 @@ test('idle_tabs_bounded: fifty jobs across five unconfigured systems reuse clean
   const sites: Site[] = [];
   let native: NativeJobs | undefined;
   try {
-    for (const index of [1, 2, 3, 4, 5]) sites.push(await startSite(`tab-mixed-${index}`));
+    for (const index of [1, 2, 3, 4, 5]) sites.push(await startSite(`tab-mixed-${index}`, false, true));
     const browser = native = await startNativeJobs();
     const { state: person } = await selectPersonal(browser, sites[0].personal);
     const urls = new Set(sites.map(site => site.url));
@@ -353,8 +357,8 @@ test('idle_tabs_bounded: fifty jobs across five unconfigured systems reuse clean
 
 test('old_extension_clear_error: first submission rejects a mismatched bundle before opening a work tab', async () => {
   const base = process.env.RZN_BASE_BROWSER_BIN;
-  if (!base) throw Error('Build the baseline and set RZN_BASE_BROWSER_BIN for version comparison');
-  const bundle = process.env.RZN_BASE_EXTENSION ?? path.resolve(path.dirname(base), '../../extension/dist/chrome');
+  test.skip(!base, 'Set RZN_BASE_BROWSER_BIN to an independently built base CLI to compare an old extension bundle; CI has no baseline.');
+  const bundle = process.env.RZN_BASE_EXTENSION ?? path.resolve(path.dirname(base!), '../../extension/dist/chrome');
   const native = await startNativeJobs({bundle});
   try {
     const site = await startSite('mixed');

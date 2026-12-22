@@ -1,5 +1,6 @@
 import { arxivHtml } from './fixtures/timingPages';
 import { browserBundle } from './fixtures/browserBundle';
+import { attachWorker } from './fixtures/nativeJobs';
 // BFL-T-0036: the extension claims a server job, runs it with the in-extension runner and posts
 // the result, with no helper. Needs a dev build: `bun run build:dev`.
 //
@@ -220,7 +221,7 @@ test('A4: retries to reach a missing helper during a job never cancel it', async
 async function postedFor(jobId: string, params: Record<string, unknown>): Promise<any> {
   fleet.results = [];
   fleet.queue.push({
-    job_id: jobId, workflow_id: 'reddit/listing', workflow_hash: LISTING_HASH, params,
+    job_id: jobId, workflow_id: 'reddit/listing', workflow_hash: LISTING_HASH, params, lane: 'mine',
     lease_expires_at_ms: Date.now() + 10 * 60_000, execution_deadline_seconds: 120,
   });
   await expect.poll(async () => {
@@ -230,35 +231,7 @@ async function postedFor(jobId: string, params: Record<string, unknown>): Promis
   return fleet.results.find((r) => r.path.includes(`/${jobId}/`))!.body;
 }
 
-test('listing stops: a job page says it ended and that nobody in particular was signed in', async () => {
-  const body = await postedFor('job_s1', { subreddit: 'NewParents', limit: 25 });
-  expect(body.run_result.output).toMatchObject({ stop_reason: 'exhausted', next_cursor: null, account: { context: 'unknown' } });
-  // A local bound leaves rows on the page: the next page starts after the last one returned.
-  const capped = await postedFor('job_s2', { subreddit: 'NewParents', limit: 1 });
-  expect(capped.run_result.output).toMatchObject({ stop_reason: 'continue', next_cursor: 't3_aaa111' });
-  expect(capped.run_result.output.items).toHaveLength(1);
-});
-
-test('listing stops: another account than the expected one delivers nothing', async () => {
-  const body = await postedFor('job_s3', { subreddit: 'NewParents', expect_account: 'alice' });
-  expect(body.status).toBe('failed');
-  expect(body.run_result.failure_summary.error_class).toBe('auth_wall');
-  expect(body.run_result.failure_summary.message).toBe('auth wall: reddit account is bob, expected alice');
-  expect(body.run_result.output).toMatchObject({ stop_reason: 'auth', items: [], next_cursor: null });
-});
-
-test('listing stops: a sign-in page is auth, a bot check is challenge', async () => {
-  const login = await postedFor('job_s4', { subreddit: 'Login' });
-  expect(login.status).toBe('failed');
-  expect(login.run_result.failure_summary.error_class).toBe('auth_wall');
-  expect(login.run_result.output).toMatchObject({ stop_reason: 'auth', items: [], account: { context: 'public' } });
-
-  const challenge = await postedFor('job_s5', { subreddit: 'Challenge' });
-  expect(challenge.status).toBe('failed');
-  expect(challenge.run_result.failure_summary.error_class).toBe('site_challenge');
-  expect(challenge.run_result.output).toMatchObject({ stop_reason: 'challenge', items: [] });
-});
-
+// Runs before the listing stops: their bot check puts reddit on a challenge cooldown (fleet/queue.ts).
 test('A3: stopping the service worker mid-job posts an interrupted result on restart', async () => {
   fleet.results = [];
   fleet.queue.push({
@@ -299,5 +272,37 @@ test('A3: stopping the service worker mid-job posts an interrupted result on res
   expect(body.run_result).toMatchObject({ run_id: 'fleet-abort-job_a3', status: 'failed', error: { code: 'extension_restarted' } });
   expect(body.run_result.failure_summary).toMatchObject({ error_class: 'browser_unavailable', failing_step_index: null });
   expect(await page.evaluate(async () => (await chrome.storage.session.get('fleet.job'))['fleet.job'] ?? null)).toBeNull();
+  // Later tests drive the worker this restart started; Playwright keeps listing only the stopped one.
+  worker = await attachWorker(context, `chrome-extension://${extensionId}/background.js`);
+  await expect.poll(() => worker.evaluate(() => typeof (globalThis as any).__rznFleet?.handleAlarm).catch(() => null)).toBe('function');
   await page.close();
+});
+
+test('listing stops: a job page says it ended and that nobody in particular was signed in', async () => {
+  const body = await postedFor('job_s1', { subreddit: 'NewParents', limit: 25 });
+  expect(body.run_result.output).toMatchObject({ stop_reason: 'exhausted', next_cursor: null, account: { context: 'unknown' } });
+  // A local bound leaves rows on the page: the next page starts after the last one returned.
+  const capped = await postedFor('job_s2', { subreddit: 'NewParents', limit: 1 });
+  expect(capped.run_result.output).toMatchObject({ stop_reason: 'continue', next_cursor: 't3_aaa111' });
+  expect(capped.run_result.output.items).toHaveLength(1);
+});
+
+test('listing stops: another account than the expected one delivers nothing', async () => {
+  const body = await postedFor('job_s3', { subreddit: 'NewParents', expect_account: 'alice' });
+  expect(body.status).toBe('failed');
+  expect(body.run_result.failure_summary.error_class).toBe('auth_wall');
+  expect(body.run_result.failure_summary.message).toBe('auth wall: reddit account is bob, expected alice');
+  expect(body.run_result.output).toMatchObject({ stop_reason: 'auth', items: [], next_cursor: null });
+});
+
+test('listing stops: a sign-in page is auth, a bot check is challenge', async () => {
+  const login = await postedFor('job_s4', { subreddit: 'Login' });
+  expect(login.status).toBe('failed');
+  expect(login.run_result.failure_summary.error_class).toBe('auth_wall');
+  expect(login.run_result.output).toMatchObject({ stop_reason: 'auth', items: [], account: { context: 'public' } });
+
+  const challenge = await postedFor('job_s5', { subreddit: 'Challenge' });
+  expect(challenge.status).toBe('failed');
+  expect(challenge.run_result.failure_summary.error_class).toBe('site_challenge');
+  expect(challenge.run_result.output).toMatchObject({ stop_reason: 'challenge', items: [] });
 });
