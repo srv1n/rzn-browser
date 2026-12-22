@@ -209,3 +209,22 @@ it('session_lost_after_restart and session_respects_local_guard: no replay and n
   expect(f.requests).toEqual([{ cmd: 'get_dom_snapshot', tabId: 2 }]);
   await f.close('agent');
 });
+
+it('cancelling a request names the page step sent for it and stops one still waiting', async () => {
+  const f = fixture();
+  await f.open('agent', alpha);
+  await f.snap('agent');
+  const slow = f.pauseStep();
+  const click = (requestId: string) => f.sessions.handle('execute_step',
+    { session_id: 'agent', step: { type: 'click_element', selector: '#go' } }, undefined, undefined, requestId);
+  const running = click('wire-1');
+  const waiting = click('wire-2');
+  await vi.waitFor(() => expect(f.requests.filter(r => r.cmd === 'execute_step')).toHaveLength(1));
+  expect(f.sessions.cancelRequest('wire-1')).toMatch(/^agent-/);
+  expect(f.sessions.cancelRequest('wire-2')).toBeUndefined();
+  expect(f.sessions.cancelRequest('unknown')).toBeUndefined();
+  slow.fire();
+  await running;
+  expect(await waiting).toMatchObject({ success: false, error_code: 'RUN_CANCELLED' });
+  expect(f.requests.filter(r => r.cmd === 'execute_step')).toHaveLength(1);
+});

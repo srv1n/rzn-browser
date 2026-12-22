@@ -248,8 +248,8 @@ async function withSupervisor<T>(appBase: string, env: NodeJS.ProcessEnv, run: (
 const CHAOS_TEST_TIMEOUT_MS = 150_000;
 const CHAOS_FAIL_BOUND_MS = 15_000;
 const CHAOS_RECOVERY_BOUND_MS = 30_000;
-const NATIVE_REGISTRATION_RETRY_DELAY_MS = 60_000;
-const NATIVE_REGISTRATION_RECOVERY_BOUND_MS = 120_000;
+// With no host registered the extension looks again every five minutes (BROKER_MISSING_RETRY_MS).
+const NATIVE_REGISTRATION_RECOVERY_BOUND_MS = 6 * 60_000;
 const LONG_STEP = { type: 'wait_for_timeout', timeout_ms: 25_000 };
 const NAMED_TRANSPORT_ERROR = /\b(NATIVE_HOST_DISCONNECTED|EXTENSION_BRIDGE_TIMEOUT|SUPERVISOR_UNREACHABLE)\b/;
 const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
@@ -991,7 +991,7 @@ test.describe('native-host browser smoke', () => {
   });
 
   test('chaos: restoring a removed native-host registration reconnects on browser timers', async () => {
-    test.setTimeout(300_000);
+    test.setTimeout(600_000);
     const lane = await bootChaosLane('native-registration-chaos');
     let snapshots: NativeHostManifestSnapshot[] = [];
     let registrationRemoved = false;
@@ -1013,9 +1013,9 @@ test.describe('native-host browser smoke', () => {
       }).toEqual([]);
       expect(snapshots.every(({ path: manifestPath }) => !fs.existsSync(manifestPath))).toBe(true);
 
-      // Let the production retry interval fire once while registration is still missing. The
-      // restored manifest must be found by a later timer, not by an immediate in-flight retry.
-      await sleep(NATIVE_REGISTRATION_RETRY_DELAY_MS + 5_000);
+      // Outlast the quick reconnects after the kill. The restored manifest must be found by
+      // the later timer, not by an immediate in-flight retry.
+      await sleep(20_000);
       await expect.poll(() => lane.nativeHostPids(), { timeout: 5_000 }).toEqual([]);
 
       // Restoring the real native-messaging registration is the only intervention. Do not send
@@ -1063,8 +1063,10 @@ test.describe('native-host browser smoke', () => {
       });
       expect(stepSucceeded(open.json), `session_open failed: ${open.raw}`).toBe(true);
       sessionId = open.json.session_id as string;
-      const page = context.pages().find((candidate) => candidate.url().startsWith(`${server.base}/typing`));
-      expect(page, 'typing page must remain open through cancellation').toBeDefined();
+      // The open call answers once queued; the work tab opens after it.
+      const findPage = () => context.pages().find((candidate) => candidate.url().startsWith(`${server.base}/typing`));
+      await expect.poll(() => !!findPage(), { message: 'typing page must open', timeout: 10_000 }).toBe(true);
+      const page = findPage();
       const input = page!.locator('#slow');
       const text = 'x'.repeat(160);
       const typing = supervisorCall(appBase, env, 'browser.execute_step', {
@@ -1112,8 +1114,10 @@ test.describe('native-host browser smoke', () => {
       });
       expect(stepSucceeded(open.json), `session_open failed: ${open.raw}`).toBe(true);
       sessionId = open.json.session_id as string;
-      const page = context.pages().find((candidate) => candidate.url().startsWith(`${server.base}/submit`));
-      expect(page, 'submit page must remain open through cancellation').toBeDefined();
+      // The open call answers once queued; the work tab opens after it.
+      const findPage = () => context.pages().find((candidate) => candidate.url().startsWith(`${server.base}/submit`));
+      await expect.poll(() => !!findPage(), { message: 'submit page must open', timeout: 10_000 }).toBe(true);
+      const page = findPage();
       const submit = supervisorCall(appBase, env, 'browser.execute_step', {
         session_id: sessionId,
         step: { type: 'fill_and_submit', selector: '#message', value: 'local only', submit_selector: '#send', timeout_ms: 5_000, wait_timeout_ms: 0 },

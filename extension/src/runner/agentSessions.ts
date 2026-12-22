@@ -33,6 +33,8 @@ export interface AgentSessionView {
 }
 
 type TabNavigation = Awaited<ReturnType<OwnedWorkflowTabs['navigate']>>;
+/** One caller's request, so its cancellation reaches the page step made for it. */
+type Request = { cancelled: boolean; dispatched?: string };
 type Admission = { navigation: TabNavigation } | { error: AgentSessionReply };
 
 interface Session {
@@ -62,7 +64,7 @@ interface Session {
 
 interface Deps {
   queue: Pick<SiteQueue, 'ready' | 'submit' | 'cancel' | 'available' | 'position' | 'paused'>;
-  tabs: Pick<OwnedWorkflowTabs, 'open' | 'navigate' | 'navigateAgent' | 'current' | 'abort' | 'closeCurrentTab' | 'forgetAgent'>;
+  tabs: Pick<OwnedWorkflowTabs, 'open' | 'navigate' | 'navigateAgent' | 'forWorkflowStep' | 'abort' | 'closeCurrentTab' | 'forgetAgent'>;
   enabled: () => boolean | Promise<boolean>;
   dispatch: BrokerDispatch;
   abortSession: (sessionId: string, preserveTab: boolean) => Promise<boolean>;
@@ -84,6 +86,7 @@ function failure(code: string, message: string): AgentSessionReply {
 }
 
 const lost = () => failure('session_lost', 'This agent session has ended. Open another session.');
+const cancelledRequest = () => failure('RUN_CANCELLED', 'The run was cancelled before this action ran.');
 const mismatch = () => failure('session_tab_mismatch', 'An agent session can target only its own work tab.');
 const needsUrl = () => failure('session_url_required', 'Open with a URL or navigate to an HTTP(S) URL first.');
 const unverified = () => failure('session_destination_unverified', 'The work tab or its destination could not be verified. Open another session.');
@@ -115,13 +118,16 @@ function navigationReply(nav: TabNavigation): AgentSessionReply {
  * site; its capability reserves another site before an explicit navigation. */
 export function createAgentSessions({ queue, tabs, enabled, dispatch, abortSession, now = Date.now }: Deps) {
   const sessions = new Map<string, Session>();
+  const requests = new Map<string, Request>();
   const opening = new Map<string, Set<() => void>>();
   const current = (session: Session) => !session.stopping && session.reservation?.current() === true && !session.cancelled?.() &&
     !(session.destination && queue.paused(session.destination)) && !(session.pendingSite && queue.paused(session.pendingSite));
   const queueOwner = (session: Session) => `agent:${session.owner}`;
 
-  function call(session: Session, cmd: string, payload: Fields, guard?: ManagedTabGuard) {
-    return dispatch({ cmd, req_id: `agent-${crypto.randomUUID()}`, payload: { ...payload, session_id: session.brokerId } },
+  function call(session: Session, cmd: string, payload: Fields, guard?: ManagedTabGuard, request?: Request) {
+    const id = `agent-${crypto.randomUUID()}`;
+    if (request) request.dispatched = id;
+    return dispatch({ cmd, req_id: id, payload: { ...payload, session_id: session.brokerId } },
       session.brokerId, guard, { id: session.brokerId, current: () => current(session) });
   }
 
@@ -234,8 +240,9 @@ export function createAgentSessions({ queue, tabs, enabled, dispatch, abortSessi
     } finally { clearTimeout(timer); }
   }
 
-  async function perform(session: Session, cmd: string, body: Fields, timeoutMs: number): Promise<AgentSessionReply> {
+  async function perform(session: Session, cmd: string, body: Fields, timeoutMs: number, request: Request): Promise<AgentSessionReply> {
     if (session.stopping) return lost();
+    if (request.cancelled) return cancelledRequest();
     const deadline = now() + timeoutMs;
     const step = fields(body.step);
     const navigate = cmd === 'execute_step' && ['navigate_to_url', 'open_new_tab'].includes(String(step.type));
@@ -259,8 +266,10 @@ export function createAgentSessions({ queue, tabs, enabled, dispatch, abortSessi
     if ('error' in admitted) return admitted.error;
     if (!current(session)) return lost();
     try {
-      const guard = await tabs.current(session.brokerId);
+      // A page opened by the previous step on this site stays the session's own; wait for it.
+      const guard = await tabs.forWorkflowStep(session.brokerId, Math.max(1, deadline - now()));
       if (!current(session)) return lost();
+      if (request.cancelled) return cancelledRequest();
       if (namesOtherTab(body, guard.tabId)) return mismatch();
       if (url) {
         if (step.type === 'open_new_tab') return mismatch();
@@ -291,10 +300,10 @@ export function createAgentSessions({ queue, tabs, enabled, dispatch, abortSessi
         ? tabs.captureFence(session.brokerId, guard.tabId, guard.documentId) : undefined;
       const result = await call(session, cmd, {
         ...body, current_tab_id: guard.tabId, use_current_tab: false, use_active_tab: false, tab_ref_target: true,
-      }, { ...guard, capture });
-      // Ordinary clicks and scripts may also trigger navigation. Never send a
-      // result or perform another action on a replacement/unreserved document.
-      await tabs.current(session.brokerId);
+      }, { ...guard, capture }, request);
+      // Ordinary clicks and scripts may also trigger navigation. Follow one within the
+      // site; anything else ends the session before another action can reach that page.
+      await tabs.forWorkflowStep(session.brokerId, Math.max(1, deadline - now()));
       return current(session) ? result : lost();
     } catch {
       if (session.stopping) return lost();
@@ -303,7 +312,7 @@ export function createAgentSessions({ queue, tabs, enabled, dispatch, abortSessi
     }
   }
 
-  async function handle(cmd: string, raw: unknown, timeoutMs = DEFAULT_STEP_MS, owner = 'native'): Promise<AgentSessionReply> {
+  async function handle(cmd: string, raw: unknown, timeoutMs = DEFAULT_STEP_MS, owner = 'native', requestId = ''): Promise<AgentSessionReply> {
     const body = fields(raw);
     const id = body.session_id;
     if (typeof id !== 'string' || !id.trim() || id.length > 256) {
@@ -354,6 +363,8 @@ export function createAgentSessions({ queue, tabs, enabled, dispatch, abortSessi
     }
     if (!ownedCommands.has(cmd)) return failure('session_command_not_allowed', 'This command is not available inside an agent session.');
     const deadline = now() + budget;
+    const request: Request = { cancelled: false };
+    if (requestId) requests.set(requestId, request);
     const result = session.tail.then(async () => {
       clearTimeout(session.idle);
       const remaining = deadline - now();
@@ -361,7 +372,7 @@ export function createAgentSessions({ queue, tabs, enabled, dispatch, abortSessi
         if (!session.site || session.reservation) armIdle(session);
         return failure('session_queue_timeout', 'The request expired while waiting for an earlier step.');
       }
-      const operation = perform(session, cmd, body, remaining);
+      const operation = perform(session, cmd, body, remaining, request);
       session.operation = operation;
       let reply: AgentSessionReply;
       try { reply = await operation; }
@@ -371,7 +382,7 @@ export function createAgentSessions({ queue, tabs, enabled, dispatch, abortSessi
         return { success: true, result: { closed: session.tabClosed === true } };
       }
       return reply;
-    });
+    }).finally(() => { if (requests.get(requestId) === request) requests.delete(requestId); });
     session.tail = result.catch(() => undefined);
     return result;
   }
@@ -381,6 +392,12 @@ export function createAgentSessions({ queue, tabs, enabled, dispatch, abortSessi
     list: (): AgentSessionView[] => [...sessions.values()].filter(session => !session.stopping).map(session => ({
       id: session.id, site: session.site, status: session.site && !session.reservation ? 'queued' : 'running', started_at_ms: session.startedAt,
     })),
+    /** Stops a request before it acts; returns the ID of the page step already sent for it. */
+    cancelRequest(requestId: string): string | undefined {
+      const request = requests.get(requestId);
+      if (request) request.cancelled = true;
+      return request?.dispatched;
+    },
     stop: (id: string) => { const session = sessions.get(id); return session ? close(session) : Promise.resolve(false); },
     async stopOwner(owner: string) {
       for (const revoke of opening.get(owner) ?? []) revoke();

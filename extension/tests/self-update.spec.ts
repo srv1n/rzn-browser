@@ -205,10 +205,15 @@ test.beforeAll(async () => {
   await bucket.start();
 });
 
-test.afterAll(() => {
-  for (const child of browsers) child.kill('SIGKILL');
+test.afterAll(async () => {
+  await Promise.all(browsers.map(child => new Promise<void>(resolve => {
+    if (child.exitCode !== null || child.signalCode !== null) return resolve();
+    child.once('exit', () => resolve());
+    child.kill('SIGKILL');
+  })));
   bucket?.server.close();
-  if (root) fs.rmSync(root, { recursive: true, force: true });
+  // Chromium's helper processes can write to the profile for a moment after the browser dies.
+  if (root) fs.rmSync(root, { recursive: true, force: true, maxRetries: 20, retryDelay: 100 });
 });
 
 test('A1: a newer signed release runs with no click, its downloads hidden from the list', async () => {

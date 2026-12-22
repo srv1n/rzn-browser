@@ -531,6 +531,11 @@ interface ExtensionResponse {
 
 let nativePort: chrome.runtime.Port | null = null;
 let nativePortEpoch = 0;
+// The supervisor process, on one native port, that holds the open agent sessions.
+let agentOwner = '';
+function stopAgentOwner(): void {
+  void agentSessions?.stopOwner(agentOwner).catch(() => logWarn('Agent session cleanup failed'));
+}
 // connectNative() hands back a port even when no helper is installed; the failure arrives later
 // as a disconnect. A port counts as a helper only once the host has sent something over it.
 let nativeHostConfirmedPort: chrome.runtime.Port | null = null;
@@ -1487,7 +1492,8 @@ function cancelBrokerRequestLease(lease: BrokerRequestLease | null, reason: stri
   } catch {
     lease.abortController.abort();
   }
-  const tabId = getWorkflowTabId(lease.workflowSessionId);
+  // An owned work tab is named by the step's guard, not by the session's own tab binding.
+  const tabId = managedBrokerTabGuards.get(lease)?.tabId ?? getWorkflowTabId(lease.workflowSessionId);
   if (tabId !== undefined) {
     void chrome.tabs.sendMessage(tabId, {
       cmd: 'RZN_CANCEL_REQUEST',
@@ -4331,7 +4337,7 @@ function handleNativePortDisconnect(
   console.log('Native host disconnected:', errorMessage);
   logWarn('Native host disconnected', { error: errorMessage, host: brokerHostInUse });
   const disconnectedEpoch = portEpoch;
-  void agentSessions?.stopOwner(String(disconnectedEpoch)).catch(() => logWarn('Agent session cleanup failed'));
+  stopAgentOwner();
   nativePortEpoch += 1;
   lastNativePortDisconnectReason = errorMessage || 'Native host disconnected';
   cancelBrokerLeasesForNativePortEpoch(disconnectedEpoch, errorMessage || 'Native host disconnected');
@@ -4463,8 +4469,12 @@ function connectToNative(): void {
             answer({success:false, error_code:'session_lost', error_msg:'Conflicting session identifiers'});
             return;
           }
+          // A restarted supervisor has no callers left for its old sessions: free their sites.
+          const owner = `${portEpoch}:${(message as any).rzn_bridge?.supervisor_boot_id ?? ''}`;
+          if (agentOwner !== owner) stopAgentOwner();
+          agentOwner = owner;
           void agentSessions.handle(brokerDispatchCommandName(message), {...message.data, ...message.payload},
-            brokerMessageWatchdogMs(message), String(portEpoch)).then(answer, () =>
+            brokerMessageWatchdogMs(message), agentOwner, String(message.req_id ?? '')).then(answer, () =>
               answer({success:false, error_code:'session_lost', error_msg:'Open a new agent session'}));
           return;
         }
@@ -4620,7 +4630,9 @@ async function handleBrokerMessage(
 ): Promise<void> {
   if (message.cmd === 'RZN_CANCEL_REQUEST') {
     const requestId = String(message.payload?.request_id || '');
-    const leases = activeBrokerLeasesForRequestId(requestId);
+    // An agent session sends its page steps under an ID of its own.
+    const agentStep = agentSessions?.cancelRequest(requestId);
+    const leases = [...activeBrokerLeasesForRequestId(requestId), ...(agentStep ? activeBrokerLeasesForRequestId(agentStep) : [])];
     for (const lease of leases) {
       cancelBrokerRequestLease(lease, String(message.payload?.reason || 'run cancelled'));
     }
