@@ -373,3 +373,45 @@ test('old_extension_clear_error: first submission rejects a mismatched bundle be
     } finally { await site.close(); }
   } finally { await native.close(); }
 });
+
+for (const [name, how] of [['every Chrome window is minimized', 'minimize'], ['Chrome has no window open', 'close']] as const) {
+  test(`shared_work_tab: a job runs while ${name} and leaves the windows as they were`, async () => {
+    // Without a window manager Linux ignores minimize, and there Chrome quits with its last window.
+    test.skip(process.platform !== 'darwin', 'needs a desktop that minimizes windows and keeps Chrome open without one');
+    test.setTimeout(100_000);
+    const site = await startSite(`tab-${how}-fixture`);
+    const other = await startSite(`tab-${how}-other-fixture`);
+    let native: NativeJobs | undefined;
+    try {
+      const browser = native = await startNativeJobs();
+      const windows = () => browser.worker.evaluate(async () =>
+        (await chrome.windows.getAll()).map(({ id, state }) => ({ id, state })));
+      await browser.worker.evaluate(async how => {
+        for (const { id } of await chrome.windows.getAll()) {
+          if (how === 'close') await chrome.windows.remove(id!);
+          else await chrome.windows.update(id!, { state: 'minimized' });
+        }
+      }, how);
+      await expect.poll(async () => (await windows()).every(window => window.state === 'minimized')).toBe(true);
+      await browser.worker.evaluate(() => {
+        const focus: number[] = (globalThis as any).__ownedTabsTestFocus = [];
+        chrome.windows.onFocusChanged.addListener(id => focus.push(id));
+      });
+      const before = await windows();
+      expect(before.length > 0).toBe(how === 'minimize');
+      for (const run of ['first', 'second']) {
+        await submit(browser, site, `${how}-${run}`);
+        await waitForOutput(browser, site, `${how}-${run}`);
+        await expect.poll(windows).toEqual(before);
+      }
+      await Promise.all(['third', 'fourth'].map(run => submit(browser, other, `${how}-${run}`)).concat(submit(browser, site, `${how}-fifth`)));
+      await Promise.all(['third', 'fourth'].map(run => waitForOutput(browser, other, `${how}-${run}`)).concat(waitForOutput(browser, site, `${how}-fifth`)));
+      await expect.poll(windows).toEqual(before);
+      expect(site.hits).toHaveLength(3);
+      expect(other.hits).toHaveLength(2);
+      expect(await browser.worker.evaluate(() => (globalThis as any).__ownedTabsTestFocus)).toEqual([]);
+    } finally {
+      try { await native?.close(); } finally { await Promise.all([site.close(), other.close()]); }
+    }
+  });
+}

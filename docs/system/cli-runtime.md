@@ -115,6 +115,15 @@ One Chrome profile runs at most one workflow per site, across accounts and sourc
 
 The worker saves queue identity and waiting order in browser session storage. On worker replacement, ask for status with the original ID: a previously running job becomes interrupted rather than silently starting over. This does not promise persistence through browser exit. Reads may be retried once by the CLI; for an interrupted external write, check the outcome manually before deciding what to do. A run has no overall CLI time limit unless you pass --timeout in seconds; individual steps still have deadlines. Ctrl-C requests cancellation. An occupied site remains reserved until execution settles or its browser operations have been positively stopped.
 
+## Which window a work tab opens in
+
+A workflow or agent session opens its page as an unselected tab in the last used
+Chrome window that is on screen. Adding a tab to a minimized window makes Chrome
+restore and focus it, so when every window is minimized, or none is open, the
+extension opens a window behind the user's apps with a blank first tab. Jobs share
+that window, and it closes with the last of them. Before this, every run failed at
+its first navigation with `WORK_TAB_UNAVAILABLE`.
+
 ## Interactive agent sessions on the whole-job branch
 
 Desktop, MCP and interactive CLI tools choose the next operation after seeing
@@ -128,6 +137,9 @@ The session can target only its own tab. Another tab yields
 `session_tab_mismatch`, a busy destination yields `session_site_busy`, and a
 wait exceeding the request budget yields `session_queue_timeout`. Closing,
 pressing Stop or reaching the idle limit (ten minutes unless specified at
-open) releases the slot. On worker replacement, `session_lost` means open
-a fresh session; no prior action is replayed. The local source switch also
+open) releases the slot. A click or script that opens another page on the same
+site keeps the session; the next operation waits for that page. Leaving the site
+any other way than an explicit navigation ends it. When the worker is replaced or
+the supervisor restarts, open sessions end and free their sites: `session_lost`
+means open a fresh session; no prior action is replayed. The local source switch also
 governs new sessions.

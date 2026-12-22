@@ -50,6 +50,24 @@ function pageOwnership(expectedUrl: string, token: string, action: 'verify' | 'm
   }
 }
 
+/** The window a job's page opens in, unselected: one the user has on screen. Chrome brings a minimized
+ * window back, focused, when a tab is added to it. So with only minimized windows, or none, open one
+ * behind the user's apps; its blank first tab keeps the job's tab unselected. */
+async function hostWindow(blankTabs: Map<number, number>): Promise<number> {
+  const usable = (window?: chrome.windows.Window) =>
+    window?.id !== undefined && !window.incognito && window.state !== 'minimized';
+  const last = await chrome.windows.getLastFocused({ windowTypes: ['normal'] }).catch(() => undefined);
+  const window = usable(last) ? last : (await chrome.windows.getAll({ windowTypes: ['normal'] })).find(usable);
+  if (window) return window.id!;
+  const created = await chrome.windows.create({ url: 'about:blank', focused: false, type: 'normal' });
+  const blank = created?.tabs?.[0]?.id;
+  if (created?.id === undefined || blank === undefined) {
+    throw new WorkTabError('WORK_TAB_UNAVAILABLE', 'Chrome has no window on screen and would not open one.');
+  }
+  blankTabs.set(created.id, blank);
+  return created.id;
+}
+
 export function installOwnedWorkflowTabs(
   wait: (tabId: number, timeoutMs: number) => Promise<void>,
   options: { mode: 'production' | 'shared' | 'demo' } = { mode: 'demo' },
@@ -58,6 +76,8 @@ export function installOwnedWorkflowTabs(
   const dedicated = options.mode === 'production';
   const store = dedicated ? chrome.storage?.session : undefined;
   const surfaced = new Set<number>();
+  /** Windows opened for jobs, by the blank tab each started with. */
+  const blankTabs = new Map<number, number>();
   const availableNow = async (tabId: number, windowId: number, url: string, rechecking = false) => {
     const tab = await chrome.tabs.get(tabId);
     if (!available(tab, windowId, url, dedicated, rechecking)) return false;
@@ -82,9 +102,9 @@ export function installOwnedWorkflowTabs(
     closeAfterRun: options.mode === 'shared',
     released: tabId => { void stopRendering(tabId); },
     create: options.mode === 'shared' ? async (url, job) => {
-      const target = await chrome.windows.getLastFocused({ windowTypes: ['normal'] });
-      if (target.id == null || target.incognito || target.state === 'minimized') return {};
-      const tab = await chrome.tabs.create({ windowId: target.id, active: false, url });
+      const open = async () => chrome.tabs.create({ windowId: await hostWindow(blankTabs), active: false, url });
+      // The chosen window can close first, for example when the last job in it ends.
+      const tab = await open().catch(error => /No window with id/i.test(String(error)) ? open() : Promise.reject(error));
       // Assigned (fleet) reads never attach the debugger.
       if (job?.source === 'local' && tab.id !== undefined && needsRendering(job.site)) await keepRendered(tab.id);
       return tab;
@@ -209,7 +229,17 @@ export function installOwnedWorkflowTabs(
     chrome.tabs.onCreated.addListener(tab => { if (tab.id !== undefined) tabs.selectionChanged(tab.windowId, tab.id); });
   }
   chrome.tabs.onMoved.addListener((tabId) => tabs.relinquish(tabId, 'it was moved'));
-  chrome.tabs.onRemoved.addListener((tabId) => tabs.relinquish(tabId, 'it was closed'));
+  chrome.tabs.onRemoved.addListener((tabId, { windowId }) => {
+    tabs.relinquish(tabId, 'it was closed');
+    const blank = blankTabs.get(windowId);
+    if (blank === undefined) return;
+    if (blank === tabId) { blankTabs.delete(windowId); return; }
+    // Close a window opened for jobs once only its untouched blank tab is left.
+    void chrome.tabs.query({ windowId }).then(async left => {
+      if (left.length !== 1 || left[0].id !== blank || left[0].url !== 'about:blank' || left[0].pendingUrl) return;
+      await chrome.tabs.remove(blank);
+    }).catch(() => {});
+  });
   chrome.tabs.onDetached.addListener((tabId) => tabs.relinquish(tabId, 'it was moved to another window'));
   chrome.tabs.onReplaced.addListener((_, oldTabId) => tabs.relinquish(oldTabId, 'Chrome replaced it'));
   chrome.tabs.onUpdated.addListener((tabId, change) => {
