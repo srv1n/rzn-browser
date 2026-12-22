@@ -1,0 +1,54 @@
+{
+  "sample_of": "x/profile",
+  "source": "hand-built",
+  "note": "Shaped like a live read on 22 Dec 2026; the account is invented.",
+  "output": {
+    "type": "rzn.item/v2",
+    "key": "x:profile:ada_b",
+    "kind": "profile",
+    "url": "https://x.com/Ada_B",
+    "title": "Ada B (@Ada_B)",
+    "author": {
+      "name": "Ada B",
+      "id": "ada_b",
+      "url": "https://x.com/Ada_B"
+    },
+    "published_in": {
+      "name": "X",
+      "id": "x.com",
+      "url": "https://x.com"
+    },
+    "fields": {
+      "handle": "Ada_B",
+      "display_name": "Ada B",
+      "user_id": "42",
+      "bio": "Research @acme, see https://notes.example/a",
+      "location": "Oslo",
+      "website": "https://ada.example",
+      "bio_links": [
+        "https://notes.example/a"
+      ],
+      "bio_mentions": [
+        "acme"
+      ],
+      "badge": "premium",
+      "affiliation": "Acme Labs",
+      "affiliation_handle": "AcmeLabs",
+      "protected": false,
+      "joined_at": "2021-04-10T03:09:58.337Z",
+      "read_from": "page_data"
+    },
+    "counts": {
+      "followers": 10,
+      "following": 7,
+      "posts": 3
+    },
+    "blocks": [
+      {
+        "id": "bio",
+        "kind": "description",
+        "text": "Research @acme, see https://notes.example/a"
+      }
+    ]
+  }
+}

@@ -17,6 +17,7 @@ Canonical pack for automating `x.com` via the authenticated Chrome session. Work
 | `x_send_dm` | Start a new DM with a handle after a review gate. | `recipient_handle`, `message_text` |
 | `x_reply_dm_thread` | Reply inside an existing DM thread after a review gate. | `thread_url`, `message_text` |
 | `x_search_posts` | Search posts from a handle, optionally within a date window (top/latest/live); returns `rzn.items/v2`. | `handle` (+ optional `since_date`, `until_date`, `timeline_mode`) |
+| `x_profile` | Read one account's bio, badge type, organization affiliation, website, bio links, join date and id as one `rzn.item/v2`. | `handle` |
 | `x_profile_posts` | Return up to 20 recent posts from one profile; returns `rzn.items/v2`. | `handle` |
 | `x_timeline_full` | Scroll one profile for about 30 screens and return every post seen, with counts. Slower and deeper than `x_profile_posts`; returns plain JSON. | `handle` |
 | `x_list_timeline` | Scroll one list and return its posts from every member; returns `rzn.items/v2`. | `list_id` (+ optional `max_posts`, `expect_account`) |

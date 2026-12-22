@@ -1,0 +1,139 @@
+{
+  "schema_version": "rzn.workflow_manifest",
+  "id": "x/profile",
+  "name": "X: Profile",
+  "version": "1.0.0",
+  "system": "x",
+  "capability": "x.profile.read",
+  "summary": "Return one X account's profile: bio, badge, organization affiliation, website and links.",
+  "description": "Open one X handle's profile and return its bio, verification badge type, organization affiliation, website, bio links, location, join date and account id as one rzn.item/v2. Use to check who runs an account. Do not use for posts (x/profile_posts) or for the account this browser is logged in to (x/whoami).",
+  "params": {
+    "properties": {
+      "handle": {
+        "kind": "string",
+        "required": true,
+        "description": "X handle without the leading @."
+      }
+    },
+    "additional_params": false
+  },
+  "side_effects": [
+    {
+      "class": "auth",
+      "idempotency": "safe_retry",
+      "confirmation_required": false,
+      "scopes": [
+        "x.com"
+      ]
+    },
+    {
+      "class": "browser_state",
+      "idempotency": "safe_retry",
+      "confirmation_required": false,
+      "scopes": [
+        "x.com"
+      ]
+    },
+    {
+      "class": "read_only",
+      "idempotency": "safe_retry",
+      "confirmation_required": false,
+      "scopes": [
+        "x.com"
+      ]
+    }
+  ],
+  "runtime": {
+    "actor": "supervisor",
+    "requires_cdp": false,
+    "requires_existing_session": false,
+    "timeout_ms": 90000
+  },
+  "steps": [
+    {
+      "id": "open",
+      "name": "Open the profile",
+      "action": {
+        "kind": "navigate_to_url",
+        "inputs": {
+          "url": "https://x.com/{handle}"
+        },
+        "side_effects": [
+          "browser_state"
+        ]
+      },
+      "timeout_ms": 45000
+    },
+    {
+      "id": "read",
+      "name": "Read the profile the page loaded",
+      "action": {
+        "kind": "execute_javascript",
+        "inputs": {
+          "world": "main",
+          "args": [
+            "{handle}"
+          ],
+          "script": "// Reads one profile from the data X's own page already holds (its Relay store), which has the exact\n// badge type, affiliation, account id and unshortened links. If X hides that store, the header the page\n// shows is read instead. No request of its own.\nconst pause = (ms) => new Promise((resolve) => setTimeout(resolve, ms));\nconst text = (v) => String(v == null ? '' : v).replace(/\\s+/g, ' ').trim();\nconst clean = (v) => { const t = text(v); return /^\\{\\w+\\}$/.test(t) ? '' : t; };\nconst handle = clean(arg0).replace(/^@+/, '');\nif (!/^[A-Za-z0-9_]{1,15}$/.test(handle)) throw new Error('handle must be an X handle, without a URL: ' + handle);\nconst same = (a, b) => text(a).toLowerCase() === text(b).toLowerCase();\nconst uniq = (list) => { const seen = new Set(); return list.filter((v) => { const k = text(v).toLowerCase(); return k && !seen.has(k) && seen.add(k); }); };\nconst pathHandle = (url) => { const m = String(url || '').match(/^(?:https?:\\/\\/(?:www\\.)?(?:x|twitter)\\.com)?\\/([A-Za-z0-9_]{1,15})\\/?$/i); return m ? m[1] : null; };\nconst header = () => { const h1 = document.querySelector('main h1'); let box = h1; for (let i = 0; i < 6 && box; i++) { if ([...box.querySelectorAll('span')].some((s) => same(s.textContent, '@' + handle))) return { h1, box }; box = box.parentElement; } return null; };\n\nconst store = () => {\n  const h1 = document.querySelector('main h1'); if (!h1) return null;\n  const key = Object.keys(h1).find((k) => k.startsWith('__reactFiber'));\n  for (let f = key && h1[key], n = 0; f && n < 600; f = f.return, n++) {\n    const p = f.memoizedProps || {};\n    for (const c of [p.value, p.value && p.value.environment, p.environment]) if (c && typeof c.getStore === 'function') return c.getStore().getSource();\n  }\n  return null;\n};\nconst fromStore = () => {\n  const src = store(); if (!src || typeof src.getRecordIDs !== 'function') return null;\n  const coreId = src.getRecordIDs().find((id) => /:core$/.test(id) && same((src.get(id) || {}).screen_name, handle)); if (!coreId) return null;\n  const base = coreId.replace(/:core$/, ''); const rec = (id) => src.get(base + ':' + id) || null;\n  const core = rec('core'); const bio = rec('profile_bio'); const check = rec('verification'); if (!bio || !check) return null;\n  const refs = (id, name) => ((((rec(id) || {})[name] || {}).__refs) || []).map((id) => src.get(id)).filter(Boolean);\n  const links = refs('profile_bio:entities:description', 'urls'); const site = refs('profile_bio:entities:url', 'urls')[0];\n  let about = String(bio.description || ''); for (const l of links) if (l.url && l.expanded_url) about = about.split(l.url).join(l.expanded_url);\n  let id = null; try { id = (atob(base.replace(/^client:/, '')).match(/^User:(\\d+)$/) || [])[1] || null; } catch (e) {}\n  const L = 'identity_profile_labels_highlighted_label:label'; const label = rec(L); const plain = rec('affiliates_highlighted_label:label');\n  const counts = rec('relationship_counts') || {}; const posts = rec('tweet_counts') || {};\n  return { from: 'page_data', id, screen_name: core.screen_name, name: core.name, joined: core.created_at_ms ? new Date(core.created_at_ms).toISOString() : null, about,\n    website: site && (site.expanded_url || site.url), links: links.map((l) => l.expanded_url || l.url), mentions: refs('profile_bio:entities:description', 'user_mentions').map((m) => m.screen_name),\n    location: (rec('location') || {}).location, badge: check.verified_type ? String(check.verified_type).toLowerCase() : check.is_blue_verified ? 'premium' : 'none',\n    label: label || plain ? { name: (label || plain).description, type: label ? label.user_label_type : 'BusinessLabel', url: (rec(L + ':url') || {}).url } : null,\n    affiliates: (rec('business_account') || {}).affiliates_count, is_protected: (rec('privacy') || {}).protected, followers: counts.followers, following: counts.following, posts: posts.tweets };\n};\nconst fromPage = () => {\n  const head = header(); if (!head) return null;\n  const { h1 } = head; let top = head.box; while (top.parentElement && top.tagName !== 'MAIN' && !top.querySelector(\"a[href$='/about'], a[href$='/following']\")) top = top.parentElement;\n  const icon = [...h1.parentElement.querySelectorAll('use')].map((u) => u.getAttribute('href') || '').find((h) => /verified/.test(h)) || '';\n  const badge = icon.replace(/^#icon-verified-|-color$/g, '') || (h1.parentElement.querySelector(\"[aria-label='Verified account']\") ? 'unknown' : 'none');\n  const org = [...h1.parentElement.querySelectorAll('a[href]')].find((a) => pathHandle(a.getAttribute('href')) && a.querySelector('img'));\n  let row = head.box; while (row !== top && !row.nextElementSibling) row = row.parentElement;\n  const next = row === top ? null : row.nextElementSibling; const about = next && !next.querySelector(\"a[href$='/about'], a[href$='/following']\") ? next : null; const own = (a) => (about ? about.contains(a) : false);\n  const out = [...top.querySelectorAll(\"a[target='_blank'][href]\")]; const shown = (a) => { const t = text(a.textContent); return /^https?:/.test(t) ? t : 'https://' + t; };\n  const site = out.find((a) => !own(a));\n  return { from: 'page_header', screen_name: handle, name: text(h1.textContent), about: about ? about.innerText : '', website: site && shown(site), links: out.filter(own).map(shown),\n    mentions: about ? [...about.querySelectorAll('a[href]')].map((a) => pathHandle(a.getAttribute('href'))).filter(Boolean) : [], badge,\n    label: org ? { name: org.getAttribute('aria-label'), type: 'BusinessLabel', url: org.getAttribute('href') } : null };\n};\nconst wall = () => {\n  if (/^\\/(login|i\\/flow\\/(login|signup))\\b/.test(location.pathname)) return 'login required: x is logged out in this browser';\n  if (document.querySelector('main h1') && header()) return null;\n  const t = text((document.querySelector('main') || document.body).innerText).slice(0, 3000);\n  const m = t.match(/this account doesn[’']t exist|account suspended|account (is )?(temporarily )?(restricted|unavailable)|you[’']re blocked|something went wrong/i);\n  return m ? (/went wrong/i.test(m[0]) ? 'x did not load @' + handle + ': ' + m[0] : 'profile_unavailable: @' + handle + ': ' + m[0]) : null;\n};\n\nconst start = Date.now(); let got = null; let stop = null;\nwhile (Date.now() - start < 22000) {\n  got = fromStore(); if (got) break;\n  stop = wall(); if (stop && !/went wrong/.test(stop)) throw new Error(stop);\n  // The header alone is enough only when the page's data has not turned up.\n  if (Date.now() - start > 8000) { got = fromPage(); if (got) break; }\n  await pause(400);\n}\nif (!got) throw new Error(stop || 'selector for the x profile @' + handle + ' was not found');\n\nconst url = 'https://x.com/' + got.screen_name; const business = got.label && /business/i.test(got.label.type || '');\nconst fields = { handle: got.screen_name, display_name: text(got.name), user_id: got.id, bio: text(got.about), location: text(got.location), website: got.website, bio_links: uniq(got.links), bio_mentions: uniq(got.mentions),\n  badge: got.badge, affiliation: business ? text(got.label.name) : null, affiliation_handle: business ? pathHandle(got.label.url) : null, account_label: got.label && !business ? text(got.label.name) : null,\n  affiliates_count: got.affiliates, protected: got.is_protected, joined_at: got.joined, read_from: got.from };\nfor (const k of Object.keys(fields)) { const v = fields[k]; if (v == null || v === '' || (Array.isArray(v) && !v.length)) delete fields[k]; }\nconst counts = {}; for (const k of ['followers', 'following', 'posts']) if (Number.isFinite(got[k])) counts[k] = got[k];\nconst party = { name: text(got.name) || got.screen_name, id: got.screen_name.toLowerCase(), url };\nreturn { type: 'rzn.item/v2', key: 'x:profile:' + got.screen_name.toLowerCase(), kind: 'profile', url, title: party.name + ' (@' + got.screen_name + ')', author: party, published_in: { name: 'X', id: 'x.com', url: 'https://x.com' },\n  fields, ...(Object.keys(counts).length ? { counts } : {}), blocks: [{ id: 'bio', kind: 'description', text: text(got.about) || party.name + ' (@' + got.screen_name + ')' }] };"
+        },
+        "side_effects": [
+          "read_only"
+        ]
+      },
+      "timeout_ms": 29000
+    }
+  ],
+  "result": {
+    "contract": "rzn.item/v2",
+    "artifact_policy": {
+      "prefer_downloads": false
+    },
+    "include_debug": false,
+    "output_schema": {
+      "type": "object",
+      "description": "rzn.item/v2 (schema/rzn.item.v2.json): one profile, key x:profile:<handle>.",
+      "required": [
+        "type",
+        "key",
+        "kind",
+        "url",
+        "author",
+        "published_in",
+        "fields",
+        "blocks"
+      ],
+      "properties": {
+        "type": {
+          "const": "rzn.item/v2"
+        }
+      }
+    },
+    "output_selector": {
+      "step_id": "read",
+      "path": "$.result"
+    }
+  },
+  "help": {
+    "summary": "Return one X account's profile: bio, badge, organization affiliation, website and links.",
+    "parameters": {
+      "handle": "X handle without the leading @."
+    },
+    "examples": [
+      {
+        "command": "rzn-browser run x profile --param handle=AnthropicAI",
+        "description": "Read one profile."
+      }
+    ],
+    "returns": [
+      "fields.badge: business (gold, an organization), government (grey), premium (blue) or none. A premium badge is a paid subscription, not proof of identity.",
+      "fields.affiliation and affiliation_handle: the organization whose badge X shows beside the name. Absent when X shows none; an organization the bio only mentions is in bio_mentions.",
+      "fields.website (the profile's link), bio_links and bio_mentions: links are unshortened from t.co.",
+      "fields.handle, display_name, user_id, bio, location, joined_at, protected, affiliates_count (organizations), account_label (any other label X shows); counts followers, following and posts. A field X does not give is absent.",
+      "fields.read_from: page_data (complete) or page_header (X hid its data: no id, join date, location or counts)."
+    ],
+    "notes": [
+      "Read-only; makes no request of its own.",
+      "A missing or suspended account fails as profile_unavailable."
+    ]
+  }
+}
