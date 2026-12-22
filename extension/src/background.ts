@@ -3896,6 +3896,23 @@ async function annotateScreenshotDataUrl(
   return await blobToDataUrl(outBlob, mime);
 }
 
+// Chrome answers a capture with the tab's next frame. An idle page in a background tab
+// may never paint one (always so on Linux), so a stalled capture forces a repaint and asks again.
+async function captureWithRepaint(
+  capture: () => Promise<any>, repaint: (attempt: number) => Promise<void>, stallMs = 1500, maxRepaints = 5,
+): Promise<any> {
+  const shots = [capture()];
+  for (let attempt = 1; attempt <= maxRepaints; attempt++) {
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const stalled = new Promise<undefined>(resolve => { timer = setTimeout(() => resolve(undefined), stallMs); });
+    const shot = await Promise.race([...shots, stalled]).finally(() => clearTimeout(timer));
+    if (shot) return shot;
+    await repaint(attempt);
+    shots.push(capture());
+  }
+  return await Promise.race(shots);
+}
+
 async function captureScreenshotForTab(
   tabId: number,
   opts?: { format?: any; quality?: any; selector?: any; fullPage?: any; exactViewport?: boolean }
@@ -3979,30 +3996,37 @@ async function captureScreenshotForTab(
         await handle.sendCommand('Runtime.evaluate', { expression: `scrollTo(${m.sx}, ${m.clip.y})` });
         m = await measure();
       }
+      const resize = async (height: number) => {
+        viewportOverridden = true;
+        await handle.sendCommand('Emulation.setDeviceMetricsOverride', {
+          width: Math.round(m.w), height, deviceScaleFactor: m.dpr || 1, mobile: false,
+        });
+      };
       const neededHeight = Math.ceil(m.clip.y - m.sy + m.clip.height);
       if (neededHeight > m.h) {
-        await handle.sendCommand('Emulation.setDeviceMetricsOverride', {
-          width: Math.round(m.w),
-          // ponytail: fixed 200px margin keeps bottom-pinned bars (X's Messages
-          // drawer, cookie banners) below the clip; taller bars would need hiding.
-          height: neededHeight + 200,
-          deviceScaleFactor: m.dpr || 1,
-          mobile: false,
-        });
-        viewportOverridden = true;
+        // ponytail: fixed 200px margin keeps bottom-pinned bars (X's Messages
+        // drawer, cookie banners) below the clip; taller bars would need hiding.
+        await resize(neededHeight + 200);
         await new Promise(r => setTimeout(r, 400)); // let the page re-layout and paint
         m = await measure();
       }
-      const clip = { ...m.clip, scale: 1 };
-
       const format = normalizeScreenshotFormat(opts?.format);
       const quality = format === 'jpeg' ? clampScreenshotQuality(opts?.quality) : undefined;
-      const result: any = await handle.sendCommand('Page.captureScreenshot', {
-        format,
-        ...(quality === undefined ? {} : { quality }),
-        ...(clip ? { clip } : {}),
-        captureBeyondViewport: true,
-        fromSurface: true,
+      const capture = () => {
+        const shot: Promise<any> = handle.sendCommand('Page.captureScreenshot', {
+          format,
+          ...(quality === undefined ? {} : { quality }),
+          clip: { ...m.clip, scale: 1 },
+          captureBeyondViewport: true,
+          fromSurface: true,
+        });
+        shot.catch(() => {}); // the race below reports the first outcome
+        return shot;
+      };
+      const result = await captureWithRepaint(capture, async attempt => {
+        // Any change of viewport height makes Chrome paint; one or two pixels do.
+        await resize(Math.round(m.h) + (attempt % 2 ? 1 : -1));
+        m = await measure();
       });
       if (!result?.data) throw new Error('Chrome returned an empty screenshot');
       return `data:image/${format};base64,${result.data}`;
