@@ -145,6 +145,15 @@ test('linkedin/posts: the bound, the sign-in wall, the checkpoint, and a relativ
   const sends = send('7270000000000000009', 'ugcPost-7270000000000000008') + send('7270000000000000003', 'ugcPost-7270000000000000001');
   for (const list of [current, both])
     expect((await run('linkedin/linkedin_posts.json', url, list + sends, ['company/acme'], read)).items[0]).toMatchObject({ key: 'linkedin:post:7270000000000000001', fields: { activity_id: '7270000000000000003' } });
+  // A post loaded later has that data in its card's React tree only; another post's data there is not its own.
+  const held = current.replace('</script>', `document.querySelector('[role=listitem]').__reactFiber$x.child.sibling = { _payload: { value: [['ugcPost-7270000000000000008', '9'], ['ugcPost-7270000000000000001', '7270000000000000004']].map(([slug, activityId]) => ({ postSlugUrl: 'https://www.linkedin.com/posts/acme_hi-' + slug + '-Ab1', messagingFeedUpdateUrn: { valueActivityUrn: { activityUrn: { activityId } } } })) } };</script>`);
+  expect((await run('linkedin/linkedin_posts.json', url, held, ['company/acme'], read)).items[0]).toMatchObject({ key: 'linkedin:post:7270000000000000001', fields: { activity_id: '7270000000000000004' } });
+  // A company's list: each click on "Load more" adds ten posts, until there are enough or no more.
+  const listed = (clicks: number) => `<main id="workspace"><div id="list">${card('7270000000000000100')}</div><button id="more">Load more</button></main><script>let c = 0; document.querySelector('#more').onclick = () => setTimeout(() => {
+    for (let i = 1; i <= 10; i++) { const e = document.querySelector('[data-urn]').cloneNode(true); e.setAttribute('data-urn', 'urn:li:activity:727000000000000' + (1000 + c * 10 + i)); document.querySelector('#list').append(e); }
+    if (++c === ${clicks}) document.querySelector('#more').remove(); }, 300);</script>`;
+  expect((await run('linkedin/linkedin_posts.json', url, listed(9), ['company/acme'], read)).items).toHaveLength(20);
+  expect((await run('linkedin/linkedin_posts.json', url, listed(1), ['company/acme'], read)).items).toHaveLength(11);
   const permalink = 'https://www.linkedin.com/feed/update/urn:li:ugcPost:7270000000000000001/';
   expect(await run('linkedin/linkedin_open.json', permalink, card('7270000000000000002'), [permalink], { id: 's4' })).toMatchObject({ key: 'linkedin:post:7270000000000000001', url: permalink, fields: { activity_id: '7270000000000000002' } });
 
