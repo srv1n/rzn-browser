@@ -85,6 +85,7 @@ function setup(takeOverDuringCreation = false, persistent = false, shared = fals
   const navigated: string[] = [];
   const homeClicks: string[] = [];
   const tokens = new Map<number, string>();
+  let onMark: ((id: number) => void) | undefined;
   const windows = new Map<number, number>();
   let stored: readonly ParkedWorkTab[] | undefined;
   const browser: OwnedTabBrowser = {
@@ -123,6 +124,8 @@ function setup(takeOverDuringCreation = false, persistent = false, shared = fals
       mark: async (id, _, _page, token, assertOwned) => {
         assertOwned();
         tokens.set(id, token);
+        onMark?.(id);
+        assertOwned();
         return true;
       },
       loadParked: async () => structuredClone(stored),
@@ -142,7 +145,7 @@ function setup(takeOverDuringCreation = false, persistent = false, shared = fals
   }
 
   return { get tabs() { return tabs; }, pages, created, inspected, closed, navigated, homeClicks, patch, visit, tokens, windows,
-    restart: () => { tabs = worker(); }, stored: () => stored,
+    onMark: (hook: typeof onMark) => { onMark = hook; }, restart: () => { tabs = worker(); }, stored: () => stored,
     elapsed: (ms: number) => { now += ms; }, readyHome: () => { homeReady = true; },
     removeHomeLink: () => { homeLink = false; }, redirectHome: (url: string) => { homeArrival = url; } };
 }
@@ -463,6 +466,28 @@ describe('owned whole-job tab lifecycle', () => {
     expect(dispatched).toEqual([oldDocument, 'canonical-thread']);
     expect(f.tokens.get(10)).not.toBe(oldToken);
     expect(f.pages.get(1)?.url).toBe(feed);
+  });
+
+  // 23 Dec: linkedin/posts lost its tab when LinkedIn rewrote its address while the new page was marked.
+  it('keeps a shared tab whose page moves again while it is marked', async () => {
+    const f = setup(false, true, true);
+    await f.visit('run');
+    const moved = feed + '?sorted=new';
+    f.tabs.navigationStarted(10, otherFeed);
+    f.patch(10, { url: otherFeed, documentId: 'next' });
+    f.tabs.documentCommitted(10, otherFeed, 'next');
+    f.onMark(() => {
+      f.onMark(undefined);
+      f.patch(10, { url: moved });
+      f.tabs.documentCommitted(10, moved, 'next');
+    });
+    await expect(f.tabs.forWorkflowStep('run', 1000)).resolves.toMatchObject({ tabId: 10, documentId: 'next', url: moved });
+
+    f.tabs.navigationStarted(10, otherFeed);
+    f.patch(10, { url: otherFeed, documentId: 'last' });
+    f.tabs.documentCommitted(10, otherFeed, 'last');
+    f.onMark(() => { f.tabs.relinquish(10, 'it was selected in its window'); });
+    await expect(f.tabs.forWorkflowStep('run', 1000)).rejects.toThrow('it was selected in its window');
   });
 
   it('re-verifies a same-document history change after a write without replaying the write', async () => {

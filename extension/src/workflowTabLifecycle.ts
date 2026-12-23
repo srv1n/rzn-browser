@@ -718,15 +718,14 @@ export class OwnedWorkflowTabs {
     }
   }
 
-  private async commitPage(run: ManagedRun, tab: OwnedTab, page: WorkTabPage, remainsCurrent = () => true): Promise<void> {
+  private async commitPage(run: ManagedRun, tab: OwnedTab, page: WorkTabPage, remainsCurrent = () => true, token = crypto.randomUUID() as string): Promise<void> {
     const assertOwned = () => {
       this.assertOwns(run, tab);
-      if (!remainsCurrent()) throw tabUnavailable();
+      if (!remainsCurrent()) throw tabUnavailable('its page moved again');
     };
     assertOwned();
     if (this.browser.mark && page.url !== 'about:blank') {
-      const token = crypto.randomUUID();
-      if (!await this.browser.mark(tab.id, tab.windowId, page, token, assertOwned)) throw tabUnavailable();
+      if (!await this.browser.mark(tab.id, tab.windowId, page, token, assertOwned)) throw tabUnavailable('its new page could not be marked');
       assertOwned();
       tab.token = token;
     }
@@ -750,6 +749,7 @@ export class OwnedWorkflowTabs {
     // between a check and Chrome's event for it. One failed check there proves nothing: look again
     // for a few seconds. A tab the user took has left `tabs` and still fails at once.
     let unsettledSince: number | undefined;
+    const attempted: string[] = [];
     const settling = async () => {
       if (!this.browser.closeAfterRun) return false;
       unsettledSince ??= this.now();
@@ -774,8 +774,11 @@ export class OwnedWorkflowTabs {
             if (!markIsCurrent()) continue;
             // Unlike extension-initiated cross-document navigation, this
             // same-origin handoff must see the prior sessionStorage token.
-            const page = await this.browser.check(tab.id, tab.windowId, committed.url, tab.policy, tab.token).catch(() => null);
-            this.assertOwns(run, tab);
+            let page: WorkTabPage | null = null;
+            for (const token of [tab.token, ...attempted]) {
+              page ??= await this.browser.check(tab.id, tab.windowId, committed.url, tab.policy, token).catch(() => null);
+              this.assertOwns(run, tab);
+            }
             if (!markIsCurrent()) continue;
             if (!page || page.url !== committed.url || page.documentId !== committed.documentId) {
               if (await settling()) continue;
@@ -785,7 +788,18 @@ export class OwnedWorkflowTabs {
             // Never carry that allowance across a document boundary.
             this.verifyPage(page, run, !!tab.token && tab.page?.documentId === page.documentId);
             if (tab.page?.documentId === page.documentId) tab.page = page;
-            else await this.commitPage(run, tab, page, markIsCurrent);
+            else {
+              // The page can move while it is marked too. Look again, for the mark that may have gone
+              // through before the move as well as for the one the page carried.
+              const token = crypto.randomUUID();
+              const moved = await this.commitPage(run, tab, page, markIsCurrent, token).then(() => null, error => error);
+              if (moved) {
+                this.assertOwns(run, tab);
+                attempted.push(token);
+                if (await settling()) continue;
+                throw moved;
+              }
+            }
             tab.expectedUrl = page.url;
             tab.pageNavigation = undefined;
             continue;

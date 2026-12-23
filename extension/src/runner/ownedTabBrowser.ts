@@ -20,8 +20,8 @@ type WorkPageInjection = chrome.scripting.InjectionResult<ReturnType<typeof insp
 function pageOwnership(expectedUrl: string, token: string, action: 'verify' | 'mark' | 'pause-input' | 'resume-input', focusEmulated = false): boolean {
   if (window.top !== window || location.href !== expectedUrl) return false;
   // A late iframe can put the tab back in "loading" long after the top
-  // document completed. Only a pinned, previously marked document qualifies.
-  if (action === 'verify' && document.readyState !== 'complete') return false;
+  // document completed. Only a pinned document that was seen complete qualifies.
+  if ((action === 'verify' || action === 'mark') && document.readyState !== 'complete') return false;
   const key = '__rzn_owned_work_tab_v1';
   const isolated = globalThis as typeof globalThis & { rznWorkTabInputPaused?: string };
   try {
@@ -130,17 +130,17 @@ export function installOwnedWorkflowTabs(
       }) as WorkPageInjection[];
       if (main?.frameId !== 0 || main.documentId !== before.documentId || !main.result ||
           (token && !await tokenMatches(tabId, before.documentId, url, token, 'verify')) ||
-          !await availableNow(tabId, windowId, url, !!token) || (await frameAt(tabId, url))?.documentId !== main.documentId) return null;
+          !await availableNow(tabId, windowId, url, true) || (await frameAt(tabId, url))?.documentId !== main.documentId) return null;
       return { ...main.result, documentId: main.documentId };
     },
     ...(production && {
       setAutomatedInput: async (id, page, token, active) =>
         tokenMatches(id, page.documentId, page.url, token, active ? 'pause-input' : 'resume-input'),
       mark: async (tabId, windowId, page, token, assertOwned) => {
-        if (!await availableNow(tabId, windowId, page.url) || (await frameAt(tabId, page.url))?.documentId !== page.documentId) return false;
+        if (!await availableNow(tabId, windowId, page.url, true) || (await frameAt(tabId, page.url))?.documentId !== page.documentId) return false;
         assertOwned();
         return await tokenMatches(tabId, page.documentId, page.url, token, 'mark') &&
-          await availableNow(tabId, windowId, page.url) && (await frameAt(tabId, page.url))?.documentId === page.documentId;
+          await availableNow(tabId, windowId, page.url, true) && (await frameAt(tabId, page.url))?.documentId === page.documentId;
       },
     }),
     ...(dedicated && {
