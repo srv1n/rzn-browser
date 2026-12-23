@@ -203,7 +203,66 @@ pub(crate) async fn run(
     validate_steps(&loaded.steps)?;
     let typed = serde_json::from_value(manifest.clone()).context("invalid workflow manifest")?;
     let mut job = job_envelope(manifest, params, options)?;
+    let sink = CliProgress::default();
+    let outcome = submit_and_wait(
+        &config,
+        target,
+        path,
+        &mut job,
+        is_read_only(&typed),
+        timeout_secs,
+        &sink,
+    )
+    .await;
+    // The browser may never have run the job, or lost it: a listing still ends in a typed page.
+    if let Err(error) = &outcome {
+        if !sink.printed.get() && !error.is::<Cancelled>() {
+            if let Some(frame) = unfinished_listing(&loaded, &job, error) {
+                CliEventSink.on_result(&frame);
+            }
+        }
+    }
+    outcome
+}
 
+/// The result of a listing that failed without one of its own; `None` for any other workflow.
+fn unfinished_listing(
+    loaded: &rzn_runner::LoadedWorkflow,
+    job: &JobEnvelope,
+    error: &anyhow::Error,
+) -> Option<Value> {
+    let mut page = rzn_runner::failure_page(loaded, error)?;
+    let code = error
+        .downcast_ref::<JobFailure>()
+        .map(|failure| failure.code.clone());
+    if let (Some(code), Some(cause)) = (&code, page.get_mut("error")) {
+        cause["code"] = json!(code);
+    }
+    let error = RunError {
+        code: code.unwrap_or_else(|| "workflow_execution_error".into()),
+        message: error.to_string(),
+        step_id: None,
+        retry_hint: None,
+    };
+    let result = rzn_runner::run_result_shell(
+        RunStatus::Failed,
+        Some(page),
+        &job.job_id,
+        &job.workflow_id,
+        Some(error),
+    );
+    serde_json::to_value(result).ok()
+}
+
+async fn submit_and_wait(
+    config: &SupervisorConfig,
+    target: Option<Value>,
+    path: &Path,
+    job: &mut JobEnvelope,
+    read_only: bool,
+    timeout_secs: Option<u64>,
+    sink: &CliProgress,
+) -> Result<Option<Value>> {
     let tab = job
         .options
         .tab_ref
@@ -237,18 +296,12 @@ pub(crate) async fn run(
             } => Stop::Deadline,
         }
     };
-    let sink = CliProgress::default();
-    match run_job(
-        &config,
-        &mut job,
-        target.as_ref(),
-        is_read_only(&typed),
-        stop,
-        |value| sink.event(value),
-    )
+    match run_job(config, job, target.as_ref(), read_only, stop, |value| {
+        sink.event(value)
+    })
     .await
     {
-        Ok(reply) => finish(&config, &job, path, reply, &sink).await,
+        Ok(reply) => finish(config, job, path, reply, sink).await,
         Err(err) => {
             sink.finish(None);
             Err(err)
@@ -594,6 +647,7 @@ async fn stop_job(
 #[derive(Default)]
 struct CliProgress {
     closed: std::cell::Cell<bool>,
+    printed: std::cell::Cell<bool>,
 }
 
 impl CliProgress {
@@ -633,6 +687,7 @@ impl CliProgress {
 
     fn finish(&self, payload: Option<&Value>) {
         if let Some(payload) = payload {
+            self.printed.set(true);
             CliEventSink.on_result(payload);
         }
         if self.closed.replace(false) {
@@ -700,7 +755,8 @@ async fn finish(
         sink.finish(payload.as_ref());
         Ok(payload)
     } else {
-        sink.finish(None);
+        // A stopped listing prints its typed page as a finished one does; the exit code says it failed.
+        sink.finish(result.output.is_some().then_some(&value));
         Err(run_failure(path, job, &result))
     }
 }
@@ -1130,5 +1186,31 @@ mod tests {
             .unwrap()
             .contains("Missing required parameters: subreddit"));
         assert!(crate::resolve_named_workflow_path("fixture-never-exists/absent").is_err());
+    }
+
+    #[test]
+    fn a_listing_the_browser_never_ran_still_ends_in_a_typed_page() {
+        let mut listing = manifest("read_only");
+        let load = |manifest: &Value| {
+            rzn_runner::load_manifest_value(manifest.clone(), &HashMap::new(), "fixture").unwrap()
+        };
+        let lost = job_failure("worker_interrupted", "outcome unknown");
+        assert!(unfinished_listing(&load(&listing), &job("read_only"), &lost).is_none());
+
+        listing["result"] =
+            json!({"contract": "rzn.items/v2", "output_selector": {"step_id": "step"}});
+        let frame = unfinished_listing(&load(&listing), &job("read_only"), &lost).unwrap();
+        assert_eq!(frame["status"], "failed");
+        assert_eq!(frame["workflow_id"], "fixture/run");
+        assert_eq!(frame["output"]["type"], "rzn.items/v2");
+        assert_eq!(frame["output"]["stop_reason"], "error");
+        assert_eq!(frame["output"]["error"]["class"], "transient");
+        assert_eq!(frame["output"]["error"]["code"], "worker_interrupted");
+        let unreachable = anyhow!("Requested browser target is not connected");
+        let frame = unfinished_listing(&load(&listing), &job("read_only"), &unreachable).unwrap();
+        assert_eq!(
+            frame["output"]["error"]["message"],
+            "Requested browser target is not connected"
+        );
     }
 }

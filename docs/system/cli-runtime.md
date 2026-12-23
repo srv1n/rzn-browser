@@ -137,6 +137,17 @@ those sites (`render: true` in the site's `work-tab.json`) the extension keeps i
 the run lasts, as it does for tabs it opens itself. Capture of opened pages skips every tab a
 run is using.
 
+## How a failed listing reports itself
+
+A run of an `rzn.items/v2` workflow that fails exits 1 and still prints its run result, whose
+`output` is a page with a `stop_reason`: `auth` (sign-in page), `challenge` (bot check) or `error`
+with a class (`transient`, `rate_limited`, `permanent`), a `code` when there is one, and a message.
+That includes a run Chrome never started. `--agent-output` carries the page in `result`. Ctrl-C and
+invalid parameters print no page.
+
+A script step that only reads runs again, at most twice, when the site replaces the page under it.
+So a sign-in page that appears during a read is reported as `auth`.
+
 ## Interactive agent sessions on the whole-job branch
 
 Desktop, MCP and interactive CLI tools choose the next operation after seeing

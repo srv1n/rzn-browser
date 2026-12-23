@@ -625,7 +625,9 @@ async fn run_workflow_inner(
 
                 let err_str = response_error_message(&response).unwrap_or("");
                 let error_code = response_error_code(&response);
-                let transient = is_transient_step_error(err_str);
+                let transient = is_transient_step_error(err_str)
+                    || (err_str.starts_with("EXEC_CONTEXT_DESTROYED")
+                        && step_only_reads(&executor_step));
                 if transient
                     && !is_rate_limited_step_error(err_str, error_code)
                     && !step_writes_externally
@@ -1043,6 +1045,20 @@ fn step_has_external_write(step: &Value) -> bool {
             .unwrap_or(false)
     };
     contains_external_write(step.get("side_effects"))
+}
+
+/// A script that only reads may run again when its page was replaced under it: the new page (a
+/// sign-in page, say) is then what it reports.
+fn step_only_reads(step: &Value) -> bool {
+    step.get("side_effects")
+        .and_then(Value::as_array)
+        .is_some_and(|effects| {
+            !effects.is_empty()
+                && effects.iter().all(|effect| {
+                    let class = effect.get("class").unwrap_or(effect);
+                    class.as_str() == Some("read_only")
+                })
+        })
 }
 
 fn is_transient_step_error(err_str: &str) -> bool {

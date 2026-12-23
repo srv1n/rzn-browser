@@ -1325,6 +1325,35 @@ async fn execute_workflow_retries_transient_step_error() {
 }
 
 #[tokio::test]
+async fn a_replaced_page_reruns_only_a_step_that_reads() {
+    use SideEffectClass::{BrowserState, ReadOnly};
+    for (effects, runs) in [
+        (vec![ReadOnly], 2),
+        (vec![ReadOnly, BrowserState], 1),
+        (vec![], 1),
+    ] {
+        let mut workflow = single_manifest_step("read", false);
+        workflow.steps = vec![manifest_step(
+            "read",
+            WorkflowActionKind::ExecuteJavascript,
+            json!({ "script": "return 1;" }),
+            &effects,
+        )];
+        let transport = MockTransport::new(
+            Some("s"),
+            vec![
+                Ok(json!({"success": false, "error_code": "EVAL_ERROR",
+                    "error_msg": "EXEC_CONTEXT_DESTROYED: page execution context died"})),
+                Ok(json!({"success": true, "result": {"ok": true}})),
+            ],
+        );
+        let sink = RecordingSink::default();
+        execute_workflow(&transport, &sink, workflow, test_opts(SnapshotMode::None)).await;
+        assert_eq!(transport.execute_count(), runs);
+    }
+}
+
+#[tokio::test]
 async fn execute_workflow_caps_transient_step_retries() {
     let workflow = single_manifest_step("retry-me", false);
     let transport = MockTransport::new(
