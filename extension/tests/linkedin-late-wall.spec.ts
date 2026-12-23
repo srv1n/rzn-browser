@@ -18,9 +18,11 @@ const post = (id: string) => `<div class="feed-shared-update-v2" data-urn="urn:l
 const posts = nav + post('7270000000000000000');
 // LinkedIn keeps adding frames to a page that has loaded, and Chrome calls the tab "loading" for each.
 const frames = '<script>addEventListener("load", () => { setInterval(() => { document.querySelector("iframe")?.remove(); document.body.append(Object.assign(document.createElement("iframe"), { src: "/frame?" + Math.random() })); }, 60); })</script>';
+// On a busy computer the page also takes seconds to settle: here it works in one-second blocks for 7 s and rewrites its address after each.
+const busy = '<script>addEventListener("load", () => { let n = 0; const work = () => { const end = Date.now() + 1000; while (Date.now() < end); history.replaceState(null, "", "?settling=" + n++); if (n < 7) setTimeout(work, 5); }; setTimeout(work, 5); })</script>';
 const signIn = '<form class="login__form"><input type="password"></form>';
 const pages: Record<string, string> = {
-  '/company/redirected/': nav, '/company/midway/': nav, '/company/fine/': nav + frames, '/frame': 'frame',
+  '/company/redirected/': nav, '/company/midway/': nav, '/company/fine/': nav + frames + busy, '/frame': 'frame',
   // LinkedIn rewrites the address of a page it has just shown.
   '/company/fine/posts/': posts.replaceAll('/company/x/', '/company/fine/') + '<script>addEventListener("load", () => { let n = 0; const t = setInterval(() => { history.replaceState(null, "", "?feedView=" + n++); if (n > 20) clearInterval(t); }, 40); })</script>' + frames,
   // Signed out while the list is being read: the page itself goes to the sign-in page.

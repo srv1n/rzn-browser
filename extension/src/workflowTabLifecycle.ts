@@ -171,7 +171,7 @@ export class WorkTabError extends Error {
 }
 
 /** How long a page in a closeAfterRun tab may keep moving before the run gives up on it. */
-const UNSETTLED_PAGE_MS = 5_000;
+const UNSETTLED_PAGE_MS = 10_000;
 const OPENED_PAGE_MS = 20_000;
 
 function tabUnavailable(why?: string) {

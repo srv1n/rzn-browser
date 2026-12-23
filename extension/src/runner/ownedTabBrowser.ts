@@ -115,7 +115,8 @@ export function installOwnedWorkflowTabs(
       return tab;
     } : createOwnedInactiveTab,
     check: async (tabId, windowId, url, policy, token) => {
-      if (!await availableNow(tabId, windowId, url, !!token)) return null;
+      // A page that keeps adding frames is "loading" most of the time. `mark` still wants its document complete.
+      if (!await availableNow(tabId, windowId, url, !!token || production)) return null;
       const before = await frameAt(tabId, url);
       if (!before) return null;
       if (url === 'about:blank' && !token) {
