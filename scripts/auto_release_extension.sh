@@ -9,9 +9,10 @@
 #   live in ~/Library/Application Support/rzn-release: macOS does not let a launchd job read
 #   ~/Downloads, where the working checkout is. `make install-auto-release` sets them up.
 # - Compares the commit named in the public latest.json with origin/main over the paths that
-#   go into the release (extension/, crates/rzn_runner/). No change: nothing happens.
+#   go into the release (extension/ without its tests, crates/rzn_runner/). No change: nothing happens.
 # - Runs the extension unit tests first; a red run publishes nothing, notifies, and is not
-#   retried until main moves again.
+#   retried until main moves again. Each test gets 60 s: this Mac is often busy, and at the
+#   default 5 s sound tests timed out.
 # - Signs with the copied release key (RZN_RELEASE_KEY) and uploads with this user's `cf` login (`cf auth login`).
 set -euo pipefail
 
@@ -40,7 +41,8 @@ released="$(curl -fsS "$LATEST_URL?t=$(date +%s)" | python3 -c 'import json,sys;
 if [[ -z "$released" ]]; then say "cannot read the released commit from $LATEST_URL; trying again next run"; exit 0; fi
 if ! git -C "$TREE" cat-file -e "$released^{commit}" 2>/dev/null; then
   say "released commit $released unknown here; publishing $target"
-elif git -C "$TREE" diff --quiet "$released" "$target" -- extension crates/rzn_runner; then
+elif git -C "$TREE" diff --quiet "$released" "$target" -- extension crates/rzn_runner \
+  ':(exclude)extension/tests' ':(exclude,glob)extension/**/*.test.ts'; then
   exit 0
 fi
 if [[ -f "$STATE/failed" && "$(cat "$STATE/failed")" == "$target" ]]; then exit 0; fi
@@ -49,7 +51,7 @@ say "extension changed since ${released:0:12}; releasing ${target:0:12}"
 git -C "$TREE" checkout -q --detach "$target"
 git -C "$TREE" reset -q --hard "$target"
 
-if ! (cd "$TREE/extension" && bun install --frozen-lockfile >/dev/null && bun x vitest run >"$STATE/last-tests.log" 2>&1); then
+if ! (cd "$TREE/extension" && bun install --frozen-lockfile >/dev/null && bun x vitest run --testTimeout 60000 >"$STATE/last-tests.log" 2>&1); then
   say "unit tests failed at ${target:0:12}; nothing published (see $STATE/last-tests.log)"
   echo "$target" >"$STATE/failed"
   osascript -e 'display notification "Extension tests failed on main; nothing published." with title "RZN release"' >/dev/null 2>&1 || true
