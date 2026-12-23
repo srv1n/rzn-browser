@@ -140,6 +140,11 @@ test('linkedin/posts: the bound, the sign-in wall, the checkpoint, and a relativ
   // The post's activity id goes with a ugcPost key wherever the page names both: a list card, and the post's own page.
   const both = current.replace('ugcPost:7270000000000000001', 'activity:7270000000000000002').replace('<p>2d', '<a href="/feed/update/urn:li:ugcPost:7270000000000000001/">2d</a><p>2d');
   expect((await run('linkedin/linkedin_posts.json', url, both, ['company/acme'], read)).items[0]).toMatchObject({ key: 'linkedin:post:7270000000000000001', fields: { activity_id: '7270000000000000002' } });
+  // The data behind the "Send" button pairs the ids; the card's own activity id can be a repost's.
+  const send = (activity: string, slug: string) => `<script type="x">{"messagingFeedUpdateUrn":{"valueActivityUrn":{"activityUrn":{"activityId":"${activity}"}}},"prioritizedProfileId":null,"postSlugUrl":"https://www.linkedin.com/posts/acme_hello-${slug}-aB3-"}</script>`;
+  const sends = send('7270000000000000009', 'ugcPost-7270000000000000008') + send('7270000000000000003', 'ugcPost-7270000000000000001');
+  for (const list of [current, both])
+    expect((await run('linkedin/linkedin_posts.json', url, list + sends, ['company/acme'], read)).items[0]).toMatchObject({ key: 'linkedin:post:7270000000000000001', fields: { activity_id: '7270000000000000003' } });
   const permalink = 'https://www.linkedin.com/feed/update/urn:li:ugcPost:7270000000000000001/';
   expect(await run('linkedin/linkedin_open.json', permalink, card('7270000000000000002'), [permalink], { id: 's4' })).toMatchObject({ key: 'linkedin:post:7270000000000000001', url: permalink, fields: { activity_id: '7270000000000000002' } });
 
