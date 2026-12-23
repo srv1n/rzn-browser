@@ -194,12 +194,20 @@ export function brokerStepFunction(
     workflowHash: string; account?: string; handOff?: boolean },
   abortSession?: (sessionId: string, preserveTab: boolean) => Promise<boolean>,
   localTarget?: () => { browser: string; browser_instance_id: string | null; bridge_id?: string },
+  /** Around the steps of a run in a tab the caller lent (`--tab-ref`). */
+  borrowed?: { begin(tabId: number): Promise<void>; end(tabId: number): Promise<void> },
 ): AbortableStepFunction {
   let failed = false;
   let revoked = false;
   let unownedOperation = false;
   let aborting: Promise<boolean> | undefined;
   let opening = false;
+  let lent: number | undefined;
+  const returnLent = async () => {
+    const tabId = lent;
+    lent = undefined;
+    if (tabId !== undefined) await borrowed?.end(tabId);
+  };
   let ownedSessionId: string | undefined;
   let deferredCapture: (CaptureSpec & {type: 'capture_responses'}) | undefined;
   const controlledId = abortSession && 'ext-run-' + crypto.randomUUID();
@@ -292,6 +300,11 @@ export function brokerStepFunction(
           if (!managed) {
             const target = await withExactTab(payload);
             if (isCancelled()) throw runEnded();
+            if (borrowed && lent === undefined && target?.tab_ref_target === true) {
+              lent = target.current_tab_id as number;
+              await borrowed.begin(lent);
+              if (revoked || isCancelled()) { await returnLent(); throw runEnded(); }
+            }
             unownedOperation = true;
             return call('execute_step', target, sessionId);
           }
@@ -406,6 +419,7 @@ export function brokerStepFunction(
           const payload = managed ? { session_id: sessionId, keep_tab: true } : await withExactTab(params);
           return await call('session_close', payload, sessionId);
         } finally {
+          await returnLent();
           await finish;
         }
       }
@@ -417,6 +431,7 @@ export function brokerStepFunction(
     step.abort = () => {
       if (aborting) return aborting;
       revoked = true;
+      void returnLent();
       // Revoke both sides before awaiting either cleanup: owned navigation
       // bypasses the broker, whereas dispatched page steps use a broker lease.
       let broker: Promise<boolean>;

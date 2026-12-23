@@ -76,6 +76,25 @@ pub fn format_browser_target_error(data: &Value) -> Option<String> {
     Some(output)
 }
 
+/// The answer of `browser tabs --url`: one tab per line, its ref first.
+pub fn format_tabs_found(data: &Value) -> String {
+    let tabs = data["tabs"].as_array().map(Vec::as_slice).unwrap_or(&[]);
+    if tabs.is_empty() {
+        let url = data["url"].as_str().unwrap_or_default();
+        return format!("No open tab shows {url}");
+    }
+    let line = |tab: &Value| {
+        let text = |key: &str| tab[key].as_str().unwrap_or_default().to_string();
+        let selected = if tab["active"] == true {
+            " (selected)"
+        } else {
+            ""
+        };
+        format!("{}  {}{selected}", text("tab_ref"), text("url"))
+    };
+    tabs.iter().map(line).collect::<Vec<_>>().join("\n")
+}
+
 pub fn format_browser_tab_context_result(data: &Value) -> Option<String> {
     let tab_ref = data
         .get("tab_ref")

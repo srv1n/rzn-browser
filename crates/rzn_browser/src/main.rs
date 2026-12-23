@@ -338,6 +338,8 @@ struct SupervisorServiceInstallArgs {
 enum BrowserCommands {
     /// List connected browser bridges and target identifiers
     Targets(BrowserTargetsArgs),
+    /// Find open tabs by address and print their exact tab refs for `run --tab-ref`
+    Tabs(BrowserTabsArgs),
     /// Show the saved default browser target
     Default(BrowserDefaultArgs),
     /// Save the default browser target used when no explicit target flag is passed
@@ -350,6 +352,19 @@ enum BrowserCommands {
 struct BrowserTargetsArgs {
     #[command(flatten)]
     common: SupervisorCommonArgs,
+}
+
+#[derive(Args, Debug, Clone)]
+struct BrowserTabsArgs {
+    #[command(flatten)]
+    common: SupervisorCommonArgs,
+
+    #[command(flatten)]
+    target: BrowserTargetArgs,
+
+    /// Address to look for; pages below it match too. Example: --url x.com/cerebras
+    #[arg(long)]
+    url: String,
 }
 
 #[derive(Args, Debug, Clone)]
@@ -2630,6 +2645,21 @@ async fn handle_browser_commands(cmd: BrowserCommands) -> anyhow::Result<()> {
             let result = supervisor::call(config.clone(), "browser.targets", json!({})).await?;
             let result = browser_targets_with_default(result, &config)?;
             render_supervisor_json_result(&result, args.common.json)?;
+        }
+        BrowserCommands::Tabs(args) => {
+            let config = supervisor_config_from_common(&args.common);
+            supervisor::ensure_running(config.clone()).await?;
+            let mut params = json!({ "url": args.url });
+            if let Some(target) = browser_target_routing_value_with_default(&args.target, &config)?
+            {
+                params["browser_target"] = target;
+            }
+            let result = supervisor::call(config, "browser.tabs", params).await?;
+            if args.common.json {
+                println!("{}", serde_json::to_string_pretty(&result)?);
+            } else {
+                println!("{}", result_formatter::format_tabs_found(&result));
+            }
         }
         BrowserCommands::Default(args) => {
             let config = supervisor_config_from_common(&args.common);
@@ -7598,6 +7628,17 @@ mod tests {
             }
             other => panic!("expected browser targets command, got {:?}", other),
         }
+    }
+
+    #[test]
+    fn browser_tabs_cli_needs_an_address() {
+        assert!(Cli::try_parse_from(["rzn-browser", "browser", "tabs"]).is_err());
+        let cli = Cli::try_parse_from(["rzn-browser", "browser", "tabs", "--url", "x.com/a"])
+            .expect("parse browser tabs command");
+        assert!(matches!(
+            cli.command,
+            Commands::Browser(BrowserCommands::Tabs(args)) if args.url == "x.com/a"
+        ));
     }
 
     #[test]

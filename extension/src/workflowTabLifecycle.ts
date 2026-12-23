@@ -248,6 +248,11 @@ export class OwnedWorkflowTabs {
     });
   }
 
+  /** A job or the idle pool holds this tab. */
+  owns(tabId: number): boolean {
+    return this.tabs.has(tabId);
+  }
+
   relinquish(tabId: number, why?: string): void {
     // Chrome can report activation before tabs.create resolves with the new ID.
     for (const events of this.creating) events.add(tabId);

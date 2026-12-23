@@ -2146,6 +2146,7 @@ impl SupervisorState {
             }
             "runtime.hello" | "runtime.status" => Ok(self.runtime_status().await),
             "browser.targets" => Ok(self.browser_targets().await),
+            "browser.tabs" => self.browser_tabs(params).await,
             "browser.cancel_pending" => Err(anyhow!(
                 "browser.cancel_pending requires a shared supervisor connection"
             )),
@@ -2487,6 +2488,33 @@ impl SupervisorState {
                 "health": self.native_bridge_health_json().await
             }
         })
+    }
+
+    /// `browser.tabs {url}`: the open tabs showing `url` or a page below it, as exact tab refs.
+    async fn browser_tabs(&self, params: Value) -> Result<Value> {
+        let url = params["url"].as_str().map(str::trim).unwrap_or_default();
+        if url.is_empty() {
+            return Err(anyhow!("browser.tabs requires params.url"));
+        }
+        let mut payload = json!({ "url": url });
+        inherit_browser_target_params(&params, &mut payload);
+        let Some(reply) = self.try_call_native_bridge("find_tabs", payload).await? else {
+            return Err(self.native_bridge_required_error("browser.tabs", None));
+        };
+        if reply["error_code"] == "UNKNOWN_COMMAND" {
+            return Err(anyhow!(
+                "this browser's RZN extension is too old to look up tabs; run `rzn-browser update`"
+            ));
+        }
+        if reply["success"] == false {
+            let message = reply["error_msg"].as_str().unwrap_or("tab lookup failed");
+            return Err(anyhow!("{message}"));
+        }
+        let found = reply.get("result").unwrap_or(&reply);
+        if !found["tabs"].is_array() {
+            return Err(anyhow!("the browser sent no tab list"));
+        }
+        Ok(json!({ "ok": true, "url": url, "tabs": found["tabs"] }))
     }
 
     async fn browser_targets(&self) -> Value {
@@ -11707,6 +11735,38 @@ mod tests {
         assert_eq!(
             response.get("format_example").and_then(Value::as_str),
             Some("rzn://browser/<browser_instance_id>/tab/123")
+        );
+    }
+
+    #[tokio::test]
+    async fn browser_tabs_asks_the_extension_for_one_address() {
+        let state = Arc::new(SupervisorState::new(test_config()));
+        assert!(state.dispatch("browser.tabs", json!({})).await.is_err());
+
+        let (tx, mut rx) = mpsc::unbounded_channel::<Vec<u8>>();
+        register_bridge_with_target_for_test(&state, "bridge", tx, "chrome-instance", "chrome")
+            .await;
+        let responder = state.clone();
+        tokio::spawn(async move {
+            let bytes = rx.recv().await.expect("native bridge request");
+            let request: Value = serde_json::from_slice(&bytes).expect("json request");
+            assert!(request.to_string().contains("find_tabs"));
+            assert!(request.to_string().contains("x.com/a"));
+            let response = json!({"id": request["id"], "result": {"success": true, "result": {
+                "url": "x.com/a", "tabs": [{"tab_ref": "rzn://browser/chrome-instance/tab/7"}]
+            }}});
+            assert!(complete_bridge_response_for_test(&responder, "bridge", &response).await);
+        });
+        let found = state
+            .dispatch(
+                "browser.tabs",
+                json!({"url": "x.com/a", "browser_target": {"browser_instance_id": "chrome-instance"}}),
+            )
+            .await
+            .expect("tabs");
+        assert_eq!(
+            found["tabs"][0]["tab_ref"],
+            "rzn://browser/chrome-instance/tab/7"
         );
     }
 

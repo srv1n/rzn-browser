@@ -104,6 +104,28 @@ it('local_output_selector: keeps the native step wrapper until the manifest sele
   expect(await run('fleet', '$')).toEqual(data);
 });
 
+it('prepares a lent tab before its first step and gives it back when the run closes', async () => {
+  fixtureConsumer();
+  installBrowserMetadata();
+  const order: string[] = [];
+  const dispatch = async ({ cmd }: { cmd: string }) => {
+    order.push(cmd);
+    return cmd === 'session_open' ? open : { success: true, result: {} };
+  };
+  const borrowed = {
+    begin: async (tabId: number) => { order.push('begin ' + tabId); },
+    end: async (tabId: number) => { order.push('end ' + tabId); },
+  };
+  const run = brokerStepFunction(dispatch, undefined, undefined, undefined, undefined, undefined, borrowed);
+  const tab_ref = `rzn://browser/${browserInstance}/tab/42`;
+  await run('browser.session_open', { tab_ref }, 0);
+  const session_id = 'broker-session';
+  await run('browser.execute_step', { session_id, tab_ref, step: { type: 'navigate_to_url' } }, 0);
+  await run('browser.execute_step', { session_id, tab_ref, step: { type: 'execute_javascript' } }, 0);
+  await run('browser.session_close', { session_id, tab_ref, keep_tab: true }, 0);
+  expect(order).toEqual(['session_open', 'begin 42', 'execute_step', 'execute_step', 'session_close', 'end 42']);
+});
+
 it('rejects an exact tab reference for another browser before it can dispatch any work', async () => {
   fixtureConsumer();
   installBrowserMetadata();

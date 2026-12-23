@@ -34,6 +34,7 @@ The command definitions live in
 | Repair the local runtime | `rzn-browser heal` |
 | Update CLI, host, extension, catalog | `rzn-browser update` |
 | List browser bridges | `rzn-browser browser targets` |
+| Find an open tab's exact ref | `rzn-browser browser tabs --url x.com/cerebras` |
 | Check installation | `rzn-browser native-host doctor --browser chrome --json` |
 | Register the native host | `rzn-browser native-host install --browser chrome` |
 | Discover an unknown task | `rzn-browser llm-auto "<task>"` |
@@ -123,6 +124,18 @@ restore and focus it, so when every window is minimized, or none is open, the
 extension opens a window behind the user's apps with a blank first tab. Jobs share
 that window, and it closes with the last of them. Before this, every run failed at
 its first navigation with `WORK_TAB_UNAVAILABLE`.
+
+## Running in a tab you name
+
+`--tab-ref` runs in that exact tab and never swaps it for another one: a closed tab
+fails with `TAB_MISSING`. `browser tabs --url <address>` prints the refs of the open tabs showing
+that address or a page below it, the tab used last first. It cannot list every open tab, and
+it leaves private windows out.
+
+X and LinkedIn load posts only in a tab Chrome draws. A lent tab is usually unselected, so for
+those sites (`render: true` in the site's `work-tab.json`) the extension keeps it drawn while
+the run lasts, as it does for tabs it opens itself. Capture of opened pages skips every tab a
+run is using.
 
 ## Interactive agent sessions on the whole-job branch
 

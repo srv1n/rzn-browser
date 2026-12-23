@@ -27,6 +27,8 @@ import { createLocalJobConsumer } from './runner/localConsumer';
 import { resolveWholeJob, runWholeJob } from './runner/jobConsumer';
 import { createAgentSessions } from './runner/agentSessions';
 import { brokerStepFunction as wholeJobSteps, type BrokerSessionLifetime } from './runner';
+import { keepRendered, lentTabNeedsRendering, stopRendering } from './runner/renderedTab';
+import { matchTabs } from './tabLookup';
 declare const __RZN_OFFLINE_FIXTURE__: boolean;
 declare const __RZN_DOCUMENT_CAPTURE__: boolean;
 // Vite sets this only when both the test bridge and document experiment are enabled.
@@ -4595,6 +4597,7 @@ const BROKER_COMMAND_REGISTRY = new Map<string, BrokerCommandRegistration>([
   'execute_extraction_plan',
   'execute_step',
   'execute_workflow',
+  'find_tabs',
   'get_active_tab',
   'get_ax_tree',
   'get_cdp_context',
@@ -6397,6 +6400,14 @@ async function handleBrokerMessage(
         error_msg: (error as Error).message
       });
     }
+  } else if (registeredCommand === 'find_tabs') {
+    const wanted = typeof message.payload?.url === 'string' ? message.payload.url : '';
+    try {
+      const tabs = matchTabs(await chrome.tabs.query({}), wanted, await ensureBrowserInstanceId());
+      sendResponseToBroker({ req_id: requestId, success: true, result: { url: wanted, tabs } } as any);
+    } catch (error: any) {
+      sendResponseToBroker({ req_id: requestId, success: false, error_code: 'FIND_TABS_ERROR', error_msg: error?.message || String(error) } as any);
+    }
   } else if (registeredCommand === 'get_active_tab') {
     // Handle get active tab request
     try {
@@ -7529,6 +7540,19 @@ const agentSessions = productionTabs && fleet.queue ? createAgentSessions({
   dispatch: dispatchBrokerMessageInWorker, abortSession: abortInWorkerJobSession,
 }) : null;
 const localJobBridges = new Map<string, string>();
+// Tabs lent to a running job with --tab-ref. Such a tab is usually unselected, and a site that
+// needs drawing (X, LinkedIn) never asks for its posts there. A capture reads the page the owner
+// is looking at: it changes nothing about the tab.
+const lentTabs = new Set<number>();
+const lentTab = (jobId: string, system: string) => jobId.startsWith('capture-') ? undefined : {
+  begin: async (tabId: number) => {
+    const tab = await chrome.tabs.get(tabId).catch(() => undefined);
+    if (!tab) return; // the step itself reports TAB_MISSING
+    lentTabs.add(tabId);
+    if (lentTabNeedsRendering(system, tab.url)) await keepRendered(tabId);
+  },
+  end: async (tabId: number) => { lentTabs.delete(tabId); await stopRendering(tabId); },
+};
 const localJobs = !isolatedFixture && fleet.queue ? createLocalJobConsumer({
   queue: fleet.queue,
   enabled: () => fleet.localEnabled(),
@@ -7546,7 +7570,7 @@ const localJobs = !isolatedFixture && fleet.queue ? createLocalJobConsumer({
       browser: RZN_EXTENSION_TARGET,
       browser_instance_id: getCachedBrowserInstanceId(),
       bridge_id: localJobBridges.get(requester),
-    })),
+    }), resolved.job.options.tab_ref ? lentTab(resolved.job.job_id, resolved.site) : undefined),
 }) : null;
 const selfReload = RZN_STANDALONE_FIXTURE ? null : installSelfReload(fleet);
 const updater = selfReload && !isolatedFixture
@@ -8877,6 +8901,7 @@ const captureSites = captureSiteCache(async () => {
   return response?.success === false ? [] : captureSitesOf(response?.result);
 });
 function isWorkflowSessionTab(tabId: number): boolean {
+  if (lentTabs.has(tabId) || sharedTabs?.owns(tabId) || productionTabs?.owns(tabId)) return true;
   for (const state of workflowSessions.values()) if (state.workflowTabId === tabId) return true;
   return false;
 }
@@ -8885,6 +8910,8 @@ const captureNavigationStart = new Map<number, string>();
 async function capturePageLoad(details: { tabId: number; frameId: number; url: string }, from?: string, rendered?: boolean): Promise<void> {
   if (__RZN_DOCUMENT_CAPTURE__) return;
   if (details.frameId !== 0 || !/^https?:/.test(details.url)) return;
+  // Asked now: a short run can end, and give its tab up, while the site list is read.
+  if (isWorkflowSessionTab(details.tabId)) return;
   await captureSites.refresh();
   await onPageLoaded({ tabId: details.tabId, frameId: 0, url: details.url, from, rendered }, {
     sites: captureSites.sites,

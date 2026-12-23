@@ -11,6 +11,12 @@ export function needsRendering(site: string): boolean {
   return Object.values(workTabPolicies).some(policy => policy.render === true && policy.site === site);
 }
 
+/** For a run in a tab the caller lent: its workflow's system, or the site the tab shows, asks for it. */
+export function lentTabNeedsRendering(system: string, tabUrl: string | undefined): boolean {
+  if (Object.prototype.hasOwnProperty.call(workTabPolicies, system) && workTabPolicies[system].render === true) return true;
+  try { return !!tabUrl && needsRendering(new URL(tabUrl).origin); } catch { return false; }
+}
+
 export const isRendered = (tabId: number): boolean => held.has(tabId);
 
 export async function keepRendered(tabId: number): Promise<void> {
