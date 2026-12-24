@@ -1,0 +1,129 @@
+{
+  "schema_version": "rzn.workflow_manifest",
+  "id": "youtube/transcript",
+  "name": "YouTube: Transcript",
+  "version": "2.0.0",
+  "system": "youtube",
+  "capability": "youtube.transcript",
+  "summary": "Return one YouTube video with its whole transcript as rzn.item/v2, read from the page's transcript panel.",
+  "description": "For a person's own browser, not a server: opens the watch page and its transcript panel, and stops with SITE_CHALLENGE (bot_check) as soon as YouTube asks the browser to prove it is a person. The fallback for when a plain fetch of the captions is refused.",
+  "params": {
+    "properties": {
+      "video_id": {
+        "kind": "string",
+        "required": true,
+        "description": "YouTube video id (the 11 characters after watch?v=), not the full URL."
+      }
+    },
+    "additional_params": false
+  },
+  "runtime": {
+    "actor": "supervisor",
+    "requires_cdp": true,
+    "requires_existing_session": true,
+    "timeout_ms": 150000
+  },
+  "side_effects": [
+    {
+      "class": "browser_state",
+      "idempotency": "safe_retry",
+      "confirmation_required": false,
+      "scopes": [
+        "youtube.com"
+      ]
+    },
+    {
+      "class": "read_only",
+      "idempotency": "safe_retry",
+      "confirmation_required": false,
+      "scopes": [
+        "youtube.com"
+      ]
+    }
+  ],
+  "result": {
+    "contract": "rzn.item/v2",
+    "artifact_policy": {
+      "prefer_downloads": false
+    },
+    "include_debug": false,
+    "output_schema": {
+      "type": "object",
+      "description": "rzn.item/v2 (schema/rzn.item.v2.json): one video, key youtube:video:<id>, kind video.",
+      "required": [
+        "type",
+        "key",
+        "kind",
+        "url",
+        "author",
+        "published_in",
+        "blocks"
+      ],
+      "properties": {
+        "type": {
+          "const": "rzn.item/v2"
+        }
+      }
+    },
+    "output_selector": {
+      "step_id": "s2",
+      "path": "$.result"
+    }
+  },
+  "help": {
+    "summary": "Read one YouTube video with its transcript.",
+    "parameters": {
+      "video_id": "The 11 characters after watch?v=."
+    },
+    "examples": [
+      {
+        "command": "rzn-browser run youtube transcript --param video_id=zjkBMFhNj_g",
+        "description": "Read one talk."
+      }
+    ],
+    "notes": [
+      "Read-only. Opens the page and clicks 'Show transcript', as a person would; makes no request of its own.",
+      "Works signed in or signed out. An age-restricted video needs a signed-in browser.",
+      "Stops at YouTube's bot check, even where the panel would still answer. Do not run it from servers.",
+      "With several caption languages the panel shows YouTube's choice, and language is left out."
+    ],
+    "returns": [
+      "One rzn.item/v2: key youtube:video:<id>, title, author and published_in (the channel), published_at, and one transcript block per line of the panel with at.time in milliseconds (the panel shows whole seconds; a line ends where the next begins) and its chapter in path. No transcript: no blocks, and truncated.reason transcript_unavailable:transcripts_disabled, no_transcript_panel or empty_transcript. The run fails with SITE_CHALLENGE (bot_check), auth wall (age_check, private_video), consent_required or video_unavailable."
+    ]
+  },
+  "steps": [
+    {
+      "id": "s1",
+      "name": "Open the video",
+      "action": {
+        "kind": "navigate_to_url",
+        "inputs": {
+          "url": "https://www.youtube.com/watch?v={video_id}"
+        },
+        "side_effects": [
+          "browser_state"
+        ]
+      },
+      "timeout_ms": 60000
+    },
+    {
+      "id": "s2",
+      "name": "Open the transcript panel and read it as rzn.item/v2",
+      "action": {
+        "kind": "execute_javascript",
+        "inputs": {
+          "world": "main",
+          "use_cdp_eval": true,
+          "args": [
+            "{video_id}"
+          ],
+          "script": "// The transcript YouTube's own page shows in its panel: one click on \"Show transcript\", no request of\n// this script's own. When YouTube asks who is reading (a bot check), the read stops there, even\n// if the panel would still answer.\nconst want = String(arg0 || '').trim();\nif (!/^[A-Za-z0-9_-]{11}$/.test(want)) throw new Error('video_id must be the 11 characters after watch?v=, got: ' + want);\nconst N = (t) => String(t || '').replace(/\\s+/g, ' ').trim();\n// Waits on page changes: a background tab's timers can be a second or more late.\nconst until = (find, ms) => new Promise((done) => {\n  let seen, every, late;\n  const end = (v) => { seen.disconnect(); clearInterval(every); clearTimeout(late); done(v); };\n  const look = () => { const v = find(); if (v) end(v); };\n  seen = new MutationObserver(look); seen.observe(document, { childList: true, subtree: true });\n  every = setInterval(look, 500); late = setTimeout(() => end(null), ms); look();\n});\nconst compact = (o) => { for (const k of Object.keys(o)) if (o[k] == null || o[k] === '' || (Array.isArray(o[k]) && !o[k].length)) delete o[k]; return o; };\n\nconst challenge = (why) => new Error('SITE_CHALLENGE: bot_check: YouTube asked this browser to prove it is a person (' + why + '); nothing was read');\nif (/^\\/sorry\\b/.test(location.pathname)) throw challenge(location.pathname);\nif (/^consent\\./.test(location.hostname)) throw new Error('consent_required: YouTube asks for a cookie choice first; make it once in this browser');\nconst responseOf = () => { const p = document.querySelector('#movie_player'); const own = p && p.getPlayerResponse && p.getPlayerResponse(); return [own, window.ytInitialPlayerResponse].find((r) => r && r.playabilityStatus && (!r.videoDetails || r.videoDetails.videoId === want)); };\nconst player = await until(responseOf, 20000);\nif (!player) throw new Error('YouTube showed no player for ' + want + ' within 20 seconds');\nconst play = player.playabilityStatus;\nconst said = N(play.reason || (play.messages || [])[0]);\nif (play.status === 'LOGIN_REQUIRED') {\n  if (play.desktopLegacyAgeGateReason || /\\bage\\b/i.test(said)) throw new Error('auth wall: age_check: ' + said);\n  if (/\\bprivate\\b/i.test(said)) throw new Error('auth wall: private_video: ' + said);\n  // Said in the reader's language, so any other demand to sign in counts as the bot check.\n  throw challenge(said);\n}\nconst video = player.videoDetails;\nif (play.status !== 'OK' || !video) throw new Error('video_unavailable: ' + (play.status || 'no status') + ': ' + said);\n\nconst about = (player.microformat || {}).playerMicroformatRenderer || {};\nconst day = Date.parse(about.publishDate || about.uploadDate || '');\nconst channel = { name: video.author, id: video.channelId, url: 'https://www.youtube.com/channel/' + video.channelId };\nconst tracks = (((player.captions || {}).playerCaptionsTracklistRenderer) || {}).captionTracks || [];\nconst seconds = Number(video.lengthSeconds) || null;\nconst item = compact({ type: 'rzn.item/v2', key: 'youtube:video:' + want, kind: 'video', url: 'https://www.youtube.com/watch?v=' + want, title: video.title, author: channel,\n  published_at: Number.isNaN(day) ? null : new Date(day).toISOString().replace('.000Z', 'Z'), published_in: channel,\n  // With several caption tracks the page does not say which one its panel shows.\n  fields: compact({ description: video.shortDescription, duration_s: seconds, tags: video.keywords, is_live: !!video.isLiveContent, language: tracks.length === 1 ? tracks[0].languageCode : null, captions: tracks.length === 1 ? (tracks[0].kind === 'asr' ? 'generated' : 'manual') : null }),\n  counts: compact({ views: video.viewCount ? Number(video.viewCount) : null }) });\nconst without = (reason) => ({ ...item, blocks: [], truncated: { reason: 'transcript_unavailable:' + reason, returned_blocks: 0 } });\nif (!tracks.length) return without('transcripts_disabled');\n\nconst BUTTON = \"ytd-video-description-transcript-section-renderer button, button[aria-label='Show transcript']\";\nconst LINE = 'ytd-transcript-segment-renderer, transcript-segment-view-model';\n// A click before the page is ready does nothing, so the description is opened again until it shows the button.\nlet tried = 0;\nconst button = await until(() => {\n  const found = document.querySelector(BUTTON); if (found) return found;\n  const more = document.querySelector('#description-inline-expander #expand, tp-yt-paper-button#expand');\n  if (more && Date.now() - tried > 2000) { tried = Date.now(); more.click(); }\n  return null;\n}, 25000);\nif (!button) return without('no_transcript_panel');\nbutton.click();\nconst clock = (t) => /^\\d+(:\\d{2}){1,2}$/.test(t) ? t.split(':').reduce((all, part) => all * 60 + Number(part), 0) * 1000 : null;\nconst readLines = () => [...document.querySelectorAll(LINE)].map((line) => ({ start: clock(N((line.querySelector('.segment-timestamp, .ytwTranscriptSegmentViewModelTimestamp') || {}).textContent)), text: N((line.querySelector('.segment-text, span[role=\"text\"], span.yt-core-attributed-string') || {}).textContent) }));\n// The panel adds its lines empty and fills them a moment later; the read ends when two looks half a\n// second apart find the same lines, all with their time.\nlet read = [];\nfor (const end = Date.now() + 25000; Date.now() < end;) {\n  const now = readLines();\n  if (now.length && now.length === read.length && now.every((line, i) => line.start != null && line.text === read[i].text) && now.some((line) => line.text)) break;\n  read = now; await new Promise((r) => setTimeout(r, 500));\n}\nif (!read.length) return without('empty_transcript');\nconst unread = read.filter((line) => line.start == null).length;\n// A caption track can hold no words at all; words outside the known places mean the page changed.\nconst words = [...document.querySelectorAll(LINE)].some((line) => [...line.querySelectorAll('*')].some((e) => !e.children.length && !/timestamp/i.test(e.getAttribute('class') || '') && N(e.textContent)));\nif (!unread && !words) return without('empty_transcript');\nif (unread || !read.some((line) => line.text)) throw new Error('the transcript panel has changed or did not fill: ' + unread + ' of ' + read.length + ' lines have no readable time');\nread = read.filter((line) => line.text);\nconst chapters = [];\nconst collect = (o, depth) => { if (!o || typeof o !== 'object' || depth > 14) return; if (o.chapterRenderer) { const c = o.chapterRenderer; const title = N((c.title || {}).simpleText); if (title && !chapters.some((x) => x.start === c.timeRangeStartMillis)) chapters.push({ title, start: c.timeRangeStartMillis }); return; } for (const v of Object.values(o)) collect(v, depth + 1); };\ncollect((window.ytInitialData || {}).playerOverlays, 0);\nchapters.sort((a, b) => a.start - b.start);\nreturn { ...item, blocks: read.map((line, i) => {\n  const next = i + 1 < read.length ? read[i + 1].start : (seconds || 0) * 1000;\n  const chapter = chapters.filter((c) => c.start <= line.start).pop();\n  return { id: 't' + i, kind: 'transcript', text: line.text, at: { time: { start_ms: line.start, end_ms: Math.max(line.start, next) } }, ...(chapter ? { path: [chapter.title], fields: { chapter: chapter.title } } : {}) };\n}) };\n"
+        },
+        "side_effects": [
+          "read_only"
+        ]
+      },
+      "timeout_ms": 85000
+    }
+  ]
+}

@@ -121,5 +121,6 @@
   "youtube/youtube-channel.json": "a9b90b31a7aaf01cc01aa606aac156f870ed2f96b5017072bfc269a4e0805f0a",
   "youtube/youtube-playlist.json": "82c8d135ab48a0e49830f279e23a63e635824bf23ebf0fdd7e6693517d2b0cc7",
   "youtube/youtube-search.json": "94c5b0db47925f4f4bc8955b290bf5061c20394906414d8c4874188cef591dd7",
+  "youtube/youtube-transcript.json": "2ddd16203d3f93d1233a252ca29af653e7a0f4ad3a9219035c0c6d5413d6de6c",
   "youtube/youtube-video.json": "84a01958ab83268537d0f912fa52db2c75dca882cbdf93e40daa7e5ba20895af"
 }

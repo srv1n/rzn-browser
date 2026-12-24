@@ -4,8 +4,8 @@
 //! - every manifest declares `result.contract`: `rzn.item/v2`, `rzn.items/v2` or `none`;
 //! - an item contract ships `<system>/samples/<workflow file stem>.sample.json`, whose `output`
 //!   passes the vendored rzn-tools schema and `check()` rules (`rzn_core::item_contract`);
-//! - a family with an item contract ships `<system>/describe.json` (`rzn.describe/v2`) whose
-//!   tools are workflows of that family;
+//! - a family with a listing (`rzn.items/v2`) ships `<system>/describe.json` (`rzn.describe/v2`)
+//!   whose tools are workflows of that family;
 //! - read workflows (no `external_write`) still on `none` never exceed one baseline, which only
 //!   goes down; a `<system>.account.whoami` workflow returns the browser's account, not content,
 //!   and is not counted;
@@ -169,7 +169,7 @@ pub(crate) fn lint_family_describe(
     };
     if !manifests
         .iter()
-        .any(|manifest| declared_contract(manifest).is_some_and(OutputContract::is_item))
+        .any(|manifest| declared_contract(manifest) == Some(OutputContract::ItemsV2))
     {
         return issues;
     }
@@ -180,7 +180,7 @@ pub(crate) fn lint_family_describe(
             issues.push(ContractLintIssue::new(
                 "describe",
                 format!(
-                    "a family with an item contract needs {}: {error}",
+                    "a family with a listing needs {}: {error}",
                     path.display()
                 ),
             ));

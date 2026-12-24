@@ -1,0 +1,89 @@
+{
+  "sample_of": "youtube/transcript",
+  "source": "hand-built",
+  "note": "What the workflow returns for the page in extension/tests/e2e/youtube_transcript.spec.ts; replace with a recorded run.",
+  "output": {
+    "type": "rzn.item/v2",
+    "key": "youtube:video:abcdefghij1",
+    "kind": "video",
+    "url": "https://www.youtube.com/watch?v=abcdefghij1",
+    "title": "Sleep",
+    "author": {
+      "name": "Parenting Lab",
+      "id": "UCabc",
+      "url": "https://www.youtube.com/channel/UCabc"
+    },
+    "published_at": "2026-01-02T14:00:00Z",
+    "published_in": {
+      "name": "Parenting Lab",
+      "id": "UCabc",
+      "url": "https://www.youtube.com/channel/UCabc"
+    },
+    "fields": {
+      "description": "About sleep",
+      "duration_s": 120,
+      "tags": [
+        "sleep"
+      ],
+      "is_live": false,
+      "language": "en",
+      "captions": "generated"
+    },
+    "counts": {
+      "views": 42
+    },
+    "blocks": [
+      {
+        "id": "t0",
+        "kind": "transcript",
+        "text": "Welcome back.",
+        "at": {
+          "time": {
+            "start_ms": 0,
+            "end_ms": 7000
+          }
+        },
+        "path": [
+          "Intro"
+        ],
+        "fields": {
+          "chapter": "Intro"
+        }
+      },
+      {
+        "id": "t1",
+        "kind": "transcript",
+        "text": "Today: sleep.",
+        "at": {
+          "time": {
+            "start_ms": 7000,
+            "end_ms": 61000
+          }
+        },
+        "path": [
+          "Intro"
+        ],
+        "fields": {
+          "chapter": "Intro"
+        }
+      },
+      {
+        "id": "t2",
+        "kind": "transcript",
+        "text": "Start night weaning at six months.",
+        "at": {
+          "time": {
+            "start_ms": 61000,
+            "end_ms": 120000
+          }
+        },
+        "path": [
+          "Night weaning"
+        ],
+        "fields": {
+          "chapter": "Night weaning"
+        }
+      }
+    ]
+  }
+}
