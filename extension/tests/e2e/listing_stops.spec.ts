@@ -116,13 +116,15 @@ for (const [file, url, args] of X) {
   });
 }
 
+const linkedinCard = (id: string) => `<div class="feed-shared-update-v2" data-urn="urn:li:activity:${id}"><a class="update-components-actor__meta-link" href="/company/acme/"><span class="update-components-actor__title">Acme</span></a>
+    <span class="update-components-actor__sub-description">2w • Edited</span><div class="update-components-text">Hello</div></div>`;
+
 test('linkedin/posts: the bound, the sign-in wall, the checkpoint, and a relative date kept as a label', async () => {
   const url = 'https://www.linkedin.com/company/acme/posts/';
   const me = '<code>{"data":{"*miniProfile":"urn:me"},"included":[{"entityUrn":"urn:me","publicIdentifier":"Reader-1","$type":"com.linkedin.voyager.common.Me"}]}</code>';
-  const card = (id: string) => `<div class="feed-shared-update-v2" data-urn="urn:li:activity:${id}"><a class="update-components-actor__meta-link" href="/company/acme/"><span class="update-components-actor__title">Acme</span></a>
-    <span class="update-components-actor__sub-description">2w • Edited</span><div class="update-components-text">Hello</div></div>`;
+  const card = linkedinCard;
   const read = { id: 's6' };
-  const out = await run('linkedin/linkedin_posts.json', url, me + card('7270000000000000000') + card('42'), ['company/acme'], read);
+  const out = await run('linkedin/linkedin_posts.json', url, me + card('7270000000000000000') + card('42'), ['in/acme'], read);
   expect(out).toMatchObject({ stop_reason: 'limit', listing: 'feed', account: { context: 'account', ref: 'linkedin:reader-1' } });
   const [exact, relative] = out.items;
   expect(exact.published_at).toBe(new Date(Number(7270000000000000000n >> 22n)).toISOString().replace('.000Z', 'Z'));
@@ -134,30 +136,26 @@ test('linkedin/posts: the bound, the sign-in wall, the checkpoint, and a relativ
   // December 2026: a card carries its id only in React's binding.
   const current = `<div role="listitem" componentkey="update-card-1"><button aria-label="Open control menu for post by Acme"></button><a href="/company/acme/">Acme</a><p>2d •</p><span data-testid="expandable-text-box">Bound</span></div>
     <script>document.querySelector('[role=listitem]').__reactFiber$x = { child: { memoizedProps: { children: [{ props: { bindingKey: { key: { value: { id: 'reactionState-urn:li:ugcPost:7270000000000000001' } } } } }] } } };</script>`;
-  const bound = (await run('linkedin/linkedin_posts.json', url, current, ['company/acme'], read)).items[0];
+  const bound = (await run('linkedin/linkedin_posts.json', url, current, ['in/acme'], read)).items[0];
   expect(bound).toMatchObject({ key: 'linkedin:post:7270000000000000001', url: 'https://www.linkedin.com/feed/update/urn:li:ugcPost:7270000000000000001/' });
   expect(bound.fields).toBeUndefined();
   // The post's activity id goes with a ugcPost key wherever the page names both: a list card, and the post's own page.
   const both = current.replace('ugcPost:7270000000000000001', 'activity:7270000000000000002').replace('<p>2d', '<a href="/feed/update/urn:li:ugcPost:7270000000000000001/">2d</a><p>2d');
-  expect((await run('linkedin/linkedin_posts.json', url, both, ['company/acme'], read)).items[0]).toMatchObject({ key: 'linkedin:post:7270000000000000001', fields: { activity_id: '7270000000000000002' } });
+  expect((await run('linkedin/linkedin_posts.json', url, both, ['in/acme'], read)).items[0]).toMatchObject({ key: 'linkedin:post:7270000000000000001', fields: { activity_id: '7270000000000000002' } });
   // The data behind the "Send" button pairs the ids; the card's own activity id can be a repost's.
   const send = (activity: string, slug: string) => `<script type="x">{"messagingFeedUpdateUrn":{"valueActivityUrn":{"activityUrn":{"activityId":"${activity}"}}},"prioritizedProfileId":null,"postSlugUrl":"https://www.linkedin.com/posts/acme_hello-${slug}-aB3-"}</script>`;
   const sends = send('7270000000000000009', 'ugcPost-7270000000000000008') + send('7270000000000000003', 'ugcPost-7270000000000000001');
   for (const list of [current, both])
-    expect((await run('linkedin/linkedin_posts.json', url, list + sends, ['company/acme'], read)).items[0]).toMatchObject({ key: 'linkedin:post:7270000000000000001', fields: { activity_id: '7270000000000000003' } });
+    expect((await run('linkedin/linkedin_posts.json', url, list + sends, ['in/acme'], read)).items[0]).toMatchObject({ key: 'linkedin:post:7270000000000000001', fields: { activity_id: '7270000000000000003' } });
   // A post loaded later has that data in its card's React tree only; another post's data there is not its own.
   const held = current.replace('</script>', `document.querySelector('[role=listitem]').__reactFiber$x.child.sibling = { _payload: { value: [['ugcPost-7270000000000000008', '9'], ['ugcPost-7270000000000000001', '7270000000000000004']].map(([slug, activityId]) => ({ postSlugUrl: 'https://www.linkedin.com/posts/acme_hi-' + slug + '-Ab1', messagingFeedUpdateUrn: { valueActivityUrn: { activityUrn: { activityId } } } })) } };</script>`);
-  expect((await run('linkedin/linkedin_posts.json', url, held, ['company/acme'], read)).items[0]).toMatchObject({ key: 'linkedin:post:7270000000000000001', fields: { activity_id: '7270000000000000004' } });
-  // A company's list: each click on "Load more" adds ten posts, until there are enough or no more.
-  const listed = (clicks: number) => `<main id="workspace"><div id="list">${card('7270000000000000100')}</div><button id="more">Load more</button></main><script>let c = 0; document.querySelector('#more').onclick = () => setTimeout(() => {
-    for (let i = 1; i <= 10; i++) { const e = document.querySelector('[data-urn]').cloneNode(true); e.setAttribute('data-urn', 'urn:li:activity:727000000000000' + (1000 + c * 10 + i)); document.querySelector('#list').append(e); }
-    if (++c === ${clicks}) document.querySelector('#more').remove(); }, 300);</script>`;
-  expect((await run('linkedin/linkedin_posts.json', url, listed(9), ['company/acme'], read)).items).toHaveLength(20);
-  expect((await run('linkedin/linkedin_posts.json', url, listed(1), ['company/acme'], read)).items).toHaveLength(11);
+  expect((await run('linkedin/linkedin_posts.json', url, held, ['in/acme'], read)).items[0]).toMatchObject({ key: 'linkedin:post:7270000000000000001', fields: { activity_id: '7270000000000000004' } });
   const permalink = 'https://www.linkedin.com/feed/update/urn:li:ugcPost:7270000000000000001/';
   expect(await run('linkedin/linkedin_open.json', permalink, card('7270000000000000002'), [permalink], { id: 's4' })).toMatchObject({ key: 'linkedin:post:7270000000000000001', url: permalink, fields: { activity_id: '7270000000000000002' } });
 
   const go = { id: 's2' };
+  for (const gone of ['404/', 'company/unavailable/'])
+    expect(await run('linkedin/linkedin_posts.json', 'https://www.linkedin.com/' + gone, '<main></main>', ['in/nobody'], go)).toMatchObject({ stop_workflow: true, stop_reason: 'error', error: { class: 'permanent', code: 'page_unavailable' }, account: { context: 'unknown' } });
   expect(await run('linkedin/linkedin_posts.json', 'https://www.linkedin.com/authwall', '', ['company/acme'], go)).toMatchObject({ stop_workflow: true, stop_reason: 'auth', account: { context: 'public' } });
   expect(await run('linkedin/linkedin_posts.json', 'https://www.linkedin.com/checkpoint/challenge/x', '', ['company/acme'], go)).toMatchObject({ stop_workflow: true, stop_reason: 'challenge' });
 
@@ -168,9 +166,23 @@ test('linkedin/posts: the bound, the sign-in wall, the checkpoint, and a relativ
     expect(await run('linkedin/linkedin_posts.json', 'https://www.linkedin.com/checkpoint/challenge/x', '', ['company/acme'], { id })).toMatchObject({ stop_workflow: true, stop_reason: 'challenge' });
   }
   // A sign-in form over the posts already shown: they are kept, and the page says why it stopped.
-  const covered = await run('linkedin/linkedin_posts.json', url, card('7270000000000000000') + '<form class="join-form"></form>', ['company/acme'], read);
+  const covered = await run('linkedin/linkedin_posts.json', url, card('7270000000000000000') + '<form class="join-form"></form>', ['in/acme'], read);
   expect(covered).toMatchObject({ stop_reason: 'auth', account: { context: 'public' }, items: [{ key: 'linkedin:post:7270000000000000000' }] });
-  await expect(run('linkedin/linkedin_posts.json', url, '<main id="workspace"></main>', ['company/acme'], read)).rejects.toThrow('showed no posts');
+  await expect(run('linkedin/linkedin_posts.json', url, '<main id="workspace"></main>', ['in/acme'], read)).rejects.toThrow('showed no posts');
+});
+
+test('linkedin/posts: a company list is loaded with Load more, however late the button', async () => {
+  const url = 'https://www.linkedin.com/company/acme/posts/';
+  const read = { id: 's6' };
+  // A company's list: each click on "Load more" adds ten posts, until there are enough or no more.
+  const listed = (clicks: number) => `<main id="workspace"><div id="list">${linkedinCard('7270000000000000100')}</div><button id="more">Load more</button></main><script>let c = 0; document.querySelector('#more').onclick = () => setTimeout(() => {
+    for (let i = 1; i <= 10; i++) { const e = document.querySelector('[data-urn]').cloneNode(true); e.setAttribute('data-urn', 'urn:li:activity:727000000000000' + (1000 + c * 10 + i)); document.querySelector('#list').append(e); }
+    if (++c === ${clicks}) document.querySelector('#more').remove(); }, 300);</script>`;
+  expect((await run('linkedin/linkedin_posts.json', url, listed(9), ['company/acme'], read)).items).toHaveLength(20);
+  expect((await run('linkedin/linkedin_posts.json', url, listed(1), ['company/acme'], read)).items).toHaveLength(11);
+  // On a busy computer the button can take several seconds to appear.
+  const slow = listed(9).replace('</script>', "const late = document.querySelector('#more'); late.remove(); setTimeout(() => document.querySelector('#workspace').append(late), 7000);</script>");
+  expect((await run('linkedin/linkedin_posts.json', url, slow, ['company/acme'], read)).items).toHaveLength(20);
 });
 
 test('web/page: an exact date is kept, and a page without one gets none', async () => {
