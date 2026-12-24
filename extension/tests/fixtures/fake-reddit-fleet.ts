@@ -27,6 +27,20 @@ export function canonical(value: unknown): unknown {
 }
 const search = JSON.parse(fs.readFileSync(path.join(__dirname, 'timing/arxiv/arxiv-search.json'), 'utf8'));
 export const SEARCH_HASH = createHash('sha256').update(JSON.stringify(canonical(search))).digest('hex');
+// Its step does not only read, so the runner never runs it again: the job reports what the first cut-off said.
+const cut = {
+  schema_version: 'rzn.workflow_manifest', id: 'arxiv/cut', name: 'Page sent away mid-step', version: '1.0.0',
+  system: 'arxiv', capability: 'arxiv.cut', runtime: { actor: 'supervisor' },
+  params: { properties: { to: { kind: 'string', required: true } }, additional_params: false },
+  side_effects: [{ class: 'browser_state' }],
+  steps: [
+    { id: 'open', timeout_ms: 15_000, action: { kind: 'navigate_to_url', inputs: { url: 'https://arxiv.org/cut', wait: 'domcontentloaded' }, side_effects: ['browser_state'] } },
+    { id: 'act', timeout_ms: 15_000, action: { kind: 'execute_javascript', inputs: { return_value: true, args: ['{to}'],
+      script: "setTimeout(() => { location.href = arg0; }, 500); await new Promise((r) => setTimeout(r, 10000)); return 'stayed';" }, side_effects: ['browser_state'] } },
+  ],
+  result: { output_selector: { step_id: 'act', path: '$.result' } },
+};
+export const CUT_HASH = createHash('sha256').update(JSON.stringify(canonical(cut))).digest('hex');
 export const LISTING_HASH = createHash('sha256').update(JSON.stringify(canonical(listing))).digest('hex');
 
 type Post = { path: string; auth: string | undefined; body: any };
@@ -56,11 +70,12 @@ export class FakeFleet {
         return reply(200, { device_status: 'active', jobs, catalog_changed: this.syncCatalog && body.catalog_hash !== 'cat1' });
       }
       if (url.pathname === '/v1/fleet/catalog') {
-        return reply(200, { catalog_hash: 'cat1', workflows: [{ workflow_id: 'reddit/listing', content_hash: LISTING_HASH, status: 'active', system: 'reddit' }, {workflow_id: search.id, content_hash: SEARCH_HASH, status: 'active', system: search.system }] });
+        return reply(200, { catalog_hash: 'cat1', workflows: [{ workflow_id: 'reddit/listing', content_hash: LISTING_HASH, status: 'active', system: 'reddit' }, {workflow_id: search.id, content_hash: SEARCH_HASH, status: 'active', system: search.system }, { workflow_id: cut.id, content_hash: CUT_HASH, status: 'active', system: cut.system }] });
       }
       if (url.pathname === '/v1/fleet/workflows/' + encodeURIComponent(search.id) + '/' + SEARCH_HASH) {
         return reply(200, {workflow_id: search.id, content_hash: SEARCH_HASH, manifest: search});
       }
+      if (url.pathname === `/v1/fleet/workflows/arxiv%2Fcut/${CUT_HASH}`) return reply(200, { workflow_id: cut.id, content_hash: CUT_HASH, manifest: cut });
       if (url.pathname === `/v1/fleet/workflows/reddit%2Flisting/${LISTING_HASH}`) {
         return reply(200, { workflow_id: 'reddit/listing', content_hash: LISTING_HASH, manifest: listing });
       }

@@ -9,7 +9,7 @@ import { attachWorker } from './fixtures/nativeJobs';
 // extension-runner-spike.spec.ts. The browser is signed in by seeding the account record the
 // extension keeps after a real sign-in (fleet/account.ts), so no OAuth runs here.
 import { chromium, test, expect, type BrowserContext, type Worker } from '@playwright/test';
-import { CHECK_IN_ALARM, FakeFleet, SEARCH_HASH, LISTING_HASH, LISTING_HTML } from './fixtures/fake-reddit-fleet';
+import { CHECK_IN_ALARM, FakeFleet, CUT_HASH, SEARCH_HASH, LISTING_HASH, LISTING_HTML } from './fixtures/fake-reddit-fleet';
 import { execFileSync } from 'child_process';
 import fs from 'fs';
 import https from 'https';
@@ -113,7 +113,7 @@ test.beforeAll(async () => {
     args: [
       `--disable-extensions-except=${extensionPath}`,
       `--load-extension=${extensionPath}`,
-      `--host-resolver-rules=MAP arxiv.org 127.0.0.1:${port}, MAP old.reddit.com 127.0.0.1:${port}, EXCLUDE 127.0.0.1, MAP * ~NOTFOUND`, '--no-proxy-server', '--disable-background-networking', '--disable-component-update',
+      `--host-resolver-rules=MAP arxiv.org 127.0.0.1:${port}, MAP old.reddit.com 127.0.0.1:${port}, MAP www.google.com 127.0.0.1:${port}, EXCLUDE 127.0.0.1, MAP * ~NOTFOUND`, '--no-proxy-server', '--disable-background-networking', '--disable-component-update',
       '--ignore-certificate-errors',
     ],
   });
@@ -220,10 +220,10 @@ test('A4: retries to reach a missing helper during a job never cancel it', async
 });
 
 /** Runs one job and gives the result the server was posted. */
-async function postedFor(jobId: string, params: Record<string, unknown>): Promise<any> {
+async function postedFor(jobId: string, params: Record<string, unknown>, workflow = { workflow_id: 'reddit/listing', workflow_hash: LISTING_HASH }): Promise<any> {
   fleet.results = [];
   fleet.queue.push({
-    job_id: jobId, workflow_id: 'reddit/listing', workflow_hash: LISTING_HASH, params, lane: 'mine',
+    job_id: jobId, ...workflow, params, lane: 'mine',
     lease_expires_at_ms: Date.now() + 10 * 60_000, execution_deadline_seconds: 120,
   });
   await expect.poll(async () => {
@@ -301,6 +301,13 @@ test('a page sent to a cookie choice on another host says so', async () => {
   const body = await postedFor('job_consent', { subreddit: 'Consent' });
   expect(body.status).toBe('failed');
   expect(body.run_result.failure_summary.message).toContain('consent_required');
+});
+
+test('a step cut off by the bot check names it, also when the step is not run again', async () => {
+  const body = await postedFor('job_cut', { to: 'https://www.google.com/sorry/index' }, { workflow_id: 'arxiv/cut', workflow_hash: CUT_HASH });
+  expect(body.status).toBe('failed');
+  expect(body.run_result.failure_summary.message).toContain('site_challenge');
+  expect(body.run_result.failure_summary.error_class).toBe('site_challenge');
 });
 
 test('listing stops: a sign-in page is auth, a bot check is challenge', async () => {

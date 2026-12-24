@@ -1,6 +1,7 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { readFileSync } from 'node:fs';
 import { stripTypeScriptTypes } from 'node:module';
+import { nameLostTab } from './workflowTabLifecycle';
 
 // Exercise the actual background helpers without starting the service worker.
 const source = readFileSync(new URL('./background.ts', import.meta.url), 'utf8');
@@ -124,6 +125,7 @@ describe('content-script navigation and cancellation', () => {
     const { handleBrokerMessage, dispatchBrokerMessageInWorker } = loadHelpers([
       'handleBrokerMessage', 'dispatchBrokerMessageInWorker', 'extractSessionIdCandidate', 'resolveSessionId', 'normalizeTestBrokerMessage',
     ], {
+      nameLostTab,
       IN_WORKER_PORT_EPOCH: -1,
       loadWorkflowSessionsFromStorage: vi.fn(),
       normalizeSessionId: (session: string) => session,

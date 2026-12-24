@@ -1,6 +1,8 @@
 import { describe, expect, it } from 'vitest';
 import {
   canNavigateInPage,
+  isGoogleHost,
+  sameSite,
   firstWorkflowStepNeedsInitializedTab,
   navigationReuseDisposition,
   shouldSkipWorkflowNavigation,
@@ -64,6 +66,23 @@ describe('canNavigateInPage', () => {
     expect(canNavigateInPage('https://a.com/p', 'https://a.com/p#reviews', 'complete')).toBe(false);
     expect(canNavigateInPage('https://a.com/p#x', 'https://a.com/q#reviews', 'complete')).toBe(true);
   });
+});
+
+describe('sameSite', () => {
+  it.each([
+    ['https://consent.shop.co.uk/m', 'https://www.shop.co.uk/', true],
+    ['https://consent.other.co.uk/m', 'https://www.shop.co.uk/', false],
+    ['https://consent.other.com.au/m', 'https://shop.com.au/', false],
+    ['https://m.t.co/a', 'https://t.co/b', true],
+    ['https://www.linkedin.com/feed', 'https://linkedin.com/in/a', true],
+  ])('%s and %s: %s', (from, to, same) => expect(sameSite(from, to)).toBe(same));
+});
+
+describe('isGoogleHost', () => {
+  it.each(['google.com', 'www.google.com', 'www.google.de', 'consent.google.co.uk', 'www.google.com.au', 'google.cat'])(
+    'takes %s', host => expect(isGoogleHost(host)).toBe(true));
+  it.each(['google.attacker.net', 'www.google.com.attacker.net', 'google.co.attacker.net', 'notgoogle.com', 'google.evil', 'google.dev.evil.uk'])(
+    'refuses %s', host => expect(isGoogleHost(host)).toBe(false));
 });
 
 describe('siteChallengeKind', () => {

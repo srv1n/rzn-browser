@@ -1,4 +1,4 @@
-import { sameSite } from './navigationReuse';
+import { isGoogleHost, sameSite } from './navigationReuse';
 import { isHomeDestination, packagedHomePolicy, parseHomePolicy, type HomePolicy } from './runner/homePolicy';
 
 export interface CloseWorkflowTabResult {
@@ -184,13 +184,24 @@ function tabUnavailable(why?: string) {
 /** Google's bot check and its cookie choice are pages of their own, on another origin than the job's. */
 function lostTab(tab: OwnedTab): WorkTabError {
   const left = tab.leftFor && URL.canParse(tab.leftFor) ? new URL(tab.leftFor) : null;
-  if (left && /(^|\.)google\.[a-z.]+$/.test(left.hostname) && /^\/sorry(\/|$)/.test(left.pathname)) {
+  if (left && isGoogleHost(left.hostname) && /^\/sorry(\/|$)/.test(left.pathname)) {
     return new WorkTabError('SITE_CHALLENGE', `site_challenge: the site sent the page to its bot check at ${left.hostname}/sorry; solve it by hand first`);
   }
-  if (left && left.hostname.startsWith('consent.') && (sameSite(tab.leftFor!, tab.policy.site) || /^consent\.google\.[a-z.]+$/.test(left.hostname))) {
+  if (left && left.hostname.startsWith('consent.') && (sameSite(tab.leftFor!, tab.policy.site) || isGoogleHost(left.hostname))) {
     return new WorkTabError('CONSENT_REQUIRED', `consent_required: the site sent the page to ${left.hostname} for a cookie choice; make it once by hand`);
   }
   return tabUnavailable(tab.lost);
+}
+
+/** A step cut off by the site's own bot check or cookie choice fails in its own words: name the cause. */
+export function nameLostTab<T extends { success?: boolean } | undefined>(result: T, guard?: { assertCurrent(): void }): T {
+  if (!guard || result?.success !== false) return result;
+  try { guard.assertCurrent(); } catch (error) {
+    if (error instanceof WorkTabError && (error.code === 'SITE_CHALLENGE' || error.code === 'CONSENT_REQUIRED')) {
+      return { ...result, error_code: error.code, error_msg: error.message };
+    }
+  }
+  return result;
 }
 
 function homeUnverified() {

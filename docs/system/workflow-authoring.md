@@ -233,3 +233,13 @@ named wrongly or not seen:
 - With no captions listed the workflow returns at once, so a check that comes later is not seen.
 - A transcript whose last line starts well before the video ends is marked
   `transcript_partial:ends_early`, also when nobody speaks at the end.
+
+## Known limits of naming a page the site sent away
+
+When a site moves a job's page to Google's bot check (`/sorry`) or to a cookie choice, the job fails
+with `SITE_CHALLENGE` or `CONSENT_REQUIRED`. Two cases keep a less exact error:
+
+- A job on `www.google.com` itself: `/sorry` is on the job's own site, so the page is not lost. The
+  check is named when a navigation step lands on it, not when it arrives in the middle of another step.
+- A clicking or writing step whose script ends before Chrome reports the navigation keeps
+  `EXEC_CONTEXT_DESTROYED`. A step that only reads is run again and then named.

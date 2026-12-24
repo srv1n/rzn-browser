@@ -4,7 +4,7 @@ import {
   closeExactWorkflowTab,
   exactTabMissingError,
   isExactTabMissingError,
-  liveTabOrDefer,
+  liveTabOrDefer, nameLostTab, WorkTabError,
   defaultWorkTabPolicy, listingWorkTabPolicy, OwnedWorkflowTabs,
   type OwnedTabBrowser, type OwnedWorkTabScope, type ParkedWorkTab, type WorkTabPage,
 } from './workflowTabLifecycle';
@@ -33,6 +33,23 @@ describe('closeExactWorkflowTab', () => {
 
     expect(isExactTabMissingError(error)).toBe(true);
     expect(error.message).toContain('42');
+  });
+});
+
+describe('nameLostTab', () => {
+  const cut = { success: false, error_code: 'EXEC_CONTEXT_DESTROYED', error_msg: 'EXEC_CONTEXT_DESTROYED: gone', kept: 1 };
+  const lost = (code: string) => ({ assertCurrent() { throw new WorkTabError(code, 'why: ' + code); } });
+
+  it.each(['SITE_CHALLENGE', 'CONSENT_REQUIRED'])('puts %s in place of what the cut-off step said', code => {
+    expect(nameLostTab(cut, lost(code))).toEqual({ success: false, error_code: code, error_msg: 'why: ' + code, kept: 1 });
+  });
+
+  it('leaves every other result as it is', () => {
+    const done = { success: true };
+    expect(nameLostTab(cut, lost('WORK_TAB_UNAVAILABLE'))).toBe(cut);
+    expect(nameLostTab(cut, { assertCurrent() {} })).toBe(cut);
+    expect(nameLostTab(cut)).toBe(cut);
+    expect(nameLostTab(done, lost('SITE_CHALLENGE'))).toBe(done);
   });
 });
 
@@ -539,6 +556,8 @@ describe('owned whole-job tab lifecycle', () => {
     ['https://www.google.com/sorry/index?continue=x', 'SITE_CHALLENGE', 'site_challenge'],
     ['https://consent.reddit.com/m?continue=x', 'CONSENT_REQUIRED', 'consent_required'],
     ['https://other.example/sorry/index', 'WORK_TAB_UNAVAILABLE', 'outside the job'],
+    ['https://google.attacker.net/sorry/index', 'WORK_TAB_UNAVAILABLE', 'outside the job'],
+    ['https://consent.google.attacker.net/m', 'WORK_TAB_UNAVAILABLE', 'outside the job'],
     ['https://consent.example/m', 'WORK_TAB_UNAVAILABLE', 'outside the job'],
   ])('says why the page left the site: %s', async (url, code, message) => {
     for (const seen of ['navigationStarted', 'documentCommitted', 'addressChanged'] as const) {

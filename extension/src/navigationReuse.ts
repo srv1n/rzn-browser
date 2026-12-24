@@ -43,14 +43,25 @@ export function navigationReuseDisposition(
   return discarded === true ? 'wake_and_skip' : 'skip';
 }
 
-// Same site = same last two host labels (an eTLD+1 approximation). A miss on
-// `co.uk`-style hosts only costs a cold navigation.
+// The name a site registered: its last two host labels, or three under a country's own second
+// level (`example.co.uk`, `example.com.au`). Shared hosts such as `github.io` count as one site.
+function registeredDomain(hostname: string): string {
+  const countryLevel = /\.(?:ac|co|com|edu|gob|gov|go|gv|mil|ne|net|or|org)\.[a-z]{2}$/.test(hostname);
+  return hostname.split('.').slice(countryLevel ? -3 : -2).join('.');
+}
+
+// Google's own domains (google.com, google.de, google.co.uk, google.com.au) and their
+// subdomains; not a look-alike such as google.attacker.net.
+export function isGoogleHost(hostname: string): boolean {
+  return /(?:^|\.)google\.(?:com|cat|[a-z]{2}|com?\.[a-z]{2})$/.test(hostname);
+}
+
 export function sameSite(fromUrl: string, toUrl: string): boolean {
   const site = (value: string): string => {
     try {
       const url = new URL(value);
       if (url.protocol !== 'http:' && url.protocol !== 'https:') return '';
-      return url.hostname.split('.').slice(-2).join('.');
+      return registeredDomain(url.hostname);
     } catch {
       return '';
     }
@@ -104,7 +115,7 @@ export function siteChallengeKind(page: PageFacts): string | null {
   }
   try {
     const url = new URL(page.url);
-    if (/(^|\.)google\.[a-z.]+$/.test(url.hostname) && url.pathname.startsWith('/sorry/')) return 'google';
+    if (isGoogleHost(url.hostname) && url.pathname.startsWith('/sorry/')) return 'google';
     if (/\/errors\/validatecaptcha/i.test(url.pathname)) return 'amazon';
   } catch {
     // Not a URL: fall through to title and text.
