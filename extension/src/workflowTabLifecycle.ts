@@ -1,3 +1,4 @@
+import { sameSite } from './navigationReuse';
 import { isHomeDestination, packagedHomePolicy, parseHomePolicy, type HomePolicy } from './runner/homePolicy';
 
 export interface CloseWorkflowTabResult {
@@ -138,6 +139,8 @@ export const MAX_IDLE_OWNED_TABS = 3;
 type OwnedTab = {
   /** Why the job lost this tab, for the error the run reports. */
   lost?: string;
+  /** The address that took the tab from the job. */
+  leftFor?: string;
   id: number;
   windowId: number;
   expectedUrl: string;
@@ -176,6 +179,18 @@ const OPENED_PAGE_MS = 20_000;
 
 function tabUnavailable(why?: string) {
   return new WorkTabError('WORK_TAB_UNAVAILABLE', `The owned tab is closed, changed, or no longer available${why ? ` (${why})` : ''}.`);
+}
+
+/** Google's bot check and its cookie choice are pages of their own, on another origin than the job's. */
+function lostTab(tab: OwnedTab): WorkTabError {
+  const left = tab.leftFor && URL.canParse(tab.leftFor) ? new URL(tab.leftFor) : null;
+  if (left && /(^|\.)google\.[a-z.]+$/.test(left.hostname) && /^\/sorry(\/|$)/.test(left.pathname)) {
+    return new WorkTabError('SITE_CHALLENGE', `site_challenge: the site sent the page to its bot check at ${left.hostname}/sorry; solve it by hand first`);
+  }
+  if (left && left.hostname.startsWith('consent.') && (sameSite(tab.leftFor!, tab.policy.site) || /^consent\.google\.[a-z.]+$/.test(left.hostname))) {
+    return new WorkTabError('CONSENT_REQUIRED', `consent_required: the site sent the page to ${left.hostname} for a cookie choice; make it once by hand`);
+  }
+  return tabUnavailable(tab.lost);
 }
 
 function homeUnverified() {
@@ -253,7 +268,7 @@ export class OwnedWorkflowTabs {
     return this.tabs.has(tabId);
   }
 
-  relinquish(tabId: number, why?: string): void {
+  relinquish(tabId: number, why?: string, leftFor?: string): void {
     // Chrome can report activation before tabs.create resolves with the new ID.
     for (const events of this.creating) events.add(tabId);
     this.restoring?.tabs.add(tabId);
@@ -261,6 +276,7 @@ export class OwnedWorkflowTabs {
     if (!tab) return;
     this.tabs.delete(tabId);
     tab.lost = why;
+    tab.leftFor = leftFor;
     tab.owner?.members.delete(tab);
     this.browser.released?.(tabId);
     this.revokeCapture(tab);
@@ -288,7 +304,7 @@ export class OwnedWorkflowTabs {
     if (!tab || tab.expectedUrl === url || this.redirected(tab, url)) return;
     const navigation = this.pageNavigation(tab, url);
     if (navigation) navigation.observed = true;
-    else this.relinquish(tabId, 'its address changed outside the job');
+    else this.relinquish(tabId, 'its address changed outside the job', url);
   }
 
   navigationStarted(tabId: number, url: string): void {
@@ -299,7 +315,7 @@ export class OwnedWorkflowTabs {
     if (navigation) {
       navigation.observed = true;
       navigation.committed = undefined;
-    } else this.relinquish(tabId, 'a navigation outside the job started');
+    } else this.relinquish(tabId, 'a navigation outside the job started', url);
   }
 
   documentCommitted(tabId: number, url: string, documentId: string | undefined): void {
@@ -310,7 +326,7 @@ export class OwnedWorkflowTabs {
     if (navigation && documentId) {
       navigation.observed = true;
       navigation.committed = { url, documentId };
-    } else this.relinquish(tabId, 'a page the job did not open replaced its page');
+    } else this.relinquish(tabId, 'a page the job did not open replaced its page', url);
   }
 
   /** A site may redirect while the job's own navigation settles: follow it within the origin. */
@@ -338,7 +354,7 @@ export class OwnedWorkflowTabs {
 
   private assertOwns(run: ManagedRun, tab: OwnedTab): void {
     this.assertRun(run);
-    if (this.tabs.get(tab.id) !== tab || tab.owner !== run) throw tabUnavailable(tab.lost);
+    if (this.tabs.get(tab.id) !== tab || tab.owner !== run) throw lostTab(tab);
   }
 
   private revokeCapture(tab: OwnedTab): void {

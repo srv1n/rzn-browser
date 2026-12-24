@@ -7453,7 +7453,14 @@ async function dispatchBrokerMessageInWorker(
   ).catch((err) => {
     console.error('[RZN] in-worker broker message failed:', err);
   });
-  return await response;
+  const result = await response;
+  if (managed && result?.success === false) {
+    // A step cut off by the site's own bot check or cookie choice fails in its own words: name the cause.
+    try { managed.assertCurrent(); } catch (error: any) {
+      if (error?.code === 'SITE_CHALLENGE' || error?.code === 'CONSENT_REQUIRED') return { ...result, error_code: error.code, error_msg: error.message };
+    }
+  }
+  return result;
 }
 
 /** Bypass the per-session FIFO: a hung step cannot be asked to close itself. */

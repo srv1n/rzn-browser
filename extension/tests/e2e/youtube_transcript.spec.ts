@@ -17,9 +17,9 @@ test.beforeAll(async () => {
 test.afterAll(() => browser?.close());
 
 const track = (languageCode: string, kind?: string) => ({ languageCode, kind, baseUrl: 'https://www.youtube.com/api/timedtext?v=' + ID });
-const response = (play: object = { status: 'OK' }, tracks = [track('en', 'asr')], details = true) => ({
+const response = (play: object = { status: 'OK' }, tracks = [track('en', 'asr')], details = true, lengthSeconds: string | undefined = '66') => ({
   playabilityStatus: play,
-  ...(details ? { videoDetails: { videoId: ID, title: 'Sleep', author: 'Parenting Lab', channelId: 'UCabc', lengthSeconds: '120', viewCount: '42', keywords: ['sleep'], shortDescription: 'About sleep' } } : {}),
+  ...(details ? { videoDetails: { videoId: ID, title: 'Sleep', author: 'Parenting Lab', channelId: 'UCabc', lengthSeconds, viewCount: '42', keywords: ['sleep'], shortDescription: 'About sleep' } } : {}),
   captions: { playerCaptionsTracklistRenderer: { captionTracks: tracks } },
   microformat: { playerMicroformatRenderer: { publishDate: '2026-01-02T06:00:00-08:00' } },
 });
@@ -27,7 +27,7 @@ const chapters = { playerOverlays: { markersMap: [['Intro', 0], ['Night weaning'
 const LINES = [['0:00', '0 seconds', 'Welcome back.'], ['0:07', '7 seconds', 'Today: sleep.'], ['1:01', '1 minute, 1 second', 'Start night weaning at six months.']];
 
 /** A watch page: the description opens to the button, the button opens the panel, and its lines are filled later. */
-const watch = (player: object, lines = LINES, late = 700, then = '') => `<div id="description-inline-expander"><button id="expand">more</button></div><div id="slot"></div><div id="panel"></div><script>
+const watch = (player: object, lines = LINES, late = 700, then = '') => `<div id="description-inline-expander"><button id="expand">more</button></div><div id="slot"></div><ytd-engagement-panel-section-list-renderer id="panel"></ytd-engagement-panel-section-list-renderer><script>
   window.ytInitialPlayerResponse = ${JSON.stringify(player)}; window.ytInitialData = ${JSON.stringify(chapters)};
   const lines = ${JSON.stringify(lines)}; let clicks = 0;
   document.querySelector('#expand').onclick = () => { if (++clicks < 2) return; // the first click comes before the page is ready
@@ -140,17 +140,48 @@ test('a line that stays blank, or a panel still growing at the end, marks the it
   expect(growing.item.truncated.returned_blocks).toBe(growing.item.blocks.length);
 });
 
-test('times past an hour are read, and a second copy of the panel adds nothing', async () => {
-  const long = [['59:58', '', 'Before the hour.'], ['1:00:01', '', 'After the hour.'], ['1:00:05', '', 'After the hour.']];
-  const copy = `setTimeout(() => { const twin = document.querySelector('#panel').cloneNode(true); document.body.append(twin); }, 800);`;
-  const { item } = await read(watch(response(), long, 700, copy));
-  expect(item.blocks.map((b: any) => [b.at.time.start_ms, b.text])).toEqual([[3598000, 'Before the hour.'], [3601000, 'After the hour.'], [3605000, 'After the hour.']]);
+test('times past an hour are read, a second copy of the panel adds nothing, and a line said twice in a second stays', async () => {
+  const long = [['59:58', '', 'Before the hour.'], ['1:00:05', '', 'No.'], ['1:00:05', '', 'No.']];
+  const copy = `setTimeout(() => document.body.append(document.querySelector('#panel').cloneNode(true)), 800);`;
+  const { item } = await read(watch(response(undefined, undefined, true, '3610'), long, 700, copy));
+  expect(item.blocks.map((b: any) => [b.at.time.start_ms, b.text])).toEqual([[3598000, 'Before the hour.'], [3605000, 'No.'], [3605000, 'No.']]);
+  expect(item).not.toHaveProperty('truncated');
+});
+
+test('filled lines that come in batches are all read, and a transcript that ends early is marked', async () => {
+  const batch = `const all = [...document.querySelectorAll('#panel transcript-segment-view-model')]; all.forEach((l, i) => { l.querySelector('span').textContent = lines[i][2]; }); all.slice(1).forEach((l) => l.remove());`;
+  const [batches, short, unknown] = await Promise.all([
+    read(watch(response(), LINES, 60000, `${batch} setTimeout(() => document.querySelector('#panel').append(...all.slice(1)), 4000);`)),
+    read(watch(response(), LINES.slice(0, 1), 0)),
+    read(watch(response(undefined, undefined, true, ''), LINES, 0)),
+  ]);
+  expect(texts(batches)).toEqual(LINES.map((l) => l[2]));
+  expect(batches.item).not.toHaveProperty('truncated');
+  expect(short.item.truncated).toEqual({ reason: 'transcript_partial:ends_early', returned_blocks: 1 });
+  expect(unknown.item.truncated).toEqual({ reason: 'transcript_partial:length_unknown', returned_blocks: 3 });
+});
+
+test('a panel gone right after its lines were read does not turn them into an empty transcript', async () => {
+  // A second look in the same moment finds no line.
+  const gone = `let looked = false; const all = Document.prototype.querySelectorAll; document.querySelectorAll = function (q) { if (!q.includes('transcript-segment')) return all.call(document, q); if (looked) return []; looked = true; setTimeout(() => { looked = false; }, 0); return all.call(document, q); };`;
+  expect(texts(await read(watch(response(), LINES, 0, gone)))).toEqual(LINES.map((l) => l[2]));
+});
+
+test('a bot check that comes with the last look at the panel stops the read', async () => {
+  // Asked only in the moment after a look at the lines, so only the check after the loop can see it.
+  const last = `let now = false; ${asks(NO_BOT)} const ask = p.getPlayerResponse; p.getPlayerResponse = () => now ? ask() : null; const all = Document.prototype.querySelectorAll; document.querySelectorAll = function (q) { if (q.includes('transcript-segment')) { now = true; setTimeout(() => { now = false; }, 0); } return all.call(document, q); };`;
+  expect((await read(watch(response(), LINES, 0, last))).error).toContain('SITE_CHALLENGE: bot_check');
 });
 
 test('an age check in another language or under its own status is not a bot check', async () => {
-  const german = response({ status: 'LOGIN_REQUIRED', reason: 'Melde dich an, um dein Alter zu bestätigen' }) as any;
-  german.microformat.playerMicroformatRenderer.isFamilySafe = false;
+  const german = response({ status: 'LOGIN_REQUIRED', reason: 'Melde dich an, um dein Alter zu bestätigen', desktopLegacyAgeGateReason: 1 });
   expect((await read(watch(german))).error).toContain('auth wall: age_check');
   expect((await read(watch(response({ status: 'AGE_CHECK_REQUIRED', reason: 'x' })))).error).toContain('auth wall: age_check');
   expect((await read(watch(response({ status: 'CONTENT_CHECK_REQUIRED', reason: 'x' })))).error).toContain('auth wall: content_check');
+});
+
+test('a bot check in words this script does not know, on a video not marked family safe, is still a bot check', async () => {
+  const asked = response({ status: 'LOGIN_REQUIRED', reason: 'Connectez-vous pour confirmer que vous êtes humain' }) as any;
+  asked.microformat.playerMicroformatRenderer.isFamilySafe = false;
+  expect((await read(watch(asked))).error).toContain('SITE_CHALLENGE: bot_check');
 });

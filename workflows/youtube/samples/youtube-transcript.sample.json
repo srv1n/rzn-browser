@@ -21,7 +21,7 @@
     },
     "fields": {
       "description": "About sleep",
-      "duration_s": 120,
+      "duration_s": 66,
       "tags": [
         "sleep"
       ],
@@ -74,7 +74,7 @@
         "at": {
           "time": {
             "start_ms": 61000,
-            "end_ms": 120000
+            "end_ms": 66000
           }
         },
         "path": [

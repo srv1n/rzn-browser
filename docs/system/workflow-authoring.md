@@ -218,3 +218,18 @@ the draft or review step unless the operator approved the final action. Read
 Include the workflow JSON, pack documentation when needed, a focused check or
 smoke result, the browser and login state used, and the input class. Do not
 include page content, credentials, or private account data.
+
+## Known limits of youtube/transcript
+
+The workflow stops at YouTube's bot check and marks what it could not read in full. These cases are
+named wrongly or not seen:
+
+- A bot check that YouTube reports as `UNPLAYABLE` or `ERROR` is called `video_unavailable`, so the
+  site is not paused.
+- A sign-in demand in another language, without YouTube's own age-gate flag, is called `bot_check`
+  and pauses the site, whether it is about age, a private video or a bot. So is a player error screen
+  with a sign-in link.
+- Text that sits beside child elements in a line reads as empty.
+- With no captions listed the workflow returns at once, so a check that comes later is not seen.
+- A transcript whose last line starts well before the video ends is marked
+  `transcript_partial:ends_early`, also when nobody speaks at the end.

@@ -535,6 +535,25 @@ describe('owned whole-job tab lifecycle', () => {
     expect(f.closed).toEqual([10]);
   });
 
+  it.each([
+    ['https://www.google.com/sorry/index?continue=x', 'SITE_CHALLENGE', 'site_challenge'],
+    ['https://consent.reddit.com/m?continue=x', 'CONSENT_REQUIRED', 'consent_required'],
+    ['https://other.example/sorry/index', 'WORK_TAB_UNAVAILABLE', 'outside the job'],
+    ['https://consent.example/m', 'WORK_TAB_UNAVAILABLE', 'outside the job'],
+  ])('says why the page left the site: %s', async (url, code, message) => {
+    for (const seen of ['navigationStarted', 'documentCommitted', 'addressChanged'] as const) {
+      const f = setup(false, true, true);
+      await f.visit('run');
+      const guard = await f.tabs.forWorkflowStep('run', 100, { mayNavigate: true });
+      if (seen === 'documentCommitted') f.tabs.documentCommitted(10, url, 'wall');
+      else f.tabs[seen](10, url);
+      let thrown: any;
+      try { guard.assertCurrent(); } catch (error) { thrown = error; }
+      if (seen !== 'documentCommitted' || code !== 'WORK_TAB_UNAVAILABLE') expect(thrown).toMatchObject({ code, message: expect.stringContaining(message) });
+      await expect(f.tabs.forWorkflowStep('run', 100)).rejects.toMatchObject({ code });
+    }
+  });
+
   it.each(['unarmed change', 'off-site redirect', 'token loss', 'user took the window', 'document mismatch'])(
     'does not hand off authority after %s', async failure => {
       const f = setup(false, true);

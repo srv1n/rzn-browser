@@ -51,6 +51,8 @@ async function startRedditFixture(dir: string): Promise<number> {
       res.writeHead(302, { Location: 'https://old.reddit.com/login/?dest=listing' });
       return void res.end();
     }
+    // /r/Consent/ sends the page to the site's cookie choice, on another host, while the job reads it.
+    if (req.url?.startsWith('/r/Consent/')) return html(`<script>setTimeout(() => { location.href = 'https://consent.reddit.com/m'; }, 1500)</script>`);
     if (req.url?.startsWith('/login')) return html('<div id="login_login-main"><form action="/login"></form></div>');
     if (req.url?.startsWith('/r/Challenge/')) {
       return html('<h1>Please verify you are human</h1><form id="challenge-form"></form>');
@@ -293,6 +295,12 @@ test('listing stops: another account than the expected one delivers nothing', as
   expect(body.run_result.failure_summary.error_class).toBe('auth_wall');
   expect(body.run_result.failure_summary.message).toBe('auth wall: reddit account is bob, expected alice');
   expect(body.run_result.output).toMatchObject({ stop_reason: 'auth', items: [], next_cursor: null });
+});
+
+test('a page sent to a cookie choice on another host says so', async () => {
+  const body = await postedFor('job_consent', { subreddit: 'Consent' });
+  expect(body.status).toBe('failed');
+  expect(body.run_result.failure_summary.message).toContain('consent_required');
 });
 
 test('listing stops: a sign-in page is auth, a bot check is challenge', async () => {
