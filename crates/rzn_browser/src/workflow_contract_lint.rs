@@ -179,10 +179,7 @@ pub(crate) fn lint_family_describe(
         Err(error) => {
             issues.push(ContractLintIssue::new(
                 "describe",
-                format!(
-                    "a family with a listing needs {}: {error}",
-                    path.display()
-                ),
+                format!("a family with a listing needs {}: {error}", path.display()),
             ));
             return issues;
         }
@@ -486,6 +483,9 @@ mod tests {
         let values = [&manifest];
         let issues = lint_family_describe(&dir, &values);
         assert_eq!(issues[0].field, "describe");
+        // Only a listing needs describe.json: a family of single items has no list_tool to name.
+        manifest["result"]["contract"] = json!("rzn.item/v2");
+        assert!(lint_family_describe(&dir, &[&manifest]).is_empty());
         fs::remove_dir_all(dir).expect("cleanup");
     }
 

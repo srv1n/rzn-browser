@@ -27,15 +27,19 @@ const chapters = { playerOverlays: { markersMap: [['Intro', 0], ['Night weaning'
 const LINES = [['0:00', '0 seconds', 'Welcome back.'], ['0:07', '7 seconds', 'Today: sleep.'], ['1:01', '1 minute, 1 second', 'Start night weaning at six months.']];
 
 /** A watch page: the description opens to the button, the button opens the panel, and its lines are filled later. */
-const watch = (player: object, lines = LINES, late = 700) => `<div id="description-inline-expander"><button id="expand">more</button></div><div id="slot"></div><div id="panel"></div><script>
+const watch = (player: object, lines = LINES, late = 700, then = '') => `<div id="description-inline-expander"><button id="expand">more</button></div><div id="slot"></div><div id="panel"></div><script>
   window.ytInitialPlayerResponse = ${JSON.stringify(player)}; window.ytInitialData = ${JSON.stringify(chapters)};
   const lines = ${JSON.stringify(lines)}; let clicks = 0;
   document.querySelector('#expand').onclick = () => { if (++clicks < 2) return; // the first click comes before the page is ready
     document.querySelector('#slot').innerHTML = '<ytd-video-description-transcript-section-renderer><button>Show transcript</button></ytd-video-description-transcript-section-renderer>';
     document.querySelector('#slot button').onclick = () => { window.opened = true;
       document.querySelector('#panel').innerHTML = lines.map(([t, said]) => '<transcript-segment-view-model><div class="ytwTranscriptSegmentViewModelTimestamp">' + t + '</div><div class="ytwTranscriptSegmentViewModelTimestampA11yLabel">' + said + '</div><span role="text"></span></transcript-segment-view-model>').join('');
-      setTimeout(() => document.querySelectorAll('#panel span').forEach((s, i) => { s.textContent = lines[i][2]; }), ${late}); }; };
+      setTimeout(() => document.querySelectorAll('#panel span').forEach((s, i) => { s.textContent = lines[i][2]; }), ${late}); ${then} }; };
 </script>`;
+const NO_BOT = { status: 'LOGIN_REQUIRED', reason: 'Sign in to confirm you’re not a bot' };
+/** Page code that makes the player ask for a sign-in, as YouTube's own player reports it. */
+const asks = (play: object) => `const p = document.createElement('div'); p.id = 'movie_player'; p.getPlayerResponse = () => (${JSON.stringify(response(play))}); document.body.append(p);`;
+const texts = (out: any) => out.item?.blocks.map((b: any) => b.text);
 
 async function read(html: string, id = ID, url = 'https://www.youtube.com/watch?v=' + ID): Promise<any> {
   const page = await browser.newPage();
@@ -51,7 +55,7 @@ async function read(html: string, id = ID, url = 'https://www.youtube.com/watch?
   } finally { await page.close(); }
 }
 
-test.describe.configure({ mode: 'parallel' });
+test.describe.configure({ mode: 'parallel', timeout: 90000 });
 
 test('a video with its transcript is the shipped sample item', async () => {
   const { item } = await read(watch(response()));
@@ -86,4 +90,67 @@ test('an age check, a private video, an unavailable one and a wrong id each say 
   expect((await read(watch(response({ status: 'LOGIN_REQUIRED', messages: ['This is a private video.'] }, [], false)))).error).toContain('auth wall: private_video');
   expect((await read(watch(response({ status: 'ERROR', reason: 'Video unavailable' }, [], false)))).error).toContain('video_unavailable: ERROR: Video unavailable');
   expect((await read('', 'https://youtu.be/x')).error).toContain('video_id must be the 11 characters');
+});
+
+test('a bot check stops the read though the page names the video and its captions', async () => {
+  const out = await read(watch(response(NO_BOT)));
+  expect(out.error).toContain('SITE_CHALLENGE: bot_check');
+  expect(out.opened).toBe(false);
+});
+
+test('a bot check that comes after the first look stops the read', async () => {
+  const before = await read(watch(response()).replace('if (++clicks < 2) return;', `if (++clicks < 2) return; ${asks(NO_BOT)}`));
+  expect(before.error).toContain('SITE_CHALLENGE: bot_check');
+  expect(before.opened).toBe(false);
+  const [filled, none, screen] = await Promise.all([
+    read(watch(response(), LINES, 700, asks(NO_BOT))),
+    read(watch(response(), [], 0, `setTimeout(() => { ${asks(NO_BOT)} }, 3000);`)),
+    read(watch(response(), LINES, 700, `document.body.insertAdjacentHTML('beforeend', '<yt-playability-error-supported-renderers>Anmelden <a href="https://accounts.google.com/ServiceLogin">Anmelden</a></yt-playability-error-supported-renderers>');`)),
+  ]);
+  for (const out of [filled, none, screen]) expect(out.error).toContain('SITE_CHALLENGE: bot_check');
+});
+
+test('a cookie choice laid over the watch page is reported, and a hidden one is not', async () => {
+  const over = (style: string) => `<ytd-consent-bump-v2-lightbox><tp-yt-paper-dialog style="${style}">Before you continue</tp-yt-paper-dialog></ytd-consent-bump-v2-lightbox>` + watch(response());
+  const [shown, hidden] = await Promise.all([read(over('display:block')), read(over('display:none'))]);
+  expect(shown.error).toContain('consent_required');
+  expect(shown.opened).toBe(false);
+  expect(texts(hidden)).toHaveLength(3);
+});
+
+test('captions are listed but the panel shows no line: the run fails', async () => {
+  expect((await read(watch(response(), []))).error).toContain('transcript_unread: no_lines');
+});
+
+test('captions are listed but the page has no transcript button: the run fails', async () => {
+  expect((await read(watch(response()).replace('ytd-video-description-transcript-section-renderer><button', 'renamed-section><button'))).error).toContain('transcript_unread: no_transcript_panel');
+});
+
+test('lines filled one after another are all read', async () => {
+  const fill = `lines.forEach((l, i) => setTimeout(() => { document.querySelectorAll('#panel span')[i].textContent = l[2]; }, 100 + i * 3000));`;
+  expect(texts(await read(watch(response(), LINES, 60000, fill)))).toEqual(LINES.map((l) => l[2]));
+});
+
+test('a line that stays blank, or a panel still growing at the end, marks the item truncated', async () => {
+  const grow = `let n = 100; setInterval(() => { const l = document.querySelector('#panel transcript-segment-view-model').cloneNode(true); l.firstChild.textContent = '1:' + String(n++ % 60).padStart(2, '0'); l.lastChild.textContent = 'more ' + n; document.querySelector('#panel').append(l); }, 300);`;
+  const [blank, growing] = await Promise.all([read(watch(response(), [LINES[0], ['0:07', '7 seconds', ''], LINES[2]])), read(watch(response(), LINES, 0, grow))]);
+  expect(texts(blank)).toEqual([LINES[0][2], LINES[2][2]]);
+  expect(blank.item.truncated).toEqual({ reason: 'transcript_partial:blank_lines', returned_blocks: 2 });
+  expect(growing.item.truncated.reason).toBe('transcript_partial:still_loading');
+  expect(growing.item.truncated.returned_blocks).toBe(growing.item.blocks.length);
+});
+
+test('times past an hour are read, and a second copy of the panel adds nothing', async () => {
+  const long = [['59:58', '', 'Before the hour.'], ['1:00:01', '', 'After the hour.'], ['1:00:05', '', 'After the hour.']];
+  const copy = `setTimeout(() => { const twin = document.querySelector('#panel').cloneNode(true); document.body.append(twin); }, 800);`;
+  const { item } = await read(watch(response(), long, 700, copy));
+  expect(item.blocks.map((b: any) => [b.at.time.start_ms, b.text])).toEqual([[3598000, 'Before the hour.'], [3601000, 'After the hour.'], [3605000, 'After the hour.']]);
+});
+
+test('an age check in another language or under its own status is not a bot check', async () => {
+  const german = response({ status: 'LOGIN_REQUIRED', reason: 'Melde dich an, um dein Alter zu bestätigen' }) as any;
+  german.microformat.playerMicroformatRenderer.isFamilySafe = false;
+  expect((await read(watch(german))).error).toContain('auth wall: age_check');
+  expect((await read(watch(response({ status: 'AGE_CHECK_REQUIRED', reason: 'x' })))).error).toContain('auth wall: age_check');
+  expect((await read(watch(response({ status: 'CONTENT_CHECK_REQUIRED', reason: 'x' })))).error).toContain('auth wall: content_check');
 });

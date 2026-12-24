@@ -160,8 +160,8 @@ An item contract also needs:
   exact time; keys are `<site>:<kind>:<id>`;
   `listing` is `full` or `feed` (say `feed` unless the pages name every item in scope).
 - On a page, `stop_reason` and `account` (`crates/rzn_contracts/src/listing.rs`, below).
-- `workflows/<system>/describe.json`: the family's `rzn.describe/v2`, naming workflows of that
-  family as `list_tool` and `get_tool`.
+- In a family with a listing (`rzn.items/v2`), `workflows/<system>/describe.json`: the family's
+  `rzn.describe/v2`, naming workflows of that family as `list_tool` and `get_tool`.
 
 Every page says how it ended. `continue` carries `next_cursor` (the listing's `cursor` input) and
 nothing else does. `exhausted` means the site showed its end; a scroll or item bound is `limit`, a
