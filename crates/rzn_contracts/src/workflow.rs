@@ -857,6 +857,22 @@ impl SideEffectClass {
     }
 }
 
+/// Whether a workflow with these side-effect classes only reads, so that running it again changes
+/// nothing: it names a read, and nothing else but what a read needs. Any other name, a new or
+/// misspelt one too, counts as a write. `auth` is a sign-in the workflow uses, not one it makes.
+/// `extension/src/fleet/contract.ts` has the same rule; `job_fixtures/only_reads.json` tests both.
+pub fn only_reads<'a>(classes: impl IntoIterator<Item = &'a str>) -> bool {
+    let mut reads = false;
+    for class in classes {
+        match class {
+            "read_only" | "external_read" => reads = true,
+            "network_access" | "browser_state" | "auth" => {}
+            _ => return false,
+        }
+    }
+    reads
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Default)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(rename_all = "snake_case")]

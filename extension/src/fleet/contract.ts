@@ -167,3 +167,12 @@ export function parseFleetError(body: string): FleetError | null {
 
 export * from './jobContract';
 export { manifestContentHash } from './manifestHash';
+
+const READS: unknown[] = ['read_only', 'external_read'];
+const HARMLESS: unknown[] = [...READS, 'network_access', 'browser_state', 'auth'];
+
+/** `rzn_contracts::workflow::only_reads`: a manifest's `side_effects` name a read and nothing that may write. */
+export function onlyReads(sideEffects: unknown): boolean {
+  const classes = Array.isArray(sideEffects) ? sideEffects.map(effect => effect?.class ?? effect) : [];
+  return classes.some(name => READS.includes(name)) && classes.every(name => HARMLESS.includes(name));
+}

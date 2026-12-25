@@ -180,8 +180,8 @@ So the build runs the Rust runner over the `execute_step` dispatcher and does no
   it stays in session storage until the server takes it, is posted again after each check-in while
   the lease lasts, and a 409 is dropped. A worker that restarts with a job on record posts the
   helper's restart result (aborted, `browser_unavailable`), so the job is requeued unspent.
-  Handed back to the same browser, it runs again only when its manifest declares its effects and
-  none is a write, and the job is not single-delivery. A
+  Handed back to the same browser, it runs once more only when its manifest only reads
+  (`onlyReads` in `fleet/contract.ts`, the helper's rule too) and it is not single-delivery. A
   `chrome.runtime.getPlatformInfo` call every 20 s keeps the worker awake during a job.
 - `extension/src/fleet/gate.ts`: one holder, `server:<job_id>` or `local:<session_id>`, each with a
   lease, mirrored to session storage. A local run's step (native `execute_step`) takes or renews a
