@@ -2,6 +2,8 @@ import { switchedOn } from '../capture';
 import { avatar, mark, markSvg } from './brand';
 import { friendly } from './errors';
 import { rpc } from './rpc';
+import { standaloneCall } from '../dashboard/account/standalone';
+import { loginWallsBanner } from '../dashboard/account/accounts';
 
 export type Snapshot = {
   supervisor_version:string; native_host_connected:boolean; extension_connected:boolean; paused:boolean;
@@ -9,11 +11,13 @@ export type Snapshot = {
   fleet:Record<string, unknown>|null;
   recent_runs:unknown[]; flagged_workflows:number;
 };
-/** `account.status` for this browser profile: its own device and loop. */
+/** The helper's `account.status`: the sign-in saved pages go out with. */
 export type Account = { signed_in:boolean; user_email?:string|null; user_id?:string|null; server_url?:string|null; fleet?:{ state?:string }|null };
+/** The extension's own `account.status`: whether this browser is connected, and sites waiting for a sign-in. */
+export type OwnAccount = { signed_in:boolean; user_email?:string|null; user_id?:string|null; server_url?:string|null; fleet?:{ state?:string; login_walls?:string[] }|null };
 export type Settings = { capture_sites?:string[]; capture_index?:string; server_url?:string };
 /** Everything the popup shows: the helper's snapshot, the account, settings and the active tab's site. */
-export type PopupState = { snapshot:Snapshot; account:Account; settings:Settings; site:string|null; icon?:string|null };
+export type PopupState = { snapshot:Snapshot; account:Account; own?:OwnAccount|null; settings:Settings; site:string|null; icon?:string|null };
 
 const esc=(value:unknown)=>String(value??'').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]!));
 const DEFAULT_SERVER='https://app.rzn.ai';
@@ -46,24 +50,30 @@ function siteCard(state:PopupState):string{
   return `<section class="card site"><span class="label">This site</span><div class="row">${siteIcon(site,state.icon)}<label class="site-name" for="capture-switch"><span class="site-host">${esc(site)}</span>${via}</label><input id="capture-switch" class="switch" type="checkbox" role="switch" ${on?'checked':''} aria-describedby="capture-help"></div><p id="capture-help" class="quiet">${on?where:'Off. Nothing from this site leaves your browser.'}</p></section>`;
 }
 
-function notices(snapshot:Snapshot):string{
+function notices(snapshot:Snapshot,own:PopupState['own']):string{
   const running=snapshot.now_running?`<section class="notice"><p>${snapshot.now_running.origin === 'agent' ? 'Agent session' : 'RZN is working in a background window.'}</p><button id="stop" class="quiet">Stop</button></section>`:'';
-  return running;
+  return loginWallsBanner(own?.fleet?.login_walls??[],'notice')+running;
 }
 
 export function popupHtml(state:PopupState):string{
   const {account}=state;
-  if(!account.signed_in)return signedOutHtml;
-  const who=account.user_email||account.user_id||'your account';
-  const stopped=String(account.fleet?.state||'').startsWith('stopped');
-  const status=stopped?'<span class="chip bad">Signed out from the app</span>':'<span class="chip ok">Connected</span>';
-  const server=(account.server_url||state.settings.server_url||DEFAULT_SERVER).replace(/\/+$/,'');
-  return `${header}<main><section class="account">${avatar(who)}<div class="account-text"><span class="label">Signed in as</span><span class="who" title="${esc(who)}">${esc(who)}</span></div>${status}</section>${siteCard(state)}${notices(state.snapshot)}<a class="button primary wide" id="open-rzn" href="${esc(server)}" target="_blank" rel="noopener">Open RZN</a></main>`;
+  const own=state.own;
+  if(!account.signed_in&&!own?.signed_in)return signedOutHtml;
+  const holder=own?.signed_in?own:account;
+  const who=holder.user_email||holder.user_id||'your account';
+  // The helper's device goes inactive on the server because it never checks in; that says nothing
+  // about this browser. A removed device does: the extension forgets its own when it hears.
+  const loop=own?.fleet?.state;
+  const removed=loop==='stopped_revoked'||(!own?.signed_in&&account.fleet?.state==='stopped_revoked');
+  const status=removed?'<span class="chip bad">Signed out from the app</span>':loop==='stopped_dormant'?'<span class="chip warn">Inactive</span>':'<span class="chip ok">Connected</span>';
+  const server=(holder.server_url||state.settings.server_url||DEFAULT_SERVER).replace(/\/+$/,'');
+  return `${header}<main><section class="account">${avatar(who)}<div class="account-text"><span class="label">Signed in as</span><span class="who" title="${esc(who)}">${esc(who)}</span></div>${status}</section>${account.signed_in?siteCard(state):''}${notices(state.snapshot,own)}<a class="button primary wide" id="open-rzn" href="${esc(server)}" target="_blank" rel="noopener">Open RZN</a></main>`;
 }
 
-export function bindPopupActions(root:ParentNode,state:PopupState,refresh:()=>void|Promise<void>,call=rpc):void{
+export function bindPopupActions(root:ParentNode,state:PopupState,refresh:()=>void|Promise<void>,call=rpc,own=standaloneCall):void{
   // A site icon that fails to load falls back to the letter underneath it.
   root.querySelector('.avatar img')?.addEventListener('error',event=>(event.target as HTMLElement).remove());
+  root.querySelectorAll?.('[data-site-cleared]').forEach(button=>button.addEventListener('click',()=>{void own('account.site_cleared',{system:(button as HTMLElement).dataset.siteCleared}).then(refresh);}));
   root.querySelector('#stop')?.addEventListener('click',()=>{void call('runs.cancel',{run_id:state.snapshot.now_running?.run_id}).then(refresh);});
   root.querySelector('#capture-switch')?.addEventListener('change',async event=>{
     const input=event.target as HTMLInputElement;const site=state.site;if(!site)return;

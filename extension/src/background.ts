@@ -7140,6 +7140,7 @@ if (!RZN_STANDALONE_FIXTURE && chrome.alarms?.onAlarm?.addListener) {
             { timeoutMs: 10_000 },
           );
           if (!response?.success) throw new Error(response?.error || 'No supervisor response');
+          await fleet.noteHelperPause(response.result?.paused === true);
           await updateAutomationBadge(response.result);
         } catch {
           await updateAutomationBadge(null);
@@ -7533,6 +7534,11 @@ const fleet = installFleet({
     if (!nativePort) return null;
     const response: any = await callNativeHostControl('supervisor_rpc', { method: 'account.status', params: { browser_instance_id: browserInstanceId } }, { timeoutMs: 5_000 });
     return response?.success ? response.result : null;
+  },
+  helperPause: async (paused) => {
+    if (!nativePort) return false;
+    const response: any = await callNativeHostControl('supervisor_rpc', { method: paused ? 'automation.pause' : 'automation.resume', params: { cancel_current: false } }, { timeoutMs: 5_000 });
+    return response?.success === true;
   },
 });
 let cachedQueueId: string | undefined;

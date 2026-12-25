@@ -6,7 +6,7 @@ import { authorizeUrl, codeFrom, pkce, redirectUri, serverUrl, waitForCode } fro
 import { TestElement, TestRoot, route } from '../testDom';
 
 const defaults = { cloud: false, local: true };
-const signedIn = { signed_in: true, enrolled: true, user_email: 'me@example.com', user_id: 'u1', device_id: 'dev-1', device_name: 'mac', server_url: 'https://app.rzn.ai', fleet: { state: 'polling', last_poll_ms: 1 }, sources: defaults };
+const signedIn = { signed_in: true, enrolled: true, user_email: 'me@example.com', user_id: 'u1', device_id: 'dev-1', device_name: 'mac', server_url: 'https://app.rzn.ai', fleet: { state: 'online', last_check_in_ms: 1 }, sources: defaults };
 
 describe('Account tab', () => {
   afterEach(() => vi.unstubAllGlobals());
@@ -183,6 +183,19 @@ describe('Account tab, why this browser takes no workflows', () => {
     expect(root.innerHTML).not.toContain('data-jobs-state');
     for (const { message } of Object.values(JOBS_STATES)) expect(message).not.toMatch(/fleet|job|enrol|device id/i);
     dispose();
+  });
+
+  it('paused has a Resume button, and only then', async () => {
+    const root = new TestRoot(); const button = new TestElement(); root.children.set('[data-resume]', button);
+    const call: any = vi.fn(async (method: string): Promise<any> => method === 'account.status' ? { ...signedIn, sources: { cloud: true, local: true }, paused: true, fleet_jobs: JOBS_STATES.paused } : { ok: true });
+    const dispose = await mountAccount(root as any, call, route('account'));
+    expect(root.innerHTML).toContain('data-resume');
+    await button.fire('click');
+    expect(call).toHaveBeenCalledWith('account.set_paused', { paused: false });
+    dispose();
+    const other = new TestRoot();
+    const done = await mountAccount(other as any, vi.fn(async () => ({ ...signedIn, sources: { cloud: true, local: true }, paused: false })) as any, route('account'));
+    expect(other.innerHTML).not.toContain('data-resume'); done();
   });
 
   it('a site waiting for a sign-in is named, and I\'ve signed in reports it', async () => {

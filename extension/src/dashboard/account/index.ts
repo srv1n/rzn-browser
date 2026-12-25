@@ -18,10 +18,10 @@ import { accountsCard, loginWallsBanner, newAccountsView, wireAccounts, type Fle
 type SignIn = (server: string, call: RpcClient) => Promise<unknown>;
 
 /** `jobs`: whether this browser takes workflows and why not (fleet/boot.ts `JOBS_STATES`). */
-function sourcesCard(sources: SourceSettingsView, signedIn: boolean, jobs?: FleetJobsState): string {
+function sourcesCard(sources: SourceSettingsView, signedIn: boolean, jobs?: FleetJobsState, paused = false): string {
   const cloud = sources.cloud;
   const cloudControl = signedIn ? `<div class="device-row"><div class="device-text"><b data-cloud-state>${cloud ? 'Taking cloud workflows' : 'Cloud workflows are off'}</b><p class="muted small">Accept workflows from RZN in this browser. When off, the browser still checks in.</p></div><button class="${cloud ? 'secondary' : 'primary'}" data-cloud-source>${cloud ? 'Stop taking workflows' : 'Take workflows'}</button></div>` : '';
-  return `<div class="card" data-source-settings><div class="card-head"><h2>Workflow sources</h2></div>${jobs && !jobs.taking ? `<p data-jobs-state role="status">${esc(jobs.message)}</p>` : ''}${cloudControl}<label class="check"><input type="checkbox" data-local-source ${sources.local ? 'checked' : ''}> <b>Allow local workflows</b></label><p class="muted small">Accept workflows started from the command line on this computer.</p></div>`;
+  return `<div class="card" data-source-settings><div class="card-head"><h2>Workflow sources</h2></div>${jobs && !jobs.taking ? `<p data-jobs-state role="status">${esc(jobs.message)}</p>` : ''}${paused ? '<button class="primary" data-resume>Resume</button>' : ''}${cloudControl}<label class="check"><input type="checkbox" data-local-source ${sources.local ? 'checked' : ''}> <b>Allow local workflows</b></label><p class="muted small">Accept workflows started from the command line on this computer.</p></div>`;
 }
 
 /**
@@ -62,7 +62,7 @@ export async function mountAccount(root: HTMLElement, call: RpcClient, _route: D
     const selfUpdate = account.self_update?.manual ? `<div data-self-update class="banner warn" role="status"><p><b>Update RZN.</b> RZN ${esc(account.self_update.manual)} is out, and this browser can't update itself. Get it from the join page, replace the rzn-extension folder, then press Reload on the Extensions page.</p><a class="button primary" data-self-update-link href="https://app.rzn.ai/join" target="_blank" rel="noopener">Update RZN</a></div>` : '';
     const error = message || account.notice ? `<p data-error class="alert bad" role="alert">${esc(message || account.notice)}</p>` : '';
     const who = account.user_email || account.user_id || '';
-    const sources = account.sources ? sourcesCard(account.sources, account.signed_in === true && !stopped, account.fleet_jobs) : '';
+    const sources = account.sources ? sourcesCard(account.sources, account.signed_in === true && !stopped, account.fleet_jobs, account.paused === true) : '';
     let html: string;
     if (!account.signed_in && account.machine_signed_in) {
       // Signed in to RZN, but this browser's device was removed in the app (fleet/boot.ts forgets it).
@@ -102,6 +102,10 @@ ${sources}${pool ? poolAccountCard(pool) : ''}${fa ? accountsCard(fa, view) : ''
     cloudButton?.addEventListener('click', () => setSource('cloud', account.sources?.cloud !== true, cloudButton));
     const localBox = root.querySelector<HTMLInputElement>('[data-local-source]');
     localBox?.addEventListener('change', () => setSource('local', localBox.checked, localBox, () => { localBox.checked = account.sources?.local !== false; }));
+    root.querySelector('[data-resume]')?.addEventListener('click', async () => {
+      try { await call('account.set_paused', { paused: false }); await render(); }
+      catch (cause) { await render(`Couldn't resume. ${friendly(cause, 'RZN account').line}`); }
+    });
     root.querySelector('[data-sign-in]')?.addEventListener('click', async () => {
       busy = true;
       try { if (account.enrolled) await call('account.sign_out', {}); await startSignIn(server, call); busy = false; await render(); }

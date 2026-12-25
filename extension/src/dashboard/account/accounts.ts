@@ -57,8 +57,8 @@ function row(system: string, whoami: boolean, held: AddedAccount | undefined, vi
 }
 
 /** Sites RZN paused until the person signs in there again. */
-export const loginWallsBanner = (systems: string[]): string => systems.map(system =>
-  `<div class="banner warn" data-login-wall role="status"><p><b>Sign in to ${esc(label(system))}</b> in this browser so RZN can carry on there.</p><button data-site-cleared="${esc(system)}">I've signed in</button></div>`).join('');
+export const loginWallsBanner = (systems: string[], look = 'banner warn'): string => systems.map(system =>
+  `<div class="${look}" data-login-wall role="status"><p><b>Sign in to ${esc(label(system))}</b> in this browser so RZN can carry on there.</p><button data-site-cleared="${esc(system)}">I've signed in</button></div>`).join('');
 
 /** The disclaimer, the daily-re-check line, every row, and the typeahead. */
 export function accountsCard(fa: FleetAccounts, view: AccountsView, disclaimer = true): string {

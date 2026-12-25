@@ -2,7 +2,7 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import { mountSettings, siteEntry } from '.';
 import { TestElement, TestRoot, route } from '../testDom';
 
-const stored = { run_retention_count: 500, run_retention_days: 30, notifications_enabled: true, notify_on: 'all', fleet_keep_window_on_failure: false, capture_sites: ['example.com'], capture_index: 'my-index' };
+const stored = { run_retention_count: 500, run_retention_days: 30, notifications_enabled: true, notify_on: 'all', fleet_keep_window_on_failure: true, capture_sites: ['example.com'], capture_index: 'my-index' };
 const helper = (settings: any) => vi.fn(async (method: string): Promise<any> => method === 'account.status' ? { device_id: 'dev-1', server_url: 'https://app.rzn.ai' } : method === 'status.snapshot' ? { supervisor_version: '1.2.3', paused: false } : settings());
 
 describe('Settings tab DOM', () => {
@@ -18,7 +18,7 @@ describe('Settings tab DOM', () => {
     expect(main).toContain('data-site-list'); expect(main).toContain('name="capture_index"');
     expect(main).not.toMatch(/fleet|automation|workflow|server|job|token|log/i);
     expect(advanced).toContain('name="capture_source" placeholder="main" value="main"');
-    for (const text of ['name="server_url"', 'name="capture_source"', 'Retention days', 'Failures only', 'Poll interval', 'dev-1', '1.2.3', 'href="#runs"', 'href="#workflows"', 'href="#logs"', 'data-pause']) expect(advanced).toContain(text);
+    for (const text of ['name="server_url"', 'name="capture_source"', 'Retention days', 'Poll interval', 'dev-1', '1.2.3', 'href="#runs"', 'href="#workflows"', 'href="#logs"', 'data-pause']) expect(advanced).toContain(text);
   });
 
   // A mounted page with the add box, its button, the site list and a card note wired up.
@@ -67,7 +67,7 @@ describe('Settings tab DOM', () => {
 
   it('saves a field on change and shows the error inline when the save fails', async () => {
     const days = input({ name: 'run_retention_days', type: 'number', value: '30' });
-    const notify = input({ name: 'notifications_enabled', type: 'checkbox', checked: true });
+    const notify = input({ name: 'fleet_keep_window_on_failure', type: 'checkbox', checked: true });
     let reads = 0; const page = await mounted(() => { if (reads++ === 0) return stored; throw new Error('disk full'); }, [days, notify]);
     await days.fire('change'); await page.settled();
     expect(page.sets()).toEqual([]); // unchanged value: nothing to save
@@ -76,7 +76,7 @@ describe('Settings tab DOM', () => {
     expect(page.note.textContent).toBe("Couldn't save. disk full");
     expect(page.note.className).toBe('save-note error');
     notify.checked = false; await notify.fire('change'); await page.settled();
-    expect(page.sets().slice(-1)[0]).toEqual({ notifications_enabled: false });
+    expect(page.sets().slice(-1)[0]).toEqual({ fleet_keep_window_on_failure: false });
     expect(notify.checked).toBe(true); // rolled back to what the helper holds
   });
 
@@ -97,6 +97,36 @@ describe('Settings tab DOM', () => {
     expect(siteEntry(' https://News.Example.com:8443/a?b ')).toBe('news.example.com');
     expect(siteEntry('lambda.ai/')).toBe('lambda.ai');
     expect(siteEntry('  ')).toBe('');
+  });
+});
+
+describe('Settings: Pause tasks in this browser', () => {
+  const mountWith = async (set: () => any, account: any = {}) => {
+    const root = new TestRoot(); root.children.set('[data-settings]', new TestElement());
+    const note = new TestElement(); const box = new TestElement(new Map([['__closest', new TestElement(new Map([['[data-save-note]', note]]))]]));
+    root.children.set('[data-pause]', box);
+    const own: any = vi.fn(async (method: string) => method === 'account.set_paused' ? set() : method === 'account.status' ? account : {});
+    await mountSettings(root as any, helper(() => stored), route('settings'), { own });
+    return { root, box, note, own };
+  };
+
+  it('saves in the extension, which holds the claim, and shows what it holds', async () => {
+    const { root, box, note, own } = await mountWith(() => ({ helper: true }), { paused: true, fleet: { last_check_in_ms: Date.now() - 5_000 } });
+    expect(root.innerHTML).toContain('data-pause type="checkbox" checked');
+    expect(root.innerHTML).toMatch(/Last check-in<\/dt><dd>\ds ago/);
+    expect(root.innerHTML).not.toMatch(/Notify on|Show notifications for remote tasks/);
+    box.checked = true; await box.fire('change');
+    expect(own).toHaveBeenCalledWith('account.set_paused', { paused: true });
+    expect(note.textContent).toBe('Saved');
+  });
+
+  it('says so when the helper did not follow, and puts the box back when nothing was saved', async () => {
+    const half = await mountWith(() => ({ helper: false }));
+    half.box.checked = true; await half.box.fire('change');
+    expect(half.box.checked).toBe(true); expect(half.note.textContent).toContain('still run');
+    const failed = await mountWith(() => { throw new Error('disk full'); });
+    failed.box.checked = true; await failed.box.fire('change');
+    expect(failed.box.checked).toBe(false); expect(failed.note.textContent).toContain('disk full');
   });
 });
 

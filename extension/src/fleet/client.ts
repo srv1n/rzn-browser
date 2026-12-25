@@ -44,6 +44,8 @@ export type FleetClientStatus =
 /** What the Account page shows. Persisted so a restarted service worker keeps a stop. */
 export interface FleetClientState {
   status: FleetClientStatus;
+  /** The server's answer to the last failed check-in; null when it gave none. */
+  httpStatus: number | null;
   /** Visible reason for a stop or a backoff. */
   reason: string | null;
   lastCheckInMs: number | null;
@@ -56,6 +58,7 @@ export interface FleetClientState {
 
 const INITIAL_STATE: FleetClientState = {
   status: 'idle',
+  httpStatus: null,
   reason: null,
   lastCheckInMs: null,
   failures: 0,
@@ -197,7 +200,7 @@ export function createFleetClient(deps: FleetClientDeps): FleetClient {
         throw new StopError(err.code);
       }
     }
-    if (!response.ok) throw new Error(`poll status ${response.status}`);
+    if (!response.ok) throw new PollStatusError(response.status);
     return (await response.json()) as FleetPollResponse;
   }
 
@@ -285,6 +288,7 @@ export function createFleetClient(deps: FleetClientDeps): FleetClient {
       return patch({
         status: 'backoff',
         reason: 'check-in failed',
+        httpStatus: error instanceof PollStatusError ? error.status : null,
         failures,
         nextAttemptMs: now() + delay,
       });
@@ -373,6 +377,12 @@ export function createFleetClient(deps: FleetClientDeps): FleetClient {
     },
     fetchManifest,
   };
+}
+
+class PollStatusError extends Error {
+  constructor(readonly status: number) {
+    super(`poll status ${status}`);
+  }
 }
 
 class StopError extends Error {

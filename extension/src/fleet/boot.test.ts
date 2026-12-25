@@ -499,7 +499,9 @@ describe('whether this browser takes workflows, for the bridge hello and the Acc
     const poll = (body: any) => () => new Response(JSON.stringify(body), { status: 200 });
     for (const [reply, said] of [
       [poll({ device_status: 'active', min_extension_version: '999.0.0' }), JOBS_STATES.update_needed],
-      [() => new Response('', { status: 503 }), JOBS_STATES.offline],
+      [() => { throw new TypeError('Failed to fetch'); }, JOBS_STATES.offline],
+      [() => new Response('', { status: 401 }), JOBS_STATES.refused],
+      [() => new Response('', { status: 503 }), JOBS_STATES.server_error],
       [poll({ device_status: 'revoked' }), JOBS_STATES.removed],
       [poll({ device_status: 'dormant' }), JOBS_STATES.inactive],
     ] as const) {
@@ -508,6 +510,74 @@ describe('whether this browser takes workflows, for the bridge hello and the Acc
       expect(boot.jobsState()).toEqual(said);
       expect((await status(boot)).fleet_jobs).toEqual(said);
     }
+  });
+
+  describe('Pause tasks in this browser', () => {
+    const pause = (boot: any, paused: boolean) => boot.handleMessage({ method: 'account.set_paused', params: { paused } }, OWN_PAGE).then((r: any) => r.result);
+    const cloudKv = async (cloud: boolean) => { const kv = new MemoryKeyValueStore(); await kv.set('sources.cloud', cloud); return kv; };
+
+    it('asks for no job while paused, with no helper and after a worker restart, and asks again once resumed', async () => {
+      const kv = await cloudKv(true);
+      const first = await jobBoot({ kv, localJobs: true });
+      await first.boot.client.checkIn();
+      expect(await pause(first.boot, true)).toEqual({ paused: true, helper: false });
+      await first.boot.client.checkIn();
+      expect(first.bodies.map((b) => b.max_jobs)).toEqual([1, 0]);
+
+      const second = await jobBoot({ kv, localJobs: true });
+      await second.boot.ready;
+      expect(second.boot.jobsState()).toEqual(JOBS_STATES.paused);
+      await second.boot.client.checkIn();
+      expect(await status(second.boot)).toMatchObject({ paused: true, sources: { cloud: true }, fleet_jobs: JOBS_STATES.paused });
+      await pause(second.boot, false);
+      await second.boot.client.checkIn();
+      expect(second.bodies.map((b) => b.max_jobs)).toEqual([0, 1]);
+      expect(second.boot.jobsState()).toEqual(JOBS_STATES.taking);
+    });
+
+    it('a job handed out as the pause lands is not started', async () => {
+      const wholeJob = vi.fn();
+      const kv = await cloudKv(true);
+      const { boot } = await jobBoot({ kv, localJobs: true, wholeJob, fetch: (async (url: string) => {
+        if (!url.endsWith('/poll')) return Response.json({ ok: true });
+        await pause(boot, true);
+        return Response.json({ device_status: 'active', jobs: [{ job_id: 'j1', workflow_id: 'fixture/read', workflow_hash: 'h', lane: 'mine', params: {}, lease_expires_at_ms: Date.now() + 60_000 }] });
+      }) as unknown as typeof fetch });
+      await boot.client.checkIn();
+      // A job that was let in starts a moment after the check-in.
+      await new Promise((resolve) => setTimeout(resolve, 50));
+      expect(wholeJob).not.toHaveBeenCalled();
+    });
+
+    it('resuming leaves Take workflows off when it was off', async () => {
+      const { boot, bodies } = await jobBoot({ kv: await cloudKv(false), localJobs: true });
+      await pause(boot, true);
+      await pause(boot, false);
+      expect(boot.jobsState()).toEqual(JOBS_STATES.switched_off);
+      await boot.client.checkIn();
+      expect(bodies[0].max_jobs).toBe(0);
+    });
+
+    it("the helper's own pause holds too, and one resumed while the helper was away is passed on", async () => {
+      let connected = true;
+      const told: boolean[] = [];
+      const { boot } = await jobBoot({ kv: await cloudKv(true), localJobs: true, helperPause: async (paused) => { if (connected) told.push(paused); return connected; } });
+      await boot.noteHelperPause(true);
+      expect(boot.jobsState()).toEqual(JOBS_STATES.paused);
+      expect(await pause(boot, false)).toEqual({ paused: false, helper: true });
+      expect(boot.jobsState()).toEqual(JOBS_STATES.taking);
+      await pause(boot, true);
+      connected = false;
+      await pause(boot, false);
+      connected = true;
+      await boot.noteHelperPause(true);
+      expect(told).toEqual([false, true, false]);
+      expect(boot.jobsState()).toEqual(JOBS_STATES.taking);
+      await boot.noteHelperPause(true);
+      expect(boot.jobsState()).toEqual(JOBS_STATES.paused);
+      await boot.noteHelperPause(false);
+      expect(boot.jobsState()).toEqual(JOBS_STATES.taking);
+    });
   });
 
   it('a login wall is listed until the person reports it, and the next check-in tells the server', async () => {

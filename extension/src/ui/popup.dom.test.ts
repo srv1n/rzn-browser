@@ -29,6 +29,30 @@ describe('popup states', () => {
     expect(parent).toContain('via example.com'); expect(parent).toContain('Choose where pages go');
   });
 
+  it('says whether this browser is connected from the extension, not from the helper\'s device', () => {
+    const own = (fleet: any, signed_in = true) => ({ own: { signed_in, user_email: 'own@example.com', fleet } });
+    const dormantHelper = { account: { ...signedIn, fleet: { state: 'stopped_dormant' } } };
+    const fine = popupHtml(state({ ...dormantHelper, ...own({ state: 'online' }) }));
+    expect(fine).toContain('Connected'); expect(fine).not.toContain('Signed out from the app'); expect(fine).toContain('own@example.com');
+    expect(popupHtml(state({ ...dormantHelper, own: null }))).toContain('Connected');
+    expect(popupHtml(state(own({ state: 'stopped_dormant' })))).toContain('Inactive');
+    expect(popupHtml(state(own({ state: 'stopped_revoked' }, false)))).toContain('Signed out from the app');
+    // Saving pages needs the helper's sign-in: without it the site switch would promise too much.
+    const extensionOnly = popupHtml(state({ account: { signed_in: false }, ...own({ state: 'online' }) }));
+    expect(extensionOnly).toContain('Connected'); expect(extensionOnly).not.toContain('capture-switch');
+    expect(popupHtml(state({ account: { signed_in: false }, own: { signed_in: false } }))).toContain('Welcome to RZN');
+  });
+
+  it('a site waiting for a sign-in shows, and is cleared in the extension', async () => {
+    const view = state({ own: { signed_in: true, fleet: { state: 'online', login_walls: ['linkedin'] } } });
+    expect(popupHtml(view)).toContain('Sign in to LinkedIn');
+    const wall = Object.assign(new ElementStub(), { dataset: { siteCleared: 'linkedin' } });
+    const own: any = vi.fn().mockResolvedValue({});
+    bindPopupActions(rootWith({}, [wall]), view, vi.fn(), vi.fn() as any, own);
+    wall.listeners.click({});
+    expect(own).toHaveBeenCalledWith('account.site_cleared', { system: 'linkedin' });
+  });
+
   it('never shows automation words', () => {
     const busy = popupHtml(state({ snapshot: { ...snapshot, now_running: { run_id: 'r', workflow_id: 'x/open' }, fleet: {} }, account: { ...signedIn, fleet: { state: 'catalog_sync' } } }));
     for (const html of [busy, popupHtml(state({ site: null })), problemHtml(new SupervisorUnreachable('x')), problemHtml(new Error('x'))]) {

@@ -374,6 +374,9 @@ test.describe('with the desktop helper connected and enrolled', () => {
     await new Promise((resolve) => setTimeout(resolve, 8_000));
     expect(helperPolls()).toEqual([]);
     expect(server.queue.map((job) => job.job_id)).toEqual(['job_h1']);
+    // What makes a helper from before WAS-T-0052 step aside, signed in or not.
+    const [target] = (await call(['browser', 'targets', '--app-base', fx.appBase])).targets;
+    expect(target.claims_fleet_jobs).toBe(true);
   });
 
   test('fleet status says why this browser takes no jobs', async () => {
@@ -394,5 +397,30 @@ test.describe('with the desktop helper connected and enrolled', () => {
     expect(result.body.run_result.output.items.map((i: any) => i.key)).toEqual(['reddit:thread:aaa111', 'reddit:thread:bbb222']);
     expect(server.seen).toContain('/v1/fleet/poll fld_test');
     expect(helperPolls()).toEqual([]);
+  });
+
+  test('Pause tasks in this browser holds the next job and the helper, Resume lets it run', async () => {
+    test.setTimeout(90_000);
+    const page = await fx.context.newPage();
+    await page.goto(fx.extensionOrigin + 'popup.html');
+    const setPaused = (paused: boolean) => page.evaluate((paused) => chrome.runtime.sendMessage({
+      cmd: 'fleet_account', method: 'account.set_paused', params: { paused },
+    }), paused);
+    const helperPaused = async () => (await call(['supervisor', 'call', 'status.snapshot', '--app-base', fx.appBase])).paused;
+    expect(await setPaused(true)).toMatchObject({ success: true, result: { paused: true, helper: true } });
+    expect(await helperPaused()).toBe(true);
+    server.queue.push({
+      job_id: 'job_h2', workflow_id: 'reddit/listing', workflow_hash: LISTING_HASH, lane: 'mine',
+      params: { subreddit: 'NewParents', limit: 25 },
+      lease_expires_at_ms: Date.now() + 10 * 60_000, execution_deadline_seconds: 120,
+    });
+    for (let i = 0; i < 3; i++) await checkIn(fx.worker);
+    expect(server.polls.slice(-3).map((p) => p.max_jobs)).toEqual([0, 0, 0]);
+    expect(server.queue).toHaveLength(1);
+    expect(await setPaused(false)).toMatchObject({ success: true, result: { paused: false, helper: true } });
+    expect(await helperPaused()).toBe(false);
+    await expect.poll(async () => { await checkIn(fx.worker); return server.results.length; }, { timeout: 45_000 }).toBe(2);
+    expect(server.results[1].path).toBe('/v1/fleet/jobs/job_h2/result');
+    await page.close();
   });
 });

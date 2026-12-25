@@ -52,16 +52,14 @@ ${card('Email', 'RZN can email you when your browser stops working for it.', ema
 ${card('Save to index', 'Pages from the sites above go to this RZN index.', field('Index name', `<input name="capture_index" placeholder="my-index" value="${esc(current.capture_index || '')}" spellcheck="false">`, 'Use the name of an index you can write to, such as <b>reading</b>.'))}
 <details class="advanced" data-advanced><summary><span class="summary-text"><b>Advanced</b><span>Server, this browser's details, history and tools</span></span></summary>
 <div class="advanced-body">
-${card('This browser', '', `<dl class="facts"><dt>Device ID</dt><dd><code>${esc(account.device_id || '—')}</code></dd><dt>Server</dt><dd><code>${esc(account.server_url || '—')}</code></dd><dt>Last check-in</dt><dd>${relativeTime(account.fleet?.last_poll_ms)}</dd><dt>Helper version</dt><dd><code>${esc(snapshot.supervisor_version || '—')}</code></dd></dl>`)}
+${card('This browser', '', `<dl class="facts"><dt>Device ID</dt><dd><code>${esc(account.device_id || '—')}</code></dd><dt>Server</dt><dd><code>${esc(account.server_url || '—')}</code></dd><dt>Last check-in</dt><dd>${relativeTime(account.fleet?.last_check_in_ms)}</dd><dt>Helper version</dt><dd><code>${esc(snapshot.supervisor_version || '—')}</code></dd></dl>`)}
 ${card('Server and source', '', `<div class="stack">
 ${field('RZN server', `<input name="server_url" placeholder="https://app.rzn.ai" value="${esc(current.server_url || '')}">`, 'Empty uses https://app.rzn.ai. After changing it, sign in again on the Account page.')}
 ${field('Source', `<input name="capture_source" placeholder="main" value="${esc(current.capture_source || 'main')}">`, 'The pushed source inside the index; <b>main</b> is the index&#39;s first source. Every page read and batch sent is listed in <code>capture/activity.jsonl</code>.')}
 </div>`)}
 ${card('Remote tasks', '', `<div class="stack tight">
-<label class="check"><input data-pause type="checkbox" ${snapshot.paused ? 'checked' : ''}> Pause tasks in this browser</label>
+<label class="check"><input data-pause type="checkbox" ${account.paused ?? snapshot.paused ? 'checked' : ''}> Pause tasks in this browser</label>
 ${check('fleet_keep_window_on_failure', current.fleet_keep_window_on_failure, 'Keep the window open when a remote task fails')}
-${check('notifications_enabled', current.notifications_enabled, 'Show notifications for remote tasks')}
-<fieldset><legend>Notify on</legend><label class="check"><input type="radio" name="notify_on" value="all" ${current.notify_on === 'all' ? 'checked' : ''}> All runs</label><label class="check"><input type="radio" name="notify_on" value="failures_only" ${current.notify_on === 'failures_only' ? 'checked' : ''}> Failures only</label></fieldset>
 </div>`)}
 ${card('History', '', `<div class="pair">
 ${field('Runs to retain', `<input name="run_retention_count" type="number" min="10" max="10000" value="${esc(current.run_retention_count)}">`)}
@@ -141,7 +139,10 @@ ${card('Tools', '', `<p class="tools"><a href="#runs">Runs</a><a href="#workflow
   wireEmailAlerts(root, own, message => { if (emailBox) show(emailBox, message, true); });
   root.querySelector<HTMLInputElement>('[data-pause]')?.addEventListener('change', async event => {
     const input = event.target as HTMLInputElement;
-    try { await call(input.checked ? 'automation.pause' : 'automation.resume', { cancel_current: false }); }
-    catch { input.checked = !input.checked; }
+    try {
+      const { helper } = await own<any>('account.set_paused', { paused: input.checked });
+      if (helper) show(input, 'Saved', false);
+      else show(input, `Saved for tasks from RZN. The desktop helper did not answer, so tasks started on this computer ${input.checked ? 'still run' : 'may stay paused'}.`, true);
+    } catch (cause) { input.checked = !input.checked; show(input, `Couldn't save. ${friendly(cause, 'RZN settings').line}`, true); }
   });
 }

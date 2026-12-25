@@ -73,8 +73,20 @@ export const JOBS_STATES = {
   inactive: { taking: false, message: `${TAKES_NONE} it was inactive for too long. Sign in again on the RZN extension's Account page, then press Take workflows.` },
   update_needed: { taking: false, message: `${TAKES_NONE} its RZN extension is too old. Update the extension, then press Reload on the Extensions page.` },
   switched_off: { taking: false, message: `${TAKES_NONE} Take workflows is off. Press Take workflows on the RZN extension's Account page.` },
+  paused: { taking: false, message: `${TAKES_NONE} tasks are paused in this browser. Press Resume on the RZN extension's Account page.` },
   offline: { taking: false, message: `${TAKES_NONE} it can't reach RZN. Check the internet connection; it tries again by itself.` },
+  refused: { taking: false, message: `${TAKES_NONE} RZN did not accept its sign-in. Sign out on the RZN extension's Account page, then sign in again.` },
+  server_error: { taking: false, message: `${TAKES_NONE} RZN answered with an error. The problem is at RZN, not in this browser; it tries again by itself.` },
 } as const satisfies Record<string, FleetJobsState>;
+
+/**
+ * "Pause tasks in this browser". `own` is this browser's switch; `helper` is the desktop helper's
+ * pause as last seen, which also holds local runs; `resumeOwed`: the person resumed while the
+ * helper was away, so it is told when it is back. Kept apart from Take workflows, so resuming
+ * brings back what the person had.
+ */
+const PAUSE_KEY = 'sources.paused';
+const NOT_PAUSED = { own: false, helper: false, resumeOwed: false };
 
 type DeviceCredentials = Awaited<ReturnType<typeof account.getDeviceToken>>;
 
@@ -120,6 +132,8 @@ export interface FleetBootDeps {
    * claiming for it, so the extension does not also enroll.
    */
   helperAccountStatus?: (browserInstanceId: string) => Promise<any | null>;
+  /** Pauses or resumes the desktop helper too; false when it did not answer. */
+  helperPause?: (paused: boolean) => Promise<boolean>;
   /** Browser notifications when RZN needs the person (BFL-T-0044); none when absent. */
   notify?: Notifier;
   /** The server-held "email me if my browser stops working" choice; built from the device token when absent. */
@@ -142,6 +156,8 @@ export interface FleetBoot {
   queue?: SiteQueue;
   /** For the bridge hello and the Account page: does this browser take workflows, and why not. */
   jobsState(): FleetJobsState;
+  /** The helper's own pause, from its status: it holds server jobs here too. */
+  noteHelperPause(paused: boolean): Promise<void>;
   /** Resolves once `jobsState()` reflects the stored device (read at worker start). */
   ready: Promise<void>;
   /**
@@ -178,6 +194,31 @@ export function createFleetBoot(deps: FleetBootDeps): FleetBoot {
       return (await sources.view())[source];
     } catch { return false; }
   };
+  const pauseState = async () => ({ ...NOT_PAUSED, ...(await deps.kv.get<Partial<typeof NOT_PAUSED>>(PAUSE_KEY)) });
+  const isPaused = async () => {
+    try {
+      const { own, helper } = await pauseState();
+      return own || helper;
+    } catch { return true; }
+  };
+  /** Saved here first, so it holds with no helper. Returns whether the helper followed. */
+  async function setPaused(paused: boolean): Promise<boolean> {
+    await deps.kv.set(PAUSE_KEY, { ...NOT_PAUSED, own: paused, resumeOwed: !paused });
+    const told = (await deps.helperPause?.(paused).catch(() => false)) ?? false;
+    if (told && !paused) await deps.kv.set(PAUSE_KEY, NOT_PAUSED);
+    await refreshJobsState();
+    return told;
+  }
+  async function noteHelperPause(paused: boolean): Promise<void> {
+    const held = await pauseState();
+    if (paused && held.resumeOwed) {
+      if (await deps.helperPause?.(false).catch(() => false)) await deps.kv.set(PAUSE_KEY, NOT_PAUSED);
+      return;
+    }
+    if (held.helper === paused && !held.resumeOwed) return;
+    await deps.kv.set(PAUSE_KEY, { ...held, helper: paused, resumeOwed: false });
+    await refreshJobsState();
+  }
   const dispatch = deps.jobDispatch;
   const queue = deps.wholeJob || dispatch || deps.localJobs ? createSiteQueue(gate, deps.kv, deps.now, {session}) : undefined;
   const wholeJob = dispatch && queue ? createFleetConsumer({
@@ -313,7 +354,7 @@ export function createFleetBoot(deps: FleetBootDeps): FleetBoot {
     getDeviceToken,
     getCredentials,
     claimJobs: jobs !== null,
-    canClaim: () => enabled("cloud"),
+    canClaim: async () => (await enabled("cloud")) && !(await isPaused()),
     accounts,
     // A scoped local job does not monopolize unrelated sites.
     isBusy: async () => {
@@ -347,14 +388,17 @@ export function createFleetBoot(deps: FleetBootDeps): FleetBoot {
   }
 
   async function readJobsState(): Promise<FleetJobsState> {
-    const { status } = await client.getState();
+    const { status, httpStatus } = await client.getState();
     if (status === 'stopped_revoked') return JOBS_STATES.removed;
     if (!(await deps.account.getDeviceToken())) return JOBS_STATES.signed_out;
     if (status === 'stopped_dormant') return JOBS_STATES.inactive;
     const held = await deps.kv.get<UpdateNotice>(UPDATE_NOTICE_KEY);
     if (updateNoticeFor({ min_extension_version: held?.minVersion }, deps.extensionVersion).updateNeeded) return JOBS_STATES.update_needed;
+    if (await isPaused()) return JOBS_STATES.paused;
     if (!(await enabled('cloud'))) return JOBS_STATES.switched_off;
-    return status === 'backoff' ? JOBS_STATES.offline : JOBS_STATES.taking;
+    if (status !== 'backoff') return JOBS_STATES.taking;
+    if (httpStatus === null) return JOBS_STATES.offline;
+    return httpStatus === 401 ? JOBS_STATES.refused : JOBS_STATES.server_error;
   }
   const refreshJobsState = async () => (jobsState = await readJobsState());
   // Read at construction, so the first ping after a worker restart already answers correctly.
@@ -430,6 +474,7 @@ export function createFleetBoot(deps: FleetBootDeps): FleetBoot {
     queue,
     localEnabled: () => enabled('local'),
     jobsState: () => jobsState,
+    noteHelperPause,
     ready,
     gateLocalMessage(cmd, sessionId, stepBudgetMs) {
       if (!sessionId) return null;
@@ -545,6 +590,12 @@ export function createFleetBoot(deps: FleetBootDeps): FleetBoot {
         if (!allowed.success) return allowed;
         return await siteCall(message.method, message.params ?? {});
       }
+      if (message?.method === 'account.set_paused') {
+        const allowed = await deps.account.handleMessage({ method: 'account.status' }, sender);
+        if (!allowed.success) return allowed;
+        const paused = message.params?.paused === true;
+        return { success: true, result: { paused, helper: await setPaused(paused) } };
+      }
       if (message?.method === 'account.site_cleared') {
         const allowed = await deps.account.handleMessage({ method: 'account.status' }, sender);
         if (!allowed.success) return allowed;
@@ -570,6 +621,7 @@ export function createFleetBoot(deps: FleetBootDeps): FleetBoot {
             ...(sources && {sources: await sources.view()}),
             fleet: { state: state.status, reason: state.reason, last_check_in_ms: state.lastCheckInMs, login_walls: await loginWalls() },
             ...(jobs && {fleet_jobs: await refreshJobsState()}),
+            paused: await isPaused(),
             accounts: (await accounts?.list()) ?? [],
             fleet_accounts: accounts ? { added: await accounts.added(), sites: await catalogSites(), setup_done: await accounts.setupDone() } : undefined,
             update_notice: notice,
