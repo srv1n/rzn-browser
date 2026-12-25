@@ -210,7 +210,7 @@ describe('Account tab, accounts the person adds', () => {
   it('lists the top sites each with Check and what it reads, and the beta disclaimer, reading nothing', async () => {
     const { root, call } = page(fleetAccounts());
     const dispose = await mountAccount(root as any, call, route('account'));
-    for (const text of ['data-check="x"', 'data-check="reddit"', 'data-check="linkedin"', 'Opens x.com in a background tab and reads only your account name', 'Nothing is checked on its own', 'data-site-pick', 'rzn-sites']) expect(root.innerHTML).toContain(text);
+    for (const text of ['data-check="x"', 'data-check="reddit"', 'data-check="linkedin"', 'Opens x.com in a background tab and reads only your account name', 'checks each account you added again once a day', 'data-site-pick', 'rzn-sites']) expect(root.innerHTML).toContain(text);
     expect(root.innerHTML).toMatch(SAME);
     expect(call.mock.calls.map(([m]: any) => m).filter((m: string) => m.includes('check_site'))).toEqual([]);
     dispose();
@@ -274,7 +274,7 @@ describe('Account tab, accounts the person adds', () => {
     const { root, call } = page(fleetAccounts({ added }));
     const remove = button(root, '[data-remove-site]', { removeSite: 'x' });
     const dispose = await mountAccount(root as any, call, route('account'));
-    for (const text of ['alice · checked', 'Confirm account', 'carol', 'signed out of LinkedIn', 'Sign in to LinkedIn', 'me · added by you, not checked', 'data-remove-site="bing"']) expect(root.innerHTML).toContain(text);
+    for (const text of ['alice · checked', 'Confirm account', 'carol', 'signed out of LinkedIn', 'Sign in to LinkedIn', 'me · added by you. RZN can\'t check this site yet', 'data-remove-site="bing"']) expect(root.innerHTML).toContain(text);
     await remove.fire('click');
     expect(call).toHaveBeenCalledWith('account.remove_site', { system: 'x' });
     dispose();

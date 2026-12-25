@@ -1,10 +1,10 @@
 // The accounts the person added (backend docs/plans/browser-fleet/extension-runner.md section 3.8).
 //
-// Nothing here reads a site on its own: a site is read only when the person presses Check, or when
-// they report in the app that they signed back in to a paused site (`force`, then the next
-// check-in reads that one site). There is no timed re-check (Sarav, 8 Dec 2026). Only added accounts
-// are reported in check-ins, so only they get jobs; a logout or a different handle found by that
-// read stops the site being reported.
+// A site is read when the person presses Check, when they report that they signed back in to a
+// paused site (`force`), and once a day while this browser takes workflows (`dailyChecks`,
+// WAS-T-0052 A5; before that there was no timed re-check). One site per check-in. Only added
+// accounts are read or reported, so only they get jobs; a logout or a different handle found by
+// a read stops the site being reported.
 
 import type { KeyValueStore } from './catalog';
 import { canonicalHandle, type AccountsSource } from './client';
@@ -12,6 +12,7 @@ import type { DeviceAccount } from './contract';
 
 export const ADDED_KEY = 'fleet.addedAccounts';
 export const SETUP_DONE_KEY = 'fleet.setupDone';
+const DAY_MS = 24 * 60 * 60 * 1000;
 /** The sites with a whoami workflow today, in the order the setup screen lists them. */
 export const TOP_SITES = [
   { system: 'x', label: 'X', host: 'x.com', login_url: 'https://x.com/i/flow/login' },
@@ -66,6 +67,8 @@ export interface AccountsListDeps {
   /** Runs the site's whoami through the gate: a handle, null for a login wall; throws `BusyError`, `NoWhoamiError` or any other failure. */
   runWhoami: (site: string) => Promise<string | null>;
   now?: () => number;
+  /** May this site be read on the daily timer now? Never when absent. */
+  dailyChecks?: (system: string) => Promise<boolean>;
   /** A re-check found an added account logged out. */
   onLoggedOut?: (system: string) => unknown;
   /** A re-check found another handle than the added one. */
@@ -138,21 +141,31 @@ export function createAccountsList(deps: AccountsListDeps): AccountsList {
     async finishSetup() {
       await deps.kv.set(SETUP_DONE_KEY, true);
     },
-    /** Reads only a site the person said they signed back in to, one per check-in; nothing on a timer. */
+    /** Reads one site: one the person signed back in to, else one not read for a day. */
     async refresh(busy) {
       if (busy) return;
-      const due = (await added()).find((a) => a.state !== 'confirm' && forced.has(a.system));
-      if (!due) return;
-      forced.delete(due.system);
-      let found: string | null;
-      try {
-        found = await deps.runWhoami(due.system);
-      } catch (error) {
-        // A busy browser is tried again at the next check-in; any other failure drops the request.
-        if (error instanceof BusyError) forced.add(due.system);
-        else await update(due.system, { last_attempt: now() });
-        return;
+      const open = (await added()).filter((a) => a.state !== 'confirm');
+      const asked = open.filter((a) => forced.has(a.system));
+      const daily = open.filter((a) => !forced.has(a.system) && Math.max(a.checked_at, a.last_attempt ?? 0) + DAY_MS <= now());
+      let due: AddedAccount | undefined;
+      let found: string | null = null;
+      for (const account of [...asked, ...daily]) {
+        const wasAsked = forced.delete(account.system);
+        if (!wasAsked && !(await deps.dailyChecks?.(account.system))) continue;
+        try {
+          found = await deps.runWhoami(account.system);
+          due = account;
+          break;
+        } catch (error) {
+          // The catalog can't read this site yet: the Account page says so, and it is no failure.
+          if (error instanceof NoWhoamiError) continue;
+          // A busy browser is tried again at the next check-in; any other failure waits a day.
+          if (!(error instanceof BusyError)) await update(account.system, { last_attempt: now() });
+          else if (wasAsked) forced.add(account.system);
+          return;
+        }
       }
+      if (!due) return;
       const handle = found === null ? null : canonicalHandle(due.system, found);
       if (handle === null) {
         await update(due.system, { state: 'logged_out', last_attempt: now() });
