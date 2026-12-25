@@ -56,6 +56,10 @@ function row(system: string, whoami: boolean, held: AddedAccount | undefined, vi
   return `<div class="site-account" data-site-row="${system}"><div class="device-row"><div class="device-text"><b>${esc(name)}</b>${state}</div>${check}${remove}</div>${outcomeLine(system, outcome)}${typed}</div>`;
 }
 
+/** Sites RZN paused until the person signs in there again. */
+export const loginWallsBanner = (systems: string[]): string => systems.map(system =>
+  `<div class="banner warn" data-login-wall role="status"><p><b>Sign in to ${esc(label(system))}</b> in this browser so RZN can carry on there.</p><button data-site-cleared="${esc(system)}">I've signed in</button></div>`).join('');
+
 /** The disclaimer, the daily-re-check line, every row, and the typeahead. */
 export function accountsCard(fa: FleetAccounts, view: AccountsView, disclaimer = true): string {
   const whoamiOf = new Map(fa.sites.map(s => [s.system, s.whoami]));
@@ -88,6 +92,7 @@ export function wireAccounts(root: HTMLElement, call: RpcClient, view: AccountsV
     return act('account.add_site', { system, handle: input?.value || '', source: 'typed' }, () => view.checks.delete(system));
   });
   each('[data-remove-site]', 'removeSite', (system) => act('account.remove_site', { system }, () => view.checks.delete(system)));
+  each('[data-site-cleared]', 'siteCleared', (system) => act('account.site_cleared', { system }));
   each('[data-confirm-site]', 'confirmSite', (system) => act('account.confirm_site', { system }));
   root.querySelector('[data-pick-add]')?.addEventListener('click', async () => {
     const system = (root.querySelector<HTMLInputElement>('[data-site-pick]')?.value || '').trim().toLowerCase();

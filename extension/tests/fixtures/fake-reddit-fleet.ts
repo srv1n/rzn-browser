@@ -47,7 +47,10 @@ type Post = { path: string; auth: string | undefined; body: any };
 
 /** The fake fleet: hands out queued jobs on check-in and records every result. */
 export class FakeFleet {
-  constructor(private readonly syncCatalog = true) {}
+  /** `tokens`: the devices it knows. */
+  constructor(private readonly syncCatalog = true, private readonly tokens = ['fld_test']) {}
+  /** The path and device of every request, e.g. `/v1/fleet/poll fld_test`. */
+  seen: string[] = [];
   requests: string[] = [];
   queue: any[] = [];
   polls: any[] = [];
@@ -62,7 +65,9 @@ export class FakeFleet {
         res.writeHead(status, { 'content-type': 'application/json' });
         res.end(JSON.stringify(body));
       };
-      if (req.headers.authorization !== 'Bearer fld_test') return reply(401, { error: { code: 'unauthorized', message: 'bad token' } });
+      const token = (req.headers.authorization ?? '').replace('Bearer ', '');
+      this.seen.push(`${url.pathname} ${token}`);
+      if (!this.tokens.includes(token)) return reply(401, { error: { code: 'unauthorized', message: 'bad token' } });
       if (url.pathname === '/v1/fleet/poll') {
         const body = JSON.parse(raw);
         this.polls.push(body);
@@ -89,6 +94,9 @@ export class FakeFleet {
   });
   async listen(): Promise<string> {
     await new Promise<void>((resolve) => this.server.listen(0, '127.0.0.1', resolve));
+    return this.url;
+  }
+  get url(): string {
     return `http://127.0.0.1:${(this.server.address() as any).port}`;
   }
 }

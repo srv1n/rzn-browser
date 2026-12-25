@@ -42,8 +42,8 @@ server ──HTTPS──► fleet client ──┐
 CLI / desktop ──native broker────┘        local runs keep the native Rust runner and send steps
 ```
 
-- The extension tells the supervisor in its bridge hello that it claims fleet jobs itself
-  (`claims_fleet_jobs`). The supervisor then skips its fleet loop for that browser.
+- Only the extension claims (WAS-T-0052). Its bridge hello always says so (`claims_fleet_jobs`),
+  so an older supervisor skips its fleet loop for that browser; the supervisor itself has no claim.
 - While a local session is open the extension claims nothing and reports busy.
 - While a server job runs, a local session is refused with `BROWSER_BUSY_FLEET_JOB`.
 
@@ -187,25 +187,26 @@ So the build runs the Rust runner over the `execute_step` dispatcher and does no
   refused with `BROWSER_BUSY_FLEET_JOB` and the job's remaining time; a job that arrives while a
   local run holds it waits inside its deadline, else ends `timed_out`. While a local run holds it
   the check-in asks for no job.
-- The ping reply's `capabilities.claims_fleet_jobs` is true once the extension is signed in and
-  enrolled itself. The supervisor reads it on every ping and its fleet loop for that browser stays
-  quiet (state `extension_claims`), finishing a job it already holds; a reply without it brings the
-  loop back.
+- The ping reply's `capabilities.claims_fleet_jobs` is always true, signed in or not
+  (WAS-T-0052): a helper from before that ticket reads it on every ping and its fleet loop for that
+  browser stays quiet (state `extension_claims`), finishing a job it already holds. `fleet_jobs`
+  beside it says whether this browser takes jobs and in words why not; `fleet status` prints it.
 - No native host installed: noted once in session storage, then retried every 5 minutes, also
   across worker restarts; the 30 s keepalive alarm no longer reconnects in that state.
 - Site accounts: each check-in with no job running reads one due site with the catalog's
   `<site>/whoami` (daily per site, as the helper). The read takes the gate like a job, so it never
   runs beside a server job or a local run; a held gate skips it until a later check-in. Check-ins
   carry the result in `accounts`; the Account page lists them and keeps a typed account.
-- `claims_fleet_jobs` is read from the stored device when the worker starts; the ping reply waits
+- `fleet_jobs` is read from the stored device when the worker starts; the ping reply waits
   for that read (250 ms at most), so the first ping after a restart already carries it.
-- A helper older than this change keeps claiming for its browsers. The helper's `account.status`
+- A helper that does not know `claims_fleet_jobs` keeps claiming for its browsers. The helper's `account.status`
   now carries `understands_claims_fleet_jobs: true`; when the broker is connected and the helper
   holds a device for this browser without that field, the extension refuses to sign in or add the
   browser and says to update the desktop helper or move the browser to the extension.
 - Proof so far: `src/fleet/{boot,jobs,gate}.test.ts`; `tests/extension-fleet-job.spec.ts` (headless,
   loopback fake fleet: a `reddit/listing` job claimed, run and posted; a worker stopped mid-job
-  reports the job interrupted on restart); `cargo test -p rzn-browser claims_fleet_jobs`.
+  reports the job interrupted on restart; and the same job beside a connected, enrolled helper);
+  `cargo test -p rzn-browser fleet`.
 
 ## LinkedIn and the debugger
 

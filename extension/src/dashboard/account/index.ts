@@ -6,20 +6,22 @@
 // (`rzn-browser fleet enroll`).
 import { markSvg } from '../../ui/brand';
 import { RZN_STANDALONE_FIXTURE } from '../../buildInfo';
+import type { FleetJobsState } from '../../fleet/boot';
 import type { SourceSettingsView, WorkflowSource } from '../../fleet/sourceSettings';
 import { friendly } from '../../ui/errors';
 import { DashboardRoute, esc, RpcClient } from '../shared';
 import { DEFAULT_SERVER_URL as DEFAULT_SERVER, serverUrl, signIn } from './signin';
 import { emailAlertsCard, readEmailAlerts, wireEmailAlerts, type EmailAlertsView } from './email_alerts';
 import { poolAccountCard, poolConsentCard, readPool, wirePool } from './pool_card';
-import { accountsCard, newAccountsView, wireAccounts, type FleetAccounts } from './accounts';
+import { accountsCard, loginWallsBanner, newAccountsView, wireAccounts, type FleetAccounts } from './accounts';
 
 type SignIn = (server: string, call: RpcClient) => Promise<unknown>;
 
-function sourcesCard(sources: SourceSettingsView, signedIn: boolean): string {
+/** `jobs`: whether this browser takes workflows and why not (fleet/boot.ts `JOBS_STATES`). */
+function sourcesCard(sources: SourceSettingsView, signedIn: boolean, jobs?: FleetJobsState): string {
   const cloud = sources.cloud;
   const cloudControl = signedIn ? `<div class="device-row"><div class="device-text"><b data-cloud-state>${cloud ? 'Taking cloud workflows' : 'Cloud workflows are off'}</b><p class="muted small">Accept workflows from RZN in this browser. When off, the browser still checks in.</p></div><button class="${cloud ? 'secondary' : 'primary'}" data-cloud-source>${cloud ? 'Stop taking workflows' : 'Take workflows'}</button></div>` : '';
-  return `<div class="card" data-source-settings><div class="card-head"><h2>Workflow sources</h2></div>${cloudControl}<label class="check"><input type="checkbox" data-local-source ${sources.local ? 'checked' : ''}> <b>Allow local workflows</b></label><p class="muted small">Accept workflows started from the command line on this computer.</p></div>`;
+  return `<div class="card" data-source-settings><div class="card-head"><h2>Workflow sources</h2></div>${jobs && !jobs.taking ? `<p data-jobs-state role="status">${esc(jobs.message)}</p>` : ''}${cloudControl}<label class="check"><input type="checkbox" data-local-source ${sources.local ? 'checked' : ''}> <b>Allow local workflows</b></label><p class="muted small">Accept workflows started from the command line on this computer.</p></div>`;
 }
 
 /**
@@ -60,7 +62,7 @@ export async function mountAccount(root: HTMLElement, call: RpcClient, _route: D
     const selfUpdate = account.self_update?.manual ? `<div data-self-update class="banner warn" role="status"><p><b>Update RZN.</b> RZN ${esc(account.self_update.manual)} is out, and this browser can't update itself. Get it from the join page, replace the rzn-extension folder, then press Reload on the Extensions page.</p><a class="button primary" data-self-update-link href="https://app.rzn.ai/join" target="_blank" rel="noopener">Update RZN</a></div>` : '';
     const error = message || account.notice ? `<p data-error class="alert bad" role="alert">${esc(message || account.notice)}</p>` : '';
     const who = account.user_email || account.user_id || '';
-    const sources = account.sources ? sourcesCard(account.sources, account.signed_in === true && !stopped) : '';
+    const sources = account.sources ? sourcesCard(account.sources, account.signed_in === true && !stopped, account.fleet_jobs) : '';
     let html: string;
     if (!account.signed_in && account.machine_signed_in) {
       // Signed in to RZN, but this browser's device was removed in the app (fleet/boot.ts forgets it).
@@ -80,7 +82,7 @@ export async function mountAccount(root: HTMLElement, call: RpcClient, _route: D
         const pool = stopped ? null : await readPool(call);
         const banner = stopped ? `<div class="banner ${revoked ? 'bad' : 'warn'}" role="status"><p><b>This browser is ${revoked ? 'signed out from the app' : 'inactive'}.</b> Sign in again to keep saving pages.</p><button class="primary" data-sign-in>Sign in again</button></div>` : '';
         const initial = (who.match(/[a-z0-9]/i)?.[0] || '?').toUpperCase();
-        html = `<section class="narrow"><header class="page-head"><h1>Account</h1></header>${banner}${update}${selfUpdate}${error}
+        html = `<section class="narrow"><header class="page-head"><h1>Account</h1></header>${banner}${loginWallsBanner(account.fleet?.login_walls ?? [])}${update}${selfUpdate}${error}
 <div class="card user"><span class="avatar lg">${esc(initial)}</span><div class="user-text"><span class="label">Signed in as</span><span class="user-email">${esc(who)}</span><span class="muted small">This browser: ${esc(account.device_name || 'this browser')} · ${esc(server.replace(/^https?:\/\//, ''))}</span></div>${status}<button data-sign-out title="Sign out of RZN in this browser only">Sign out</button></div>
 ${sources}${pool ? poolAccountCard(pool) : ''}${fa ? accountsCard(fa, view) : ''}</section>`;
       }

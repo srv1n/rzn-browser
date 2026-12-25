@@ -18,8 +18,8 @@ describe('rpc',()=>{
   it('names this browser profile in account and fleet calls only',async()=>{
     const id='0b7e6a52-4a3f-4c1e-9b1d-2f6c8e0a1b2c';
     (globalThis as any).chrome.storage={local:{get:vi.fn().mockResolvedValue({rzn_browser_instance_id:id}),set:vi.fn()}};
-    const send=chrome.runtime.sendMessage as any;send.mockResolvedValue({success:true,result:{ok:true,signed_in:false,total:0,runs:[]}});
-    await rpc('account.status');await rpc('fleet.site_cleared',{system:'x'});await rpc('runs.list');
+    const send=chrome.runtime.sendMessage as any;send.mockResolvedValue({success:true,result:{ok:true,state:'disabled',signed_in:false,total:0,runs:[]}});
+    await rpc('account.status');await rpc('fleet.status',{system:'x'});await rpc('runs.list');
     expect(send.mock.calls[0][0].payload.params).toEqual({browser_instance_id:id});
     expect(send.mock.calls[1][0].payload.params).toEqual({system:'x',browser_instance_id:id});
     expect(send.mock.calls[2][0].payload.params).toEqual({});

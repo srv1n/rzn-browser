@@ -494,13 +494,11 @@ fn fleet_loop_view(value: &Value, scrubber: &DiagnosticScrubber) -> Value {
     if let Some(state) = allowed_status(
         &value["state"],
         &[
-            "polling",
+            "catalog_sync",
             "stopped_revoked",
             "stopped_dormant",
             "disabled",
             "crashed",
-            "browser_closed",
-            "extension_claims",
         ],
     ) {
         out["state"] = json!(state);
@@ -511,19 +509,8 @@ fn fleet_loop_view(value: &Value, scrubber: &DiagnosticScrubber) -> Value {
     if let Some(reason) = value["reason"].as_str() {
         out["reason"] = json!(scrubber.text(reason));
     }
-    if let Some(ms) = value["last_poll_ms"].as_i64() {
-        out["last_poll_ms"] = json!(ms);
-    }
-    if let Some(id) = value["active_job_id"].as_str() {
-        out["active_job_id"] = json!(scrubber.text(id));
-    }
-    if let Some(walls) = value["login_walls"].as_array() {
-        out["login_walls"] = json!(walls
-            .iter()
-            .take(50)
-            .filter_map(Value::as_str)
-            .map(|wall| scrubber.text(wall))
-            .collect::<Vec<_>>());
+    if let Some(ms) = value["last_sync_ms"].as_i64() {
+        out["last_sync_ms"] = json!(ms);
     }
     if let Some(entries) = value["journal_tail"].as_array() {
         out["journal_tail"] = json!(entries
@@ -943,7 +930,7 @@ mod tests {
         });
         supervisor.control.refresh_snapshot_cache(&store).unwrap();
         let status = status_snapshot(&store, &supervisor.control, true, true, json!({
-            "state": "polling",
+            "state": "catalog_sync",
             "browsers": {"fixture-browser": {"state": "crashed", "reason": message,
                 "device_token": "candidate-device-token", "raw": "candidate-unrelated-page",
                 "journal_tail": [{"job_id":"fixture-job", "state":"posted", "ts_ms":3, "token":"candidate-device-token"}]

@@ -64,8 +64,12 @@ Worker restart can recover queued jobs; it does not replay an agent's last step.
 An explicit borrowed tab remains open. Owned work tabs must still match their
 window, document, site, account and ownership marker before reuse.
 
-The native comparison loop and helper claim code still exist pending live
-verification and caller review. See [the cutover evidence](cutover-findings.md)
+Only the extension takes server jobs. The helper keeps the workflow files on disk
+in step for local runs (`GET /v1/fleet/catalog`), never checks in, and at start
+posts or closes what its former claim loop left behind. With a helper from before
+WAS-T-0052 the extension's ping (`claims_fleet_jobs`, always true) makes it step
+aside. `rzn-browser fleet status` and the Account page say whether a browser takes
+jobs and why not. The native comparison loop still exists pending caller review. See [the cutover evidence](cutover-findings.md)
 for tested routes and gaps. The execution diagram below describes the original path.
 
 ## Execution path

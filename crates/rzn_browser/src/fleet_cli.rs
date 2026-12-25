@@ -1,7 +1,7 @@
 //! FLA-T-0005: operator-facing `rzn-browser fleet {enroll,status,disable}` CLI.
 //!
-//! These commands write and read `fleet_config.json` (the device identity the
-//! supervisor's fleet poll loop, FLA-T-0003, consumes). The version-tagged config
+//! These commands write and read `fleet_config.json` (the device identity the supervisor reads
+//! the workflow catalog with; it takes no job, see `supervisor_fleet`). The version-tagged config
 //! is written with 0600 permissions via `rzn_core::secure_files` and replaced
 //! atomically by renaming a temporary file.
 //!
@@ -57,14 +57,13 @@ pub(crate) mod signin;
 
 #[derive(Subcommand, Debug)]
 pub enum FleetCommands {
-    /// Enroll this device into a fleet using a one-time code from the dashboard.
+    /// Enroll this device with a one-time code, to keep its workflows in step with the server.
+    /// Jobs run only in a browser signed in on the extension's Account page.
     Enroll(FleetEnrollArgs),
-    /// Show this device's fleet enrollment and status.
+    /// Show this device's enrollment, and which browsers here take jobs or why not.
     Status(FleetStatusArgs),
     /// Remove this device's local fleet enrollment.
     Disable(FleetDisableArgs),
-    /// Report that you logged in to a site the fleet paused for a login wall.
-    Cleared(FleetClearedArgs),
     /// Send your fixed copy of a workflow (a user fork) to the fleet as a repair candidate.
     Propose(FleetProposeArgs),
     /// List user workflows that shadow a fleet or builtin version, with their diffs; moves a
@@ -79,12 +78,6 @@ pub struct FleetProposeArgs {
     /// What broke (the failure fingerprint, class and step) and what the fork changed.
     #[arg(long)]
     pub reason: String,
-}
-
-#[derive(Args, Debug)]
-pub struct FleetClearedArgs {
-    /// The site (`system`) shown under the login walls in `fleet status`.
-    pub site: String,
 }
 
 #[derive(Args, Debug)]
@@ -122,7 +115,6 @@ pub async fn handle_fleet_commands(cmd: FleetCommands) -> Result<()> {
         FleetCommands::Enroll(args) => run_enroll(args).await,
         FleetCommands::Status(args) => run_status(args).await,
         FleetCommands::Disable(args) => run_disable(args).await,
-        FleetCommands::Cleared(args) => run_cleared(args).await,
         FleetCommands::Propose(args) => repair::run_propose(&args.workflow_id, &args.reason).await,
         FleetCommands::Forks(args) => repair::run_forks(args.json),
     }
@@ -361,7 +353,7 @@ pub(crate) async fn enroll_from_rpc(
         browser,
     )
     .await?;
-    // Start polling now with the new identity instead of on the next restart.
+    // Start the catalog loop now with the new identity instead of on the next restart.
     let loop_started = crate::supervisor_fleet::restart_fleet_loop().await;
     let device_id = config.device_of(browser.map(|b| b.0));
     Ok(
@@ -408,10 +400,11 @@ async fn run_enroll(args: FleetEnrollArgs) -> Result<()> {
     println!("server={}", config.server_url);
     println!("config written to {}", config_path.display());
     if notify_supervisor_start().await {
-        println!("supervisor fleet loop started");
+        println!("the helper keeps this machine's workflows in step with the server");
     } else {
-        println!("supervisor not reachable; it will start polling the next time it starts");
+        println!("supervisor not reachable; it will sync workflows the next time it starts");
     }
+    println!("jobs run only in a browser signed in to RZN on the extension's Account page");
     Ok(())
 }
 
@@ -504,19 +497,94 @@ struct FleetStatusReport {
     #[serde(skip_serializing_if = "Option::is_none")]
     last_seen_at_ms: Option<i64>,
     loop_state: Value,
+    #[serde(flatten)]
+    jobs: JobsReport,
+}
+
+/// Which browsers of this machine take server jobs. The helper takes none.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+struct JobsReport {
+    browsers: Vec<BrowserJobs>,
+    /// Why no browser is listed, and what to do.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    jobs_note: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize)]
+struct BrowserJobs {
+    browser_instance_id: String,
+    browser: String,
+    takes_jobs: bool,
+    message: String,
+}
+
+const NO_BROWSER_NOTE: &str = "no browser is connected, so jobs wait in the queue. Open a browser \
+    window with the RZN extension on; with no window open the extension does not run";
+const NO_HELPER_NOTE: &str = "the helper is not running, so this command can't see the browsers. \
+    The extension's Account page says whether its browser takes jobs";
+const OLD_EXTENSION: &str =
+    "This browser takes no jobs: its RZN extension is signed out or out of \
+    date. Update the extension, sign in on its Account page and press Take workflows.";
+
+/// What each connected browser's extension says (`browser.targets`; `None`: no helper answered).
+fn jobs_report(targets: Option<&Value>) -> JobsReport {
+    let browsers: Vec<BrowserJobs> = targets
+        .and_then(|t| t["targets"].as_array())
+        .into_iter()
+        .flatten()
+        .map(|target| {
+            let text = |key: &str| target[key].as_str().unwrap_or_default().to_string();
+            let said = &target["fleet_jobs"];
+            let (takes_jobs, message) = match (said["taking"].as_bool(), said["message"].as_str()) {
+                (Some(taking), Some(message)) => (taking, message),
+                _ if target["claims_fleet_jobs"] == true => (true, "This browser takes jobs."),
+                _ => (false, OLD_EXTENSION),
+            };
+            BrowserJobs {
+                browser_instance_id: text("browser_instance_id"),
+                browser: text("browser"),
+                takes_jobs,
+                message: message
+                    .chars()
+                    .filter(|c| !c.is_control())
+                    .take(300)
+                    .collect(),
+            }
+        })
+        .collect();
+    let jobs_note = match (targets, browsers.is_empty()) {
+        (None, _) => Some(NO_HELPER_NOTE.to_string()),
+        (Some(_), true) => Some(NO_BROWSER_NOTE.to_string()),
+        _ => None,
+    };
+    JobsReport {
+        browsers,
+        jobs_note,
+    }
+}
+
+async fn probe_jobs() -> JobsReport {
+    let config = crate::supervisor::SupervisorConfig { app_base: None };
+    let future = crate::supervisor::call(config, "browser.targets", json!({}));
+    let targets = tokio::time::timeout(SUPERVISOR_PROBE_TIMEOUT, future).await;
+    jobs_report(targets.ok().and_then(|t| t.ok()).as_ref())
 }
 
 async fn run_status(args: FleetStatusArgs) -> Result<()> {
     let config_path = fleet_config_path();
     let config = read_fleet_config(&config_path)?.filter(|c| c.any_device().is_some());
+    let jobs = probe_jobs().await;
     let Some(config) = config else {
         if args.json {
-            println!(
-                "{}",
-                serde_json::to_string_pretty(&json!({ "enrolled": false }))?
-            );
+            let mut report = serde_json::to_value(&jobs)?;
+            report["enrolled"] = json!(false);
+            println!("{}", serde_json::to_string_pretty(&report)?);
         } else {
-            println!("not enrolled (no {} found)", config_path.display());
+            println!(
+                "helper not enrolled (no {} found): it does not update workflows for local runs",
+                config_path.display()
+            );
+            render_jobs_human(&jobs);
         }
         return Ok(());
     };
@@ -531,7 +599,13 @@ async fn run_status(args: FleetStatusArgs) -> Result<()> {
     let device_self = self_result.ok();
 
     let loop_state = probe_fleet_loop_state().await;
-    let report = build_status_report(&config, device_self.as_ref(), server_reachable, loop_state);
+    let report = build_status_report(
+        &config,
+        device_self.as_ref(),
+        server_reachable,
+        loop_state,
+        jobs,
+    );
 
     if args.json {
         println!("{}", serde_json::to_string_pretty(&report)?);
@@ -570,6 +644,7 @@ fn build_status_report(
     device_self: Option<&FleetDeviceSelf>,
     server_reachable: bool,
     loop_state: Value,
+    jobs: JobsReport,
 ) -> FleetStatusReport {
     FleetStatusReport {
         enrolled: true,
@@ -585,6 +660,7 @@ fn build_status_report(
         device_status: device_self.map(|view| device_status_str(&view.status).to_string()),
         last_seen_at_ms: device_self.and_then(|view| view.last_seen_at_ms),
         loop_state: crate::supervisor_control::fleet_status_view(&loop_state),
+        jobs,
     }
 }
 
@@ -625,15 +701,19 @@ fn render_status_human(report: &FleetStatusReport) {
                 .map(str::to_string)
         })
         .unwrap_or_else(|| report.loop_state.to_string());
-    println!("  loop:      {loop_summary}");
-    if let Some(walls) = report
-        .loop_state
-        .get("login_walls")
-        .and_then(Value::as_array)
-    {
-        for site in walls.iter().filter_map(Value::as_str) {
-            println!("  log in to: {site} (then run `rzn-browser fleet cleared {site}`)");
-        }
+    println!("  workflows: {loop_summary}");
+    render_jobs_human(&report.jobs);
+}
+
+fn render_jobs_human(jobs: &JobsReport) {
+    for browser in &jobs.browsers {
+        println!(
+            "Browser {} ({}): {}",
+            browser.browser, browser.browser_instance_id, browser.message
+        );
+    }
+    if let Some(note) = &jobs.jobs_note {
+        println!("Jobs: {note}");
     }
 }
 
@@ -652,7 +732,7 @@ async fn run_disable(args: FleetDisableArgs) -> Result<()> {
         return Ok(());
     }
 
-    // Best effort: tell a running supervisor to stop the poll loop.
+    // Best effort: tell a running supervisor to stop the catalog loop.
     notify_supervisor_disable().await;
 
     let removed = delete_fleet_config(&config_path)?;
@@ -704,29 +784,6 @@ async fn notify_supervisor_start() -> bool {
         tokio::time::timeout(SUPERVISOR_PROBE_TIMEOUT, future).await,
         Ok(Ok(value)) if value.get("loop_started").and_then(Value::as_bool) == Some(true)
     )
-}
-
-async fn run_cleared(args: FleetClearedArgs) -> Result<()> {
-    let config = crate::supervisor::SupervisorConfig { app_base: None };
-    let future =
-        crate::supervisor::call(config, "fleet.site_cleared", json!({ "system": args.site }));
-    let value = tokio::time::timeout(SUPERVISOR_PROBE_TIMEOUT, future)
-        .await
-        .context("supervisor did not respond")??;
-    if value.get("ok").and_then(Value::as_bool) != Some(true) {
-        bail!(
-            "{}",
-            value
-                .get("error")
-                .and_then(Value::as_str)
-                .unwrap_or("supervisor refused")
-        );
-    }
-    println!(
-        "reported {} cleared; the fleet server hears it now",
-        args.site
-    );
-    Ok(())
 }
 
 async fn notify_supervisor_disable() {
@@ -1227,6 +1284,7 @@ mod tests {
             Some(&view),
             true,
             json!({ "available": false, "reason": "loop state unavailable (supervisor not running)" }),
+            jobs_report(None),
         );
 
         let value = serde_json::to_value(&report).unwrap();
@@ -1251,6 +1309,44 @@ mod tests {
         let _ = base;
     }
 
+    // WAS-T-0052 A3: every browser that takes no jobs says why and what to do.
+    #[test]
+    fn fleet_status_says_why_a_browser_takes_no_jobs() {
+        let report = jobs_report(Some(&json!({ "targets": [
+            { "browser_instance_id": "new", "browser": "chrome", "claims_fleet_jobs": true,
+              "fleet_jobs": { "taking": false, "message": "Press Take workflows.\u{1b}[2J" } },
+            { "browser_instance_id": "taking", "browser": "edge", "claims_fleet_jobs": true,
+              "fleet_jobs": { "taking": true, "message": "This browser takes jobs." } },
+            { "browser_instance_id": "old", "browser": "chrome", "claims_fleet_jobs": false },
+            { "browser_instance_id": "old-in", "browser": "chrome", "claims_fleet_jobs": true },
+        ] })));
+        let said: Vec<_> = report
+            .browsers
+            .iter()
+            .map(|b| (b.takes_jobs, b.message.as_str()))
+            .collect();
+        assert_eq!(
+            said,
+            vec![
+                (false, "Press Take workflows.[2J"),
+                (true, "This browser takes jobs."),
+                (false, OLD_EXTENSION),
+                (true, "This browser takes jobs."),
+            ]
+        );
+        assert_eq!(report.jobs_note, None);
+
+        let closed = serde_json::to_value(jobs_report(Some(&json!({ "targets": [] })))).unwrap();
+        assert!(closed["jobs_note"]
+            .as_str()
+            .unwrap()
+            .contains("Open a browser window"));
+        assert!(jobs_report(None)
+            .jobs_note
+            .unwrap()
+            .contains("helper is not running"));
+    }
+
     // A2: server unreachable degrades gracefully (no self data, still reports config).
     #[test]
     fn status_degrades_when_server_unreachable() {
@@ -1260,6 +1356,7 @@ mod tests {
             None,
             false,
             json!({ "available": false, "reason": "supervisor did not respond" }),
+            jobs_report(None),
         );
         let value = serde_json::to_value(&report).unwrap();
         assert_eq!(value["enrolled"], json!(true));

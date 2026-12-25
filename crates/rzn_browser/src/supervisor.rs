@@ -383,9 +383,10 @@ struct NativeHostBridgeMetadata {
     extension_worker_boot_id: Option<String>,
     extension_queue_id: Option<String>,
     browser_diagnostics: Option<Value>,
-    /// The extension checks in and claims server jobs itself (BFL-T-0037): the fleet loop skips
-    /// this browser. Read from every ping, so a later hello without it brings the loop back.
+    /// An extension before WAS-T-0052 sends only this: true once it takes server jobs itself.
     claims_fleet_jobs: bool,
+    /// Whether the extension takes server jobs, and in words why not: `{taking, message}`.
+    fleet_jobs: Option<Value>,
     identity_match: Option<bool>,
     identity_status: String,
     launch: NativeHostBridgeLaunchMetadata,
@@ -557,6 +558,10 @@ impl NativeHostBridgeMetadata {
             .pointer("/result/capabilities/claims_fleet_jobs")
             .and_then(Value::as_bool)
             .unwrap_or(false);
+        self.fleet_jobs = ping_response
+            .pointer("/result/fleet_jobs")
+            .filter(|value| value.is_object())
+            .cloned();
     }
 }
 
@@ -1562,25 +1567,6 @@ impl SupervisorState {
         })
     }
 
-    pub(crate) async fn emit_fleet_run_notice(
-        &self,
-        job_id: &str,
-        workflow_id: &str,
-        phase: &str,
-        error_class: Option<&str>,
-    ) {
-        let settings = self.settings.get();
-        if !fleet_notice_enabled(&settings, phase) {
-            return;
-        }
-        if !self.has_native_bridge().await {
-            return;
-        }
-        let payload = fleet_run_notice_payload(job_id, workflow_id, phase, error_class);
-        let _ = self
-            .try_call_native_bridge_raw("fleet_run_notice", payload, None, Some(500), None)
-            .await;
-    }
     pub(crate) fn automation_paused(&self) -> bool {
         self.control.paused()
     }
@@ -2564,6 +2550,7 @@ impl SupervisorState {
                     "extension_target": metadata.extension_target.clone(),
                     "extension_target_hint": metadata.extension_target_hint.clone(),
                     "claims_fleet_jobs": metadata.claims_fleet_jobs,
+                    "fleet_jobs": metadata.fleet_jobs.clone(),
                     "extension_id": metadata
                         .extension_reported_id
                         .clone()
@@ -4826,7 +4813,6 @@ fn native_host_rpc_allowed(method: &str) -> bool {
             | "browser.targets"
             | "fleet.status"
             | "fleet.disable"
-            | "fleet.site_cleared"
             | "fleet.enroll"
             | "fleet.unenroll"
             | "account.sign_in"
@@ -4852,22 +4838,6 @@ fn native_host_rpc_allowed(method: &str) -> bool {
             | "capture.page"
     )
 }
-pub(crate) fn fleet_notice_enabled(settings: &crate::settings::Settings, phase: &str) -> bool {
-    settings.notifications_enabled && (settings.notify_on == "all" || phase == "failed")
-}
-pub(crate) fn fleet_run_notice_payload(
-    job_id: &str,
-    workflow_id: &str,
-    phase: &str,
-    error_class: Option<&str>,
-) -> Value {
-    let mut payload = json!({"job_id":job_id,"workflow_id":workflow_id,"phase":phase});
-    if let Some(class) = error_class {
-        payload["error_class"] = json!(class);
-    }
-    payload
-}
-
 pub(crate) fn run_result_for_tool(tool_name: &str, response: &Value) -> Value {
     response
         .get("run_result")
@@ -8864,20 +8834,22 @@ mod tests {
         .is_err());
     }
 
-    // BFL-T-0037 A2: the capability is read from every ping, so it switches the fleet loop off
-    // for that browser and back on when a later hello no longer carries it.
+    // `fleet status` says what the last ping said, so both fields are read from every ping.
     #[test]
     fn claims_fleet_jobs_is_read_from_every_extension_ping() {
         let mut metadata = NativeHostBridgeMetadata::missing();
         assert!(!metadata.claims_fleet_jobs);
         metadata.update_extension_reported_metadata(&json!({
-            "result": { "capabilities": { "claims_fleet_jobs": true } }
+            "result": { "capabilities": { "claims_fleet_jobs": true },
+                "fleet_jobs": { "taking": false, "message": "Sign in." } }
         }));
         assert!(metadata.claims_fleet_jobs);
+        assert_eq!(metadata.fleet_jobs.as_ref().unwrap()["message"], "Sign in.");
         metadata.update_extension_reported_metadata(&json!({
             "result": { "capabilities": { "health_beacon": true } }
         }));
         assert!(!metadata.claims_fleet_jobs);
+        assert!(metadata.fleet_jobs.is_none());
     }
 
     #[test]

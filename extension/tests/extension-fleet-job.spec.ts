@@ -1,8 +1,10 @@
 import { arxivHtml } from './fixtures/timingPages';
 import { browserBundle } from './fixtures/browserBundle';
-import { attachWorker } from './fixtures/nativeJobs';
+import { attachWorker, startNativeJobs } from './fixtures/nativeJobs';
 // BFL-T-0036: the extension claims a server job, runs it with the in-extension runner and posts
-// the result, with no helper. Needs a dev build: `bun run build:dev`.
+// the result, with no helper; the last block runs it again beside a connected and enrolled helper
+// (WAS-T-0052). Needs a dev build (`bun run build:dev`) and the debug helper
+// (`cargo build -p rzn-browser -p rzn-native-host`).
 //
 // A small fake fleet server (plain node http on loopback) stands in for the backend: check-in,
 // catalog, manifest and result. old.reddit.com resolves to a local HTTPS fixture, as in
@@ -95,6 +97,21 @@ async function wakeWorker(): Promise<Worker> {
   return w;
 }
 
+/** What fleet/account.ts stores after a sign-in and enrollment. */
+const seedSignIn = (w: Worker, url: string) => w.evaluate(async (server_url) => {
+  await chrome.storage.local.set({
+    rzn_fleet_account: {
+      version: 'rzn.fleet.account',
+      server_url,
+      refresh_token: 'rt_test',
+      access_token: 'at_test',
+      access_expires_at: Date.now() + 3_600_000,
+      user_id: 'u1',
+      device: { device_id: 'dev_ext', device_token: 'fld_test', name: 'Chrome on Mac', poll_interval_seconds: 45 },
+    },
+  });
+}, url);
+
 const checkIn = (w: Worker) => w.evaluate((name) => (globalThis as any).__rznFleet.handleAlarm({ name }), CHECK_IN_ALARM);
 
 test.describe.configure({ mode: 'serial' });
@@ -120,20 +137,7 @@ test.beforeAll(async () => {
   worker = await backgroundWorker();
   extensionId = new URL(worker.url()).host;
   worker = await wakeWorker();
-  // What fleet/account.ts stores after a sign-in and enrollment.
-  await worker.evaluate(async (server_url) => {
-    await chrome.storage.local.set({
-      rzn_fleet_account: {
-        version: 'rzn.fleet.account',
-        server_url,
-        refresh_token: 'rt_test',
-        access_token: 'at_test',
-        access_expires_at: Date.now() + 3_600_000,
-        user_id: 'u1',
-        device: { device_id: 'dev_ext', device_token: 'fld_test', name: 'Chrome on Mac', poll_interval_seconds: 45 },
-      },
-    });
-  }, serverUrl);
+  await seedSignIn(worker, serverUrl);
 });
 
 test.afterAll(async () => {
@@ -320,4 +324,75 @@ test('listing stops: a sign-in page is auth, a bot check is challenge', async ()
   expect(challenge.status).toBe('failed');
   expect(challenge.run_result.failure_summary.error_class).toBe('site_challenge');
   expect(challenge.run_result.output).toMatchObject({ stop_reason: 'challenge', items: [] });
+});
+
+// WAS-T-0052. RZN_BROWSER_BIN runs the first test against another helper: one from before that
+// ticket reports `extension_claims` and steps aside, which is the other half of A2.
+test.describe('with the desktop helper connected and enrolled', () => {
+  let fx: Awaited<ReturnType<typeof startNativeJobs>>;
+  let server: FakeFleet;
+  const call = async (args: string[]) => {
+    const reply = await fx.command([...args, '--json'], { timeoutMs: 15_000 });
+    expect(reply.code, reply.stderr).toBe(0);
+    return JSON.parse(reply.stdout);
+  };
+  const helperPolls = () => server.seen.filter((r) => r === '/v1/fleet/poll fld_helper');
+
+  test.beforeAll(async () => {
+    test.setTimeout(90_000);
+    server = new FakeFleet(true, ['fld_test', 'fld_helper']);
+    const url = await server.listen();
+    fx = await startNativeJobs({ loopbackHttps: { host: 'old.reddit.com', port: (fixture.address() as any).port } });
+    server.queue.push({
+      job_id: 'job_h1', workflow_id: 'reddit/listing', workflow_hash: LISTING_HASH, lane: 'mine',
+      params: { subreddit: 'NewParents', limit: 25 },
+      lease_expires_at_ms: Date.now() + 10 * 60_000, execution_deadline_seconds: 120,
+    });
+    // What the helper's own sign-in left behind (`fleet_cli.rs`): a device for this browser.
+    fs.writeFileSync(path.join(fx.appBase, 'fleet_config.json'), JSON.stringify({
+      version: 'rzn.fleet.device_config', server_url: url, user_id: 'u1', poll_interval_seconds: 1,
+      browsers: { [fx.target.browser_instance_id]: { device_id: 'dev_helper', device_token: 'fld_helper', name: 'Mac', browser: 'chrome' } },
+    }), { mode: 0o600 });
+  });
+
+  test.afterAll(async () => {
+    await fx?.close();
+    server?.server.close();
+  });
+
+  test('signed out: the helper leaves the job in the queue', async () => {
+    test.setTimeout(90_000);
+    let state = '';
+    await expect.poll(async () => {
+      state = (await call(['supervisor', 'call', 'fleet.status', '--app-base', fx.appBase])).state;
+      return state;
+    }, { timeout: 30_000 }).toMatch(/^(catalog_sync|extension_claims)$/);
+    if (state === 'catalog_sync') {
+      await expect.poll(() => server.seen, { timeout: 30_000 }).toContain('/v1/fleet/catalog fld_helper');
+    }
+    // Long enough for several polls of a helper that claims (it is told one per second).
+    await new Promise((resolve) => setTimeout(resolve, 8_000));
+    expect(helperPolls()).toEqual([]);
+    expect(server.queue.map((job) => job.job_id)).toEqual(['job_h1']);
+  });
+
+  test('fleet status says why this browser takes no jobs', async () => {
+    test.setTimeout(60_000);
+    const [browser] = (await call(['fleet', 'status'])).browsers;
+    expect(browser).toMatchObject({ browser_instance_id: fx.target.browser_instance_id, takes_jobs: false });
+    expect(browser.message).toContain('it is not signed in');
+  });
+
+  test('signed in: the extension claims, runs and posts it, and the helper never asks', async () => {
+    test.setTimeout(90_000);
+    await seedSignIn(fx.worker, server.url);
+    await fx.worker.evaluate(() => chrome.storage.local.set({ 'sources.cloud': true }));
+    await expect.poll(async () => { await checkIn(fx.worker); return server.results.length; }, { timeout: 45_000 }).toBe(1);
+    const [result] = server.results;
+    expect(result).toMatchObject({ path: '/v1/fleet/jobs/job_h1/result', auth: 'Bearer fld_test' });
+    expect(result.body.status, JSON.stringify(result.body.run_result?.error)).toBe('succeeded');
+    expect(result.body.run_result.output.items.map((i: any) => i.key)).toEqual(['reddit:thread:aaa111', 'reddit:thread:bbb222']);
+    expect(server.seen).toContain('/v1/fleet/poll fld_test');
+    expect(helperPolls()).toEqual([]);
+  });
 });

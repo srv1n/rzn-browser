@@ -11,9 +11,9 @@
 import { createFleetConsumer } from '../runner/fleetConsumer';
 import { createSourceSettings } from './sourceSettings';
 import * as account from './account';
-import { chromeKeyValueStore, idbCatalogStorage, type CatalogStorage, type KeyValueStore } from './catalog';
+import { activeSitePauses, chromeKeyValueStore, idbCatalogStorage, type CatalogStorage, type KeyValueStore } from './catalog';
 import { BusyError, createAccountsList, NoWhoamiError, TOP_SITES } from './accounts_list';
-import { CHECK_IN_ALARM, createFleetClient, type AlarmsApi, type FleetClient, type FleetClientDeps, type FleetClientState } from './client';
+import { CHECK_IN_ALARM, SITES_CLEARED_KEY, createFleetClient, type AlarmsApi, type FleetClient, type FleetClientDeps, type FleetClientState } from './client';
 import { NO_NOTICE, updateNoticeFor, type UpdateNotice } from './version';
 import { createJobRunner, fixtureRecipientBinding, type JobRunner, type JobRunnerDeps } from './jobs';
 import { createSiteQueue, type SiteQueue } from './queue';
@@ -57,6 +57,24 @@ const SITE_CALLS: Record<string, true> = {
   'account.confirm_site': true,
   'account.finish_setup': true,
 };
+
+/** Whether this browser takes workflows from RZN, and in words why not and what to do. */
+export interface FleetJobsState {
+  taking: boolean;
+  message: string;
+}
+const TAKES_NONE = 'This browser takes no workflows from RZN because';
+/** Shown on the Account page and by `rzn-browser fleet status`. */
+export const JOBS_STATES = {
+  taking: { taking: true, message: 'This browser takes workflows from RZN.' },
+  starting: { taking: false, message: 'The RZN extension is still starting. Look again in a few seconds.' },
+  signed_out: { taking: false, message: `${TAKES_NONE} it is not signed in. Sign in on the RZN extension's Account page, then press Take workflows.` },
+  removed: { taking: false, message: `${TAKES_NONE} it was removed from your RZN account. Reconnect it on the RZN extension's Account page, then press Take workflows.` },
+  inactive: { taking: false, message: `${TAKES_NONE} it was inactive for too long. Sign in again on the RZN extension's Account page, then press Take workflows.` },
+  update_needed: { taking: false, message: `${TAKES_NONE} its RZN extension is too old. Update the extension, then press Reload on the Extensions page.` },
+  switched_off: { taking: false, message: `${TAKES_NONE} Take workflows is off. Press Take workflows on the RZN extension's Account page.` },
+  offline: { taking: false, message: `${TAKES_NONE} it can't reach RZN. Check the internet connection; it tries again by itself.` },
+} as const satisfies Record<string, FleetJobsState>;
 
 type DeviceCredentials = Awaited<ReturnType<typeof account.getDeviceToken>>;
 
@@ -122,9 +140,9 @@ export interface FleetBoot {
   gate: JobGate;
   localEnabled(): Promise<boolean>;
   queue?: SiteQueue;
-  /** For the bridge hello: this extension is signed in and enrolled itself, so it claims for its browser. */
-  claimsFleetJobs(): boolean;
-  /** Resolves once `claimsFleetJobs()` reflects the stored device (read at worker start). */
+  /** For the bridge hello and the Account page: does this browser take workflows, and why not. */
+  jobsState(): FleetJobsState;
+  /** Resolves once `jobsState()` reflects the stored device (read at worker start). */
   ready: Promise<void>;
   /**
    * The gate for one native-broker message of a local run: `execute_step` takes or renews the
@@ -172,7 +190,7 @@ export function createFleetBoot(deps: FleetBootDeps): FleetBoot {
     now: deps.now,
     run: fleetRunWithFiles(deps.helperConnected ?? (() => false)),
   }) : deps.wholeJob;
-  let enrolled = false;
+  let jobsState: FleetJobsState = JOBS_STATES.starting;
   const serverUrl = async () => (await deps.account.getDeviceToken())?.server_url ?? '';
   const emailAlerts = deps.emailAlerts ?? createEmailAlerts({ getDeviceToken: () => deps.account.getDeviceToken(), fetch: deps.fetch });
   const pool = deps.pool ?? createPool({ kv: deps.kv, getDeviceToken: () => deps.account.getDeviceToken(), fetch: deps.fetch, now: deps.now });
@@ -328,22 +346,27 @@ export function createFleetBoot(deps: FleetBootDeps): FleetBoot {
     }
   }
 
-  /** After a check-in: forget a revoked device, recompute the notice from the last reply. */
-  /** Claiming for this browser: a runner, a stored device, and no revoke/dormant stop. */
-  async function refreshEnrolled(state?: FleetClientState) {
-    const status = (state ?? (await client.getState())).status;
-    enrolled = jobs !== null && await enabled('cloud') && !!(await deps.account.getDeviceToken()) && status !== 'stopped_revoked' && status !== 'stopped_dormant';
+  async function readJobsState(): Promise<FleetJobsState> {
+    const { status } = await client.getState();
+    if (status === 'stopped_revoked') return JOBS_STATES.removed;
+    if (!(await deps.account.getDeviceToken())) return JOBS_STATES.signed_out;
+    if (status === 'stopped_dormant') return JOBS_STATES.inactive;
+    const held = await deps.kv.get<UpdateNotice>(UPDATE_NOTICE_KEY);
+    if (updateNoticeFor({ min_extension_version: held?.minVersion }, deps.extensionVersion).updateNeeded) return JOBS_STATES.update_needed;
+    if (!(await enabled('cloud'))) return JOBS_STATES.switched_off;
+    return status === 'backoff' ? JOBS_STATES.offline : JOBS_STATES.taking;
   }
+  const refreshJobsState = async () => (jobsState = await readJobsState());
   // Read at construction, so the first ping after a worker restart already answers correctly.
-  const ready = refreshEnrolled().catch(() => undefined);
+  const ready = refreshJobsState().then(() => undefined, () => undefined);
 
+  /** After a check-in: forget a revoked device, recompute the notice from the last reply. */
   async function settle(state: FleetClientState) {
     if (state.status === 'stopped_revoked' && (await deps.account.getDeviceToken())) {
       await sources?.set('cloud', false);
       await deps.account.forgetDevice();
       await jobs?.revoke();
     }
-    await refreshEnrolled(state);
     if (state.status === 'stopped_revoked' || state.status === 'stopped_dormant') {
       await deps.notify?.signedOut(state.status === 'stopped_revoked' ? 'This browser was removed from your RZN account, so it gets no jobs.' : 'This browser went inactive, so it gets no jobs.');
     }
@@ -356,6 +379,15 @@ export function createFleetBoot(deps: FleetBootDeps): FleetBoot {
       );
       if (notice.updateNeeded) await deps.notify?.updateNeeded(notice.minVersion);
     }
+    await refreshJobsState();
+  }
+
+  /** Sites the server paused until the person signs in there, less those already reported cleared. */
+  async function loginWalls() {
+    const cleared = (await deps.kv.get<string[]>(SITES_CLEARED_KEY)) ?? [];
+    return (await activeSitePauses(deps.kv, now()))
+      .filter((p) => p.until_ms == null && !cleared.includes(p.system))
+      .map((p) => p.system);
   }
 
   /** The catalog's systems for the typeahead, and whether each can be checked. The top sites are always listed. */
@@ -397,7 +429,7 @@ export function createFleetBoot(deps: FleetBootDeps): FleetBoot {
     gate,
     queue,
     localEnabled: () => enabled('local'),
-    claimsFleetJobs: () => enrolled,
+    jobsState: () => jobsState,
     ready,
     gateLocalMessage(cmd, sessionId, stepBudgetMs) {
       if (!sessionId) return null;
@@ -445,7 +477,7 @@ export function createFleetBoot(deps: FleetBootDeps): FleetBoot {
           return {success: false, error: 'Sign in before taking workflows.'};
         }
         const response = await sources.handleMessage(message, sender);
-        if (response.success) await refreshEnrolled();
+        if (response.success) await refreshJobsState();
         return response;
       }
       if (message?.method === 'account.sign_in' || message?.method === 'account.add_browser') {
@@ -513,13 +545,19 @@ export function createFleetBoot(deps: FleetBootDeps): FleetBoot {
         if (!allowed.success) return allowed;
         return await siteCall(message.method, message.params ?? {});
       }
+      if (message?.method === 'account.site_cleared') {
+        const allowed = await deps.account.handleMessage({ method: 'account.status' }, sender);
+        if (!allowed.success) return allowed;
+        // The next check-in tells the server, which lifts the pause.
+        await client.reportSiteCleared(String(message.params?.system ?? ''));
+        return { success: true, result: { ok: true } };
+      }
       // Sign-out can wait for remote revocation. Stop work and drop payloads
       // as soon as the sender has passed the account page check.
       if (message?.method === 'account.sign_out') {
         const allowed = await deps.account.handleMessage({method: 'account.status'}, sender);
         if (!allowed.success) return allowed;
         await sources?.set('cloud', false);
-        enrolled = false;
         await Promise.all([client.stop(), jobs?.revoke()]);
       }
       const reply = await deps.account.handleMessage(message, sender);
@@ -530,7 +568,8 @@ export function createFleetBoot(deps: FleetBootDeps): FleetBoot {
           reply.result = {
             ...reply.result,
             ...(sources && {sources: await sources.view()}),
-            fleet: { state: state.status, reason: state.reason, last_check_in_ms: state.lastCheckInMs },
+            fleet: { state: state.status, reason: state.reason, last_check_in_ms: state.lastCheckInMs, login_walls: await loginWalls() },
+            ...(jobs && {fleet_jobs: await refreshJobsState()}),
             accounts: (await accounts?.list()) ?? [],
             fleet_accounts: accounts ? { added: await accounts.added(), sites: await catalogSites(), setup_done: await accounts.setupDone() } : undefined,
             update_notice: notice,
@@ -549,7 +588,7 @@ export function createFleetBoot(deps: FleetBootDeps): FleetBoot {
           await settle(await client.getState());
           break;
         case 'account.sign_out':
-          enrolled = false;
+          await refreshJobsState();
           break;
       }
       return reply;

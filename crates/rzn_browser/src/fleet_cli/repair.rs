@@ -6,7 +6,7 @@
 //! builtin) for local runs. `rzn-browser fleet propose <id> --reason "…"` sends the fork's
 //! manifest, the hash of the version it was made from, the reason and its last local run to the
 //! fleet server as a repair candidate. Offline, the proposal stays queued in
-//! `<app_base>/fleet_proposals.json` and the supervisor sends it after its next check-in.
+//! `<app_base>/fleet_proposals.json` and the supervisor sends it with its next catalog read.
 //!
 //! After a catalog pull (and on `rzn-browser fleet forks`) [`tidy`] moves a fork to
 //! `<runtime>/workflows/trash/<ms>/` when it is the same as the version it shadows, or when the
@@ -203,7 +203,7 @@ impl Proposals {
             .find(|p| p.workflow_id == fork.workflow_id && p.fork_hash == fork.hash)?;
         Some(match &p.candidate_id {
             Some(id) => format!("proposed as candidate {id}"),
-            None => "proposal queued; sent at the next check-in".to_string(),
+            None => "proposal queued; sent with the next catalog read".to_string(),
         })
     }
 }
@@ -240,7 +240,7 @@ where
 }
 
 /// Send the queued proposals with this device's fleet credentials. Called by the supervisor
-/// after each check-in and by `propose`. Nothing queued or not enrolled is a no-op.
+/// before each catalog read and by `propose`. Nothing queued or not enrolled is a no-op.
 pub(crate) async fn send_queued(app_base: &Path) -> Vec<String> {
     let path = app_base.join(PROPOSALS_FILENAME);
     if !Proposals::load(&path)
@@ -382,7 +382,7 @@ pub(crate) async fn run_propose(workflow_id: &str, reason: &str) -> Result<()> {
     match proposals.status_of(&fork) {
         Some(status) if errors.is_empty() => println!("{workflow_id}: {status}"),
         _ => println!(
-            "{workflow_id}: queued ({}); the supervisor sends it after its next check-in",
+            "{workflow_id}: queued ({}); the supervisor sends it with its next catalog read",
             errors.join("; ")
         ),
     }
@@ -670,7 +670,7 @@ mod tests {
     }
 
     /// A2: a proposal sends the fork's manifest, base hash, reason and last run; offline it
-    /// stays queued and the next send (the supervisor's, after a check-in) delivers it.
+    /// stays queued and the next send (the supervisor's) delivers it.
     #[tokio::test]
     async fn propose_queues_offline_and_sends_at_the_next_check_in() {
         let root = temp("send");

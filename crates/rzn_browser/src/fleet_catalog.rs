@@ -1,22 +1,18 @@
-//! Device half of the fleet catalog (backend spec section 4) and of site pauses (section 6).
+//! Device half of the fleet catalog (backend spec section 4).
 //!
-//! The supervisor keeps the catalog it holds in `<app_base>/fleet_catalog.json` and sends its
-//! hash on each check-in. When the server answers `catalog_changed`, [`sync`] reads
-//! `GET /v1/fleet/catalog`, fetches each manifest whose hash it does not hold through the
-//! workflow cache (which verifies the sha256), writes it to the fleet workflow directory local
-//! runs read (`workflow_catalog::fleet_workflows_dir`), and removes a workflow the catalog no
-//! longer lists or has retired. A paused workflow stays; a local run of it prints a warning.
-//!
-//! A site paused by a challenge is written into the local site queue
-//! ([`rzn_browser::site_queue::pause_site_until`]), so a local run of that site refuses until the pause
-//! ends; the server already gives this device no job for it.
+//! The supervisor keeps the catalog it holds in `<app_base>/fleet_catalog.json`. When
+//! `GET /v1/fleet/catalog` answers another hash, [`sync`] fetches each manifest whose hash it
+//! does not hold through the workflow cache (which verifies the sha256), writes it to the fleet
+//! workflow directory local runs read (`workflow_catalog::fleet_workflows_dir`), and removes a
+//! workflow the catalog no longer lists or has retired. A paused workflow stays; a local run of
+//! it prints a warning.
 
 use std::collections::HashSet;
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
 
-use rzn_contracts::fleet::{FleetCatalog, FleetCatalogEntry, FleetSitePause};
+use rzn_contracts::fleet::{FleetCatalog, FleetCatalogEntry};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
@@ -30,7 +26,7 @@ const PAUSED: &str = "paused";
 #[derive(Debug, Default, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub(crate) struct HeldCatalog {
     /// The server's hash of the catalog last synced in full; `None` after a sync that could not
-    /// write every workflow, so the next check-in is told the catalog changed and retries.
+    /// write every workflow, so the next read retries.
     #[serde(default)]
     pub catalog_hash: Option<String>,
     #[serde(default)]
@@ -199,35 +195,6 @@ fn write_manifest(file: &Path, manifest: &Value) -> Result<(), String> {
     let tmp = file.with_extension("json.tmp");
     fs::write(&tmp, bytes).map_err(|e| format!("write {}: {e}", tmp.display()))?;
     fs::rename(&tmp, file).map_err(|e| format!("rename to {}: {e}", file.display()))
-}
-
-/// Record the server's pauses for this device. A challenge pause (with an end) blocks local
-/// runs of the site until it ends; the login walls (no end) are returned for the extension to
-/// show until the user reports one cleared.
-pub(crate) fn apply_site_pauses(app_base: &Path, pauses: &[FleetSitePause]) -> Vec<String> {
-    let mut login_walls = Vec::new();
-    for pause in pauses {
-        match pause.until_ms {
-            Some(until_ms) if until_ms > 0 => {
-                match rzn_browser::site_queue::pause_site_until(
-                    app_base,
-                    &pause.system,
-                    until_ms as u64,
-                ) {
-                    Ok(true) => tracing::info!(system = %pause.system, until_ms,
-                        reason = %pause.reason, "fleet: site paused on this device"),
-                    Ok(false) => {}
-                    Err(err) => {
-                        tracing::warn!(system = %pause.system, "fleet: site pause: {err:#}")
-                    }
-                }
-            }
-            _ => login_walls.push(pause.system.clone()),
-        }
-    }
-    login_walls.sort();
-    login_walls.dedup();
-    login_walls
 }
 
 /// A warning when `workflow_path` is a fleet catalog workflow the catalog has paused.
@@ -404,36 +371,6 @@ mod tests {
         let report = sync(catalog, &held_path, &dir, &cache, &server).await;
         assert_eq!(report.failed, ["s/a"]);
         assert_eq!(HeldCatalog::load(&held_path).catalog_hash, None);
-        let _ = fs::remove_dir_all(root);
-    }
-
-    #[test]
-    fn challenge_pauses_block_the_site_and_login_walls_are_returned() {
-        let root = temp("pauses");
-        let until = (SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap()
-            .as_millis() as i64)
-            + 60_000;
-        let walls = apply_site_pauses(
-            &root,
-            &[
-                FleetSitePause {
-                    system: "s".into(),
-                    until_ms: Some(until),
-                    reason: "site_challenge".into(),
-                },
-                FleetSitePause {
-                    system: "t".into(),
-                    until_ms: None,
-                    reason: "auth_wall".into(),
-                },
-            ],
-        );
-        assert_eq!(walls, ["t"]);
-        let state: Value =
-            serde_json::from_slice(&fs::read(root.join("site-queue/s.json")).unwrap()).unwrap();
-        assert_eq!(state["blocked_until_ms"], until);
         let _ = fs::remove_dir_all(root);
     }
 }

@@ -205,25 +205,4 @@ mod tests {
             .patch(serde_json::json!({"capture_sites":["https://example.com/a"]}))
             .is_err());
     }
-    #[test]
-    fn fleet_run_notice_settings_gate() {
-        let mut settings = Settings::default();
-        assert!(crate::supervisor::fleet_notice_enabled(
-            &settings, "started"
-        ));
-        settings.notify_on = "failures_only".into();
-        assert!(!crate::supervisor::fleet_notice_enabled(
-            &settings,
-            "succeeded"
-        ));
-        assert!(crate::supervisor::fleet_notice_enabled(&settings, "failed"));
-        settings.notifications_enabled = false;
-        assert!(!crate::supervisor::fleet_notice_enabled(
-            &settings, "failed"
-        ));
-        assert_eq!(
-            crate::supervisor::fleet_run_notice_payload("j1", "wf", "failed", Some("timeout")),
-            serde_json::json!({"job_id":"j1","workflow_id":"wf","phase":"failed","error_class":"timeout"})
-        );
-    }
 }

@@ -58,7 +58,7 @@ describe('A1: a local run and a server job never overlap; both complete', () => 
     });
     await boot.start();
     expect(bodies[0].max_jobs).toBe(1);
-    expect(boot.claimsFleetJobs()).toBe(true);
+    expect(boot.jobsState().taking).toBe(true);
     gateLocalStep(boot.gate, 'cli', Date.now());
     await boot.client.checkIn();
     expect(bodies[1].max_jobs).toBe(0);

@@ -4654,8 +4654,8 @@ async function handleBrokerMessage(
     const workflowSessionId = normalizeSessionId(sessionId || resolveSessionId(message));
     // Health checks must not wait for startup persistence. Identity is included once
     // the asynchronous browser-instance initialization has populated the memory cache.
-    // The one exception is short: claims_fleet_jobs comes from the stored device, read once per
-    // worker, so the first ping after a restart already tells the supervisor (BFL-T-0037).
+    // The one exception is short: fleet_jobs comes from the stored device, read once per
+    // worker, so the first ping after a restart already tells the supervisor.
     await Promise.race([Promise.all([fleet.ready, queueIdentityReady]), new Promise((resolve) => setTimeout(resolve, 250))]);
     sendResponseToBrokerRaw({
       req_id: isOrchestratorFormat ? undefined : requestId,
@@ -4720,9 +4720,12 @@ async function handleBrokerMessage(
           watchdog_session_quarantine: true,
           port_scoped_disconnect_suppression: true,
           native_message_frame_cap: true,
-          // BFL-T-0037: signed in and enrolled itself, so the supervisor skips its fleet loop here.
-          claims_fleet_jobs: fleet.claimsFleetJobs(),
+          // Server jobs belong to the extension, signed in or not: a helper before WAS-T-0052
+          // stops claiming for this browser when it reads this.
+          claims_fleet_jobs: true,
         },
+        // Whether this browser takes them, for `rzn-browser fleet status`.
+        fleet_jobs: fleet.jobsState(),
       },
     }, { lease: brokerLease });
     return;

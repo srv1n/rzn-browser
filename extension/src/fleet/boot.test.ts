@@ -1,7 +1,7 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { createFleetBoot, installFleet, OLD_HELPER_MESSAGE, UPDATE_BADGE, UPDATE_NOTICE_KEY, whoamiOutcome, type AccountApi, type FleetBootDeps } from './boot';
+import { createFleetBoot, installFleet, JOBS_STATES, OLD_HELPER_MESSAGE, UPDATE_BADGE, UPDATE_NOTICE_KEY, whoamiOutcome, type AccountApi, type FleetBootDeps } from './boot';
 import { GATE_KEY, gateLocalStep, serverHolder } from './gate';
-import { MemoryCatalogStorage, MemoryKeyValueStore } from './catalog';
+import { MemoryCatalogStorage, MemoryKeyValueStore, saveSitePauses } from './catalog';
 import { CHECK_IN_ALARM, CHECK_IN_PERIOD_MINUTES, SITES_CLEARED_KEY, type AlarmsApi } from './client';
 import type { FleetPollResponse } from './contract';
 
@@ -469,20 +469,55 @@ describe('email alerts messages', () => {
   });
 });
 
-describe('claims_fleet_jobs for the bridge hello', () => {
+describe('whether this browser takes workflows, for the bridge hello and the Account page', () => {
+  const status = (boot: any) => boot.handleMessage({ method: 'account.status' }, OWN_PAGE).then((r: any) => r.result);
+
   it('is known from the stored device before the first check-in', async () => {
     const { boot } = await jobBoot();
+    expect(boot.jobsState()).toEqual(JOBS_STATES.starting);
     await boot.ready;
-    expect(boot.claimsFleetJobs()).toBe(true);
+    expect(boot.jobsState()).toEqual(JOBS_STATES.taking);
   });
 
-  it('is false with no device, or with no runner', async () => {
+  it('says why not: signed out, switched off, update needed, no connection, removed, inactive', async () => {
     const none = await jobBoot({ account: fakeAccount(null).api });
     await none.boot.ready;
-    expect(none.boot.claimsFleetJobs()).toBe(false);
-    const { boot } = setup([{ device_status: 'active' }]);
-    await boot.ready;
-    expect(boot.claimsFleetJobs()).toBe(false);
+    expect(none.boot.jobsState()).toEqual(JOBS_STATES.signed_out);
+
+    const kv = new MemoryKeyValueStore();
+    await kv.set('sources.cloud', false);
+    const off = await jobBoot({ kv, localJobs: true });
+    await off.boot.start();
+    expect(off.boot.jobsState()).toEqual(JOBS_STATES.switched_off);
+    expect(off.bodies[0].max_jobs).toBe(0);
+    vi.stubGlobal('chrome', { runtime: { id: 'ext', getURL: () => 'chrome-extension://ext/' } });
+    try { await off.boot.handleMessage({ method: 'account.set_source', params: { source: 'cloud', enabled: true } }, OWN_PAGE); }
+    finally { vi.unstubAllGlobals(); }
+    expect(off.boot.jobsState()).toEqual(JOBS_STATES.taking);
+
+    const answer = (reply: () => Response) => ({ fetch: (async () => reply()) as unknown as typeof fetch });
+    const poll = (body: any) => () => new Response(JSON.stringify(body), { status: 200 });
+    for (const [reply, said] of [
+      [poll({ device_status: 'active', min_extension_version: '999.0.0' }), JOBS_STATES.update_needed],
+      [() => new Response('', { status: 503 }), JOBS_STATES.offline],
+      [poll({ device_status: 'revoked' }), JOBS_STATES.removed],
+      [poll({ device_status: 'dormant' }), JOBS_STATES.inactive],
+    ] as const) {
+      const { boot } = await jobBoot(answer(reply));
+      await boot.start();
+      expect(boot.jobsState()).toEqual(said);
+      expect((await status(boot)).fleet_jobs).toEqual(said);
+    }
+  });
+
+  it('a login wall is listed until the person reports it, and the next check-in tells the server', async () => {
+    const { boot, kv, bodies } = await jobBoot();
+    await saveSitePauses(kv, [{ system: 'reddit', until_ms: null }, { system: 'x', until_ms: Date.now() + 60_000 }] as any);
+    expect((await status(boot)).fleet.login_walls).toEqual(['reddit']);
+    await boot.handleMessage({ method: 'account.site_cleared', params: { system: 'reddit' } }, OWN_PAGE);
+    expect((await status(boot)).fleet.login_walls).toEqual([]);
+    await boot.client.checkIn();
+    expect(bodies[0].sites_cleared).toEqual(['reddit']);
   });
 });
 

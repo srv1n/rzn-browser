@@ -1,5 +1,7 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { mountAccount } from '.';
+import { JOBS_STATES } from '../../fleet/boot';
+import { esc } from '../shared';
 import { authorizeUrl, codeFrom, pkce, redirectUri, serverUrl, waitForCode } from './signin';
 import { TestElement, TestRoot, route } from '../testDom';
 
@@ -163,6 +165,34 @@ describe('sign-in flow', () => {
     await button.fire('click');
     expect(signIn).toHaveBeenCalledWith('https://build1-api.rzn.ai', own);
     expect(own.mock.calls.map(([m]: any) => m)).not.toContain('settings.get');
+    dispose();
+  });
+});
+
+describe('Account tab, why this browser takes no workflows', () => {
+  it('says it signed out and with the switch off, in plain words, and nothing while it takes them', async () => {
+    for (const [base, jobs] of [[{ signed_in: false }, JOBS_STATES.signed_out], [signedIn, JOBS_STATES.switched_off], [signedIn, JOBS_STATES.update_needed]] as const) {
+      const root = new TestRoot();
+      const dispose = await mountAccount(root as any, vi.fn(async () => ({ ...base, sources: { cloud: false, local: true }, fleet_jobs: jobs })) as any, route('account'));
+      expect(root.innerHTML).toContain('data-jobs-state');
+      expect(root.innerHTML).toContain(esc(jobs.message));
+      dispose();
+    }
+    const root = new TestRoot();
+    const dispose = await mountAccount(root as any, vi.fn(async () => ({ ...signedIn, sources: { cloud: true, local: true }, fleet_jobs: JOBS_STATES.taking })) as any, route('account'));
+    expect(root.innerHTML).not.toContain('data-jobs-state');
+    for (const { message } of Object.values(JOBS_STATES)) expect(message).not.toMatch(/fleet|job|enrol|device id/i);
+    dispose();
+  });
+
+  it('a site waiting for a sign-in is named, and I\'ve signed in reports it', async () => {
+    const root = new TestRoot();
+    const button = Object.assign(new TestElement(), { dataset: { siteCleared: 'reddit' } }); root.all.set('[data-site-cleared]', [button]);
+    const call: any = vi.fn(async (method: string): Promise<any> => method === 'account.status' ? { ...signedIn, fleet: { state: 'online', login_walls: ['reddit'] } } : { ok: true });
+    const dispose = await mountAccount(root as any, call, route('account'));
+    expect(root.innerHTML).toContain('Sign in to Reddit');
+    await button.fire('click');
+    expect(call).toHaveBeenCalledWith('account.site_cleared', { system: 'reddit' });
     dispose();
   });
 });

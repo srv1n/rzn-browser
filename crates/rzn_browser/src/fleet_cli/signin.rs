@@ -419,8 +419,8 @@ fn status_rpc(params: &Value) -> Result<Value> {
         "browsers": config.browsers.len(),
         "fleet": crate::supervisor_fleet::fleet_status_rpc(params),
         "accounts": crate::supervisor_fleet::site_accounts(browser),
-        // BFL-T-0037: this helper stops claiming for a browser whose extension claims itself, so
-        // the extension may enroll a browser this helper holds a device for.
+        // This helper takes no server job, so the extension may enroll a browser it holds a
+        // device for. An extension since BFL-T-0037 refuses to sign in without this field.
         "understands_claims_fleet_jobs": true,
     }))
 }

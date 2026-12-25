@@ -27,7 +27,7 @@ The engine is further along than the demo's framing suggests, and the wrapper ar
 - **What the branch added.** A whole-job path for local callers (`rzn-browser demo-job`), an extension-side queue, owned work tabs, and delivery bookkeeping.
 - **Why it only runs one workflow.** The manifest is imported at build time, parameters are checked with Reddit-only rules, and the result filter turns any other output into a failure. All of it sits behind a build flag and a cargo feature.
 - **What the CLI still does itself.** Manifest lookup, parameter help, `--output-file`, `--download-dir`, run history, progress lines, the per-site queue, and waiting for a free run slot.
-- **Two things claim cloud jobs.** The extension and the helper each have a claim loop; the helper steps back when the extension says it claims.
+- **One thing claims cloud jobs.** The extension. The helper's claim loop is gone (WAS-T-0052).
 
 The inventory on 13 December 2026 found 117 built-in and 29 personal manifests using 24 step kinds, with no nested steps. 46 built-in and 20 personal steps use the debugger. Three built-ins upload a file, nine take screenshots or capture responses, and three open or close tabs.
 
