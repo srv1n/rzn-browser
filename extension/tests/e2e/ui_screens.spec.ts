@@ -1,6 +1,6 @@
 // The end-user screens (popup, Account, Settings) in each state, in a headless Chromium with the
 // extension loaded unpacked. Helper and Account worker calls get fixed answers inside the page.
-// The capture_pages and account_signin specs cover the real integration.
+// The capture_pages spec covers the real integration.
 // Checks plain words, keyboard use and the collapsed Advanced section. With RZN_UI_SHOTS=<dir> it
 // also writes one screenshot per state there.
 //
@@ -17,7 +17,7 @@ type Answers = Record<string, unknown> & { unreachable?: boolean; tabUrl?: strin
 const snapshot = { supervisor_version: '0.1.6', native_host_connected: true, extension_connected: true, paused: false, now_running: null, fleet: null, recent_runs: [], flagged_workflows: 0 };
 const settings = { run_retention_count: 500, run_retention_days: 30, notifications_enabled: true, notify_on: 'failures_only', fleet_keep_window_on_failure: false, capture_sites: ['lambda.ai'], capture_index: 'reading', capture_source: 'capture', server_url: '' };
 const sources = { cloud: false, local: true };
-const signedIn = { signed_in: true, enrolled: true, user_email: 'sam@example.com', user_id: 'u1', device_id: 'b7f1c2e4-1d2a-4c55-9e0e-6f1f0c9a77d3', device_name: 'Sam’s MacBook Air', server_url: 'https://app.rzn.ai', fleet: { state: 'polling', last_poll_ms: Date.now() - 42_000 }, sources };
+const signedIn = { signed_in: true, enrolled: true, user_email: 'sam@example.com', user_id: 'u1', device_id: 'b7f1c2e4-1d2a-4c55-9e0e-6f1f0c9a77d3', device_name: 'Sam’s MacBook Air', server_url: 'https://app.rzn.ai', fleet: { state: 'online', last_check_in_ms: Date.now() - 42_000 }, sources };
 const signedOut = { signed_in: false, enrolled: false, sources };
 // The tab's own icon, as Chrome reports it in favIconUrl.
 const tabIcon = `data:image/svg+xml,${encodeURIComponent('<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16"><rect width="16" height="16" rx="3" fill="#111"/><path d="M5 4h6M8 4v8" stroke="#fff" stroke-width="2"/></svg>')}`;
