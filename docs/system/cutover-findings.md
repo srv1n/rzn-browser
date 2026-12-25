@@ -68,11 +68,11 @@ Corrected candidate 2026.1216.510.55 was copied into the existing versioned inst
 
 | # | File | Test | Reason |
 |---|---|---|---|
-| 1 | e2e/account_signin.spec.ts | signs in with no code typed, captures to the own index, stops when revoked in the app | set RZN_E2E_SIGNIN=1 and the RZN_E2E_* variables (needs target/debug binaries and dist/chromium) |
+| 1 | e2e/account_signin.spec.ts | signs in with no code typed, captures to the own index, stops when revoked in the app | set RZN_E2E_SIGNIN=1 and the RZN_E2E_* variables (needs target/debug binaries and dist/chromium). Deleted since, by WAS-T-0052 |
 | 2 | e2e/capture_pages.spec.ts | a page of a switched-on site is read in place and pushed in one batch; off, nothing is read | set RZN_E2E_CAPTURE=1 (needs target/debug binaries and dist/chromium) |
 | 3 | e2e/capture_pages.spec.ts | pages opened one after another in one tab are each read, an in-site SPA link included | set RZN_E2E_CAPTURE=1 (needs target/debug binaries and dist/chromium) |
 | 4 | e2e/capture_pages.spec.ts | an X post, a LinkedIn post and a Reddit thread are read in place by their site readers | set RZN_E2E_CAPTURE=1 (needs target/debug binaries and dist/chromium) |
-| 5 | e2e/fleet_two_browsers.spec.ts | each browser is a device with its own accounts; jobs route to it and come back when it goes | set RZN_E2E_FLEET=1 and the RZN_E2E_* variables (needs target/debug binaries and dist/chromium) |
+| 5 | e2e/fleet_two_browsers.spec.ts | each browser is a device with its own accounts; jobs route to it and come back when it goes | set RZN_E2E_FLEET=1 and the RZN_E2E_* variables (needs target/debug binaries and dist/chromium). Deleted since, by WAS-T-0052 |
 | 6 | e2e/native_host_smoke.spec.ts | chrome extension connects to native host and appears in browser targets | set RZN_E2E_NATIVE_HOST_SMOKE=1 to run local native-host smoke tests |
 | 7 | e2e/native_host_smoke.spec.ts | edge extension connects to native host and appears in browser targets | set RZN_E2E_NATIVE_HOST_SMOKE=1 to run local native-host smoke tests |
 | 8 | e2e/native_host_smoke.spec.ts | chromium extension connects to native host and appears in browser targets | set RZN_E2E_NATIVE_HOST_SMOKE=1 to run local native-host smoke tests |
