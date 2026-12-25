@@ -11,7 +11,7 @@
 import { createFleetConsumer } from '../runner/fleetConsumer';
 import { createSourceSettings } from './sourceSettings';
 import * as account from './account';
-import { activeSitePauses, chromeKeyValueStore, idbCatalogStorage, isSitePaused, type CatalogStorage, type KeyValueStore } from './catalog';
+import { activeSitePauses, chromeKeyValueStore, idbCatalogStorage, type CatalogStorage, type KeyValueStore } from './catalog';
 import { BusyError, createAccountsList, NoWhoamiError, TOP_SITES } from './accounts_list';
 import { CHECK_IN_ALARM, SITES_CLEARED_KEY, createFleetClient, type AlarmsApi, type FleetClient, type FleetClientDeps, type FleetClientState } from './client';
 import { NO_NOTICE, updateNoticeFor, type UpdateNotice } from './version';
@@ -235,8 +235,8 @@ export function createFleetBoot(deps: FleetBootDeps): FleetBoot {
 
   /**
    * The site's `<site>/whoami` from the catalog, run like a job: it takes the gate, so it never
-   * runs beside a server job or a local run. The person's Check press, and the re-reads of an added account
-   * (`accounts_list.ts`), call this. A held gate throws `BusyError`: nothing is queued.
+   * runs beside a server job or a local run. Only the person's Check press and a re-read the person asked for (signed back in, in the app) of
+   * an added account call this. A held gate throws `BusyError`: nothing is queued.
    */
   async function runWhoami(site: string): Promise<string | null> {
     const held = await deps.catalog.getWorkflow(`${site}/whoami`);
@@ -300,7 +300,6 @@ export function createFleetBoot(deps: FleetBootDeps): FleetBoot {
         kv: deps.kv,
         runWhoami,
         now: deps.now,
-        dailyChecks: async (system) => (await enabled('cloud')) && !(await isSitePaused(deps.kv, system, now())),
         onLoggedOut: (system) => deps.notify?.loggedOut(system),
         onDifferent: (system) => deps.notify?.differentAccount(system),
       }) : undefined;

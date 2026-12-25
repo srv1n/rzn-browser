@@ -30,9 +30,10 @@ describe('A1: nothing is read until the person asks', () => {
     expect(ran).toEqual([]);
   });
 
-  it('no timed re-check while this browser takes no workflows', async () => {
-    const { list, ran, clock } = make(undefined, { dailyChecks: async () => false });
+  it('no timed re-check: an added, checked account is never read again on its own', async () => {
+    const { list, ran, clock } = make();
     await list.add('x', '@Alice', 'checked');
+    await list.add('reddit', 'u/Bob', 'typed');
     for (let day = 0; day < 5; day++) { clock.t += DAY; await list.refresh(false); }
     expect(ran).toEqual([]);
   });
@@ -151,59 +152,5 @@ describe('A5: a requested re-read that finds a logout or a different handle', ()
     list.force!('x');
     await list.refresh(false);
     expect(ran).toEqual(['x']);
-  });
-});
-
-describe('WAS-T-0052 A5: added accounts are read again once a day', () => {
-  const dailyChecks = async () => true;
-
-  it('one site per check-in, each once a day, only the added ones', async () => {
-    const { list, ran, clock } = make(() => 'alice', { dailyChecks });
-    await list.add('x', 'alice', 'checked');
-    await list.add('reddit', 'alice', 'typed');
-    await list.refresh(false);
-    expect(ran).toEqual([]);
-    for (let day = 1; day <= 3; day++) {
-      clock.t += DAY;
-      await list.refresh(true);
-      for (let i = 0; i < 4; i++) await list.refresh(false);
-      expect(ran).toHaveLength(day * 2);
-    }
-    expect(new Set(ran)).toEqual(new Set(['x', 'reddit']));
-    expect((await list.added()).map((a) => a.checked_at)).toEqual([clock.t, clock.t]);
-  });
-
-  it('a failed read waits a day; a busy browser is tried at the next check-in', async () => {
-    let answer: string | Error = new BusyError();
-    const { list, ran, clock } = make(() => answer, { dailyChecks });
-    await list.add('x', 'alice', 'checked');
-    clock.t += DAY;
-    await list.refresh(false);
-    answer = new Error('timed out');
-    await list.refresh(false);
-    await list.refresh(false);
-    expect(ran).toEqual(['x', 'x']);
-    expect((await list.added())[0].state).toBe('active');
-    clock.t += DAY;
-    await list.refresh(false);
-    expect(ran).toHaveLength(3);
-  });
-
-  it('a site the catalog cannot read is no failure and does not hold up the next one', async () => {
-    const seen: string[] = [];
-    const { list, clock } = make(undefined, { dailyChecks, runWhoami: async (site) => {
-      seen.push(site);
-      if (site === 'bing') throw new NoWhoamiError(site);
-      return 'alice';
-    } });
-    await list.add('bing', 'me', 'typed');
-    await list.add('x', 'alice', 'checked');
-    clock.t += DAY;
-    await list.refresh(false);
-    expect(seen).toEqual(['bing', 'x']);
-    const [bing] = await list.added();
-    expect(bing).toMatchObject({ state: 'active' });
-    expect(bing.last_attempt).toBeUndefined();
-    expect((await list.list()).map((a) => a.system)).toEqual(['bing', 'x']);
   });
 });

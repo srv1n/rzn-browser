@@ -1,6 +1,6 @@
 // The accounts the person added (backend docs/plans/browser-fleet/extension-runner.md section 3.8):
 // top sites with a Check button, a typeahead over the catalog, typed handles, Remove, and the beta
-// disclaimer. A site is read when the person presses Check, and an added one once a day.
+// disclaimer. A site is read only when the person presses Check; nothing is re-read on a timer.
 // Shown on the setup screen after the first sign-in and on the Account page.
 import { friendly } from '../../ui/errors';
 import { BETA_DISCLAIMER, TOP_SITES, loginUrlFor, type AddedAccount, type CheckOutcome } from '../../fleet/accounts_list';
@@ -43,7 +43,7 @@ function row(system: string, whoami: boolean, held: AddedAccount | undefined, vi
   const manual = !whoami || outcome?.result === 'unsupported';
   let state = '';
   if (held) {
-    const how = !whoami ? `added by you. RZN can't check this site yet` : held.source === 'typed' ? 'added by you, not checked' : 'checked';
+    const how = held.source === 'typed' ? 'added by you, not checked' : 'checked';
     if (held.state === 'confirm') state = `<span class="muted small" data-state="confirm">Confirm account: RZN found <b>${esc(held.seen_handle || '')}</b>, not ${esc(held.handle)}. Jobs for ${esc(name)} are paused. <button data-confirm-site="${system}">Use ${esc(held.seen_handle || '')}</button></span>`;
     else if (held.state === 'logged_out') state = `<span class="muted small" data-state="logged_out">${esc(held.handle)} is signed out of ${esc(name)}. Jobs for it are paused. <a href="${esc(loginUrlFor(system) || `https://${hostOf(system)}`)}" target="_blank" rel="noopener">Sign in to ${esc(name)}</a></span>`;
     else state = `<span class="muted small" data-state="active">${esc(held.handle)} · ${how}</span>`;
@@ -66,7 +66,7 @@ export function accountsCard(fa: FleetAccounts, view: AccountsView, disclaimer =
   const systems = [...new Set([...TOP_SITES.map(s => s.system), ...fa.added.map(a => a.system), ...view.picked])];
   const rows = systems.map(system => row(system, whoamiOf.get(system) ?? false, fa.added.find(a => a.system === system), view)).join('');
   const options = fa.sites.map(s => `<option value="${esc(s.system)}">`).join('');
-  return `<div class="card" data-accounts><div class="card-head"><h2>Site accounts</h2><p>RZN uses only the accounts you add here. Press Check to see which account this browser is signed in to; RZN opens the site in a background tab and reads only the account name. While this browser takes workflows, RZN checks each account you added again once a day.</p></div>
+  return `<div class="card" data-accounts><div class="card-head"><h2>Site accounts</h2><p>RZN uses only the accounts you add here. Press Check to see which account this browser is signed in to; RZN opens the site in a background tab and reads only the account name. Nothing is checked on its own.</p></div>
 <div class="stack tight">${rows}
 <div class="device-row"><input data-site-pick list="rzn-sites" aria-label="Find a site" placeholder="Another site, e.g. github" autocomplete="off" spellcheck="false"><datalist id="rzn-sites">${options}</datalist><button data-pick-add>Add a site</button></div></div>
 ${disclaimer ? `<p class="muted small" data-disclaimer role="note">${esc(BETA_DISCLAIMER)}</p>` : ''}</div>`;

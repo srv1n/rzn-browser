@@ -321,39 +321,18 @@ describe('added accounts', () => {
     expect(status.result.fleet_accounts.sites).toEqual(expect.arrayContaining([{ system: 'x', whoami: true }, { system: 'reddit', whoami: true }]));
   });
 
-  it('a day later an added account is read again as a whole job, but not on a paused site', async () => {
+  it('no timed re-check: added accounts are not read again on their own, even days later', async () => {
     let t = 1_000_000;
     const runJob = vi.fn(async (manifest: any) => okResult(manifest, 'alice'));
-    const { boot, kv } = await jobBoot({ now: () => t }, runJob);
+    const { boot } = await jobBoot({ now: () => t }, runJob);
     await boot.start();
     await boot.handleMessage({ method: 'account.add_site', params: { system: 'x', handle: 'alice', source: 'checked' } }, OWN_PAGE);
+    await boot.handleMessage({ method: 'account.add_site', params: { system: 'reddit', handle: 'bob', source: 'typed' } }, OWN_PAGE);
     await boot.handleAlarm({ name: CHECK_IN_ALARM });
     expect(runJob).not.toHaveBeenCalled();
-    t += 25 * 60 * 60 * 1000;
-    await boot.handleAlarm({ name: CHECK_IN_ALARM });
-    await boot.handleAlarm({ name: CHECK_IN_ALARM });
-    expect(runJob.mock.calls.map(([m]) => m.id)).toEqual(['x/whoami']);
-    expect((await kv.get<any[]>('fleet.addedAccounts'))![0].checked_at).toBe(t);
-  });
-
-  it('the daily read stops with Take workflows off, and on a site the server paused', async () => {
-    let t = 1_000_000;
-    const runJob = vi.fn(async (manifest: any) => okResult(manifest, 'alice'));
-    const kv = new MemoryKeyValueStore();
-    await kv.set('sources.cloud', false);
-    let paused: any[] = [];
-    const { boot } = await jobBoot({ now: () => t, kv, localJobs: true, fetch: (async () => Response.json({ device_status: 'active', sites_paused: paused })) as unknown as typeof fetch }, runJob);
-    await boot.start();
-    await boot.handleMessage({ method: 'account.add_site', params: { system: 'x', handle: 'alice', source: 'checked' } }, OWN_PAGE);
-    t += 25 * 60 * 60 * 1000;
-    await boot.handleAlarm({ name: CHECK_IN_ALARM });
-    await kv.set('sources.cloud', true);
-    paused = [{ system: 'x', until_ms: null, reason: 'auth_wall' }];
+    t += 3 * 25 * 60 * 60 * 1000;
     await boot.handleAlarm({ name: CHECK_IN_ALARM });
     expect(runJob).not.toHaveBeenCalled();
-    paused = [];
-    await boot.handleAlarm({ name: CHECK_IN_ALARM });
-    expect(runJob).toHaveBeenCalledOnce();
   });
 
   it('setup is finished once and a second sign-in does not bring it back', async () => {
