@@ -41,6 +41,14 @@ const cut = {
   result: { output_selector: { step_id: 'act', path: '$.result' } },
 };
 export const CUT_HASH = createHash('sha256').update(JSON.stringify(canonical(cut))).digest('hex');
+// Its page never answers, so the job is still running when the worker stops.
+const write = {
+  ...cut, id: 'arxiv/write', name: 'Writes', capability: 'arxiv.write', params: { properties: {}, additional_params: false },
+  side_effects: [{ class: 'browser_state' }, { class: 'external_write' }],
+  steps: [{ id: 'send', timeout_ms: 60_000, action: { kind: 'navigate_to_url', inputs: { url: 'https://arxiv.org/write', wait: 'domcontentloaded' }, side_effects: ['browser_state'] } }],
+  result: { output_selector: { step_id: 'send', path: '$.result' } },
+};
+export const WRITE_HASH = createHash('sha256').update(JSON.stringify(canonical(write))).digest('hex');
 export const LISTING_HASH = createHash('sha256').update(JSON.stringify(canonical(listing))).digest('hex');
 
 type Post = { path: string; auth: string | undefined; body: any };
@@ -55,10 +63,12 @@ export class FakeFleet {
   queue: any[] = [];
   polls: any[] = [];
   results: Post[] = [];
+  /** Runs once, between the next check-in and its answer. */
+  duringPoll?: () => Promise<unknown>;
   server = http.createServer((req, res) => {
     let raw = '';
     req.on('data', (chunk) => (raw += chunk));
-    req.on('end', () => {
+    req.on('end', async () => {
       const url = new URL(req.url || '/', 'http://fleet');
       this.requests.push(url.pathname);
       const reply = (status: number, body: unknown) => {
@@ -71,16 +81,20 @@ export class FakeFleet {
       if (url.pathname === '/v1/fleet/poll') {
         const body = JSON.parse(raw);
         this.polls.push(body);
+        const during = this.duringPoll;
+        this.duringPoll = undefined;
+        await during?.();
         const jobs = body.max_jobs > 0 ? this.queue.splice(0, 1) : [];
         return reply(200, { device_status: 'active', jobs, catalog_changed: this.syncCatalog && body.catalog_hash !== 'cat1' });
       }
       if (url.pathname === '/v1/fleet/catalog') {
-        return reply(200, { catalog_hash: 'cat1', workflows: [{ workflow_id: 'reddit/listing', content_hash: LISTING_HASH, status: 'active', system: 'reddit' }, {workflow_id: search.id, content_hash: SEARCH_HASH, status: 'active', system: search.system }, { workflow_id: cut.id, content_hash: CUT_HASH, status: 'active', system: cut.system }] });
+        return reply(200, { catalog_hash: 'cat1', workflows: [{ workflow_id: 'reddit/listing', content_hash: LISTING_HASH, status: 'active', system: 'reddit' }, {workflow_id: search.id, content_hash: SEARCH_HASH, status: 'active', system: search.system }, { workflow_id: cut.id, content_hash: CUT_HASH, status: 'active', system: cut.system }, { workflow_id: write.id, content_hash: WRITE_HASH, status: 'active', system: write.system }] });
       }
       if (url.pathname === '/v1/fleet/workflows/' + encodeURIComponent(search.id) + '/' + SEARCH_HASH) {
         return reply(200, {workflow_id: search.id, content_hash: SEARCH_HASH, manifest: search});
       }
       if (url.pathname === `/v1/fleet/workflows/arxiv%2Fcut/${CUT_HASH}`) return reply(200, { workflow_id: cut.id, content_hash: CUT_HASH, manifest: cut });
+      if (url.pathname === `/v1/fleet/workflows/arxiv%2Fwrite/${WRITE_HASH}`) return reply(200, { workflow_id: write.id, content_hash: WRITE_HASH, manifest: write });
       if (url.pathname === `/v1/fleet/workflows/reddit%2Flisting/${LISTING_HASH}`) {
         return reply(200, { workflow_id: 'reddit/listing', content_hash: LISTING_HASH, manifest: listing });
       }

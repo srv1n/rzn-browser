@@ -15,6 +15,8 @@ export const QUEUE_ABORT_GRACE_MS = 2_000;
 const COOLDOWNS = 'fleet.siteCooldowns';
 const NO_DEADLINE = Number.MAX_SAFE_INTEGER;
 const RECONNECT_MS = 2 * 60_000;
+/** A cut-off server job that must not run again is remembered longer: it may have written. */
+const CUT_OFF_MS = 24 * 60 * 60_000;
 
 export interface QueueRequest {
   requester: string;
@@ -29,7 +31,7 @@ export interface QueueRequest {
 
 export interface DurableQueueRequest extends Omit<QueueRequest, 'payload'> {
   job: JobEnvelope;
-  /** The job only reads: cut off by a worker restart, it may run again when it is handed out again. */
+  /** The job only reads: cut off by a worker restart, it may run once more when it is handed out again. */
   rerun?: boolean;
 }
 
@@ -168,7 +170,7 @@ export function createSiteQueue(
     if (entry.forgetAt !== undefined) return;
     entry.reply = {job_id: entry.reply.job_id, ...outcome};
     entry.job = undefined;
-    entry.forgetAt = now() + RECONNECT_MS;
+    entry.forgetAt = now() + (outcome.status === 'interrupted' && isFleet(entry.requester) && !entry.rerun ? CUT_OFF_MS : RECONNECT_MS);
     if (entry.lease && outcome.status !== 'succeeded') {
       entry.lease.fence?.();
       entry.abortAt = (outcome.status === 'expired' ? Math.min(now(), entry.deadline) : now()) + QUEUE_ABORT_GRACE_MS;
@@ -391,6 +393,11 @@ export function createSiteQueue(
     return result;
   }
 
+  function mayRerun(requester: string, jobId: string): boolean {
+    const entry = records.get(key(requester, jobId));
+    return isFleet(requester) && entry?.reply.status === 'interrupted' && entry.rerun === true;
+  }
+
   function waitingFleet(requester: string, jobId: string): JobEnvelope | undefined {
     const entry = records.get(key(requester, jobId));
     if (!isFleet(requester) || entry?.reply.status !== 'queued' || entry.execution || entry.lease) return;
@@ -422,11 +429,11 @@ export function createSiteQueue(
         await writes;
         return restored.reply;
       }
-      // Cut off, so it has no result, and it changed nothing: this is a new run, not a repeat.
-      if (execution && isFleet(request.requester) && restored?.reply.status === 'interrupted' && restored.rerun) {
-        records.delete(key(request.requester, jobId));
-      }
-      const {entry, reply} = admit(request, signature, execution, job);
+      // Cut off, so it has no result, and it changed nothing: one more run. Not a third, as the
+      // job itself may be what stops the worker.
+      const again = !!execution && mayRerun(request.requester, jobId);
+      if (again) records.delete(key(request.requester, jobId));
+      const {entry, reply} = admit(again ? {...request, rerun: false} : request, signature, execution, job);
       if (!entry) {
         await writes;
         return reply;
@@ -477,7 +484,7 @@ export function createSiteQueue(
   }
 
   return {
-    ready, submit, submitDurable, submitFleet, waitingFleet, updatePauses, observe, status, cancel,
+    ready, submit, submitDurable, submitFleet, waitingFleet, mayRerun, updatePauses, observe, status, cancel,
     position(requester: string, jobId: string): number | undefined {
       pump();
       const entry = records.get(key(requester, jobId));
