@@ -10,7 +10,8 @@
 //   again after each check-in while its lease lasts. Expiry and rejection are visible in Activity.
 // - A worker that starts with a job on record and no run of its own posts the result the helper
 //   posts after a restart: aborted, class `browser_unavailable`, so the server requeues it unspent.
-// - A job still waiting for its site when the person pauses is given back the same way.
+// - A job that has not started when the person pauses is given back the same way, also one that
+//   arrives as they do.
 // - While a job runs, a cheap extension call every 20 s keeps the worker awake.
 
 import type { CatalogStorage, KeyValueStore, ManifestFetcher } from './catalog';

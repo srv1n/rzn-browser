@@ -28,11 +28,19 @@ interface FleetConsumerDeps {
   stepFor(resolved: ResolvedWholeJob): AbortableStepFunction;
   now?: () => number;
   run?: typeof runWithStep;
-  /** Asked just before a queued job starts: a paused browser gives it back. */
+  /** Asked just before a job starts: a browser that no longer takes jobs gives it back. */
   paused?: () => Promise<boolean>;
 }
 
 export type FleetWholeJobResult = JobResult & { run_result: JobRunResult & RunResultLike };
+
+/** Every declared effect is known and none writes. As the server's `declares_write`, but an undeclared job may write. */
+function onlyReads(manifest: ResolvedWholeJob['manifest']): boolean {
+  return Array.isArray(manifest.side_effects) && manifest.side_effects.every(effect => {
+    const name = effect && typeof effect === 'object' && !Array.isArray(effect) ? effect.class : effect;
+    return typeof name === 'string' && !name.includes('write');
+  });
+}
 
 function selectsTab(value: unknown): boolean {
   if (!value || typeof value !== 'object') return false;
@@ -75,7 +83,7 @@ export function createFleetConsumer(deps: FleetConsumerDeps) {
   return async (raw: unknown, deadlineMs: number, isCancelled: () => boolean, recipient: string): Promise<FleetWholeJobResult> => {
     const parsed = assignment.safeParse(raw);
     if (!parsed.success) throw new JobConsumerError('invalid_job');
-    const { job_id, workflow_id, workflow_hash, params, lease_expires_at_ms, lane } = parsed.data;
+    const { job_id, workflow_id, workflow_hash, params, lease_expires_at_ms, lane, single_delivery } = parsed.data;
     if (lane !== 'mine') throw new JobConsumerError('outside_grant');
     if (!recipient) throw new JobConsumerError('outside_grant');
     const saved = deps.queue.waitingFleet('fleet:' + recipient, job_id);
@@ -112,6 +120,7 @@ export function createFleetConsumer(deps: FleetConsumerDeps) {
       void queue.submitFleet({
         requester: 'fleet:' + recipient, jobId: job_id, site: resolved.site, account: resolved.account ?? 'profile',
         job: {...resolved.job, manifest: resolved.manifest}, deadlineMs: resolved.deadlineAt, onTerminal: finish,
+        rerun: !single_delivery && onlyReads(resolved.manifest),
       }, {
         run: (_remaining, cancelled) => execute(cancelled),
         abort: () => handler ? handler.abort?.() ?? false : true,

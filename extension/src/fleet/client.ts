@@ -308,7 +308,8 @@ export function createFleetClient(deps: FleetClientDeps): FleetClient {
     await saveSitePauses(deps.kv, response.sites_paused ?? []);
     if (!await current()) return getState();
     if (response.cancellations?.length) await deps.onCancellations?.(response.cancellations);
-    if (accepting && response.jobs?.length && (!deps.canClaim || await deps.canClaim())) await deps.onAssignments?.(response.jobs, recipient);
+    // A pause since the question is seen just before the job starts, which gives it back (jobs.ts).
+    if (accepting && response.jobs?.length) await deps.onAssignments?.(response.jobs, recipient);
     if (!await current()) return getState();
 
     const next = await patch({

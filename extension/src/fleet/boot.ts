@@ -253,7 +253,11 @@ export function createFleetBoot(deps: FleetBootDeps): FleetBoot {
     helperHeard = resolve;
     setTimeout(resolve, HELPER_PAUSE_WAIT_MS);
   });
-  const heldByPause = async () => { await helperKnown; return isPaused(); };
+  const canClaim = async () => {
+    if (!await enabled('cloud')) return false;
+    await helperKnown;
+    return !await isPaused();
+  };
   const dispatch = deps.jobDispatch;
   const queue = deps.wholeJob || dispatch || deps.localJobs ? createSiteQueue(gate, deps.kv, deps.now, {session}) : undefined;
   const wholeJob = dispatch && queue ? createFleetConsumer({
@@ -264,7 +268,7 @@ export function createFleetBoot(deps: FleetBootDeps): FleetBoot {
       site: resolved.site, account: resolved.account, workflowHash: resolved.job.workflow_hash,
     }, deps.abortSession),
     now: deps.now,
-    paused: heldByPause,
+    paused: async () => !await canClaim(),
     run: fleetRunWithFiles(deps.helperConnected ?? (() => false)),
   }) : deps.wholeJob;
   let jobsState: FleetJobsState = JOBS_STATES.starting;
@@ -389,7 +393,7 @@ export function createFleetBoot(deps: FleetBootDeps): FleetBoot {
     getDeviceToken,
     getCredentials,
     claimJobs: jobs !== null,
-    canClaim: async () => (await enabled("cloud")) && !(await heldByPause()),
+    canClaim,
     accounts,
     // A scoped local job does not monopolize unrelated sites.
     isBusy: async () => {

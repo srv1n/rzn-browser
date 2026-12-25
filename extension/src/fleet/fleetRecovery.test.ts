@@ -23,18 +23,21 @@ beforeEach(() => {
 });
 afterEach(() => { vi.clearAllTimers(); vi.useRealTimers(); });
 
-async function fixture() {
+async function fixture(sideEffects?: string[], single_delivery = true) {
   const session = new MemoryKeyValueStore();
   const kv = new MemoryKeyValueStore();
+  await kv.set('sources.cloud', true);
   const catalog = new MemoryCatalogStorage();
-  const hash = await manifestContentHash(manifest);
-  await catalog.putWorkflow({workflow_id: manifest.id, content_hash: hash, manifest});
+  const pinned = {...manifest, ...(sideEffects && {side_effects: sideEffects.map(name => ({class: name}))})};
+  const hash = await manifestContentHash(pinned);
+  await catalog.putWorkflow({workflow_id: manifest.id, content_hash: hash, manifest: pinned});
   const job = {job_id: 'cloud', workflow_id: manifest.id, workflow_hash: hash,
-    params: {query: 'needle'}, lane: 'mine', single_delivery: true,
+    params: {query: 'needle'}, lane: 'mine', single_delivery,
     execution_deadline_seconds: 45, lease_expires_at_ms: Date.now() + 90_000};
   const owner = 'fleet:' + await fixtureRecipientBinding(server, 'first');
   const posts: FleetResultPost[] = [];
   let response = 200;
+  const poll = vi.fn(async (): Promise<object> => ({device_status: 'active'}));
   const boot = (token = 'first') => createFleetBoot({
     session, kv, catalog, extensionVersion: 'test', localJobs: true,
     account: {
@@ -42,13 +45,14 @@ async function fixture() {
       forgetDevice: async () => undefined, handleMessage: async () => ({success: true}),
     },
     fetch: async (url, init) => {
+      if (String(url).endsWith('/poll')) return Response.json(await poll());
       expect(String(url)).toBe(server + '/v1/fleet/jobs/cloud/result');
       posts.push(JSON.parse(String(init?.body)));
       return Response.json({}, {status: response});
     },
     jobDispatch: vi.fn(),
   });
-  return {session, catalog, job, owner, posts, boot, respond: (status: number) => {response = status;}};
+  return {session, kv, poll, catalog, job, owner, posts, boot, respond: (status: number) => {response = status;}};
 }
 
 async function waiting(ahead: Promise<unknown> = new Promise(() => {})) {
@@ -195,4 +199,70 @@ it('a cloud job already running goes on after a pause', async () => {
   finish();
   await only.jobs!.idle();
   expect(posts).toMatchObject([{job_id: 'cloud', status: 'succeeded'}]);
+});
+
+/** The job starts, the worker dies, the next one reports it, and the server hands it out again. */
+async function cutOffAndHandedBack(sideEffects?: string[], single = false) {
+  const state = await fixture(sideEffects, single);
+  runWithStep.mockImplementationOnce(() => new Promise(() => {}));
+  await state.boot().jobs!.onAssignments([state.job]);
+  await vi.waitFor(() => expect(runWithStep).toHaveBeenCalledOnce());
+  const next = state.boot();
+  await next.jobs!.recover();
+  await vi.advanceTimersByTimeAsync(30_000);
+  await next.jobs!.onAssignments([{...state.job, lease_expires_at_ms: Date.now() + 90_000}]);
+  await next.jobs!.idle();
+  return {...state, next};
+}
+
+it('a reading job cut off by a restart runs again when handed back, and returns its result', async () => {
+  const {posts, next, job} = await cutOffAndHandedBack(['browser_state', 'read_only']);
+  expect(runWithStep).toHaveBeenCalledTimes(2);
+  expect(posts).toMatchObject([{status: 'aborted'}, {job_id: 'cloud', status: 'succeeded', run_result: success}]);
+  // Finished now: the same job once more is not a third run.
+  await next.jobs!.onAssignments([{...job, lease_expires_at_ms: Date.now() + 80_000}]);
+  await next.jobs!.idle();
+  expect(runWithStep).toHaveBeenCalledTimes(2);
+});
+
+it('a job that may have written is not run again after a restart', async () => {
+  for (const [sideEffects, single] of [[['browser_state', 'external_write'], false], [['file_write'], false], [undefined, false], [['read_only'], true]] as const) {
+    runWithStep.mockClear();
+    const {posts} = await cutOffAndHandedBack(sideEffects && [...sideEffects], single);
+    expect(runWithStep).toHaveBeenCalledOnce();
+    expect(posts.map(post => post.status)).toEqual(['aborted', 'failed']);
+  }
+});
+
+it('a finished job handed back is not run again, with or without a restart', async () => {
+  for (const restart of [false, true]) {
+    runWithStep.mockClear();
+    const {boot, job} = await fixture(['read_only'], false);
+    const first = boot();
+    await first.jobs!.onAssignments([job]);
+    await first.jobs!.idle();
+    const next = restart ? boot() : first;
+    await next.jobs!.recover();
+    await next.jobs!.onAssignments([{...job, lease_expires_at_ms: Date.now() + 80_000}]);
+    await next.jobs!.idle();
+    expect(runWithStep).toHaveBeenCalledOnce();
+  }
+});
+
+it('a job that arrives while the person is pausing, or switching Take workflows off, is given back as paused', async () => {
+  for (const stop of ['pause', 'switch'] as const) {
+    const {boot, job, posts, poll, kv} = await fixture();
+    const only = boot();
+    poll.mockImplementationOnce(async () => {
+      if (stop === 'pause') await setPaused(only, true);
+      else await kv.set('sources.cloud', false);
+      return {device_status: 'active', jobs: [job]};
+    });
+    await only.client.checkIn();
+    await only.jobs!.idle();
+    expect(poll).toHaveBeenCalledOnce();
+    expect(runWithStep).not.toHaveBeenCalled();
+    expect(posts).toMatchObject([{job_id: 'cloud', status: 'aborted', lease_expires_at_ms: job.lease_expires_at_ms,
+      run_result: {error: {code: 'tasks_paused'}, failure_summary: {error_class: 'browser_unavailable'}}}]);
+  }
 });

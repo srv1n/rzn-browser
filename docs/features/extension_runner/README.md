@@ -179,7 +179,9 @@ So the build runs the Rust runner over the `execute_step` dispatcher and does no
   the WASM runner over an in-worker broker dispatch. The result is the helper's `FleetResultPost`;
   it stays in session storage until the server takes it, is posted again after each check-in while
   the lease lasts, and a 409 is dropped. A worker that restarts with a job on record posts the
-  helper's restart result (aborted, `browser_unavailable`), so the job is requeued unspent. A
+  helper's restart result (aborted, `browser_unavailable`), so the job is requeued unspent.
+  Handed back to the same browser, it runs again only when its manifest declares its effects and
+  none is a write, and the job is not single-delivery. A
   `chrome.runtime.getPlatformInfo` call every 20 s keeps the worker awake during a job.
 - `extension/src/fleet/gate.ts`: one holder, `server:<job_id>` or `local:<session_id>`, each with a
   lease, mirrored to session storage. A local run's step (native `execute_step`) takes or renews a
@@ -197,8 +199,8 @@ So the build runs the Rust runner over the `execute_step` dispatcher and does no
   helper it pauses this browser alone. A press the helper did not hear counts here at once and is
   passed on when it is back; the newest press wins, and a resume older than two minutes is dropped,
   so it cannot lift a pause set since in another browser. The first claim of a new worker waits up
-  to two seconds for the helper's answer. A server job still waiting for its site when the pause
-  comes is given back as `browser_unavailable`; one already running goes on.
+  to two seconds for the helper's answer. A server job that has not started when the pause comes
+  (or when Take workflows is switched off), also one arriving just then, is given back as `browser_unavailable`; one already running goes on.
 - The helper never checks in, so after 14 days the server calls its device dormant and may refuse
   it the catalog (401 or 403). The helper keeps the workflows it has, says so in `fleet status` and
   asks again every ten minutes. Only an answer naming `device_revoked` stops it.

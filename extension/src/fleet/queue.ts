@@ -29,6 +29,8 @@ export interface QueueRequest {
 
 export interface DurableQueueRequest extends Omit<QueueRequest, 'payload'> {
   job: JobEnvelope;
+  /** The job only reads: cut off by a worker restart, it may run again when it is handed out again. */
+  rerun?: boolean;
 }
 
 export interface QueueReply {
@@ -62,6 +64,7 @@ interface Entry {
   reply: QueueReply;
   forgetAt?: number;
   durable: boolean;
+  rerun?: boolean;
   admitted: boolean;
   job?: JobEnvelope;
   lease?: Reservation;
@@ -120,7 +123,7 @@ export function createSiteQueue(
       let reply = compactReply(entry.reply);
       if (entry.lease && reply.status === 'queued') reply = {...reply, status: 'running'};
       const row = {requester: entry.requester, site: entry.site, fingerprint: entry.fingerprint,
-        deadline: entry.deadline, waitUntil: entry.waitUntil, reply, forgetAt: entry.forgetAt};
+        deadline: entry.deadline, waitUntil: entry.waitUntil, reply, forgetAt: entry.forgetAt, rerun: entry.rerun};
       if (reply.status === 'queued' && entry.job?.manifest) {
         const {manifest, ...job} = entry.job;
         journal.manifests[job.workflow_hash] = manifest;
@@ -343,7 +346,7 @@ export function createSiteQueue(
   function failure(job_id: string, error_code: string): QueueReply { return {job_id, status: 'failed', error_code}; }
 
   function admit(
-    request: Omit<QueueRequest, 'payload'>, signature: string, execution?: QueueExecution, job?: JobEnvelope,
+    request: Omit<QueueRequest, 'payload'> & {rerun?: boolean}, signature: string, execution?: QueueExecution, job?: JobEnvelope,
   ): {reply: QueueReply; entry?: Entry} {
     pump();
     const {requester, jobId, account, deadlineMs = NO_DEADLINE} = request;
@@ -364,7 +367,7 @@ export function createSiteQueue(
     const entry: Entry = {
       requester, site, onTerminal: request.onTerminal ?? execution?.onTerminal,
       deadline: deadlineMs, waitUntil: at + MAX_QUEUE_WAIT_MS,
-      fingerprint: signature, execution, job, durable: !!job, admitted: !job, reply: {job_id: jobId, status: 'queued'},
+      fingerprint: signature, execution, job, durable: !!job, rerun: request.rerun, admitted: !job, reply: {job_id: jobId, status: 'queued'},
     };
     records.set(id, entry);
     wait(entry);
@@ -418,6 +421,10 @@ export function createSiteQueue(
         pump();
         await writes;
         return restored.reply;
+      }
+      // Cut off, so it has no result, and it changed nothing: this is a new run, not a repeat.
+      if (execution && isFleet(request.requester) && restored?.reply.status === 'interrupted' && restored.rerun) {
+        records.delete(key(request.requester, jobId));
       }
       const {entry, reply} = admit(request, signature, execution, job);
       if (!entry) {

@@ -535,20 +535,6 @@ describe('whether this browser takes workflows, for the bridge hello and the Acc
       expect(second.boot.jobsState()).toEqual(JOBS_STATES.taking);
     });
 
-    it('a job handed out as the pause lands is not started', async () => {
-      const wholeJob = vi.fn();
-      const kv = await cloudKv(true);
-      const { boot } = await jobBoot({ kv, localJobs: true, wholeJob, fetch: (async (url: string) => {
-        if (!url.endsWith('/poll')) return Response.json({ ok: true });
-        await pause(boot, true);
-        return Response.json({ device_status: 'active', jobs: [{ job_id: 'j1', workflow_id: 'fixture/read', workflow_hash: 'h', lane: 'mine', params: {}, lease_expires_at_ms: Date.now() + 60_000 }] });
-      }) as unknown as typeof fetch });
-      await boot.client.checkIn();
-      // A job that was let in starts a moment after the check-in.
-      await new Promise((resolve) => setTimeout(resolve, 50));
-      expect(wholeJob).not.toHaveBeenCalled();
-    });
-
     it('resuming leaves Take workflows off when it was off', async () => {
       const { boot, bodies } = await jobBoot({ kv: await cloudKv(false), localJobs: true });
       await pause(boot, true);
