@@ -16,7 +16,7 @@ use rzn_contracts::fleet::{FleetCatalog, FleetCatalogEntry};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use crate::workflow_cache::{ManifestFetcher, WorkflowCache};
+use crate::workflow_cache::{CacheError, ManifestFetcher, WorkflowCache};
 
 pub(crate) const HELD_CATALOG_FILENAME: &str = "fleet_catalog.json";
 const RETIRED: &str = "retired";
@@ -65,6 +65,10 @@ pub(crate) struct SyncReport {
     pub written: Vec<String>,
     pub removed: Vec<String>,
     pub failed: Vec<String>,
+    /// Why the first of them failed.
+    pub error: Option<String>,
+    /// The server would not let this device read one of them.
+    pub refused: bool,
 }
 
 /// Bring the fleet workflow directory to `catalog` and record it as held.
@@ -98,10 +102,15 @@ pub(crate) async fn sync(
                 .is_ok_and(|p| p.is_file());
             let written = match cache.get(id, &entry.content_hash, fetcher).await {
                 Ok(manifest) => write_manifest(&file, &manifest),
-                Err(err) => Err(err.to_string()),
+                Err(err) => {
+                    report.refused |= matches!(&err, CacheError::Fetch(e) if e.refused());
+                    Err(err.to_string())
+                }
             };
             if let Err(err) = written {
-                tracing::warn!(workflow_id = %id, "fleet catalog: {err}");
+                // The loop logs it, once for as long as it lasts.
+                tracing::debug!(workflow_id = %id, "fleet catalog: {err}");
+                report.error.get_or_insert(err);
                 report.failed.push(id.to_string());
                 // The previous version, if any, stays on disk and stays held.
                 kept.extend(held.entry(id).cloned());

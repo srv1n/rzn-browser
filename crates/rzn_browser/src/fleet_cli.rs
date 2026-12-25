@@ -702,6 +702,15 @@ fn render_status_human(report: &FleetStatusReport) {
         })
         .unwrap_or_else(|| report.loop_state.to_string());
     println!("  workflows: {loop_summary}");
+    let last_sync = report.loop_state["last_sync_ms"]
+        .as_i64()
+        .and_then(chrono::DateTime::from_timestamp_millis)
+        .map_or("never since the helper started".to_string(), |at| {
+            at.with_timezone(&chrono::Local)
+                .format("%Y-%m-%d %H:%M")
+                .to_string()
+        });
+    println!("  last sync: {last_sync}");
     render_jobs_human(&report.jobs);
 }
 

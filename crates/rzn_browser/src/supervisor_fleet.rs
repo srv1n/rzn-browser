@@ -57,6 +57,10 @@ const RETRY_INTERVAL_MS: u64 = 45 * 1_000;
 const MAX_BACKOFF_MS: u64 = 5 * 60 * 1_000;
 /// ±33% client-side jitter on the cadence.
 const JITTER_FRACTION: f64 = 0.33;
+/// The server refuses a device it has not seen for two weeks, and this one never checks in.
+const REFUSED_REASON: &str =
+    "the server refuses this helper's workflow updates; workflows already \
+    here still run, the browser's own jobs are not affected, and it keeps asking";
 const MAX_JOURNAL_TAIL: usize = 5;
 /// How often the manifest cache is garbage-collected (once daily).
 const CACHE_GC_INTERVAL_SECS: u64 = 24 * 60 * 60;
@@ -120,7 +124,8 @@ enum LoopState {
     /// Keeps the workflow catalog in step; takes no job.
     CatalogSync,
     StoppedRevoked,
-    StoppedDormant,
+    /// The server will not let this device read the catalog now; asked again at the same interval.
+    CatalogRefused,
     Disabled,
     /// The loop task panicked; `fleet.enroll` (restart) brings it back.
     Crashed,
@@ -131,7 +136,7 @@ impl LoopState {
         match self {
             LoopState::CatalogSync => "catalog_sync",
             LoopState::StoppedRevoked => "stopped_revoked",
-            LoopState::StoppedDormant => "stopped_dormant",
+            LoopState::CatalogRefused => "catalog_refused",
             LoopState::Disabled => "disabled",
             LoopState::Crashed => "crashed",
         }
@@ -187,14 +192,17 @@ impl FleetShared {
         }
     }
 
-    fn set_state(&self, state: LoopState, reason: Option<String>) {
+    /// Whether this changed what was published, so a lasting problem is logged once.
+    fn set_state(&self, state: LoopState, reason: Option<String>) -> bool {
         // Once stopped, the exiting loop must not flip status back to running.
         if self.disabled.load(Ordering::SeqCst) && state == LoopState::CatalogSync {
-            return;
+            return false;
         }
         let mut status = self.status.lock().unwrap();
+        let changed = status.state != state || status.reason != reason;
         status.state = state;
         status.reason = reason;
+        changed
     }
 
     fn set_last_sync(&self, ms: i64) {
@@ -429,8 +437,10 @@ fn fleet_error(body: &str) -> Option<rzn_contracts::fleet::FleetError> {
 /// A read/post failure the loop must distinguish.
 #[derive(Debug)]
 enum FleetCallError {
-    /// 403 with a `device_revoked` / `device_dormant` code.
-    Stop { code: String, message: String },
+    /// The answer names `device_revoked`: stop for good.
+    Revoked { message: String },
+    /// 401 or 403 without that: a dormant device, today without a reason.
+    Refused(String),
     /// Transport error or a retryable non-2xx: back off and retry.
     Network(String),
 }
@@ -467,6 +477,22 @@ impl HttpFleetApi {
             server_url,
             device_token: device_token.into(),
         }
+    }
+
+    /// The server's message when it says this device is revoked. The catalog can refuse one
+    /// without a reason; the device's own page names it, and reading that is no check-in.
+    async fn revoked(&self, body: &str) -> Option<String> {
+        let named = |body: &str| {
+            fleet_error(body)
+                .filter(|err| err.code == error_codes::DEVICE_REVOKED)
+                .map(|err| err.message)
+        };
+        if let Some(message) = named(body) {
+            return Some(message);
+        }
+        let url = format!("{}/v1/fleet/device/self", self.server_url);
+        let request = self.client.get(&url).bearer_auth(&self.device_token);
+        named(&request.send().await.ok()?.text().await.ok()?)
     }
 }
 
@@ -506,6 +532,16 @@ impl FleetApi for HttpFleetApi {
         }
         if !status.is_success() {
             let body = response.text().await.unwrap_or_default();
+            // The fleet server's own 404: it no longer has the job. A bare 404 is a proxy or a
+            // wrong address, and says nothing about the job.
+            if status.as_u16() == 404 && fleet_error(&body).is_some() {
+                tracing::warn!(job_id, "fleet result refused: the job is gone; dropped");
+                return Ok(FleetResultAck {
+                    ok: false,
+                    job_status: "not_found".to_string(),
+                    deduped: false,
+                });
+            }
             return Err(FleetCallError::Network(format!(
                 "result post status {status}: {body}"
             )));
@@ -528,13 +564,10 @@ impl FleetApi for HttpFleetApi {
         let status = response.status();
         if !status.is_success() {
             let body = response.text().await.unwrap_or_default();
-            let refused = fleet_error(&body).filter(|err| {
-                err.code == error_codes::DEVICE_REVOKED || err.code == error_codes::DEVICE_DORMANT
-            });
-            if let Some(err) = refused {
-                return Err(FleetCallError::Stop {
-                    code: err.code,
-                    message: err.message,
+            if matches!(status.as_u16(), 401 | 403) {
+                return Err(match self.revoked(&body).await {
+                    Some(message) => FleetCallError::Revoked { message },
+                    None => FleetCallError::Refused(format!("catalog status {status}")),
                 });
             }
             return Err(FleetCallError::Network(format!(
@@ -583,36 +616,43 @@ impl FleetLoop {
 
         let mut failures: u32 = 0;
         while !self.shared.disabled.load(Ordering::SeqCst) {
-            let posted = self.flush_pending().await;
+            self.flush_pending().await;
             for err in crate::fleet_cli::repair::send_queued(&self.app_base).await {
                 tracing::debug!("fleet repair proposal still queued: {err}");
             }
-            let synced = match self.sync_catalog().await {
+            let answered = match self.sync_catalog().await {
                 Ok(()) => {
                     self.shared.set_last_sync(now_ms());
                     self.shared.set_state(LoopState::CatalogSync, None);
                     true
                 }
-                // The server retires a device it has not seen for two weeks, and this one never
-                // checks in. The workflows already here stay; a later read notices a reactivation.
-                Err(FleetCallError::Stop { code, message })
-                    if code == error_codes::DEVICE_DORMANT =>
-                {
-                    self.shared
-                        .set_state(LoopState::StoppedDormant, Some(message));
-                    true
-                }
-                Err(FleetCallError::Stop { message, .. }) => {
+                Err(FleetCallError::Revoked { message }) => {
                     self.shared
                         .set_state(LoopState::StoppedRevoked, Some(message));
                     break;
                 }
+                // Nothing here is removed, and a later read goes through once the server allows it.
+                Err(FleetCallError::Refused(message)) => {
+                    let reason = format!("{REFUSED_REASON} ({message})");
+                    if self
+                        .shared
+                        .set_state(LoopState::CatalogRefused, Some(reason))
+                    {
+                        tracing::warn!("fleet catalog refused: {message}; keeping what is held");
+                    }
+                    true
+                }
                 Err(FleetCallError::Network(message)) => {
-                    tracing::warn!("fleet catalog: {message}");
+                    // An error page can be long.
+                    let message: String = message.chars().take(200).collect();
+                    let reason = format!("not updating: {message}");
+                    if self.shared.set_state(LoopState::CatalogSync, Some(reason)) {
+                        tracing::warn!("fleet catalog: {message}");
+                    }
                     false
                 }
             };
-            let delay = if posted && synced {
+            let delay = if answered {
                 failures = 0;
                 self.interval_ms(SYNC_INTERVAL_MS)
             } else {
@@ -650,13 +690,18 @@ impl FleetLoop {
         );
         crate::fleet_cli::repair::tidy_after_pull(&sync.forks, &self.app_base);
         if report.failed.is_empty() {
-            Ok(())
-        } else {
-            Err(FleetCallError::Network(format!(
-                "not synced: {}",
-                report.failed.join(", ")
-            )))
+            return Ok(());
         }
+        let message = format!(
+            "not synced: {} ({})",
+            report.failed.join(", "),
+            report.error.unwrap_or_default()
+        );
+        Err(if report.refused {
+            FleetCallError::Refused(message.chars().take(200).collect())
+        } else {
+            FleetCallError::Network(message)
+        })
     }
 
     fn interval_ms(&self, default_ms: u64) -> u64 {
@@ -667,11 +712,12 @@ impl FleetLoop {
     }
 
     /// Post every persisted-but-unposted result; on ack, journal `posted` and
-    /// delete the stored result. A `deduped` ack counts as posted. Whether nothing is left.
-    async fn flush_pending(&self) -> bool {
+    /// delete the stored result. A `deduped` ack counts as posted. A failed
+    /// post keeps its file for the next round and does not change the catalog interval.
+    async fn flush_pending(&self) {
         let read_dir = match fs::read_dir(&self.results_dir) {
             Ok(read_dir) => read_dir,
-            Err(_) => return true,
+            Err(_) => return,
         };
         let mut files: Vec<PathBuf> = Vec::new();
         for entry in read_dir.flatten() {
@@ -681,7 +727,6 @@ impl FleetLoop {
             }
         }
 
-        let mut all_posted = true;
         for path in files {
             let bytes = match fs::read(&path) {
                 Ok(bytes) => bytes,
@@ -706,13 +751,10 @@ impl FleetLoop {
                     self.shared.refresh_tail(&self.journal);
                 }
                 Err(err) => {
-                    // Keep the file; the loop retries.
                     tracing::debug!(job_id = %post.job_id, "fleet result not posted: {err:?}");
-                    all_posted = false;
                 }
             }
         }
-        all_posted
     }
 
     /// Reconcile the journal on startup:

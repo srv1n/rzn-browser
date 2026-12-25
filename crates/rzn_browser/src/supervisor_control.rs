@@ -496,7 +496,7 @@ fn fleet_loop_view(value: &Value, scrubber: &DiagnosticScrubber) -> Value {
         &[
             "catalog_sync",
             "stopped_revoked",
-            "stopped_dormant",
+            "catalog_refused",
             "disabled",
             "crashed",
         ],

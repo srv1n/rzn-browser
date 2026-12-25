@@ -234,46 +234,78 @@ async fn helper_never_claims_and_still_syncs_the_catalog() {
 }
 
 #[tokio::test]
-async fn a_catalog_refused_for_the_device_is_a_stop() {
-    for code in [error_codes::DEVICE_REVOKED, error_codes::DEVICE_DORMANT] {
-        // The backend's own error envelope (`FleetError::into_response` in rzn-fleet).
-        let (base, _) = spawn_http_mock(move |_, _| {
-            (
-                StatusCode::FORBIDDEN,
-                json!({ "error": { "code": code, "message": "no" } }),
-            )
+async fn only_an_answer_that_names_device_revoked_is_a_stop() {
+    let coded = |code: &str| json!({ "error": { "code": code, "message": "no" } });
+    let bare = json!({ "code": error_codes::DEVICE_REVOKED, "message": "no" });
+    let revoked = coded(error_codes::DEVICE_REVOKED);
+    let dormant = coded(error_codes::DEVICE_DORMANT);
+    let plain = coded("unauthorized");
+    let (no, forbidden) = (StatusCode::UNAUTHORIZED, StatusCode::FORBIDDEN);
+    // The catalog's answer, the device page's answer, and whether the loop must stop.
+    for (what, catalog, device, stops) in [
+        (
+            "401, dormant",
+            (no, plain.clone()),
+            (forbidden, dormant.clone()),
+            false,
+        ),
+        (
+            "403, no reason",
+            (forbidden, json!("no")),
+            (forbidden, json!("no")),
+            false,
+        ),
+        (
+            "403, dormant",
+            (forbidden, dormant.clone()),
+            (forbidden, dormant),
+            false,
+        ),
+        (
+            "401, no reason at all",
+            (no, json!(null)),
+            (no, plain.clone()),
+            false,
+        ),
+        (
+            "403, revoked",
+            (forbidden, revoked.clone()),
+            (no, plain.clone()),
+            true,
+        ),
+        (
+            "403, revoked, no envelope",
+            (forbidden, bare),
+            (no, plain.clone()),
+            true,
+        ),
+        // Today's server: the catalog hides the reason, the device page gives it.
+        ("401, revoked", (no, plain), (forbidden, revoked), true),
+    ] {
+        let (base, _) = spawn_http_mock(move |_, path| match path {
+            "/v1/fleet/catalog" => catalog.clone(),
+            _ => device.clone(),
         })
         .await;
         match HttpFleetApi::new(base, "fld_secret").catalog().await {
-            Err(FleetCallError::Stop { code: got, .. }) => assert_eq!(got, code),
-            other => panic!("expected Stop, got {other:?}"),
+            Err(FleetCallError::Revoked { .. }) => assert!(stops, "{what}"),
+            Err(FleetCallError::Refused(_)) => assert!(!stops, "{what}"),
+            other => panic!("{what}: {other:?}"),
         }
     }
-    // A bare error reads the same.
-    let bare = serde_json::to_string(&FleetError {
-        code: error_codes::DEVICE_DORMANT.to_string(),
-        message: "dormant".to_string(),
-    })
-    .unwrap();
-    assert_eq!(
-        fleet_error(&bare).map(|e| e.code).as_deref(),
-        Some(error_codes::DEVICE_DORMANT)
-    );
     assert!(fleet_error("not json").is_none());
 }
 
 #[tokio::test]
-async fn a_network_error_and_a_dormant_device_retry_and_revoked_ends_the_loop() {
+async fn a_network_error_and_a_refusal_retry_and_revoked_ends_the_loop() {
     let dir = temp_dir("stops");
     let api = Arc::new(MockApi::default());
-    let stop = |code: &str| FleetCallError::Stop {
-        code: code.to_string(),
-        message: format!("stop: {code}"),
-    };
     api.0.lock().unwrap().script = vec![
         FleetCallError::Network("boom".to_string()),
-        stop(error_codes::DEVICE_DORMANT),
-        stop(error_codes::DEVICE_REVOKED),
+        FleetCallError::Refused("catalog status 401".to_string()),
+        FleetCallError::Revoked {
+            message: "device token revoked".to_string(),
+        },
     ];
     let fleet = build_loop(&dir, api.clone(), "http://127.0.0.1:9");
     let shared = fleet.shared.clone();
@@ -365,6 +397,206 @@ async fn leftovers_of_the_claim_loop_are_posted_or_closed_once() {
     let _ = fs::remove_dir_all(dir);
 }
 
+/// A stored result the server refuses: `answer` for the post, an empty catalog otherwise. Gives
+/// how many times it was posted over five rounds and whether its file is still there.
+async fn refused_result(tag: &str, status: StatusCode, body: Value) -> (usize, bool) {
+    let dir = temp_dir(tag);
+    persist_result(&dir.join(RESULTS_DIRNAME), "job_1", &stored_result("job_1")).unwrap();
+    let (base, seen) = spawn_http_mock(move |_, path| match path {
+        "/v1/fleet/catalog" => (
+            StatusCode::OK,
+            json!({ "catalog_hash": "h1", "workflows": [] }),
+        ),
+        _ => (status, body.clone()),
+    })
+    .await;
+    let count = |what: &str| seen.lock().unwrap().iter().filter(|r| *r == what).count();
+    let api = Arc::new(HttpFleetApi::new(base.clone(), "fld_secret"));
+    let fleet = build_loop(&dir, api, &base);
+    let shared = fleet.shared.clone();
+    let handle = tokio::spawn(fleet.run());
+    wait_until(|| count("GET /v1/fleet/catalog") >= 5, "five rounds").await;
+    // The refused post says nothing about the catalog.
+    assert_eq!(shared.status_json().get("reason"), None);
+    shared.request_stop("test over");
+    handle.await.unwrap();
+    let kept = dir.join(RESULTS_DIRNAME).join("job_1.json").exists();
+    let _ = fs::remove_dir_all(dir);
+    (count("POST /v1/fleet/jobs/job_1/result"), kept)
+}
+
+#[tokio::test]
+async fn a_result_the_server_will_never_take_is_dropped_and_others_are_kept() {
+    let error = |code: &str| json!({ "error": { "code": code, "message": "no" } });
+    let gone = refused_result("404", StatusCode::NOT_FOUND, error("not_found")).await;
+    assert_eq!(gone, (1, false), "404: the job is gone");
+    let lost = refused_result(
+        "409",
+        StatusCode::CONFLICT,
+        error(error_codes::JOB_NOT_CLAIMED_BY_DEVICE),
+    )
+    .await;
+    assert_eq!(lost, (1, false), "409: the claim is gone");
+    for (tag, status, body) in [
+        (
+            "403",
+            StatusCode::FORBIDDEN,
+            error(error_codes::DEVICE_DORMANT),
+        ),
+        ("404-bare", StatusCode::NOT_FOUND, json!("not found")),
+    ] {
+        let (posts, kept) = refused_result(tag, status, body).await;
+        assert!(posts >= 2 && kept, "{tag}: kept and tried again ({posts})");
+    }
+}
+
+#[tokio::test]
+async fn a_failed_post_leaves_the_catalog_interval_alone() {
+    let dir = temp_dir("post-interval");
+    persist_result(&dir.join(RESULTS_DIRNAME), "job_1", &stored_result("job_1")).unwrap();
+    let api = Arc::new(MockApi::default());
+    api.0.lock().unwrap().fail_next_posts = usize::MAX;
+    let fleet = build_loop(&dir, api.clone(), "http://127.0.0.1:9");
+    let shared = fleet.shared.clone();
+    let handle = tokio::spawn(fleet.run());
+    // At 15 ms a round this takes well under a second; doubling from 15 ms it would take 15 s.
+    wait_until(|| api.catalog_reads() >= 11, "eleven rounds").await;
+    shared.request_stop("test over");
+    handle.await.unwrap();
+    assert!(dir.join(RESULTS_DIRNAME).join("job_1.json").exists());
+    let _ = fs::remove_dir_all(dir);
+}
+
+#[tokio::test]
+async fn a_failing_catalog_says_so_and_keeps_the_last_good_time() {
+    let dir = temp_dir("catalog-reason");
+    let api = Arc::new(MockApi::default());
+    let mut fleet = build_loop(&dir, api.clone(), "http://127.0.0.1:9");
+    fleet.interval_ms_override = Some(40);
+    let shared = fleet.shared.clone();
+    let reason = |shared: &FleetShared| {
+        shared.status_json()["reason"]
+            .as_str()
+            .unwrap_or_default()
+            .to_string()
+    };
+    let handle = tokio::spawn(fleet.run());
+    wait_until(|| api.catalog_reads() >= 1, "a good read").await;
+    api.0.lock().unwrap().script = vec![FleetCallError::Network("catalog status 503".to_string())];
+    wait_until(
+        || reason(&shared) == "not updating: catalog status 503",
+        "the failure as the reason",
+    )
+    .await;
+    assert!(shared.status_json()["last_sync_ms"].is_i64());
+    wait_until(|| reason(&shared).is_empty(), "cleared by a good read").await;
+    shared.request_stop("test over");
+    handle.await.unwrap();
+    let _ = fs::remove_dir_all(dir);
+}
+
+/// The catalog, then a refusal of `refused` (the catalog, or a manifest it lists), then a newer
+/// catalog: nothing is lost in between and the sync resumes in the same loop.
+async fn refusal_and_recovery(tag: &str, status: StatusCode, refused: &'static str) {
+    let dir = temp_dir(tag);
+    let manifest_of = |id: &str| {
+        let mut manifest: Value = serde_json::from_str(include_str!(
+            "../../../../workflows/_smoke/fleet-tier1.json"
+        ))
+        .unwrap();
+        manifest["id"] = json!(id);
+        manifest["system"] = json!("s");
+        let hash = crate::workflow_cache::manifest_content_hash(&manifest);
+        (hash, manifest)
+    };
+    let (a, b) = (manifest_of("s/a"), manifest_of("s/b"));
+    let phase = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let served = phase.clone();
+    let (base, seen) = spawn_http_mock(move |_, path| {
+        let entry = |id: &str, hash: &str| json!({ "workflow_id": id, "content_hash": hash, "status": "active", "system": "s" });
+        let phase = served.load(Ordering::SeqCst);
+        if phase == 1 && path.contains(refused) || path.ends_with("/device/self") {
+            return (status, json!({ "error": { "code": "unauthorized", "message": "no" } }));
+        }
+        let body = match (path, phase) {
+            ("/v1/fleet/catalog", 0) => {
+                json!({ "catalog_hash": "h1", "workflows": [entry("s/a", &a.0)] })
+            }
+            ("/v1/fleet/catalog", _) => {
+                json!({ "catalog_hash": "h2", "workflows": [entry("s/b", &b.0), entry("s/a", &a.0)] })
+            }
+            (path, _) => {
+                let (id, (hash, manifest)) = if path.contains("s%2Fa") {
+                    ("s/a", &a)
+                } else {
+                    ("s/b", &b)
+                };
+                json!({ "workflow_id": id, "content_hash": hash, "manifest": manifest })
+            }
+        };
+        (StatusCode::OK, body)
+    })
+    .await;
+    let fleet = build_loop(&dir, Arc::new(HttpFleetApi::new(base.clone(), "t")), &base);
+    let shared = fleet.shared.clone();
+    let handle = tokio::spawn(fleet.run());
+    let file = |id: &str| dir.join("fleet").join(format!("{id}.json"));
+    let held = || {
+        HeldCatalog::load(&dir.join(HELD_CATALOG_FILENAME))
+            .catalog_hash
+            .unwrap_or_default()
+    };
+    wait_until(
+        || held() == "h1" && file("s/a").is_file(),
+        "the first catalog",
+    )
+    .await;
+
+    phase.store(1, Ordering::SeqCst);
+    let state = || shared.status_json()["state"].clone();
+    wait_until(|| state() == "catalog_refused", "the refusal").await;
+    let catalogs = || {
+        let seen = seen.lock().unwrap();
+        seen.iter()
+            .filter(|r| *r == "GET /v1/fleet/catalog")
+            .count()
+    };
+    let reads = catalogs();
+    // At 15 ms a round; a loop that backed off would not get here in time.
+    wait_until(|| catalogs() >= reads + 11, "more rounds").await;
+    let status_json = shared.status_json();
+    let reason = status_json["reason"].as_str().unwrap();
+    assert!(reason.starts_with(REFUSED_REASON), "{reason}");
+    assert!(reason.contains(&status.as_u16().to_string()), "{reason}");
+    assert!(status_json["last_sync_ms"].is_i64());
+    assert!(file("s/a").is_file(), "local runs keep their workflows");
+    assert!(
+        !shared.set_state(LoopState::CatalogRefused, Some(reason.to_string())),
+        "the same answer again is no change, so it is not logged again"
+    );
+
+    phase.store(2, Ordering::SeqCst);
+    wait_until(
+        || held() == "h2" && file("s/b").is_file(),
+        "the newer catalog",
+    )
+    .await;
+    wait_until(|| state() == "catalog_sync", "healthy again").await;
+    assert_eq!(shared.status_json().get("reason"), None);
+    assert!(file("s/a").is_file());
+    shared.request_stop("test over");
+    handle.await.unwrap();
+    let _ = fs::remove_dir_all(dir);
+}
+
+#[tokio::test]
+async fn a_refused_catalog_or_manifest_loses_nothing_and_resumes_by_itself() {
+    refusal_and_recovery("401", StatusCode::UNAUTHORIZED, "/catalog").await;
+    refusal_and_recovery("403", StatusCode::FORBIDDEN, "/catalog").await;
+    refusal_and_recovery("manifest-401", StatusCode::UNAUTHORIZED, "/workflows/").await;
+    refusal_and_recovery("manifest-403", StatusCode::FORBIDDEN, "/workflows/").await;
+}
+
 // ---------------------------------------------------------------------------
 // Loop control, status, helpers
 // ---------------------------------------------------------------------------
@@ -430,11 +662,11 @@ async fn stop_wakes_sleeping_loop_and_status_stays_disabled() {
 fn status_is_per_browser() {
     let a = FleetShared::new();
     let b = FleetShared::new();
-    b.set_state(LoopState::StoppedDormant, Some("dormant".to_string()));
+    b.set_state(LoopState::CatalogRefused, Some("refused".to_string()));
     let loops = || [("browser-b", &b), ("browser-a", &a)].into_iter();
     assert_eq!(
         status_of(loops(), Some("browser-b"))["state"],
-        json!("stopped_dormant")
+        json!("catalog_refused")
     );
     assert_eq!(
         status_of(loops(), Some("browser-c"))["state"],
@@ -442,7 +674,7 @@ fn status_is_per_browser() {
     );
     let all = status_of(loops(), None);
     assert_eq!(all["state"], json!("catalog_sync"));
-    assert_eq!(all["browsers"]["browser-b"]["reason"], json!("dormant"));
+    assert_eq!(all["browsers"]["browser-b"]["reason"], json!("refused"));
 }
 
 #[test]

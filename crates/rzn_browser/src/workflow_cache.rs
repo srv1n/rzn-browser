@@ -94,13 +94,20 @@ impl std::error::Error for CacheError {
 #[derive(Debug)]
 pub struct FetchError {
     message: String,
+    /// The server answered 401 or 403: this device may not read it now.
+    refused: bool,
 }
 
 impl FetchError {
     pub fn new(message: impl Into<String>) -> Self {
         Self {
             message: message.into(),
+            refused: false,
         }
+    }
+
+    pub fn refused(&self) -> bool {
+        self.refused
     }
 
     pub fn message(&self) -> &str {
@@ -430,9 +437,10 @@ impl ManifestFetcher for HttpManifestFetcher {
             .map_err(|err| FetchError::new(format!("request to {url} failed: {err}")))?;
         let status = response.status();
         if !status.is_success() {
-            return Err(FetchError::new(format!(
-                "unexpected status {status} fetching {url}"
-            )));
+            return Err(FetchError {
+                message: format!("unexpected status {status} fetching {url}"),
+                refused: matches!(status.as_u16(), 401 | 403),
+            });
         }
         response
             .json::<FleetWorkflowFetchResponse>()
