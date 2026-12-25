@@ -558,25 +558,120 @@ describe('whether this browser takes workflows, for the bridge hello and the Acc
       expect(bodies[0].max_jobs).toBe(0);
     });
 
-    it("the helper's own pause holds too, and one resumed while the helper was away is passed on", async () => {
-      let connected = true;
-      const told: boolean[] = [];
-      const { boot } = await jobBoot({ kv: await cloudKv(true), localJobs: true, helperPause: async (paused) => { if (connected) told.push(paused); return connected; } });
-      await boot.noteHelperPause(true);
+    const reads = (boot: any, paused: boolean) => boot.followHelperPause(async () => paused);
+    const withHelper = async (extra: Partial<FleetBootDeps> = {}) => {
+      const helper = { away: false, paused: false, told: [] as boolean[], at: 1_000_000 };
+      const made = await jobBoot({ kv: await cloudKv(true), localJobs: true, now: () => helper.at,
+        helperPause: async (paused) => { if (helper.away) return false; helper.told.push(paused); helper.paused = paused; return true; }, ...extra });
+      return { ...made, helper };
+    };
+
+    it('one pause for the computer: what the helper says holds here, and a press here goes to the helper', async () => {
+      const { boot, helper } = await withHelper();
+      await reads(boot, true);
       expect(boot.jobsState()).toEqual(JOBS_STATES.paused);
       expect(await pause(boot, false)).toEqual({ paused: false, helper: true });
       expect(boot.jobsState()).toEqual(JOBS_STATES.taking);
       await pause(boot, true);
-      connected = false;
-      await pause(boot, false);
-      connected = true;
-      await boot.noteHelperPause(true);
-      expect(told).toEqual([false, true, false]);
-      expect(boot.jobsState()).toEqual(JOBS_STATES.taking);
-      await boot.noteHelperPause(true);
+      expect(helper.told).toEqual([false, true]);
+      await reads(boot, true);
       expect(boot.jobsState()).toEqual(JOBS_STATES.paused);
-      await boot.noteHelperPause(false);
+      // Resumed in another browser.
+      await reads(boot, false);
       expect(boot.jobsState()).toEqual(JOBS_STATES.taking);
+      expect(helper.told).toEqual([false, true]);
+    });
+
+    it('a pause pressed before the helper has answered a resume stays, and the helper hears it last', async () => {
+      for (const resumeOwed of [false, true]) {
+        const answers: Array<() => void> = [];
+        const told: boolean[] = [];
+        let away = resumeOwed;
+        const { boot } = await withHelper({ helperPause: (paused) => away ? Promise.resolve(false)
+          : new Promise((resolve) => { told.push(paused); answers.push(() => resolve(true)); }) });
+        if (resumeOwed) await pause(boot, false);
+        away = false;
+        const resume = resumeOwed ? reads(boot, true) : pause(boot, false);
+        await vi.waitFor(() => expect(told).toEqual([false]));
+        const paused = pause(boot, true);
+        // At once: the helper has answered nothing yet.
+        await vi.waitFor(() => expect(boot.jobsState()).toEqual(JOBS_STATES.paused));
+        expect(told).toEqual([false]);
+        answers[0]();
+        await resume;
+        await vi.waitFor(() => expect(told).toEqual([false, true]));
+        answers[1]();
+        expect(await paused).toEqual({ paused: true, helper: true });
+        expect(await status(boot)).toMatchObject({ paused: true });
+      }
+    });
+
+    it('a helper reading begun before a press does not undo it', async () => {
+      const { boot } = await withHelper();
+      let answer!: (paused: boolean) => void;
+      const reading = boot.followHelperPause(() => new Promise((resolve) => { answer = resolve; }));
+      await pause(boot, true);
+      answer(false);
+      await reading;
+      expect(await status(boot)).toMatchObject({ paused: true });
+    });
+
+    it('a press while the helper is away reaches it when it is back, the newest one only', async () => {
+      const { boot, helper } = await withHelper();
+      helper.away = true;
+      await pause(boot, false);
+      expect(await pause(boot, true)).toEqual({ paused: true, helper: false });
+      helper.at += 24 * 60 * 60_000;
+      await reads(boot, false);
+      expect(boot.jobsState()).toEqual(JOBS_STATES.paused);
+      helper.away = false;
+      await reads(boot, false);
+      expect(helper.told).toEqual([true]);
+      expect(boot.jobsState()).toEqual(JOBS_STATES.paused);
+
+      helper.away = true;
+      await pause(boot, false);
+      helper.away = false;
+      await reads(boot, true);
+      expect(helper.told).toEqual([true, false]);
+      expect(boot.jobsState()).toEqual(JOBS_STATES.taking);
+    });
+
+    it('an old resume does not lift a pause set since in another browser', async () => {
+      const { boot, helper } = await withHelper();
+      helper.away = true;
+      await pause(boot, false);
+      helper.away = false;
+      helper.at += 2 * 60_000;
+      await reads(boot, true);
+      expect(helper.told).toEqual([]);
+      expect(boot.jobsState()).toEqual(JOBS_STATES.paused);
+    });
+
+    it('the first claim waits for the helper to say it is paused', async () => {
+      const { boot, bodies } = await withHelper();
+      const checkIn = boot.client.checkIn();
+      await new Promise((resolve) => setTimeout(resolve, 50));
+      expect(bodies).toEqual([]);
+      await reads(boot, true);
+      await checkIn;
+      expect(bodies[0].max_jobs).toBe(0);
+    });
+
+    it('a helper that never answers holds the first claim two seconds, no helper not at all', async () => {
+      const claimAfter = async (missing: boolean) => {
+        const { boot, bodies } = await withHelper();
+        const started = Date.now();
+        void boot.followHelperPause(() => new Promise(() => {}));
+        if (missing) await boot.brokerMissing();
+        await boot.client.checkIn();
+        expect(bodies[0].max_jobs).toBe(1);
+        return Date.now() - started;
+      };
+      expect(await claimAfter(true)).toBeLessThan(500);
+      const hung = await claimAfter(false);
+      expect(hung).toBeGreaterThan(1_500);
+      expect(hung).toBeLessThan(3_000);
     });
   });
 

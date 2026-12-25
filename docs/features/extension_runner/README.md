@@ -191,9 +191,14 @@ So the build runs the Rust runner over the `execute_step` dispatcher and does no
   (WAS-T-0052): a helper from before that ticket reads it on every ping and its fleet loop for that
   browser stays quiet (state `extension_claims`), finishing a job it already holds. `fleet_jobs`
   beside it says whether this browser takes jobs and in words why not; `fleet status` prints it.
-- **Pause tasks in this browser** (Settings) is the extension's own switch, kept in its storage
-  apart from **Take workflows**, so it holds with no helper and resuming brings back what the person
-  had. It pauses the desktop helper too, and a pause set on the helper holds server jobs here.
+- **Pause tasks** (Settings) is kept apart from **Take workflows**, so resuming brings back what the
+  person had. With a desktop helper there is one pause for the computer: a press goes to the helper
+  (which holds local runs), and every browser that uses it follows within half a minute. With no
+  helper it pauses this browser alone. A press the helper did not hear counts here at once and is
+  passed on when it is back; the newest press wins, and a resume older than two minutes is dropped,
+  so it cannot lift a pause set since in another browser. The first claim of a new worker waits up
+  to two seconds for the helper's answer. A server job still waiting for its site when the pause
+  comes is given back as `browser_unavailable`; one already running goes on.
 - The helper never checks in, so after 14 days the server calls its device dormant and may refuse
   it the catalog (401 or 403). The helper keeps the workflows it has, says so in `fleet status` and
   asks again every ten minutes. Only an answer naming `device_revoked` stops it.

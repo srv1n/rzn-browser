@@ -80,13 +80,19 @@ export const JOBS_STATES = {
 } as const satisfies Record<string, FleetJobsState>;
 
 /**
- * "Pause tasks in this browser". `own` is this browser's switch; `helper` is the desktop helper's
- * pause as last seen, which also holds local runs; `resumeOwed`: the person resumed while the
- * helper was away, so it is told when it is back. Kept apart from Take workflows, so resuming
- * brings back what the person had.
+ * The pause the person set on the Settings page. With a desktop helper there is one pause for the
+ * computer: a press goes to the helper, and what the helper says holds here and in every other
+ * browser that uses it. A press the helper has not heard yet is `owed`, wins here at once, and is
+ * passed on when the helper is back. `at` is when it was pressed. Kept apart from Take workflows,
+ * so resuming brings back what the person had.
  */
 const PAUSE_KEY = 'sources.paused';
-const NOT_PAUSED = { own: false, helper: false, resumeOwed: false };
+interface PauseState { paused: boolean; owed: boolean; at: number }
+const NOT_PAUSED: PauseState = { paused: false, owed: false, at: 0 };
+/** An older Resume is not passed on: it could lift a pause someone set since in another browser. */
+const OWED_RESUME_MS = 2 * 60_000;
+/** The first claim waits this long for the helper to say whether it is paused. */
+export const HELPER_PAUSE_WAIT_MS = 2_000;
 
 type DeviceCredentials = Awaited<ReturnType<typeof account.getDeviceToken>>;
 
@@ -156,8 +162,8 @@ export interface FleetBoot {
   queue?: SiteQueue;
   /** For the bridge hello and the Account page: does this browser take workflows, and why not. */
   jobsState(): FleetJobsState;
-  /** The helper's own pause, from its status: it holds server jobs here too. */
-  noteHelperPause(paused: boolean): Promise<void>;
+  /** Asks the helper whether it is paused and follows it; a press it has not heard is passed on. */
+  followHelperPause(ask: () => Promise<boolean>): Promise<void>;
   /** Resolves once `jobsState()` reflects the stored device (read at worker start). */
   ready: Promise<void>;
   /**
@@ -183,6 +189,7 @@ export interface FleetBoot {
 export function createFleetBoot(deps: FleetBootDeps): FleetBoot {
   let notice: UpdateNotice = NO_NOTICE;
   let badgeShown = false;
+  const now = deps.now ?? Date.now;
 
   const session = deps.session ?? deps.kv;
   const gate = createJobGate(session, deps.now);
@@ -194,31 +201,59 @@ export function createFleetBoot(deps: FleetBootDeps): FleetBoot {
       return (await sources.view())[source];
     } catch { return false; }
   };
-  const pauseState = async () => ({ ...NOT_PAUSED, ...(await deps.kv.get<Partial<typeof NOT_PAUSED>>(PAUSE_KEY)) });
+  const pauseState = async () => ({ ...NOT_PAUSED, ...(await deps.kv.get<Partial<PauseState>>(PAUSE_KEY)) });
   const isPaused = async () => {
-    try {
-      const { own, helper } = await pauseState();
-      return own || helper;
-    } catch { return true; }
+    try { return (await pauseState()).paused; } catch { return true; }
   };
-  /** Saved here first, so it holds with no helper. Returns whether the helper followed. */
-  async function setPaused(paused: boolean): Promise<boolean> {
-    await deps.kv.set(PAUSE_KEY, { ...NOT_PAUSED, own: paused, resumeOwed: !paused });
-    const told = (await deps.helperPause?.(paused).catch(() => false)) ?? false;
-    if (told && !paused) await deps.kv.set(PAUSE_KEY, NOT_PAUSED);
-    await refreshJobsState();
+  // One change at a time, and never a wait for the helper inside one: a new press wins at once.
+  let pauseWrites: Promise<unknown> = Promise.resolve();
+  const changePause = (next: (held: PauseState) => PauseState) => {
+    const write = pauseWrites.then(async () => deps.kv.set(PAUSE_KEY, next(await pauseState())));
+    pauseWrites = write.catch(() => undefined);
+    return write;
+  };
+  /** Counts presses and deliveries: a helper reading begun before one is out of date. */
+  let pauseTurn = 0;
+  let tells: Promise<unknown> = Promise.resolve();
+  /** Tells the helper the newest press it has not heard, one call at a time. False: it did not answer. */
+  function tellHelper(): Promise<boolean> {
+    const told = tells.then(async () => {
+      const { owed, paused, at } = await pauseState();
+      if (!owed) return true;
+      if (!(await deps.helperPause?.(paused))) return false;
+      pauseTurn++;
+      await changePause((held) => held.at === at && held.paused === paused ? { ...held, owed: false } : held);
+      return true;
+    }).catch(() => false);
+    tells = told;
     return told;
   }
-  async function noteHelperPause(paused: boolean): Promise<void> {
-    const held = await pauseState();
-    if (paused && held.resumeOwed) {
-      if (await deps.helperPause?.(false).catch(() => false)) await deps.kv.set(PAUSE_KEY, NOT_PAUSED);
-      return;
-    }
-    if (held.helper === paused && !held.resumeOwed) return;
-    await deps.kv.set(PAUSE_KEY, { ...held, helper: paused, resumeOwed: false });
+  /** Saved here first, so it holds with no helper. Returns whether the helper followed. */
+  async function setPaused(paused: boolean): Promise<boolean> {
+    pauseTurn++;
+    await changePause(() => ({ paused, owed: true, at: now() }));
     await refreshJobsState();
+    return tellHelper();
   }
+  async function followHelperPause(ask: () => Promise<boolean>): Promise<void> {
+    const turn = pauseTurn;
+    const paused = await ask();
+    await changePause((held) => {
+      if (turn !== pauseTurn) return held;
+      const owed = held.owed && held.paused !== paused && (held.paused || now() - held.at < OWED_RESUME_MS);
+      return owed ? held : { ...held, paused, owed: false };
+    });
+    helperHeard();
+    await refreshJobsState();
+    await tellHelper();
+  }
+  // A pause set on the helper while this worker slept is not known here until the helper says so.
+  let helperHeard = () => {};
+  const helperKnown = deps.helperPause && new Promise<void>((resolve) => {
+    helperHeard = resolve;
+    setTimeout(resolve, HELPER_PAUSE_WAIT_MS);
+  });
+  const heldByPause = async () => { await helperKnown; return isPaused(); };
   const dispatch = deps.jobDispatch;
   const queue = deps.wholeJob || dispatch || deps.localJobs ? createSiteQueue(gate, deps.kv, deps.now, {session}) : undefined;
   const wholeJob = dispatch && queue ? createFleetConsumer({
@@ -229,6 +264,7 @@ export function createFleetBoot(deps: FleetBootDeps): FleetBoot {
       site: resolved.site, account: resolved.account, workflowHash: resolved.job.workflow_hash,
     }, deps.abortSession),
     now: deps.now,
+    paused: heldByPause,
     run: fleetRunWithFiles(deps.helperConnected ?? (() => false)),
   }) : deps.wholeJob;
   let jobsState: FleetJobsState = JOBS_STATES.starting;
@@ -272,7 +308,6 @@ export function createFleetBoot(deps: FleetBootDeps): FleetBoot {
         log: (message) => console.warn(`[fleet] ${message}`),
       })
     : null;
-  const now = deps.now ?? Date.now;
 
   /**
    * The site's `<site>/whoami` from the catalog, run like a job: it takes the gate, so it never
@@ -354,7 +389,7 @@ export function createFleetBoot(deps: FleetBootDeps): FleetBoot {
     getDeviceToken,
     getCredentials,
     claimJobs: jobs !== null,
-    canClaim: async () => (await enabled("cloud")) && !(await isPaused()),
+    canClaim: async () => (await enabled("cloud")) && !(await heldByPause()),
     accounts,
     // A scoped local job does not monopolize unrelated sites.
     isBusy: async () => {
@@ -474,7 +509,7 @@ export function createFleetBoot(deps: FleetBootDeps): FleetBoot {
     queue,
     localEnabled: () => enabled('local'),
     jobsState: () => jobsState,
-    noteHelperPause,
+    followHelperPause,
     ready,
     gateLocalMessage(cmd, sessionId, stepBudgetMs) {
       if (!sessionId) return null;
@@ -484,7 +519,10 @@ export function createFleetBoot(deps: FleetBootDeps): FleetBoot {
       }
       return cmd === 'execute_step' ? gateLocalStep(gate, sessionId, (deps.now ?? Date.now)(), stepBudgetMs) : null;
     },
-    brokerMissing: () => noteBrokerMissing(session, (deps.now ?? Date.now)()),
+    brokerMissing: () => {
+      helperHeard();
+      return noteBrokerMissing(session, (deps.now ?? Date.now)());
+    },
     brokerRetryDue: () => brokerRetryDue(session, (deps.now ?? Date.now)()),
     brokerFound: () => clearBrokerMissing(session),
     async start() {

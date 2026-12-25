@@ -10,7 +10,7 @@ import { attachWorker, startNativeJobs } from './fixtures/nativeJobs';
 // catalog, manifest and result. old.reddit.com resolves to a local HTTPS fixture, as in
 // extension-runner-spike.spec.ts. The browser is signed in by seeding the account record the
 // extension keeps after a real sign-in (fleet/account.ts), so no OAuth runs here.
-import { chromium, test, expect, type BrowserContext, type Worker } from '@playwright/test';
+import { chromium, test, expect, type BrowserContext, type Page, type Worker } from '@playwright/test';
 import { CHECK_IN_ALARM, FakeFleet, CUT_HASH, SEARCH_HASH, LISTING_HASH, LISTING_HTML } from './fixtures/fake-reddit-fleet';
 import { execFileSync } from 'child_process';
 import fs from 'fs';
@@ -237,6 +237,18 @@ async function postedFor(jobId: string, params: Record<string, unknown>, workflo
   return fleet.results.find((r) => r.path.includes(`/${jobId}/`))!.body;
 }
 
+/** Stops every service worker of the extension page's origin, as Chrome does to an idle one. */
+async function stopWorkers(page: Page) {
+  const cdp = await page.context().newCDPSession(page);
+  const versions: string[] = [];
+  cdp.on('ServiceWorker.workerVersionUpdated', (event: any) => {
+    for (const v of event.versions) if (v.runningStatus === 'running') versions.push(v.versionId);
+  });
+  await cdp.send('ServiceWorker.enable');
+  await expect.poll(() => versions.length, { timeout: 5_000 }).toBeGreaterThan(0);
+  for (const versionId of new Set(versions)) await cdp.send('ServiceWorker.stopWorker', { versionId });
+}
+
 // Runs before the listing stops: their bot check puts reddit on a challenge cooldown (fleet/queue.ts).
 test('A3: stopping the service worker mid-job posts an interrupted result on restart', async () => {
   fleet.results = [];
@@ -258,14 +270,7 @@ test('A3: stopping the service worker mid-job posts an interrupted result on res
   // The ServiceWorker domain sees the workers of its page's origin: open an extension page.
   const page = await context.newPage();
   await page.goto(`chrome-extension://${extensionId}/popup.html`);
-  const cdp = await context.newCDPSession(page);
-  const versions: string[] = [];
-  cdp.on('ServiceWorker.workerVersionUpdated', (event: any) => {
-    for (const v of event.versions) if (v.runningStatus === 'running') versions.push(v.versionId);
-  });
-  await cdp.send('ServiceWorker.enable');
-  await expect.poll(() => versions.length, { timeout: 5_000 }).toBeGreaterThan(0);
-  for (const versionId of new Set(versions)) await cdp.send('ServiceWorker.stopWorker', { versionId });
+  await stopWorkers(page);
   await expect.poll(() => worker.evaluate(() => 1).catch(() => 'stopped'), { timeout: 10_000 }).toBe('stopped');
 
   // A message from an extension page starts a new worker; its start reports the orphaned job.
@@ -421,6 +426,29 @@ test.describe('with the desktop helper connected and enrolled', () => {
     expect(await helperPaused()).toBe(false);
     await expect.poll(async () => { await checkIn(fx.worker); return server.results.length; }, { timeout: 45_000 }).toBe(2);
     expect(server.results[1].path).toBe('/v1/fleet/jobs/job_h2/result');
+    await page.close();
+  });
+
+  test('a pause set on the helper while the extension slept holds its first check-in', async () => {
+    test.setTimeout(90_000);
+    const control = (method: string) => call(['supervisor', 'call', method, '--app-base', fx.appBase]);
+    const page = await fx.context.newPage();
+    await page.goto(fx.extensionOrigin + 'popup.html');
+    await stopWorkers(page);
+    await control('automation.pause');
+    server.queue.push({
+      job_id: 'job_h3', workflow_id: 'reddit/listing', workflow_hash: LISTING_HASH, lane: 'mine',
+      params: { subreddit: 'NewParents', limit: 25 },
+      lease_expires_at_ms: Date.now() + 10 * 60_000, execution_deadline_seconds: 120,
+    });
+    const before = server.polls.length;
+    await page.reload();
+    const status = () => page.evaluate(() => chrome.runtime.sendMessage({ cmd: 'fleet_account', method: 'account.status' }));
+    await expect.poll(async () => { await status(); return server.polls.length; }, { timeout: 20_000 }).toBeGreaterThan(before);
+    expect(server.polls[before].max_jobs).toBe(0);
+    expect((await status()).result).toMatchObject({ paused: true });
+    expect(server.queue.map((job) => job.job_id)).toEqual(['job_h3']);
+    await control('automation.resume');
     await page.close();
   });
 });

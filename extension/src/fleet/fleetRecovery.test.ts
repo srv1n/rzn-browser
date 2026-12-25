@@ -51,13 +51,13 @@ async function fixture() {
   return {session, catalog, job, owner, posts, boot, respond: (status: number) => {response = status;}};
 }
 
-async function waiting() {
+async function waiting(ahead: Promise<unknown> = new Promise(() => {})) {
   const state = await fixture();
   const original = state.boot();
   const queue = original.queue!;
   await queue.ready;
   queue.submit({requester: 'local', jobId: 'first', site: 'reddit', account: 'a', payload: {}},
-    () => new Promise(() => {}));
+    () => ahead);
   await original.jobs!.onAssignments([state.job]);
   await vi.waitFor(async () => {
     const saved = await state.session.get<QueueJournal>(QUEUE_JOURNAL_KEY);
@@ -151,4 +151,48 @@ it('still reports a delivery failure when session storage rejects the compact re
   expect(posts[0].run_result).not.toHaveProperty('output');
   const activity = await worker.handleMessage({method: 'account.activity'}, {});
   expect(activity.result.entries[0]).toMatchObject({id: 'cloud', delivery: 'delivery_quota'});
+});
+
+const setPaused = (boot: ReturnType<typeof createFleetBoot>, paused: boolean) =>
+  boot.handleMessage({method: 'account.set_paused', params: {paused}}, {});
+
+it('gives a waiting cloud job back when the browser is paused before its turn, and can take it again at once', async () => {
+  let done!: () => void;
+  const {original, job, posts, session, owner} = await waiting(new Promise<void>(resolve => { done = resolve; }));
+  await setPaused(original, true);
+  done();
+  await original.jobs!.idle();
+  expect(runWithStep).not.toHaveBeenCalled();
+  expect(posts).toMatchObject([{job_id: 'cloud', status: 'aborted', error: 'tasks were paused before this one started',
+    lease_expires_at_ms: job.lease_expires_at_ms, run_result: {failure_summary: {error_class: 'browser_unavailable'}}}]);
+  expect(await session.get(JOB_RECORD_KEY)).toBeNull();
+  expect(original.queue!.status(owner, 'cloud')).toBeNull();
+
+  await setPaused(original, false);
+  await original.jobs!.onAssignments([{...job, lease_expires_at_ms: Date.now() + 80_000}]);
+  await original.jobs!.idle();
+  expect(posts.slice(1)).toMatchObject([{job_id: 'cloud', status: 'succeeded'}]);
+});
+
+it('a restored waiting job is given back too when the browser is paused', async () => {
+  const {original, boot, posts} = await waiting();
+  await setPaused(original, true);
+  const next = boot();
+  await next.jobs!.recover();
+  await next.jobs!.idle();
+  expect(runWithStep).not.toHaveBeenCalled();
+  expect(posts).toMatchObject([{job_id: 'cloud', status: 'aborted'}]);
+});
+
+it('a cloud job already running goes on after a pause', async () => {
+  const {boot, job, posts} = await fixture();
+  let finish!: () => void;
+  runWithStep.mockImplementation(() => new Promise(resolve => { finish = () => resolve(success); }));
+  const only = boot();
+  await only.jobs!.onAssignments([job]);
+  await vi.waitFor(() => expect(runWithStep).toHaveBeenCalledOnce());
+  await setPaused(only, true);
+  finish();
+  await only.jobs!.idle();
+  expect(posts).toMatchObject([{job_id: 'cloud', status: 'succeeded'}]);
 });

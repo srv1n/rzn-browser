@@ -4377,6 +4377,18 @@ function handleNativePortDisconnect(
   scheduleReconnect();
 }
 
+/** The helper's status; its pause holds this browser's server jobs too. */
+async function readHelperStatus(): Promise<any> {
+  let status: any;
+  await fleet.followHelperPause(async () => {
+    const response: any = await callNativeHostControl('supervisor_rpc', { method: 'status.snapshot', params: {} }, { timeoutMs: 10_000 });
+    if (!response?.success) throw new Error(response?.error || 'No supervisor response');
+    status = response.result;
+    return status?.paused === true;
+  });
+  return status;
+}
+
 // Connect to native messaging host
 function connectToNative(): void {
   if (RZN_STANDALONE_FIXTURE || (RZN_PAGE_TEST_BRIDGE_ENABLED && fixturePortHeldOffline)) return;
@@ -4540,6 +4552,8 @@ function connectToNative(): void {
     clearReconnectTimer();
     nativeConnectInFlight = false;
     startHeartbeat();
+    // After this file has run to its end: the first connection opens before `fleet` exists.
+    void Promise.resolve().then(readHelperStatus).catch(() => undefined);
   } catch (error) {
     console.error('Failed to connect to native host:', error);
     logError('Failed to connect to native host', { error: error });
@@ -7134,14 +7148,7 @@ if (!RZN_STANDALONE_FIXTURE && chrome.alarms?.onAlarm?.addListener) {
     if (alarm?.name === AUTOMATION_BADGE_ALARM_NAME) {
       void (async () => {
         try {
-          const response: any = await callNativeHostControl(
-            'supervisor_rpc',
-            { method: 'status.snapshot', params: {} },
-            { timeoutMs: 10_000 },
-          );
-          if (!response?.success) throw new Error(response?.error || 'No supervisor response');
-          await fleet.noteHelperPause(response.result?.paused === true);
-          await updateAutomationBadge(response.result);
+          await updateAutomationBadge(await readHelperStatus());
         } catch {
           await updateAutomationBadge(null);
         }

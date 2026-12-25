@@ -100,7 +100,7 @@ describe('Settings tab DOM', () => {
   });
 });
 
-describe('Settings: Pause tasks in this browser', () => {
+describe('Settings: Pause tasks', () => {
   const mountWith = async (set: () => any, account: any = {}) => {
     const root = new TestRoot(); root.children.set('[data-settings]', new TestElement());
     const note = new TestElement(); const box = new TestElement(new Map([['__closest', new TestElement(new Map([['[data-save-note]', note]]))]]));
@@ -113,6 +113,7 @@ describe('Settings: Pause tasks in this browser', () => {
   it('saves in the extension, which holds the claim, and shows what it holds', async () => {
     const { root, box, note, own } = await mountWith(() => ({ helper: true }), { paused: true, fleet: { last_check_in_ms: Date.now() - 5_000 } });
     expect(root.innerHTML).toContain('data-pause type="checkbox" checked');
+    expect(root.innerHTML).toContain('> Pause tasks in this browser and in every other one on this computer that uses the desktop helper</label>');
     expect(root.innerHTML).toMatch(/Last check-in<\/dt><dd>\ds ago/);
     expect(root.innerHTML).not.toMatch(/Notify on|Show notifications for remote tasks/);
     box.checked = true; await box.fire('change');

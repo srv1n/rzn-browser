@@ -58,7 +58,7 @@ ${field('RZN server', `<input name="server_url" placeholder="https://app.rzn.ai"
 ${field('Source', `<input name="capture_source" placeholder="main" value="${esc(current.capture_source || 'main')}">`, 'The pushed source inside the index; <b>main</b> is the index&#39;s first source. Every page read and batch sent is listed in <code>capture/activity.jsonl</code>.')}
 </div>`)}
 ${card('Remote tasks', '', `<div class="stack tight">
-<label class="check"><input data-pause type="checkbox" ${account.paused ?? snapshot.paused ? 'checked' : ''}> Pause tasks in this browser</label>
+<label class="check"><input data-pause type="checkbox" ${account.paused ?? snapshot.paused ? 'checked' : ''}> Pause tasks in this browser and in every other one on this computer that uses the desktop helper</label>
 ${check('fleet_keep_window_on_failure', current.fleet_keep_window_on_failure, 'Keep the window open when a remote task fails')}
 </div>`)}
 ${card('History', '', `<div class="pair">
@@ -142,7 +142,7 @@ ${card('Tools', '', `<p class="tools"><a href="#runs">Runs</a><a href="#workflow
     try {
       const { helper } = await own<any>('account.set_paused', { paused: input.checked });
       if (helper) show(input, 'Saved', false);
-      else show(input, `Saved for tasks from RZN. The desktop helper did not answer, so tasks started on this computer ${input.checked ? 'still run' : 'may stay paused'}.`, true);
+      else show(input, `Saved for tasks from RZN. The desktop helper did not answer, so tasks started on this computer ${input.checked ? 'still run until it does' : 'may stay paused'}.`, true);
     } catch (cause) { input.checked = !input.checked; show(input, `Couldn't save. ${friendly(cause, 'RZN settings').line}`, true); }
   });
 }

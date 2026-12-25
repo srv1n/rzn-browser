@@ -39,6 +39,10 @@ export interface QueueReply {
   result?: unknown;
 }
 
+/** Thrown by a run that has done nothing yet and gives its job back: the job may be queued again at once. */
+export class HeldBack extends Error {}
+export const HELD_BACK = 'held_back';
+
 type Run = (remainingMs: number, isCancelled: () => boolean, reservation: Reservation) => Promise<unknown>;
 export interface QueueExecution {
   run: Run;
@@ -214,8 +218,11 @@ export function createSiteQueue(
         observe(entry.site, (result as {run_result?: RunResultLike})?.run_result);
         finish(entry, {status: 'succeeded', result});
       }
-    } catch {
-      finish(entry, now() >= entry.deadline ? {status: 'expired'} : {status: 'failed', error_code: 'runner_failed'});
+    } catch (error) {
+      const heldBack = error instanceof HeldBack;
+      finish(entry, now() >= entry.deadline ? {status: 'expired'} : {status: 'failed', error_code: heldBack ? HELD_BACK : 'runner_failed'});
+      // Nothing ran, so there is no reply to keep: the server may hand the same job out again.
+      if (heldBack) entry.forgetAt = now();
     } finally {
       release(entry, lease);
     }

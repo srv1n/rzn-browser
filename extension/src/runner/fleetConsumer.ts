@@ -2,6 +2,7 @@ import { z } from 'zod';
 import { isWorkflowId, type CatalogStorage, type ManifestFetcher } from '../fleet/catalog';
 import type { JobResult, JobRunResult, RunResultLike } from '../fleet/contract';
 import { loadJobManifest } from '../fleet/jobs';
+import { HeldBack } from '../fleet/queue';
 import { runWithStep, type AbortableStepFunction, type StepFunction } from './index';
 import { JobConsumerError, resolveWholeJob, runWholeJob, type ResolvedWholeJob } from './jobConsumer';
 
@@ -27,6 +28,8 @@ interface FleetConsumerDeps {
   stepFor(resolved: ResolvedWholeJob): AbortableStepFunction;
   now?: () => number;
   run?: typeof runWithStep;
+  /** Asked just before a queued job starts: a paused browser gives it back. */
+  paused?: () => Promise<boolean>;
 }
 
 export type FleetWholeJobResult = JobResult & { run_result: JobRunResult & RunResultLike };
@@ -88,6 +91,7 @@ export function createFleetConsumer(deps: FleetConsumerDeps) {
     const execute = async (cancelled: () => boolean) => {
       const current = {...resolved, isCancelled: () => cancelled() || isCancelled()};
       if (current.isCancelled()) throw new JobConsumerError('cancelled');
+      if (await deps.paused?.()) throw new HeldBack();
       handler = deps.stepFor(current);
       const result = await runWholeJob(current, {
         step: fleetStep(handler),

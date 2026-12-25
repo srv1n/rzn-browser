@@ -10,12 +10,13 @@
 //   again after each check-in while its lease lasts. Expiry and rejection are visible in Activity.
 // - A worker that starts with a job on record and no run of its own posts the result the helper
 //   posts after a restart: aborted, class `browser_unavailable`, so the server requeues it unspent.
+// - A job still waiting for its site when the person pauses is given back the same way.
 // - While a job runs, a cheap extension call every 20 s keeps the worker awake.
 
 import type { CatalogStorage, KeyValueStore, ManifestFetcher } from './catalog';
 import { manifestContentHash } from './catalog';
 import { serverHolder, type JobGate } from './gate';
-import type { SiteQueue } from './queue';
+import { HELD_BACK, type SiteQueue } from './queue';
 import { MAX_PENDING_RESULT_MS, MAX_RESULT_BYTES } from './resultPrivacy';
 import {
   BROWSER_UNAVAILABLE,
@@ -250,6 +251,7 @@ export function createJobRunner(deps: JobRunnerDeps): JobRunner {
     const deadlineAt = Math.min(record.started_at_ms + deadlineSecs * 1000, record.lease_expires_at_ms ?? Infinity);
     const cancelled = () => state.cancelled || state.signal.aborted || now() >= deadlineAt;
     let result: RunResultLike;
+    let heldBack = false;
     try {
       if (!record.recipient || record.recipient !== await recipient() || state.signal.aborted) {
         throw new Error('device changed before execution');
@@ -258,6 +260,7 @@ export function createJobRunner(deps: JobRunnerDeps): JobRunner {
       const terminal = await deps.wholeJob(job, deadlineAt - now(), cancelled, record.recipient);
       result = terminal.run_result;
     } catch (error) {
+      heldBack = (error as { code?: string } | undefined)?.code === HELD_BACK;
       result = now() >= deadlineAt
         ? { ...failedResult(runId, job.workflow_id, 'execution_deadline_exceeded', 'execution deadline exceeded'), status: 'timed_out' }
         : failedResult(runId, job.workflow_id, 'fleet_execution_error', messageOf(error));
@@ -269,6 +272,9 @@ export function createJobRunner(deps: JobRunnerDeps): JobRunner {
       }
     }
     if (state.signal.aborted) return;
+    if (heldBack && !cancelled()) {
+      return deliver(await interruptedPost(record, now(), 'tasks_paused', 'tasks were paused before this one started'), state);
+    }
     if (state.cancelled && result.status !== 'cancelled') {
       result = {...failedResult(runId, job.workflow_id, 'cancelled', 'Workflow was cancelled'), status: 'cancelled'};
     }
@@ -283,7 +289,7 @@ export function createJobRunner(deps: JobRunnerDeps): JobRunner {
     } catch {
       log('fleet result hook failed');
     }
-    const finished: HeldResult = {
+    await deliver({
       ...(record.recipient ? {recipient: record.recipient} : {}),
       job_id: job.job_id,
       status,
@@ -292,7 +298,10 @@ export function createJobRunner(deps: JobRunnerDeps): JobRunner {
       started_at_ms: record.started_at_ms,
       finished_at_ms: now(),
       lease_expires_at_ms: record.lease_expires_at_ms,
-    };
+    }, state);
+  }
+
+  async function deliver(finished: HeldResult, state: Slot) {
     // Held before the record is cleared, so a restart between the two never loses the result.
     state.delivering = true;
     const stored = await hold(finished, state.signal);
@@ -468,8 +477,9 @@ export async function loadJobManifest(
 }
 
 /** The helper's `aborted_post` after a restart: aborted, `browser_unavailable`, given back unspent. */
-export async function interruptedPost(record: JobRecord, at: number): Promise<HeldResult> {
-  const message = 'extension restarted mid-run';
+export async function interruptedPost(
+  record: JobRecord, at: number, code = 'extension_restarted', message = 'extension restarted mid-run',
+): Promise<HeldResult> {
   return {
     ...(record.recipient ? {recipient: record.recipient} : {}),
     job_id: record.job_id,
@@ -479,7 +489,7 @@ export async function interruptedPost(record: JobRecord, at: number): Promise<He
       run_id: `fleet-abort-${record.job_id}`,
       workflow_id: record.workflow_id,
       status: 'failed',
-      error: { code: 'extension_restarted', message },
+      error: { code, message },
       failure_summary: {
         error_class: BROWSER_UNAVAILABLE,
         failing_step_index: null,
