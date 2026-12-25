@@ -523,7 +523,7 @@ async fn refusal_and_recovery(tag: &str, status: StatusCode, refused: &'static s
                 json!({ "catalog_hash": "h1", "workflows": [entry("s/a", &a.0)] })
             }
             ("/v1/fleet/catalog", _) => {
-                json!({ "catalog_hash": "h2", "workflows": [entry("s/b", &b.0), entry("s/a", &a.0)] })
+                json!({ "catalog_hash": "h2", "workflows": [entry("s/b", &b.0)] })
             }
             (path, _) => {
                 let (id, (hash, manifest)) = if path.contains("s%2Fa") {
@@ -570,6 +570,7 @@ async fn refusal_and_recovery(tag: &str, status: StatusCode, refused: &'static s
     assert!(reason.contains(&status.as_u16().to_string()), "{reason}");
     assert!(status_json["last_sync_ms"].is_i64());
     assert!(file("s/a").is_file(), "local runs keep their workflows");
+    assert_eq!(held(), "h1", "a refused round is not a sync");
     assert!(
         !shared.set_state(LoopState::CatalogRefused, Some(reason.to_string())),
         "the same answer again is no change, so it is not logged again"
@@ -583,7 +584,7 @@ async fn refusal_and_recovery(tag: &str, status: StatusCode, refused: &'static s
     .await;
     wait_until(|| state() == "catalog_sync", "healthy again").await;
     assert_eq!(shared.status_json().get("reason"), None);
-    assert!(file("s/a").is_file());
+    assert!(!file("s/a").exists(), "h2 drops it, once h2 is read whole");
     shared.request_stop("test over");
     handle.await.unwrap();
     let _ = fs::remove_dir_all(dir);

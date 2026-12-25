@@ -681,6 +681,14 @@ impl FleetLoop {
             &*sync.fetcher,
         )
         .await;
+        let message = format!(
+            "not synced: {} ({})",
+            report.failed.join(", "),
+            report.error.as_deref().unwrap_or_default()
+        );
+        if report.refused {
+            return Err(FleetCallError::Refused(message.chars().take(200).collect()));
+        }
         tracing::info!(
             fetched = ?report.fetched,
             written = ?report.written,
@@ -692,16 +700,7 @@ impl FleetLoop {
         if report.failed.is_empty() {
             return Ok(());
         }
-        let message = format!(
-            "not synced: {} ({})",
-            report.failed.join(", "),
-            report.error.unwrap_or_default()
-        );
-        Err(if report.refused {
-            FleetCallError::Refused(message.chars().take(200).collect())
-        } else {
-            FleetCallError::Network(message)
-        })
+        Err(FleetCallError::Network(message))
     }
 
     fn interval_ms(&self, default_ms: u64) -> u64 {

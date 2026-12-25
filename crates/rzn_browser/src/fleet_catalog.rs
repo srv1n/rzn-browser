@@ -125,6 +125,10 @@ pub(crate) async fn sync(
         }
         kept.push(entry.clone());
     }
+    if report.refused {
+        // Not a round: local runs keep every workflow they had, also one this catalog drops.
+        return report;
+    }
 
     let live: HashSet<&str> = catalog
         .workflows
