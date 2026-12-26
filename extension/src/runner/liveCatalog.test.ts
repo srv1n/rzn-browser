@@ -23,7 +23,7 @@ afterEach(() => { vi.unstubAllGlobals(); });
 /** What a server job may not ask of a step: the debugger, by any of its names. */
 function debuggerUse(step: any): string | undefined {
   if (step.use_cdp === true || step.backend === 'cdp' || step.execution_backend === 'cdp' || step.type === 'take_screenshot') return 'the debugger';
-  if (step.use_cdp_eval && !Object.hasOwn(packagedScripts, createHash('sha256').update(step.script).digest('hex'))) return 'a script the extension has no copy of';
+  if (step.use_cdp_eval && !(createHash('sha256').update(step.script).digest('hex') in packagedScripts)) return 'a script the extension has no copy of';
 }
 
 for (const id of liveWorkflowIds) it(`${id} passes the checks of a server job`, { timeout: 60_000 }, async () => {
