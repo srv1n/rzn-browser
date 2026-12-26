@@ -54,6 +54,20 @@ describe('fleet whole-job adapter', () => {
     expect(runWithStep).not.toHaveBeenCalled();
   });
 
+  it('a session job gives itself back when its account was removed while it waited', async () => {
+    const { deps, wire, stepFor } = await fixture(session);
+    let release!: () => void;
+    deps.queue.submit({ requester: 'local', jobId: 'ahead', site: 'example', account: '', payload: {} }, () => new Promise<void>(resolve => { release = resolve; }));
+    let added = true;
+    const done = createFleetConsumer({ ...deps, accountAdded: async () => added })(wire, 5000, () => false, 'device').catch(error => error);
+    await vi.waitFor(() => expect(deps.queue.status('fleet:device', wire.job_id)).toMatchObject({ status: 'queued' }));
+    added = false;
+    release();
+    expect(await done).toMatchObject({ code: 'held_back' });
+    expect(stepFor).not.toHaveBeenCalled();
+    expect(runWithStep).not.toHaveBeenCalled();
+  });
+
   it('runs a signed-in session job in its own tab, on its own site only', async () => {
     const { deps, wire, step } = await fixture(session);
     const refused: string[] = [];

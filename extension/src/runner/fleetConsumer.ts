@@ -117,7 +117,8 @@ export function createFleetConsumer(deps: FleetConsumerDeps) {
     const execute = async (cancelled: () => boolean) => {
       const current = {...resolved, isCancelled: () => cancelled() || isCancelled()};
       if (current.isCancelled()) throw new JobConsumerError('cancelled');
-      if (await deps.paused?.(recipient)) throw new HeldBack();
+      // An account removed meanwhile gives the job back too: if it comes again, the check above says why.
+      if (await deps.paused?.(recipient) || (hosts && !await deps.accountAdded?.(resolved.site))) throw new HeldBack();
       if (current.isCancelled()) throw new JobConsumerError('cancelled');
       handler = deps.stepFor(current);
       const result = await runWholeJob(current, {
