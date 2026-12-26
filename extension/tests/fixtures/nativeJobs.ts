@@ -88,11 +88,12 @@ type NativeJobsOptions = {
   binary?: string;
   nativeHost?: string;
   auditAccount?: boolean;
+  operatorPath?: boolean;
   loopbackHttps?: { host: string | readonly string[]; port: number };
 };
 
 // Keep sockets under /tmp: macOS Unix socket names have a short byte limit.
-export async function startNativeJobs({ auditAccount = false, normalBackgroundScheduling = false, loopbackHttps, bundle: browserBundle = defaultBundle, binary, nativeHost }: NativeJobsOptions = {}) {
+export async function startNativeJobs({ operatorPath = false, auditAccount = false, normalBackgroundScheduling = false, loopbackHttps, bundle: browserBundle = defaultBundle, binary, nativeHost }: NativeJobsOptions = {}) {
   const loopbackHosts = typeof loopbackHttps?.host === 'string' ? [loopbackHttps.host] : loopbackHttps?.host ?? [];
   if (loopbackHttps && (
     !Number.isInteger(loopbackHttps.port) || loopbackHttps.port < 1 || loopbackHttps.port > 65535 ||
@@ -110,6 +111,11 @@ export async function startNativeJobs({ auditAccount = false, normalBackgroundSc
   const env = isolatedEnvironment(dir);
   const appBase = env.RZN_APP_BASE_DIR!;
   if (auditAccount) env.RZN_RUNTIME_DIR = appBase;
+  if (operatorPath) {
+    const operator = path.join(dir, 'operator');
+    await fs.mkdir(operator);
+    env.RZN_FLEET_CONFIG_PATH = path.join(operator, 'custom.json');
+  }
   let leaked = false;
   const profileDir = path.join(dir, 'profile');
   const socketPath = path.join(appBase, 'run/rzn-supervisor.sock');

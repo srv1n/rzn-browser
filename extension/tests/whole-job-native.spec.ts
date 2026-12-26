@@ -158,7 +158,8 @@ for (const pairing of ['current', 'accounts', 'older helper', 'older extension']
     test.setTimeout(240_000);
     const articleHtml = await fs.readFile(new URL('./fixtures/capture/article.html', import.meta.url));
     const fx = await startNativeJobs({
-      auditAccount: pairing === 'accounts',
+      auditAccount: !mixed,
+      operatorPath: pairing === 'accounts',
       binary: pairing === 'older helper' ? process.env.RZN_BASE_BROWSER_BIN : undefined,
       bundle: pairing === 'older extension' ? process.env.RZN_BASE_EXTENSION : undefined,
     });
@@ -253,7 +254,13 @@ for (const pairing of ['current', 'accounts', 'older helper', 'older extension']
         await expect(dashboard.locator('main')).toContainText('Update the desktop helper');
         return;
       }
-      const legacy = ['account.json','fleet_config.json'].map(name=>path.join(fx.appBase,name));
+      const config = fx.env.RZN_FLEET_CONFIG_PATH || path.join(fx.appBase,'fleet_config.json');
+      const legacy = [path.join(path.dirname(config),'account.json'),config];
+      const installed = path.join(fx.appBase,'workflows/fleet/loopback/account-sync.json');
+      if (pairing === 'accounts') {
+        await fs.mkdir(path.dirname(installed),{recursive:true});
+        await fs.writeFile(installed,JSON.stringify({...revision,version:'0.9.0',steps:[]}));
+      }
       await fs.writeFile(legacy[0],JSON.stringify({version:'rzn.account.session',server_url:server,refresh_token:'fake-refresh-old'}));
       await fs.writeFile(legacy[1],JSON.stringify({version:'rzn.fleet.device_config',server_url:server,
         user_id:'previous',user_email:'previous@example.org',browsers:{[browser_instance_id]:{device_id:'old',device_token:'fake-device-old'}}}));
@@ -267,18 +274,20 @@ for (const pairing of ['current', 'accounts', 'older helper', 'older extension']
           await view.close();
         }
       };
+      const original = await Promise.all(legacy.map(file=>fs.readFile(file,'utf8')));
       if (pairing === 'accounts') await surfaces(fx.context,'Sign in');
       const login = {server_url:server,code:'fixture',code_verifier:'fixture',redirect_uri:server};
       const signed = await call('account.sign_in',login);
       expect(signed.success).toBe(true);
       expect((await call('account.status')).result).toMatchObject({signed_in:true,sources:{cloud:false},helper_access:'ready'});
-      expect(await cli('fleet','status')).toMatchObject({user_email:account.user_email,server_reachable:true,device_status:'active'});
+      const status = await cli('fleet','status');
+      expect(status).toMatchObject({user_email:account.user_email,server_reachable:true,device_status:'active'});
       if (pairing === 'accounts') await surfaces(fx.context,account.user_email);
       await expect.poll(()=>catalogs,{timeout:20000}).toBeGreaterThan(0);
-      const installed = path.join(fx.appBase,'workflows/fleet/loopback/account-sync.json');
-      if (pairing === 'accounts') await expect.poll(async()=>fs.readFile(installed,'utf8').then(JSON.parse,()=>null),{timeout:15000}).toEqual(revision);
-      for (const file of legacy) await expect(fs.stat(file)).rejects.toMatchObject({code:'ENOENT'});
       if (pairing === 'accounts') {
+        expect(status.notice).toContain('RZN_FLEET_CONFIG_PATH');
+        for (const [i,file] of legacy.entries()) expect(await fs.readFile(file,'utf8') === original[i]).toBe(true);
+        await expect.poll(async()=>fs.readFile(installed,'utf8').then(JSON.parse,()=>null),{timeout:15000}).toEqual(revision);
         const id = await openTab(fixture.url);
         const replies = await dashboard.evaluate(async tabId => (await chrome.scripting.executeScript({
           target:{tabId}, world:'ISOLATED', func: async () => {
@@ -295,11 +304,9 @@ for (const pairing of ['current', 'accounts', 'older helper', 'older extension']
         expect(replies?.[0]?.success).toBe(false);
         expect(replies?.some(r=>r?.success || r?.result)).toBe(false);
         expect(secrets.test(JSON.stringify(replies))).toBe(false);
-        console.log('page isolation checked');
         await dashboard.bringToFront();
         const run = await fx.command(cliArgs(fx,revision.id,fixture.url));
         expect(resultFromCli(run)).toMatchObject({status:'succeeded',output:{marker:'installed-revision'}});
-        console.log('updated workflow ran');
         const second = await fx.extraProfile(true);
         try {
           const page = await second.newPage();
@@ -311,7 +318,6 @@ for (const pairing of ['current', 'accounts', 'older helper', 'older extension']
             expect.objectContaining({browser_instance_id,user_email:account.user_email,loop_state:expect.objectContaining({state:'catalog_sync'})}),
             expect.objectContaining({user_email:other.user_email,device_id:other.device_id,loop_state:expect.objectContaining({state:'catalog_refused'})}),
           ]));
-          console.log('both profiles checked');
           expect((await call('account.sign_out')).success).toBe(true);
           expect(await rows()).toEqual(expect.arrayContaining([
             expect.objectContaining({browser_instance_id,enrolled:false}),
@@ -330,25 +336,22 @@ for (const pairing of ['current', 'accounts', 'older helper', 'older extension']
         } finally { await standalone.close(); }
         expect(exposed).toBe(false);
         await fx.assertPrivate();
-        console.log('audit done');
         return;
       }
+      for (const file of legacy) await expect(fs.stat(file)).rejects.toMatchObject({code:'ENOENT'});
       const settings = await dashboard.evaluate(()=>chrome.runtime.sendMessage({cmd:'supervisor_rpc',
         payload:{method:'settings.set',params:{patch:{capture_sites:['127.0.0.1'],capture_index:'reading',capture_source:'main'}}}}));
       expect(settings.result?.capture_sites).toEqual(['127.0.0.1']);
       await dashboard.reload();
       await expect(dashboard.locator('main')).toContainText(account.user_email);
       await expect(dashboard.getByRole('button',{name:'Take workflows',exact:true})).toBeVisible();
-      console.log('capture enabled');
       const id = await openTab(server+'/article');
-      console.log('article open');
       expect(id).toBeDefined();
       await expect.poll(async()=>{
         await cli('supervisor','call','capture.flush','--app-base',fx.appBase);
         return saves;
       },{timeout:75000}).toBe(1);
       expect(trades).toBe(1);
-      console.log('article saved');
       reject = true;
       await openTab(server+'/article2');
       const flush = () => cli('supervisor','call','capture.flush','--app-base',fx.appBase);
@@ -362,6 +365,8 @@ for (const pairing of ['current', 'accounts', 'older helper', 'older extension']
       const log = await fs.readFile(path.join(fx.appBase,'capture/activity.jsonl'),'utf8');
       expect(log).toContain('batch_held');
       expect(secrets.test(log)).toBe(false);
+      expect(exposed).toBe(false);
+      await fx.assertPrivate();
     } finally {
       await fixture.close();
       await fx.close();
