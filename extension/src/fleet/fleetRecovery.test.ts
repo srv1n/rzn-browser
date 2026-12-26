@@ -549,7 +549,7 @@ it('a job whose result the server accepted never runs again, however late the le
   }
 });
 
-const newLease = (job: object, more: object = {}) => ({...job, lease_expires_at_ms: Date.now() + 90_000, ...more});
+const newLease = <T extends object>(job: T, more: Partial<T> = {}) => ({...job, lease_expires_at_ms: Date.now() + 90_000, ...more});
 
 it('a result thrown away undelivered: a read reads again under a later lease, what may have written stays a conflict', async () => {
   for (const how of ['expiry alarm', 'expired at the check-in', 'refused'] as const) for (const restart of [false, true]) {
@@ -573,7 +573,7 @@ it('a result thrown away undelivered: a read reads again under a later lease, wh
       await worker.jobs!.onAssignments([newLease(job)]);
       await worker.jobs!.idle();
       expect(runWithStep, name).toHaveBeenCalledTimes(runs);
-      expect(posts.at(-1), name).toMatchObject({status: last, ...(last === 'failed' && {error: 'job_conflict'})});
+      expect(posts[posts.length - 1], name).toMatchObject({status: last, ...(last === 'failed' && {error: 'job_conflict'})});
       // Delivered now, so the read is not repeated either.
       if (last === 'succeeded') {
         await worker.jobs!.onAssignments([newLease(job, {lease_expires_at_ms: Date.now() + 100_000})]);
@@ -654,7 +654,7 @@ it('paused before anything ran: the answer is tasks_paused whatever clock ran ou
     await worker.jobs!.onAssignments([newLease(job, {lease_expires_at_ms: Date.now() + 120_000})]);
     await worker.jobs!.idle();
     // A test cannot stop the old worker for good: it may answer once more, also as paused.
-    expect(posts.at(-1), name).toMatchObject({status: 'succeeded'});
+    expect(posts[posts.length - 1], name).toMatchObject({status: 'succeeded'});
     expect(posts.slice(0, -1).every(post => (post.run_result.error as {code?: string}).code === 'tasks_paused'), name).toBe(true);
     expect(runWithStep, name).toHaveBeenCalledOnce();
   }
