@@ -11,12 +11,19 @@ struct CountingDoor {
     batches: StdMutex<Vec<Vec<Value>>>,
     fail: AtomicBool,
     refuse: AtomicBool,
+    pause: AtomicBool,
+    started: tokio::sync::Notify,
+    resume: tokio::sync::Notify,
 }
 
 #[async_trait]
 impl Door for CountingDoor {
     async fn push(&self, _target: &CaptureTarget, items: &[Value]) -> Result<Pushed> {
         self.calls.fetch_add(1, Ordering::SeqCst);
+        if self.pause.swap(false, Ordering::SeqCst) {
+            self.started.notify_one();
+            self.resume.notified().await;
+        }
         if self.fail.swap(false, Ordering::SeqCst) {
             return Err(anyhow!("door down"));
         }
@@ -156,6 +163,49 @@ async fn a_failed_push_is_never_merged_with_the_next_batch() {
     assert_eq!(batches[1].len(), 2);
     assert!(activity(&dir).iter().any(|e| e["event"] == "batch_held"));
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn overlapping_reads_keep_the_newer_revision_after_a_waiting_send() {
+    overlapping_reads(false).await;
+}
+
+#[tokio::test]
+async fn overlapping_reads_drop_superseded_items_when_a_failed_send_returns() {
+    overlapping_reads(true).await;
+}
+
+async fn overlapping_reads(fail: bool) {
+    let dir = base();
+    let door = Arc::new(CountingDoor::default());
+    let capture = Capture::with_door(&dir, door.clone(), signed_in());
+    let owner = Owner::default();
+    door.pause.store(true, Ordering::SeqCst);
+    door.fail.store(fail, Ordering::SeqCst);
+    // The last page follows the first full batch. On failure also replace
+    // a page inside that batch, leaving its other pages eligible for retry.
+    let old = (0..=BATCH_MAX_ITEMS).map(page_item).collect();
+    let mut newer = vec![page_item(BATCH_MAX_ITEMS)];
+    if fail {
+        newer.push(page_item(0));
+    }
+    for page in &mut newer {
+        page["revision"] = json!(2);
+    }
+    tokio::join!(capture.offer(&owner, old, 0), async {
+        door.started.notified().await;
+        capture.offer(&owner, newer.clone(), 1).await;
+        door.resume.notify_one();
+    });
+    capture.tick(2, true).await;
+    let sent = lock(&door.batches);
+    let pages: Vec<_> = sent.iter().flatten().collect();
+    assert_eq!(pages.len(), BATCH_MAX_ITEMS + 1);
+    for expected in &newer {
+        assert!(pages.contains(&expected));
+    }
+    assert_eq!(capture.lost(), 0);
+    let _ = std::fs::remove_dir_all(dir);
 }
 
 #[tokio::test]
