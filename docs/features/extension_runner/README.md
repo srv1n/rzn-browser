@@ -246,17 +246,47 @@ script step needs the debugger. No flag was removed; `linkedin_whoami` gained th
   the same way on a signed-in browser. It now sets `use_cdp_eval`. Not yet confirmed live: no
   LinkedIn login was available.
 
-Ways to drop the banner for LinkedIn, none built:
+**26 Dec 2026, WAS-T-0055: server jobs and the account Check run these scripts without the debugger.**
+The build (`extension/packagedScriptsBuild.ts`) turns the scripts with a CDP flag, of the read-only
+workflows listed in `extension/live-workflows.json`, into functions of the extension, found by the hash
+of the script's text. The page's policy does not govern those. Local jobs still use the debugger.
 
-1. Ship the extractors as extension functions passed to `chrome.scripting.executeScript({ func })`.
-   That injects compiled code, not a string, so the page's policy does not apply. The cost: a
-   LinkedIn selector fix becomes an extension release, and a Load-unpacked extension does not update
-   itself (section "Updating the extension").
-2. `chrome.userScripts.execute` (Chrome 135 and later) runs a code string in a `USER_SCRIPT` world
-   whose policy the extension sets. It needs the `userScripts` permission and the person must switch
-   on "Allow user scripts" for the extension. Whether that world can read everything the extractors
-   use is not yet checked.
-3. Keep the banner on LinkedIn jobs. This is the current state.
+- A server job whose script the extension has no copy of is refused: "A managed read cannot attach the
+  debugger, and this extension has no copy of the script. Update the RZN extension."
+- Each copy knows the workflows it was packed for, their arguments and the site. It runs for no other
+  workflow or argument and does nothing on another site. `extension/src/serverScript.ts` decides.
+- A script without a CDP flag runs as the catalog's text (ruled 26 Dec 2026), so a broken site can be
+  repaired without an extension release. Packed or text, it goes into the exact document that was
+  checked for the job's site; a page that changed meanwhile refuses it.
+- The debugger is refused where it attaches (`extension/src/cdp/attach.ts`), for every step kind, in a
+  tab opened for a server job, an account Check or a test run on the Activity page. It
+  stays refused until the tab is closed, also after the job ended and the person took the tab over: a
+  script the job put into the page can still be running there (WAS-T-0057).
+- Known limit: a local workflow that needs the debugger, or needs the tab drawn (X, LinkedIn), fails in
+  such a tab with "Open the page in a new tab to run this." The list of such tabs outlives the
+  extension's worker, but not a reload or an update of the extension.
+- A test run on the Activity page passes the same checks as a server job (`siteAccess` in
+  `extension/src/runner/fleetConsumer.ts`): the added account, where the workflow uses the signed-in
+  session, and only the site its manifest declares, whatever address a parameter holds.
+- A scope that is a host stands for that host and what is under it, on https. `*` (only `web/article`)
+  stands for any public https site and needs no account: no IP address, `localhost`, `.local`,
+  `.internal`, `.lan`, `.home.arpa` or name without a dot. A public name that resolves to a private
+  address is not caught. A word ("local_output") stands for no site. A workflow with the signed-in
+  session and no scope opens nothing. `src/runner/siteAccess.test.ts` has a row for every workflow.
+- Known limit: a job closes its own tab when it ends, but if the extension's worker dies during the job
+  the tab stays open, unselected, until the person closes it. A new worker cannot tell a job's tab from
+  one the person has taken over since, so it closes none.
+- So a changed script in a live LinkedIn workflow, or in `x/whoami`, needs an extension release first,
+  then the catalog.
+- Before a workflow goes live: add its id to `live-workflows.json` and give it a page in
+  `extension/tests/fixtures/liveSites.ts`. `src/runner/liveCatalog.test.ts` names any workflow a server
+  job would refuse. The publisher in the backend repo does not run this check: run
+  `make check-live-workflows` by hand (`docs/system/release.md`, "Publish the workflow catalog").
+- Proven on fixture pages with LinkedIn's signed-in policy. Not yet confirmed on the live site.
+
+Not used: `chrome.userScripts.execute` (Chrome 135 and later) runs a code string under a policy the
+extension sets, but needs the `userScripts` permission and the person must switch on "Allow user
+scripts".
 
 ## Updating the extension
 

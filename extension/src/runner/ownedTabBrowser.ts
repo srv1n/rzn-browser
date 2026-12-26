@@ -1,6 +1,7 @@
 import { createOwnedInactiveTab } from '../ui/fleetWindow';
 import { isAlreadyMissingTabError, OwnedWorkflowTabs, WorkTabError } from '../workflowTabLifecycle';
 import { inspectWorkPage } from './homePolicy';
+import { forgetTab, refuseDebugger, tabTaken } from '../cdp/attach';
 import { isRendered, keepRendered, needsRendering, stopRendering } from './renderedTab';
 
 const SWEEP_ALARM = 'rzn_owned_work_tabs_sweep';
@@ -100,13 +101,14 @@ export function installOwnedWorkflowTabs(
   };
   const tabs = new OwnedWorkflowTabs({
     closeAfterRun: options.mode === 'shared',
-    released: tabId => { void stopRendering(tabId); },
+    released: tabId => { tabTaken(tabId); void stopRendering(tabId); },
     create: options.mode === 'shared' ? async (url, job) => {
       const open = async () => chrome.tabs.create({ windowId: await hostWindow(blankTabs), active: false, url });
       // The chosen window can close first, for example when the last job in it ends.
       const tab = await open().catch(error => /No window with id/i.test(String(error)) ? open() : Promise.reject(error));
-      // Assigned (fleet) reads never attach the debugger.
-      if (job?.source === 'local' && tab.id !== undefined && needsRendering(job.site)) await keepRendered(tab.id);
+      if (tab.id === undefined) return tab;
+      if (job?.source !== 'local') refuseDebugger(tab.id);
+      else if (needsRendering(job.site)) await keepRendered(tab.id);
       return tab;
     } : dedicated ? async url => {
       const window = await chrome.windows.create({ url, focused: false, type: 'normal' });
@@ -232,6 +234,7 @@ export function installOwnedWorkflowTabs(
   chrome.tabs.onMoved.addListener((tabId) => tabs.relinquish(tabId, 'it was moved'));
   chrome.tabs.onRemoved.addListener((tabId, { windowId }) => {
     tabs.relinquish(tabId, 'it was closed');
+    forgetTab(tabId);
     const blank = blankTabs.get(windowId);
     if (blank === undefined) return;
     if (blank === tabId) { blankTabs.delete(windowId); return; }

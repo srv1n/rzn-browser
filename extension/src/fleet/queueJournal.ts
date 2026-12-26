@@ -16,6 +16,8 @@ export interface QueueJournalEntry {
   reply: Omit<QueueReply, 'result'>;
   forgetAt?: number;
   rerun?: boolean;
+  cut?: boolean;
+  leaseMs?: number;
   /** Only waiting jobs have executable data. The hash keys the shared manifest. */
   job?: Omit<JobEnvelope, 'manifest'>;
 }

@@ -1,9 +1,11 @@
+import { spawnSync } from 'node:child_process';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { afterAll, describe, expect, it } from 'vitest';
-import { contentTypeFor, fileList, layoutRelease, publicKeyB64, signReleaseList } from './release';
+import { liveWorkflowIds, readWorkflows } from '../packagedScriptsBuild';
+import { contentTypeFor, fileList, layoutRelease, publicKeyB64, RELEASE_SOURCE_PATHS, signReleaseList } from './release';
 import { sha256Hex, verifyReleaseList, type ReleaseList } from '../src/fleet/release_verify';
 
 const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'rzn-release-test-'));
@@ -102,5 +104,37 @@ describe('upload types', () => {
     expect(contentTypeFor('files/v/1.2.3/manifest.json')).toBe('application/json');
     expect(contentTypeFor('rzn-extension.zip')).toBe('application/zip');
     expect(contentTypeFor('latest.json')).toBe('application/json');
+  });
+});
+
+describe('what starts a release', () => {
+  const script = fs.readFileSync(new URL('../../scripts/auto_release_extension.sh', import.meta.url), 'utf8');
+  const watched = [.../^paths=\(\n([\s\S]*?)^\)/m.exec(script)![1].matchAll(/'([^']+)'/g)].map((m) => m[1]);
+
+  it('the release job watches the paths of the release', () => {
+    expect(watched).toEqual(RELEASE_SOURCE_PATHS);
+    expect(script).toContain('diff --quiet "$released" "$target" -- "${paths[@]}"');
+  });
+
+  it('a changed packed workflow or tab policy starts one, another workflow does not', () => {
+    const packed = readWorkflows(liveWorkflowIds).filter(({ manifest }) =>
+      manifest.id.endsWith('/whoami') || manifest.steps.some((step: any) => step.action.inputs?.use_cdp_eval));
+    const files = [...packed.map((w) => w.path.slice(w.path.indexOf('workflows/'))), 'workflows/x/policies/work-tab.json'];
+    expect(files.length).toBeGreaterThan(4);
+    const repo = path.join(tmp, 'watched');
+    const git = (...args: string[]) => spawnSync('git', ['-c', 'user.name=t', '-c', 'user.email=t@t.test', ...args], { cwd: repo, encoding: 'utf8' });
+    fs.mkdirSync(repo);
+    git('init', '-q');
+    const changes = (file: string) => {
+      write(repo, file, String(Math.random()));
+      git('add', '.');
+      expect(git('commit', '-qm', 'c').status).toBe(0);
+      return git('diff', '--quiet', 'HEAD~1', 'HEAD', '--', ...watched).status === 1;
+    };
+    write(repo, 'README', 'x');
+    git('add', '.');
+    git('commit', '-qm', 'first');
+    for (const file of files) expect(changes(file), file).toBe(true);
+    expect(changes('workflows/reddit/reddit-listing.json')).toBe(false);
   });
 });

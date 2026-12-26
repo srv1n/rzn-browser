@@ -11,7 +11,8 @@ import { attachWorker, startNativeJobs } from './fixtures/nativeJobs';
 // extension-runner-spike.spec.ts. The browser is signed in by seeding the account record the
 // extension keeps after a real sign-in (fleet/account.ts), so no OAuth runs here.
 import { chromium, test, expect, type BrowserContext, type Page, type Worker } from '@playwright/test';
-import { CHECK_IN_ALARM, FakeFleet, CUT_HASH, SEARCH_HASH, LISTING_HASH, LISTING_HTML, WRITE_HASH } from './fixtures/fake-reddit-fleet';
+import { CHECK_IN_ALARM, FakeFleet, CUT_HASH, SEARCH_HASH, LISTING_HASH, LISTING_HTML, WRITE_HASH, ARTICLE, DEBUGGER_STEPS, LIVE, REFUSED } from './fixtures/fake-reddit-fleet';
+import { answerLiveSite, LIVE_HOSTS, LIVE_JOBS } from './fixtures/liveSites';
 import { execFileSync } from 'child_process';
 import fs from 'fs';
 import type http from 'http';
@@ -33,6 +34,9 @@ let hangSeen = false;
 let onceSeen = 0;
 let writesSeen = 0;
 const unanswered: http.ServerResponse[] = [];
+let flakySeen = false;
+/** Every page and file the sites were asked for. */
+const sitesSeen: string[] = [];
 
 async function startRedditFixture(dir: string): Promise<number> {
   const key = path.join(dir, 'key.pem');
@@ -42,6 +46,12 @@ async function startRedditFixture(dir: string): Promise<number> {
     // arxiv.org/write never answers, nor does /r/Once/ the first time.
     if (req.url === '/write') return void (writesSeen++, unanswered.push(res));
     if (req.url?.startsWith('/r/Once/') && ++onceSeen === 1) return void unanswered.push(res);
+    sitesSeen.push(req.headers.host + (req.url ?? ''));
+    if (answerLiveSite(req, res)) return;
+    if (req.headers.host === 'arxiv.org' && req.url === '/article') {
+      res.writeHead(200, {'Content-Type': 'text/html'}).end(`<!doctype html><html><head><title>Fixture</title></head><body><article><h1>Fixture</h1>${'<p>Words of the fixture article, long enough to be a paragraph of its own.</p>'.repeat(30)}</article></body></html>`);
+      return;
+    }
     if (req.headers.host === 'arxiv.org') {
       res.writeHead(200, {'Content-Type': 'text/html'}).end(arxivHtml('fixture query'));
       return;
@@ -56,7 +66,9 @@ async function startRedditFixture(dir: string): Promise<number> {
       res.writeHead(200, { 'Content-Type': 'text/html' });
       res.end(`<!doctype html><html><body>${body}</body></html>`);
     };
-    if (req.url?.startsWith('/r/Login/')) {
+    // /r/Flaky/ asks for a sign-in the first time only.
+    if (req.url?.startsWith('/r/Login/') || (req.url?.startsWith('/r/Flaky/') && !flakySeen)) {
+      flakySeen ||= req.url.startsWith('/r/Flaky/');
       res.writeHead(302, { Location: 'https://old.reddit.com/login/?dest=listing' });
       return void res.end();
     }
@@ -137,7 +149,7 @@ test.beforeAll(async () => {
     args: [
       `--disable-extensions-except=${extensionPath}`,
       `--load-extension=${extensionPath}`,
-      `--host-resolver-rules=MAP arxiv.org 127.0.0.1:${port}, MAP old.reddit.com 127.0.0.1:${port}, MAP www.google.com 127.0.0.1:${port}, EXCLUDE 127.0.0.1, MAP * ~NOTFOUND`, '--no-proxy-server', '--disable-background-networking', '--disable-component-update',
+      `--host-resolver-rules=MAP arxiv.org 127.0.0.1:${port}, MAP old.reddit.com 127.0.0.1:${port}, MAP www.google.com 127.0.0.1:${port}, ${LIVE_HOSTS.map((host) => `MAP ${host} 127.0.0.1:${port}, `).join('')}EXCLUDE 127.0.0.1, MAP * ~NOTFOUND`, '--no-proxy-server', '--disable-background-networking', '--disable-component-update',
       '--ignore-certificate-errors',
     ],
   });
@@ -274,6 +286,198 @@ async function restartWorker(): Promise<Page> {
   return page;
 }
 
+test('a read that failed runs again when the server hands it out again; one that succeeded does not', async () => {
+  const visits = () => sitesSeen.filter((url) => url.startsWith('old.reddit.com/r/Flaky/')).length;
+  const again = () => postedFor('job_again', { subreddit: 'Flaky', limit: 25 });
+  // The first page redirects to a sign-in: the job follows it and says so.
+  const refused = await again();
+  expect(refused).toMatchObject({ status: 'failed', run_result: { failure_summary: { error_class: 'auth_wall' } } });
+  const first = visits();
+  expect(first).toBeGreaterThan(0);
+  expect(await again()).toMatchObject({ status: 'succeeded' });
+  const second = visits();
+  expect(second).toBeGreaterThan(first);
+  await again();
+  expect(visits()).toBe(second);
+});
+
+// WAS-T-0055: the real manifests of the live catalog, from the check-in to the site's page and back.
+test.describe('the live catalog', () => {
+  const run = (id: string, params = LIVE_JOBS[id].params, { manifest, hash } = LIVE[id]) =>
+    postedFor(`live_${id.replace('/', '_')}_${++count}`, params, { workflow_id: manifest.id, workflow_hash: hash });
+  let count = 0;
+  let person: Page;
+  let extensionPage: Page;
+  const account = (method: string, params: Record<string, unknown>) =>
+    extensionPage.evaluate((message) => chrome.runtime.sendMessage({ cmd: 'fleet_account', ...message }), { method, params });
+  const attaches = () => worker.evaluate(() => (globalThis as any).__debuggerAttaches.length as number);
+
+  test.beforeAll(async () => {
+    // A tab the person has open on the same site, and in front.
+    extensionPage = await context.newPage();
+    await extensionPage.goto(`chrome-extension://${extensionId}/popup.html`);
+    person = await context.newPage();
+    await person.goto('https://www.linkedin.com/feed/');
+    await person.bringToFront();
+    await worker.evaluate(() => {
+      const g = globalThis as any;
+      g.__debuggerAttaches = [];
+      const attach = chrome.debugger.attach.bind(chrome.debugger);
+      (chrome.debugger as any).attach = (...args: any[]) => { g.__debuggerAttaches.push(args[0]); return (attach as any)(...args); };
+    });
+  });
+  test.afterAll(async () => { await person?.close(); await extensionPage?.close(); });
+
+  test('a workflow that uses the signed-in session is refused until the person added an account for the site', async () => {
+    const seen = sitesSeen.length;
+    const body = await run('linkedin/posts');
+    expect(body).toMatchObject({ status: 'failed', error: expect.stringContaining('no linkedin account is added in this browser') });
+    expect(sitesSeen.slice(seen)).toEqual([]);
+  });
+
+  test('Check reads the account of a site whose scripts need the debugger as a string', async () => {
+    test.setTimeout(90_000);
+    for (const [system, handle] of [['linkedin', 'alice'], ['x', 'reader_account']]) {
+      expect(await account('account.check_site', { system })).toMatchObject({ success: true, result: { result: 'signed_in', handle } });
+      expect(await account('account.add_site', { system, handle, source: 'checked' })).toMatchObject({ success: true, result: { ok: true } });
+    }
+    expect(await attaches()).toBe(0);
+    expect(person.url()).toBe('https://www.linkedin.com/feed/');
+  });
+
+  for (const id of Object.keys(LIVE)) test(`${id} runs in the job's own tab and never attaches the debugger`, async () => {
+    test.setTimeout(120_000);
+    expect(LIVE_JOBS, `${id} is live: give it a page in fixtures/liveSites.ts`).toHaveProperty([id]);
+    const pages = context.pages().length;
+    const body = await run(id);
+    expect(body.status, JSON.stringify(body.run_result?.error) + JSON.stringify(body.run_result?.failure_summary)).toBe('succeeded');
+    expect(JSON.stringify(body.run_result.output)).toContain(LIVE_JOBS[id].holds);
+    expect(await attaches()).toBe(0);
+    expect(person.url()).toBe('https://www.linkedin.com/feed/');
+    await expect.poll(() => context.pages().length).toBe(pages);
+  });
+
+  test('a job with the signed-in session opens no other site', async () => {
+    const seen = sitesSeen.length;
+    const body = await run('linkedin/open', { url: 'https://old.reddit.com/r/NewParents/urn:li:activity:7270000000000000000/' });
+    expect(body.status).toBe('failed');
+    expect(sitesSeen.slice(seen)).toEqual([]);
+  });
+
+  /** The next script goes to a tab whose page was replaced by another site's just before. */
+  const replacePage = () => worker.evaluate(() => {
+    const g = globalThis as any;
+    const original = chrome.scripting.executeScript;
+    g.__replaced = null;
+    (chrome.scripting as any).executeScript = async (injection: any) => {
+      if (injection.world !== 'MAIN' || !Array.isArray(injection.args) || injection.args.at(-1) !== '__rzn_eval_error') return original.call(chrome.scripting, injection);
+      (chrome.scripting as any).executeScript = original;
+      const { tabId } = injection.target;
+      await chrome.tabs.update(tabId, { url: 'https://arxiv.org/replacement' });
+      for (let i = 0; i < 100; i++) {
+        const tab = await chrome.tabs.get(tabId);
+        if (tab.url === 'https://arxiv.org/replacement' && tab.status === 'complete') break;
+        await new Promise((r) => setTimeout(r, 50));
+      }
+      // A refusal comes at once; a script that got in can wait for its page for seconds.
+      const accepted = setTimeout(() => { g.__replaced ??= 'ran in the wrong page'; }, 500);
+      return original.call(chrome.scripting, injection).then(
+        (value: any) => { g.__replaced ??= 'ran in the wrong page'; return value; },
+        (error: any) => { clearTimeout(accepted); g.__replaced ??= String(error?.message ?? error); throw error; });
+    };
+  });
+
+  test('a script is refused when its page was replaced: a packed and a text script of a job, and an account check', async () => {
+    test.setTimeout(120_000);
+    for (const id of ['linkedin/whoami', 'reddit/whoami']) {
+      await replacePage();
+      expect((await run(id)).status, id).toBe('failed');
+      await expect.poll(() => worker.evaluate(() => String((globalThis as any).__replaced)), { message: id }).toMatch(/^No document with id/i);
+    }
+    await replacePage();
+    expect((await account('account.check_site', { system: 'linkedin' })).result?.result).not.toBe('signed_in');
+    await expect.poll(() => worker.evaluate(() => String((globalThis as any).__replaced))).toMatch(/^No document with id/i);
+  });
+
+  test('a test run from the Activity page opens only the site of its workflow', async () => {
+    const seen = sitesSeen.length;
+    const pages = (await worker.evaluate(() => chrome.tabs.query({}))).length;
+    const run = (url: string) => account('account.test_run', { workflow_id: 'x/open', params: { url } });
+    const away = await run('https://arxiv.org/x.com/status/20');
+    expect(away.result.entry).toMatchObject({ status: 'failed', message: expect.stringContaining('opens only x.com') });
+    await account('account.remove_site', { system: 'x' });
+    expect(await run(LIVE_JOBS['x/open'].params.url as string)).toEqual({ success: false, error: 'This workflow needs your X account. Add it on the Account page, then run it again.' });
+    expect(sitesSeen.slice(seen)).toEqual([]);
+    expect((await worker.evaluate(() => chrome.tabs.query({}))).length).toBe(pages);
+    await account('account.add_site', { system: 'x', handle: 'reader_account', source: 'checked' });
+    expect((await run(LIVE_JOBS['x/open'].params.url as string)).result.entry).toMatchObject({ status: 'succeeded' });
+  });
+
+  test('a tab the person takes over from a job never gets the debugger, and a local workflow there says what to do', async () => {
+    test.setTimeout(120_000);
+    const job = run('x/profile_posts');
+    let tab: any;
+    await expect.poll(async () => (tab = (await worker.evaluate(() => chrome.tabs.query({ url: 'https://x.com/*' })))[0])?.status).toBe('complete');
+    await worker.evaluate((id) => chrome.tabs.update(id, { active: true }), tab.id);
+    expect((await job).status).toBe('failed');
+    for (const step of [
+      { type: 'take_screenshot', full_page: true },
+      { type: 'execute_javascript', script: 'return 1;', use_cdp_eval: true },
+      { type: 'click_element', selector: 'a', use_cdp: true },
+      { type: 'capture_responses', url_pattern: 'x', backend: 'cdp' },
+    ]) {
+      const own = await worker.evaluate(async ([tabId, step]) => (globalThis as any).__rznTestHandleBrokerMessage({ cmd: 'execute_step', req_id: 'own-' + (step as any).type,
+        payload: { session_id: 'own', current_tab_id: tabId, tab_ref_target: true, step } }), [tab.id, step] as const);
+      console.log('taken tab', step.type, own.error_msg);
+      expect(own.success, step.type).toBe(false);
+      expect(own.error_msg, step.type).toMatch(/^([A-Z_]+: )?Open the page in a new tab to run this\.$/);
+    }
+    expect(await attaches()).toBe(0);
+    await worker.evaluate((id) => chrome.tabs.remove(id), tab.id);
+    await person.bringToFront();
+  });
+
+  test('web/article, with no site of its own, reads an https page without an account', async () => {
+    test.setTimeout(120_000);
+    const opened = sitesSeen.length;
+    const body = await run('web/article', { url: 'https://arxiv.org/article' }, ARTICLE);
+    expect(body.status, JSON.stringify(body.run_result?.error) + JSON.stringify(body.run_result?.failure_summary)).toBe('succeeded');
+    expect(JSON.stringify(body.run_result.output)).toContain('Words of the fixture article');
+    const after = sitesSeen.length;
+    expect(after).toBeGreaterThan(opened);
+    const away = await run('web/article', { url: 'https://127.0.0.1/article' }, ARTICLE);
+    expect(away).toMatchObject({ status: 'failed', error: expect.stringContaining('any public https site') });
+    // The tab's own address check, after the site check let these pass.
+    for (const url of ['https://user:secret@arxiv.org/article', 'https://arxiv.org/article#part']) {
+      const body = await run('web/article', { url }, ARTICLE);
+      console.log('tab address check', body.status, body.run_result?.failure_summary?.message);
+      expect(JSON.stringify(body.run_result), url).toContain('WORK_TAB_TARGET_NOT_APPROVED');
+    }
+    expect(sitesSeen.slice(after)).toEqual([]);
+    expect(await attaches()).toBe(0);
+  });
+
+  test('a changed revision cannot take a packed script to another site, workflow or argument', async () => {
+    test.setTimeout(120_000);
+    const why = { unpackaged: 'Update the RZN extension', moved: 'only for https://www.linkedin.com', borrowed: 'not for this workflow', arguments: 'not for this workflow' };
+    for (const [name, revision] of Object.entries(REFUSED)) {
+      const body = await run(revision.manifest.id, {}, revision);
+      expect(body.status, name).toBe('failed');
+      expect(body.run_result.failure_summary.message, name).toContain(why[name as keyof typeof why]);
+    }
+    expect(await attaches()).toBe(0);
+  });
+
+  test('no step of a server job gets the debugger', async () => {
+    test.setTimeout(180_000);
+    for (const [name, revision] of Object.entries(DEBUGGER_STEPS)) {
+      const body = await run(revision.manifest.id, name === 'capture' ? { handle: 'jack' } : {}, revision);
+      console.log(name, body.status, body.run_result?.failure_summary?.message);
+      expect(await attaches(), name).toBe(0);
+    }
+  });
+});
+
 // Runs before the listing stops: their bot check puts reddit on a challenge cooldown (fleet/queue.ts).
 test('A3: stopping the service worker mid-job posts an interrupted result on restart', async () => {
   fleet.results = [];
@@ -291,6 +495,12 @@ test('A3: stopping the service worker mid-job posts an interrupted result on res
   expect(fleet.polls.at(-1)).toMatchObject({ active_job_ids: ['job_a3'], max_jobs: 0 });
   expect(await worker.evaluate(async () => (await chrome.storage.session.get('fleet.job'))['fleet.job']?.job_id)).toBe('job_a3');
 
+  // Chrome's own list: Playwright does not know a tab whose page never came.
+  const tabs = async (from: Worker | Page) => (await from.evaluate(async () =>
+    (await chrome.tabs.query({})).map((tab) => ({ id: tab.id, url: tab.pendingUrl || tab.url || '' })))) as { id: number; url: string }[];
+  const before = await tabs(worker);
+  const left = before.filter((tab) => tab.url.includes('/r/Hang/'));
+  expect(left).toHaveLength(1);
   const page = await restartWorker();
   await expect.poll(() => fleet.results.length, { timeout: 15_000 }).toBe(1);
   const body = fleet.results[0].body;
@@ -298,13 +508,18 @@ test('A3: stopping the service worker mid-job posts an interrupted result on res
   expect(body.run_result).toMatchObject({ run_id: 'fleet-abort-job_a3', status: 'failed', error: { code: 'extension_restarted' } });
   expect(body.run_result.failure_summary).toMatchObject({ error_class: 'browser_unavailable', failing_step_index: null });
   expect(await page.evaluate(async () => (await chrome.storage.session.get('fleet.job'))['fleet.job'] ?? null)).toBeNull();
+  // A new worker closes no tab: the job's own stays too, until the person closes it.
+  await page.waitForTimeout(1000);
+  const open = (await tabs(page)).map((tab) => tab.id);
+  expect(before.filter((tab) => !open.includes(tab.id))).toEqual([]);
+  await page.evaluate((id) => chrome.tabs.remove(id), left[0].id);
   await page.close();
 });
 
 test('handed back after a worker restart, a read runs again and a write does not', async () => {
   test.setTimeout(120_000);
   for (const [id, workflow, params, started] of [
-    ['job_again', { workflow_id: 'reddit/listing', workflow_hash: LISTING_HASH }, { subreddit: 'Once', limit: 25 }, () => onceSeen],
+    ['job_once', { workflow_id: 'reddit/listing', workflow_hash: LISTING_HASH }, { subreddit: 'Once', limit: 25 }, () => onceSeen],
     ['job_write', { workflow_id: 'arxiv/write', workflow_hash: WRITE_HASH }, {}, () => writesSeen],
   ] as const) {
     fleet.results = [];
@@ -323,7 +538,7 @@ test('handed back after a worker restart, a read runs again and a write does not
     handOut();
     await expect.poll(async () => { await checkIn(worker); return fleet.results.length; }, { timeout: 45_000 }).toBe(2);
     const { body } = fleet.results[1];
-    if (id === 'job_again') {
+    if (id === 'job_once') {
       expect(body.status, JSON.stringify(body.run_result?.error)).toBe('succeeded');
       expect(body.run_result.output.items).toHaveLength(2);
     } else {

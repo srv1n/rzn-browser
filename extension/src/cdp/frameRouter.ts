@@ -1,5 +1,6 @@
 // CDP Frame Router - CRITICAL infrastructure for cross-origin iframe support
 // Based on Sam's feedback: Target.setAutoAttach with flatten=true enables OOPIF support
+import { attachDebugger } from './attach';
 import { isExpectedCdpLifecycleError } from './errors';
 import { getActiveBrowserTabId } from '../browserTabs';
 
@@ -127,7 +128,7 @@ export class FrameRouter {
       }
 
       // Attach to debugger
-      await chrome.debugger.attach({ tabId }, '1.3');
+      await attachDebugger(tabId);
       
       // Create root session tracking
       const rootSessionId = `root:${tabId}`;
@@ -167,7 +168,7 @@ export class FrameRouter {
         if (this.isAttachmentHeld(tabId)) return await this.finishAttach(tabId);
         await chrome.debugger.detach({ tabId }).catch(() => {});
         try {
-          await chrome.debugger.attach({ tabId }, '1.3');
+          await attachDebugger(tabId);
         } catch (retryError: any) {
           const conflict = new Error(`CDP_ATTACH_CONFLICT: ${retryError?.message || retryError}`);
           (conflict as any).code = 'CDP_ATTACH_CONFLICT';

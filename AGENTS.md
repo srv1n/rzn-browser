@@ -25,8 +25,9 @@ sccache is absent there; preserve that exception.
 
 Extension code on `origin/main` publishes itself: a launchd job on the owner's Mac
 (`make install-auto-release`, script `scripts/auto_release_extension.sh`) checks every
-10 minutes, runs the extension unit tests and releases when `extension/` or
-`crates/rzn_runner/` differ from the commit in the public `latest.json`. Browsers loaded
+10 minutes, runs the extension unit tests and releases when `extension/`,
+`crates/rzn_runner/` or a workflow file built into the extension (`RELEASE_SOURCE_PATHS` in
+`extension/scripts/release.ts`) differ from the commit in the public `latest.json`. Browsers loaded
 from `~/Downloads/rzn-extension` update themselves within the hour. Do not run
 `make release-extension` by hand; push to main and check
 `~/Library/Application Support/rzn-release/auto-release.log`. The job runs from its own

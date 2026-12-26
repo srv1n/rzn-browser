@@ -15,8 +15,16 @@ export const QUEUE_ABORT_GRACE_MS = 2_000;
 const COOLDOWNS = 'fleet.siteCooldowns';
 const NO_DEADLINE = Number.MAX_SAFE_INTEGER;
 const RECONNECT_MS = 2 * 60_000;
-/** A cut-off server job that must not run again is remembered longer: it may have written. */
-const CUT_OFF_MS = 24 * 60 * 60_000;
+/**
+ * How long an ended server job is remembered. The server deletes a job whose final result it accepted
+ * (backend `crates/rzn-fleet/src/routes/results.rs`, "DELETE FROM fleet_jobs"), and hands any other out
+ * only until `queue_expires_at` (`routes/poll.rs`): 6 h after the submit by default (`submit.rs`,
+ * DEFAULT_QUEUE_TTL_MS), a day for the longest, the daily canary (`release.rs`). Twice that here.
+ */
+const FINISHED_MS = 48 * 60 * 60_000;
+const FINISHED = 'fleet.finishedJobs';
+/** `again`: a read that ended without a result, so a later lease than `leaseMs` may run it once more. */
+interface Finished { until: number; leaseMs: number; again: boolean }
 
 export interface QueueRequest {
   requester: string;
@@ -31,8 +39,10 @@ export interface QueueRequest {
 
 export interface DurableQueueRequest extends Omit<QueueRequest, 'payload'> {
   job: JobEnvelope;
-  /** The job only reads: cut off by a worker restart, it may run once more when it is handed out again. */
+  /** The job only reads: it may run again when the server hands it out again after a failure or, once, after a worker restart cut it off. */
   rerun?: boolean;
+  /** When the server's lease ends. A later one shows that the server handed the job out again. */
+  leaseMs?: number;
 }
 
 export interface QueueReply {
@@ -67,6 +77,9 @@ interface Entry {
   forgetAt?: number;
   durable: boolean;
   rerun?: boolean;
+  /** A worker restart cut an earlier run off. A second one ends it: the job itself may be what stops the worker. */
+  cut?: boolean;
+  leaseMs?: number;
   admitted: boolean;
   job?: JobEnvelope;
   lease?: Reservation;
@@ -109,6 +122,7 @@ export function createSiteQueue(
   let timer: ReturnType<typeof setTimeout> | undefined;
   let initialized = false;
   let unavailable = false;
+  let finished: Record<string, Finished> = {};
   let pauses = new Map<string, number>();
   const cooldowns = new Map<string, number>();
 
@@ -125,7 +139,7 @@ export function createSiteQueue(
       let reply = compactReply(entry.reply);
       if (entry.lease && reply.status === 'queued') reply = {...reply, status: 'running'};
       const row = {requester: entry.requester, site: entry.site, fingerprint: entry.fingerprint,
-        deadline: entry.deadline, waitUntil: entry.waitUntil, reply, forgetAt: entry.forgetAt, rerun: entry.rerun};
+        deadline: entry.deadline, waitUntil: entry.waitUntil, reply, forgetAt: entry.forgetAt, rerun: entry.rerun, cut: entry.cut, leaseMs: entry.leaseMs};
       if (reply.status === 'queued' && entry.job?.manifest) {
         const {manifest, ...job} = entry.job;
         journal.manifests[job.workflow_hash] = manifest;
@@ -166,16 +180,30 @@ export function createSiteQueue(
     void kv.set(COOLDOWNS, Object.fromEntries(cooldowns)).catch(failedStorage);
   }
 
+  const cutOffRead = (entry: Entry) => entry.reply.status === 'interrupted' && entry.rerun === true && !entry.cut;
+
+  /** Kept in local storage, so a restart of the worker or of the browser does not lose it. */
+  async function remember(entry: Entry): Promise<void> {
+    if (!isFleet(entry.requester) || !entry.durable) return;
+    const {status, error_code} = compactReply(entry.reply);
+    // Nothing ran, or a read was cut off for the first time: the server's next hand-out decides.
+    if (error_code === HELD_BACK || (status === 'cancelled' && !entry.started) || cutOffRead(entry)) return;
+    for (const [id, row] of Object.entries(finished)) if (row.until <= now()) delete finished[id];
+    finished[key(entry.requester, entry.reply.job_id)] = {until: now() + FINISHED_MS, leaseMs: entry.leaseMs ?? Infinity,
+      again: entry.rerun === true && ['failed', 'expired', 'backpressure'].includes(status)};
+    await kv.set(FINISHED, finished).catch(error => { failedStorage(); throw error; });
+  }
+
   function finish(entry: Entry, outcome: Omit<QueueReply, 'job_id'>, persist = true) {
     if (entry.forgetAt !== undefined) return;
     entry.reply = {job_id: entry.reply.job_id, ...outcome};
     entry.job = undefined;
-    entry.forgetAt = now() + (outcome.status === 'interrupted' && isFleet(entry.requester) && !entry.rerun ? CUT_OFF_MS : RECONNECT_MS);
+    entry.forgetAt = now() + RECONNECT_MS;
     if (entry.lease && outcome.status !== 'succeeded') {
       entry.lease.fence?.();
       entry.abortAt = (outcome.status === 'expired' ? Math.min(now(), entry.deadline) : now()) + QUEUE_ABORT_GRACE_MS;
     }
-    const settled = persist && entry.durable && !unavailable ? checkpoint() : Promise.resolve();
+    const settled = Promise.all([remember(entry), persist && entry.durable && !unavailable ? checkpoint() : undefined]);
     // Record cancellation immediately for crash recovery, but do not tell the
     // local requester cleanup is complete until the runner or broker releases.
     const drain = entry.durable && !isFleet(entry.requester) && entry.lease && outcome.status === 'cancelled'
@@ -325,8 +353,9 @@ export function createSiteQueue(
 
   const ready = Promise.all([
     gate.ready, activeSitePauses(kv, now()), kv.get<Record<string, number>>(COOLDOWNS),
-    session && readQueueJournal(session),
-  ]).then(async ([, stored, local, journal]) => {
+    session && readQueueJournal(session), kv.get<typeof finished>(FINISHED),
+  ]).then(async ([, stored, local, journal, ended]) => {
+    finished = ended ?? {};
     for (const [site, until] of Object.entries(local ?? {})) if (until > now()) cooldowns.set(normalizeSiteKey(site), until);
     if (journal) {
       queueId = journal.id;
@@ -348,7 +377,7 @@ export function createSiteQueue(
   function failure(job_id: string, error_code: string): QueueReply { return {job_id, status: 'failed', error_code}; }
 
   function admit(
-    request: Omit<QueueRequest, 'payload'> & {rerun?: boolean}, signature: string, execution?: QueueExecution, job?: JobEnvelope,
+    request: Omit<QueueRequest, 'payload'> & {rerun?: boolean; leaseMs?: number}, signature: string, execution?: QueueExecution, job?: JobEnvelope,
   ): {reply: QueueReply; entry?: Entry} {
     pump();
     const {requester, jobId, account, deadlineMs = NO_DEADLINE} = request;
@@ -369,7 +398,7 @@ export function createSiteQueue(
     const entry: Entry = {
       requester, site, onTerminal: request.onTerminal ?? execution?.onTerminal,
       deadline: deadlineMs, waitUntil: at + MAX_QUEUE_WAIT_MS,
-      fingerprint: signature, execution, job, durable: !!job, rerun: request.rerun, admitted: !job, reply: {job_id: jobId, status: 'queued'},
+      fingerprint: signature, execution, job, durable: !!job, rerun: request.rerun, leaseMs: request.leaseMs, admitted: !job, reply: {job_id: jobId, status: 'queued'},
     };
     records.set(id, entry);
     wait(entry);
@@ -395,7 +424,7 @@ export function createSiteQueue(
 
   function mayRerun(requester: string, jobId: string): boolean {
     const entry = records.get(key(requester, jobId));
-    return isFleet(requester) && entry?.reply.status === 'interrupted' && entry.rerun === true;
+    return isFleet(requester) && !!entry && cutOffRead(entry);
   }
 
   function waitingFleet(requester: string, jobId: string): JobEnvelope | undefined {
@@ -429,11 +458,18 @@ export function createSiteQueue(
         await writes;
         return restored.reply;
       }
-      // Cut off, so it has no result, and it changed nothing: one more run. Not a third, as the
-      // job itself may be what stops the worker.
-      const again = !!execution && mayRerun(request.requester, jobId);
-      if (again) records.delete(key(request.requester, jobId));
-      const {entry, reply} = admit(again ? {...request, rerun: false} : request, signature, execution, job);
+      const id = key(request.requester, jobId);
+      const done = finished[id];
+      const known = records.get(id);
+      if (done && done.until > now() && !known?.lease && (!known || known.forgetAt !== undefined)) {
+        if (done.again && (request.leaseMs ?? 0) > done.leaseMs) records.delete(id);
+        else return failure(jobId, 'job_conflict');
+      }
+      // Cut off, so it has no result, and it changed nothing: one more run.
+      const cut = mayRerun(request.requester, jobId) && (request.leaseMs ?? 0) > (known?.leaseMs ?? 0);
+      if (cut) records.delete(id);
+      const {entry, reply} = admit(request, signature, execution, job);
+      if (entry && cut) entry.cut = true;
       if (!entry) {
         await writes;
         return reply;

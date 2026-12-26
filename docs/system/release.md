@@ -62,6 +62,34 @@ check fails, inspect the changed files. Do not reset them without approval.
 Plugin build and verify targets have recipes. Plugin publish targets do not.
 Do not document them as working publish commands.
 
+## Publish the workflow catalog
+
+The catalog on the server is published from the backend repo, apart from the extension. Three rules:
+
+1. **Before every catalog publish, run the check by hand:**
+
+   ```sh
+   make check-live-workflows
+   ```
+
+   It fails for a workflow in `extension/live-workflows.json` that a server job would refuse, and for
+   every script in one that nobody has read as it is now. Read the whole script, then record in
+   `extension/live-workflows-reviewed.json` what it does, in one line, under the hash of its text. A
+   workflow declared a read must not post, send or change anything on the site: the extension runs a
+   failed read again and does not check that claim. The check also prints the clicks, submits, sent
+   events and requests it finds in the text. That is a hint for the reader, not proof. The publisher
+   does not run the check, and the server's own (backend BFL-T-0057) is not there yet.
+2. **A changed packed script needs the extension release first, then the catalog publish.** Packed are
+   the scripts with a CDP flag: today in `linkedin/open`, `linkedin/posts`, `linkedin/whoami` and
+   `x/whoami`. The same holds for their arguments, parameters and ids. In the other order server jobs
+   and the account Check are refused until the browsers have the new extension. Every other script can
+   be repaired in the catalog alone.
+3. **What starts an extension release:** a change on `origin/main` under `RELEASE_SOURCE_PATHS` in
+   `extension/scripts/release.ts`: `extension/` without its tests, `crates/rzn_runner/`, the packed
+   workflow files, the whoami workflows compiled into the runner, and `workflows/*/policies/`. The
+   release job (`scripts/auto_release_extension.sh`) runs from an installed copy: a changed script
+   takes effect only after `make install-auto-release`.
+
 ## Proof
 
 Report these gates separately:

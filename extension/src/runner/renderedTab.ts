@@ -2,6 +2,7 @@
 // and endless lists stay empty. Emulated focus makes Chrome treat this one tab as shown, without
 // selecting it or moving the window. It lasts as long as the debugger stays attached.
 import { workTabPolicies } from 'virtual:rzn-work-tab-policies';
+import { assertDebuggerAllowed, attachDebugger } from '../cdp/attach';
 import { frameRouter } from '../cdp/frameRouter';
 
 const held = new Set<number>();
@@ -17,6 +18,13 @@ export function lentTabNeedsRendering(system: string, tabUrl: string | undefined
   try { return !!tabUrl && needsRendering(new URL(tabUrl).origin); } catch { return false; }
 }
 
+/** Fails in a tab that never gets the debugger: undrawn, it would show the workflow only a part of the page. */
+export async function renderLentTab(tabId: number, system: string, tabUrl: string | undefined): Promise<void> {
+  if (!lentTabNeedsRendering(system, tabUrl)) return;
+  await assertDebuggerAllowed(tabId);
+  await keepRendered(tabId);
+}
+
 export const isRendered = (tabId: number): boolean => held.has(tabId);
 
 export async function keepRendered(tabId: number): Promise<void> {
@@ -24,7 +32,7 @@ export async function keepRendered(tabId: number): Promise<void> {
   held.add(tabId);
   frameRouter.holdAttachment(tabId);
   try {
-    await chrome.debugger.attach({ tabId }, '1.3');
+    await attachDebugger(tabId);
     await chrome.debugger.sendCommand({ tabId }, 'Emulation.setFocusEmulationEnabled', { enabled: true });
   } catch (error) {
     // The job can still read what an undrawn tab loads.

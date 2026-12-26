@@ -1,6 +1,7 @@
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import type { RunOptions } from '../runner';
 import { createFleetBoot } from './boot';
+import { CHECK_IN_ALARM, STATE_KEY } from './client';
 import { MemoryCatalogStorage, MemoryKeyValueStore, manifestContentHash } from './catalog';
 import type { FleetResultPost, JobRunResult, JsonObject } from './contract';
 import { fixtureRecipientBinding, JOB_RECORD_KEY, PENDING_RESULTS_KEY } from './jobs';
@@ -23,6 +24,8 @@ beforeEach(() => {
 });
 afterEach(() => { vi.clearAllTimers(); vi.useRealTimers(); });
 
+const realTimeout = globalThis.setTimeout;
+
 async function fixture(sideEffects?: string[], single_delivery = true) {
   const session = new MemoryKeyValueStore();
   const kv = new MemoryKeyValueStore();
@@ -38,11 +41,20 @@ async function fixture(sideEffects?: string[], single_delivery = true) {
   const posts: FleetResultPost[] = [];
   let response = 200;
   const poll = vi.fn(async (): Promise<object> => ({device_status: 'active'}));
+  let device: string | undefined = 'd';
+  const forgetDevice = vi.fn(async (id: string) => {
+    // It takes a moment, in which a job already let in would start.
+    await new Promise(resolve => realTimeout(resolve, 100));
+    if (device !== id) return false;
+    device = undefined;
+    return true;
+  });
+  let changed: string | undefined;
   const boot = (token = 'first') => createFleetBoot({
     session, kv, catalog, extensionVersion: 'test', localJobs: true,
     account: {
-      getDeviceToken: async () => ({server_url: server, device_token: token, device_id: 'd', poll_interval_seconds: 30}),
-      forgetDevice: async () => undefined, handleMessage: async () => ({success: true}),
+      getDeviceToken: async () => device ? {server_url: server, device_token: changed ?? token, device_id: device, poll_interval_seconds: 30} : null,
+      forgetDevice, handleMessage: async () => ({success: true}),
     },
     fetch: async (url, init) => {
       if (String(url).endsWith('/poll')) return Response.json(await poll());
@@ -51,8 +63,9 @@ async function fixture(sideEffects?: string[], single_delivery = true) {
       return Response.json({}, {status: response});
     },
     jobDispatch: vi.fn(),
+    alarms: {get: async () => ({}), create: () => undefined, clear: () => undefined},
   });
-  return {session, kv, poll, catalog, job, owner, posts, boot, respond: (status: number) => {response = status;}};
+  return {session, kv, poll, forgetDevice, endSession: () => { device = undefined; }, changeToken: (token: string) => { changed = token; }, catalog, job, owner, posts, boot, respond: (status: number) => {response = status;}};
 }
 
 async function waiting(ahead: Promise<unknown> = new Promise(() => {})) {
@@ -345,4 +358,96 @@ it('a finished result not yet delivered keeps the job, whatever the lease', asyn
   expect(runWithStep).toHaveBeenCalledOnce();
   await worker.jobs!.flushPending();
   expect(posts.map(post => post.status)).toEqual(['succeeded', 'succeeded']);
+});
+
+/** The job ends with `first`, and the server hands it out again `after` ms later under a newer lease. */
+async function handedOutAgain(first: Partial<JobRunResult>, sideEffects?: string[], {single = false, restart = false, lease = 90_000, after = 30_000, browserRestart = false} = {}) {
+  const state = await fixture(sideEffects, single);
+  runWithStep.mockResolvedValueOnce({...success, ...first});
+  let worker = state.boot();
+  await worker.jobs!.onAssignments([state.job]);
+  await worker.jobs!.idle();
+  await vi.advanceTimersByTimeAsync(after);
+  if (browserRestart) state.session.data.clear();
+  if (restart || browserRestart) { worker = state.boot(); await worker.jobs!.recover(); }
+  await worker.jobs!.onAssignments([{...state.job, lease_expires_at_ms: lease === 0 ? state.job.lease_expires_at_ms : Date.now() + lease}]);
+  await worker.jobs!.idle();
+  return state;
+}
+
+it('a read that failed runs again when the server hands it out again, also after a worker restart', async () => {
+  for (const status of ['failed', 'timed_out'] as const) for (const restart of [false, true]) {
+    runWithStep.mockReset().mockResolvedValue(success);
+    const {posts} = await handedOutAgain({status, output: undefined}, ['auth', 'browser_state', 'read_only'], {restart});
+    expect(runWithStep, status + restart).toHaveBeenCalledTimes(2);
+    expect(posts, status + restart).toMatchObject([{job_id: 'cloud', status}, {job_id: 'cloud', status: 'succeeded', run_result: success}]);
+  }
+});
+
+it('a write, a single delivery, a read that succeeded and the same lease do not run again', async () => {
+  const cases: Array<Parameters<typeof handedOutAgain>> = [
+    [{status: 'failed'}, ['read_only', 'external_write']], [{status: 'failed'}, ['browser_state']], [{status: 'failed'}, undefined],
+    [{status: 'failed'}, ['read_only'], {single: true}], [{status: 'succeeded'}, ['read_only']],
+    [{status: 'succeeded'}, ['read_only'], {restart: true}], [{status: 'failed'}, ['read_only'], {lease: 0}],
+  ];
+  for (const args of cases) {
+    runWithStep.mockReset().mockResolvedValue(success);
+    await handedOutAgain(...args);
+    expect(runWithStep, JSON.stringify(args)).toHaveBeenCalledOnce();
+  }
+});
+
+/** What the check-in saves when the server removed this browser (`client.ts`). */
+const removed = {status: 'stopped_revoked', reason: 'device revoked', failures: 0, nextAttemptMs: 0, revokedDevice: {id: 'd', origin: server}};
+
+it('a browser the server removed starts no waiting job when the worker died before the removal was processed', async () => {
+  for (const wake of ['start', 'alarm'] as const) {
+    const {kv, boot, posts, job, owner, forgetDevice} = await waiting();
+    await kv.set(STATE_KEY, removed);
+    const next = boot();
+    if (wake === 'start') await next.start();
+    else await next.handleAlarm({name: CHECK_IN_ALARM});
+    await next.jobs!.idle();
+    expect(runWithStep, wake).not.toHaveBeenCalled();
+    expect(forgetDevice, wake).toHaveBeenCalledWith('d', server);
+    expect(next.queue!.status(owner, job.job_id), wake).toMatchObject({status: 'cancelled'});
+    expect(await kv.get('sources.cloud'), wake).toBe(false);
+    expect(posts, wake).toEqual([]);
+    expect(next.jobsState().taking, wake).toBe(false);
+  }
+});
+
+it('a job waiting for its site does not start once the session ended, the device changed, or cloud work stopped', async () => {
+  type Waiting = Awaited<ReturnType<typeof waiting>>;
+  const changes: Record<string, (state: Waiting) => unknown> = {
+    'session ended': state => state.endSession(),
+    'other device': state => state.changeToken('second'),
+    'removed': state => state.kv.set(STATE_KEY, removed),
+    'switched off': state => state.kv.set('sources.cloud', false),
+    'nothing changed': () => undefined,
+  };
+  for (const [name, change] of Object.entries(changes)) {
+    runWithStep.mockReset().mockResolvedValue(success);
+    let done!: () => void;
+    const state = await waiting(new Promise<void>(resolve => { done = resolve; }));
+    await change(state);
+    done();
+    await state.original.jobs!.idle();
+    expect(runWithStep, name).toHaveBeenCalledTimes(name === 'nothing changed' ? 1 : 0);
+  }
+});
+
+it('a job whose result the server accepted never runs again, however late the lease and through restarts', async () => {
+  const minutes = 60_000;
+  for (const after of [3 * minutes, 7 * 60 * minutes, 47 * 60 * minutes]) for (const how of [{}, {restart: true}, {browserRestart: true}]) {
+    for (const [first, effects] of [[{status: 'succeeded'}, ['read_only']], [{status: 'succeeded'}, ['external_write']], [{status: 'failed'}, ['external_write']]] as const) {
+      runWithStep.mockReset().mockResolvedValue(success);
+      const {posts} = await handedOutAgain(first, [...effects], {after, ...how});
+      expect(posts[0], String(after)).toMatchObject({status: first.status});
+      expect(runWithStep, JSON.stringify([after, how, first, effects])).toHaveBeenCalledOnce();
+    }
+    runWithStep.mockReset().mockResolvedValue(success);
+    await handedOutAgain({status: 'failed'}, ['read_only'], {after, ...how});
+    expect(runWithStep, 'a failed read may run again').toHaveBeenCalledTimes(2);
+  }
 });

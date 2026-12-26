@@ -7,7 +7,7 @@ const moduleId = 'virtual:rzn-work-tab-policies';
 const resolvedId = `\0${moduleId}`;
 const workflows = fileURLToPath(new URL('../workflows/', import.meta.url));
 
-function readPolicy(path: string, optional: boolean): Record<string, unknown> | undefined {
+export function readPolicy(path: string, optional: boolean): Record<string, unknown> | undefined {
   let json: string;
   try {
     json = readFileSync(path, 'utf8');

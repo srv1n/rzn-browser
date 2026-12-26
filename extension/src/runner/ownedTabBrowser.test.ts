@@ -113,3 +113,18 @@ it.each(['pending navigation', 'missing token', 'focused window'])('rejects a lo
   await tabs.finish('work', false);
   expect(f.remove).not.toHaveBeenCalled();
 });
+
+it('a new worker closes no tab: it cannot know whose a tab from before is', async () => {
+  const session: Record<string, unknown> = { rzn_server_job_tabs_v1: { 11: 'https://a.test' } };
+  const event = () => ({ addListener: () => {} });
+  const events = new Proxy({}, { get: () => event() });
+  const remove = vi.fn(async () => {});
+  vi.stubGlobal('chrome', {
+    storage: { session: { get: async (key: string) => ({ [key]: session[key] }), set: async (row: object) => { Object.assign(session, row); } } },
+    tabs: new Proxy({ get: async () => ({ active: false, url: 'https://a.test/job' }), remove }, { get: (target: any, name) => target[name] ?? event() }),
+    windows: events, webNavigation: events, alarms: { onAlarm: event(), create: async () => {} },
+  });
+  installOwnedWorkflowTabs(async () => {}, { mode: 'shared' });
+  await new Promise(resolve => setTimeout(resolve, 20));
+  expect(remove).not.toHaveBeenCalled();
+});

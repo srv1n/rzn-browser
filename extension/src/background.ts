@@ -27,7 +27,7 @@ import { createLocalJobConsumer } from './runner/localConsumer';
 import { resolveWholeJob, runWholeJob } from './runner/jobConsumer';
 import { createAgentSessions } from './runner/agentSessions';
 import { brokerStepFunction as wholeJobSteps, type BrokerSessionLifetime } from './runner';
-import { keepRendered, lentTabNeedsRendering, stopRendering } from './runner/renderedTab';
+import { renderLentTab, stopRendering } from './runner/renderedTab';
 import { matchTabs } from './tabLookup';
 declare const __RZN_OFFLINE_FIXTURE__: boolean;
 declare const __RZN_DOCUMENT_CAPTURE__: boolean;
@@ -35,6 +35,8 @@ declare const __RZN_DOCUMENT_CAPTURE__: boolean;
 import { captureOwnedFetch, waitInOwnedDocument } from './runner/documentCapture';
 const isolatedFixture = (typeof __RZN_OFFLINE_FIXTURE__ !== 'undefined' && __RZN_OFFLINE_FIXTURE__);
 import { installOwnedWorkflowTabs } from './runner/ownedTabBrowser';
+import type { PackagedScript } from 'virtual:rzn-packaged-scripts';
+import { serverScript } from './serverScript';
 import { installRunnerSpike, loadRunner, type ManagedTabGuard } from './runner'; // BFL-T-0033 extension-runner spike
 import { helperRequest, getDeviceToken } from './fleet/account';
 import { openGrantedFiles } from './fleet/files';
@@ -3432,6 +3434,7 @@ async function runScriptingEval(
   sender: chrome.runtime.MessageSender | undefined,
   message: any,
   managed?: ManagedTabGuard,
+  packaged?: PackagedScript,
 ): Promise<{
   success: true;
   execution_backend: string;
@@ -3469,8 +3472,8 @@ async function runScriptingEval(
     const scriptEvalPromise: Promise<ScriptEvalSettled> = chrome.scripting.executeScript({
         target: managed ? { tabId, documentIds: [managed.documentId] } : { tabId },
         world,
-        func: injectedRznScriptingEval,
-        args: [script, args, params, wantsReturn, RZN_EVAL_ERROR_KEY],
+        ...(packaged ? { func: packaged, args: [args, params, wantsReturn, RZN_EVAL_ERROR_KEY] }
+          : { func: injectedRznScriptingEval, args: [script, args, params, wantsReturn, RZN_EVAL_ERROR_KEY] }),
     } as chrome.scripting.ScriptInjection<any[], any>)
       .then(value => ({ status: 'fulfilled' as const, value }))
       .catch(reason => ({ status: 'rejected' as const, reason }));
@@ -3541,7 +3544,7 @@ async function runScriptingEval(
 
     return {
       success: true,
-      execution_backend:
+      execution_backend: packaged ? 'chrome_scripting_packaged' :
         requestedWorld === 'isolated'
           ? 'chrome_scripting_main_world_for_isolated_eval'
           : 'chrome_scripting_main_world',
@@ -5582,11 +5585,13 @@ async function handleBrokerMessage(
         step?.type === 'eval_isolated_world'
       ) {
         try {
-          const wantsCdpEval = shouldUseCdpEvalForStep(step);
-          if (managedTab && !managedTab.localWorkflow && wantsCdpEval) throw new Error('A managed read cannot attach the debugger.');
+          const cdpFlag = shouldUseCdpEvalForStep(step);
+          const serverJob = managedTab && !managedTab.localWorkflow;
+          const packaged = serverJob ? await serverScript(step, managedTab.workflowId, cdpFlag) : undefined;
+          const wantsCdpEval = !serverJob && cdpFlag;
           const evalRunner = (options: any) => wantsCdpEval
             ? runCdpEval(undefined, options, managedTab)
-            : runScriptingEval(undefined, options, managedTab);
+            : runScriptingEval(undefined, options, managedTab, packaged);
           // `captured_responses: true` hands the script what capture_responses kept.
           const params = step.captured_responses === true
             ? { ...(step.params ?? {}), captured_responses: await networkCapture.read(workflowSessionId) }
@@ -7577,7 +7582,7 @@ const lentTab = (jobId: string, system: string) => jobId.startsWith('capture-') 
     const tab = await chrome.tabs.get(tabId).catch(() => undefined);
     if (!tab) return; // the step itself reports TAB_MISSING
     lentTabs.add(tabId);
-    if (lentTabNeedsRendering(system, tab.url)) await keepRendered(tabId);
+    await renderLentTab(tabId, system, tab.url);
   },
   end: async (tabId: number) => { lentTabs.delete(tabId); await stopRendering(tabId); },
 };

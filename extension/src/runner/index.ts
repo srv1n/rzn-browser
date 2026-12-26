@@ -22,7 +22,7 @@ export const RUNNER_SPIKE_MESSAGE = 'rzn_runner_spike_run';
 export const RUNNER_LOAD_FAILED = 'RUNNER_WASM_LOAD_FAILED';
 
 /** The background's broker dispatcher: handles one broker message and resolves with its response. */
-export type ManagedTabGuard = { localWorkflow?: boolean; tabId: number; documentId: string; assertCurrent: () => void; capture?: CaptureFence };
+export type ManagedTabGuard = { localWorkflow?: boolean; workflowId?: string; tabId: number; documentId: string; assertCurrent: () => void; capture?: CaptureFence };
 export interface BrokerSessionLifetime {
   readonly id: string;
   current(): boolean;
@@ -191,7 +191,7 @@ export function brokerStepFunction(
   isCancelled = () => false,
   managed?: { tabs: OwnedWorkflowTabs; scope: OwnedWorkTabScope },
   owned?: { tabs: OwnedWorkflowTabs; source: 'fleet' | 'local'; requester: string; site: string;
-    workflowHash: string; account?: string; handOff?: boolean },
+    workflowHash: string; workflowId?: string; account?: string; handOff?: boolean },
   abortSession?: (sessionId: string, preserveTab: boolean) => Promise<boolean>,
   localTarget?: () => { browser: string; browser_instance_id: string | null; bridge_id?: string },
   /** Around the steps of a run in a tab the caller lent (`--tab-ref`). */
@@ -317,7 +317,7 @@ export function brokerStepFunction(
             const capture = body?.step?.type === 'capture_responses'
               ? managed!.tabs.captureFence(sessionId, guard.tabId, guard.documentId) : undefined;
             return call('execute_step', { ...body, use_current_tab: false, current_tab_id: guard.tabId, tab_ref_target: true },
-              sessionId, { ...guard, localWorkflow: owned?.source === 'local', capture });
+              sessionId, { ...guard, localWorkflow: owned?.source === 'local', workflowId: owned?.workflowId, capture });
           };
           const capture = deferredCapture;
           if (owned && capture && ['navigate_to_url', 'open_new_tab'].includes(step?.type)) {

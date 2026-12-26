@@ -154,6 +154,12 @@ test-ext-unit:
 	@echo "🧪 Running extension unit tests..."
 	cd extension && bun x vitest run $(ARGS)
 
+# By hand before every catalog publish: each live workflow passes a server job's checks, and every
+# script in it has been read as it is now (docs/system/release.md).
+.PHONY: check-live-workflows
+check-live-workflows:
+	cd extension && bun x vitest run src/runner/liveCatalog.test.ts --disable-console-intercept
+
 test-setup-ext-sync:
 	@echo "🧪 Verifying extension release install..."
 	bash scripts/test_install_extension_release.sh
