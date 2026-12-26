@@ -676,7 +676,6 @@ it('a write that already ran is never answered as paused, or the server would ha
   await first.jobs!.onAssignments([cut.job]);
   await vi.waitFor(() => expect(runWithStep).toHaveBeenCalledOnce());
   await setPaused(first, true);
-  await vi.advanceTimersByTimeAsync(50_000);
   await cut.boot().jobs!.recover();
-  expect(cut.posts.every(post => (post.run_result.error as {code?: string})?.code !== 'tasks_paused')).toBe(true);
+  expect(cut.posts).toMatchObject([{status: 'aborted', run_result: {error: {code: 'extension_restarted'}}}]);
 });
