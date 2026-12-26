@@ -10,14 +10,25 @@ struct CountingDoor {
     calls: AtomicUsize,
     batches: StdMutex<Vec<Vec<Value>>>,
     fail: AtomicBool,
+    refuse: AtomicBool,
+    pause: AtomicBool,
+    started: tokio::sync::Notify,
+    resume: tokio::sync::Notify,
 }
 
 #[async_trait]
 impl Door for CountingDoor {
     async fn push(&self, _target: &CaptureTarget, items: &[Value]) -> Result<Pushed> {
         self.calls.fetch_add(1, Ordering::SeqCst);
+        if self.pause.swap(false, Ordering::SeqCst) {
+            self.started.notify_one();
+            self.resume.notified().await;
+        }
         if self.fail.swap(false, Ordering::SeqCst) {
             return Err(anyhow!("door down"));
+        }
+        if self.refuse.swap(false, Ordering::SeqCst) {
+            return save_outcome(413);
         }
         lock(&self.batches).push(items.to_vec());
         Ok(Pushed::Accepted(json!({"job_id": "j1"})))
@@ -29,7 +40,7 @@ struct Fixed(Option<CaptureTarget>);
 
 #[async_trait]
 impl Targets for Fixed {
-    async fn target(&self) -> Result<CaptureTarget> {
+    async fn target(&self, _owner: &Owner) -> Result<CaptureTarget> {
         self.0
             .clone()
             .ok_or_else(|| anyhow!("not signed in to RZN"))
@@ -38,10 +49,10 @@ impl Targets for Fixed {
 
 fn signed_in() -> Arc<dyn Targets> {
     Arc::new(Fixed(Some(CaptureTarget {
-        server_url: "http://127.0.0.1:1".into(),
+        browser: "browser".into(),
         index_id: "i".into(),
         source_key: "main".into(),
-        token: "t".into(),
+        device: "dev".into(),
     })))
 }
 
@@ -92,7 +103,9 @@ async fn a2_thirty_pages_make_at_most_two_push_calls() {
     // The owner opens 30 pages, one every two seconds, the timer ticking every 5 s.
     for n in 0..30 {
         let now = start + n as i64 * 2_000;
-        capture.offer(vec![page_item(n)], now).await;
+        capture
+            .offer(&Owner::default(), vec![page_item(n)], now)
+            .await;
         if n % 3 == 0 {
             capture.tick(now, false).await;
         }
@@ -116,32 +129,127 @@ async fn a2_thirty_pages_make_at_most_two_push_calls() {
 }
 
 #[tokio::test]
-async fn a_failed_push_is_held_and_sent_with_the_next_batch() {
+async fn a_failed_push_is_never_merged_with_the_next_batch() {
     let dir = base();
     let door = Arc::new(CountingDoor::default());
     let capture = Capture::with_door(&dir, door.clone(), signed_in());
     door.fail.store(true, Ordering::SeqCst);
-    capture.offer(vec![page_item(1)], 0).await;
+    capture
+        .offer(&Owner::default(), vec![page_item(1)], 0)
+        .await;
     assert_eq!(capture.tick(BATCH_MAX_AGE_MS, false).await, 1);
     assert!(
         lock(&door.batches).is_empty(),
         "the failed batch was not taken"
     );
-    // The same page read again replaces its held copy: one key, once.
+    // New reads form their own batch.
     capture
-        .offer(vec![page_item(1), page_item(2)], BATCH_MAX_AGE_MS + 1)
+        .offer(
+            &Owner::default(),
+            vec![page_item(3), page_item(2)],
+            BATCH_MAX_AGE_MS + 1,
+        )
         .await;
     assert_eq!(
         capture.tick(BATCH_MAX_AGE_MS + 5_000, false).await,
         0,
         "retried a minute later"
     );
-    assert_eq!(capture.tick(2 * BATCH_MAX_AGE_MS, false).await, 2);
+    assert_eq!(capture.tick(2 * BATCH_MAX_AGE_MS, false).await, 1);
+    assert_eq!(capture.tick(2 * BATCH_MAX_AGE_MS + 1, false).await, 2);
     let batches = lock(&door.batches).clone();
-    assert_eq!(batches.len(), 1);
-    assert_eq!(batches[0].len(), 2);
+    assert_eq!(batches.len(), 2);
+    assert_eq!(batches[0].len(), 1);
+    assert_eq!(batches[1].len(), 2);
     assert!(activity(&dir).iter().any(|e| e["event"] == "batch_held"));
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn overlapping_reads_keep_the_newer_revision_after_a_waiting_send() {
+    overlapping_reads(false).await;
+}
+
+#[tokio::test]
+async fn overlapping_reads_drop_superseded_items_when_a_failed_send_returns() {
+    overlapping_reads(true).await;
+}
+
+async fn overlapping_reads(fail: bool) {
+    let dir = base();
+    let door = Arc::new(CountingDoor::default());
+    let capture = Capture::with_door(&dir, door.clone(), signed_in());
+    let owner = Owner::default();
+    door.pause.store(true, Ordering::SeqCst);
+    door.fail.store(fail, Ordering::SeqCst);
+    // The last page follows the first full batch. On failure also replace
+    // a page inside that batch, leaving its other pages eligible for retry.
+    let old = (0..=BATCH_MAX_ITEMS).map(page_item).collect();
+    let mut newer = vec![page_item(BATCH_MAX_ITEMS)];
+    if fail {
+        newer.push(page_item(0));
+    }
+    for page in &mut newer {
+        page["revision"] = json!(2);
+    }
+    tokio::join!(capture.offer(&owner, old, 0), async {
+        door.started.notified().await;
+        capture.offer(&owner, newer.clone(), 1).await;
+        door.resume.notify_one();
+    });
+    capture.tick(2, true).await;
+    let sent = lock(&door.batches);
+    let pages: Vec<_> = sent.iter().flatten().collect();
+    assert_eq!(pages.len(), BATCH_MAX_ITEMS + 1);
+    for expected in &newer {
+        assert!(pages.contains(&expected));
+    }
+    assert_eq!(capture.lost(), 0);
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[tokio::test]
+async fn newer_page_supersedes_a_sealed_retry_before_the_next_flush() {
+    let dir = base();
+    let door = Arc::new(CountingDoor::default());
+    let capture = Capture::with_door(&dir, door.clone(), signed_in());
+    let owner = Owner::default();
+    door.fail.store(true, Ordering::SeqCst);
+    capture.offer(&owner, vec![page_item(0)], 0).await;
+    capture.tick(0, true).await;
+    let mut pages: Vec<_> = (0..25).map(page_item).collect();
+    pages[0]["revision"] = json!(2);
+    capture.offer(&owner, pages, 1).await;
+    assert_eq!(lock(&door.batches)[0][0]["revision"], 2);
+    assert_eq!(capture.tick(2, true).await, 0);
+    assert_eq!(capture.lost(), 0);
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[tokio::test]
+async fn outage_caps_held_items_and_size_refusal_only_discards_one_batch() {
+    let dir = base();
+    let door = Arc::new(CountingDoor::default());
+    let capture = Capture::with_door(&dir, door.clone(), signed_in());
+    for start in (0..225).step_by(25) {
+        door.fail.store(true, Ordering::SeqCst);
+        capture
+            .offer(
+                &Owner::default(),
+                (start..start + 25).map(page_item).collect(),
+                0,
+            )
+            .await;
+    }
+    assert_eq!(capture.lost(), 25);
+    assert_eq!(lock(&capture.batch)[0].items[0], page_item(25));
+    door.refuse.store(true, Ordering::SeqCst);
+    assert_eq!(capture.tick(1, true).await, 200);
+    assert_eq!(capture.lost(), 50);
+    assert_eq!(lock(&door.batches).len(), 7);
+    assert!(lock(&door.batches).iter().all(|b| b.len() == 25));
+    assert_eq!(lock(&door.batches)[0][0], page_item(50));
+    let _ = std::fs::remove_dir_all(dir);
 }
 
 #[tokio::test]
@@ -149,10 +257,12 @@ async fn no_target_holds_the_batch() {
     let dir = base();
     let door = Arc::new(CountingDoor::default());
     let capture = Capture::with_door(&dir, door.clone(), Arc::new(Fixed(None)));
-    capture.offer(vec![page_item(1)], 0).await;
+    capture
+        .offer(&Owner::default(), vec![page_item(1)], 0)
+        .await;
     capture.tick(0, true).await;
     assert_eq!(door.calls.load(Ordering::SeqCst), 0);
-    assert_eq!(lock(&capture.batch).items.len(), 1, "still waiting");
+    assert_eq!(lock(&capture.batch)[0].items.len(), 1, "still waiting");
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -165,24 +275,32 @@ fn every_page_not_read_leaves_one_line_saying_why() {
     let moved = "https://lambda.com/superintelligence";
     let from = Some("https://lambda.ai/superintelligence");
     assert_eq!(
-        capture.admit(&on, false, moved, from, false, 0),
+        capture.admit(&Owner::default(), &on, false, moved, from, false, 0),
         Err("site_off")
     );
     let post = "https://deeptalk.lambda.ai/t/slow/3743";
     assert_eq!(
-        capture.admit(&on, true, post, None, false, 0),
+        capture.admit(&Owner::default(), &on, true, post, None, false, 0),
         Err("automation_paused")
     );
     assert_eq!(
-        capture.admit(&on, false, "https://x.com/messages", None, false, 0),
+        capture.admit(
+            &Owner::default(),
+            &on,
+            false,
+            "https://x.com/messages",
+            None,
+            false,
+            0
+        ),
         Err("not_an_item_page")
     );
     assert_eq!(
-        capture.admit(&on, false, post, None, false, 0),
+        capture.admit(&Owner::default(), &on, false, post, None, false, 0),
         Ok(("deeptalk.lambda.ai".into(), web_page()))
     );
     assert_eq!(
-        capture.admit(&on, false, post, None, false, 1),
+        capture.admit(&Owner::default(), &on, false, post, None, false, 1),
         Err("read_recently")
     );
     let lines = activity(&dir);
@@ -210,9 +328,9 @@ fn every_page_not_read_leaves_one_line_saying_why() {
 fn a_reload_is_not_read_twice() {
     let capture = Capture::with_door(&base(), Arc::new(CountingDoor::default()), signed_in());
     let w = REREAD_AFTER_MS;
-    assert!(capture.fresh("https://example.com/a", 0, w));
-    assert!(!capture.fresh("https://example.com/a", w - 1, w));
-    assert!(capture.fresh("https://example.com/a", w, w));
+    assert!(capture.fresh(&Owner::default(), "https://example.com/a", 0, w));
+    assert!(!capture.fresh(&Owner::default(), "https://example.com/a", w - 1, w));
+    assert!(capture.fresh(&Owner::default(), "https://example.com/a", w, w));
 }
 
 #[test]
@@ -352,7 +470,7 @@ fn a_scrolled_list_is_read_again_and_other_scrolls_are_dropped() {
     let home = "https://x.com/home";
     let read = |url, rendered, at| {
         capture
-            .admit(&on, false, url, None, rendered, at)
+            .admit(&Owner::default(), &on, false, url, None, rendered, at)
             .map(|(_, r)| r.rendered)
     };
     assert_eq!(read(home, false, 0), Ok(true));
@@ -387,14 +505,25 @@ fn a_post_read_again_unchanged_is_not_queued_again() {
         json!({"type": "rzn.item/v2", "key": "x:post:1",
         "blocks": [{"id": "1", "kind": "post", "text": text}], "counts": {"likes": likes}})
     };
-    assert_eq!(capture.unseen(vec![post("a", 1)]).len(), 1);
     assert_eq!(
-        capture.unseen(vec![post("a", 2)]).len(),
+        capture.unseen(&Owner::default(), vec![post("a", 1)]).len(),
+        1
+    );
+    assert_eq!(
+        capture
+            .unseen(&("other".into(), "other-device".into()), vec![post("a", 1)])
+            .len(),
+        1
+    );
+    assert_eq!(
+        capture.unseen(&Owner::default(), vec![post("a", 2)]).len(),
         0,
         "counts alone are no change"
     );
     assert_eq!(
-        capture.unseen(vec![post("a b", 2)]).len(),
+        capture
+            .unseen(&Owner::default(), vec![post("a b", 2)])
+            .len(),
         1,
         "the thread grew"
     );

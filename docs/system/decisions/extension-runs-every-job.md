@@ -34,6 +34,20 @@ His words: "it's supposed to take jobs both by something external, currently it'
   - *Fixed recipes coded in Rust* (`quick-extract`, `test-browser`) are deleted; catalog workflows cover them.
   - *The paired-actor cloud control plane* (`rzn-browser cloud ...`) is deleted; "cloud" means the fleet service only.
 
+## Added 26 December 2026
+
+- **One sign-in, shared.** A person signs in to RZN once and the extension and the desktop helper both use it. His words: "There needs to be only one sign in through and through that needs to be shared." The extension owns the session, because it must work without a helper. The build is WAS-T-0054.
+
+### Account boundaries (Sarav, 26 December 2026, WAS-T-0054)
+
+- The helper may retire old credentials only in RZN's default location or after proving the old format. An app base selected by an option or environment variable is never the built-in default. Check the format in all directories and never delete an explicit RZN_FLEET_CONFIG_PATH or its neighbours. Report it for manual cleanup.
+- A repair belongs to its original server, browser and device. Hold unbound repairs until the person submits them again. Only the supervisor writes proposals. Save each acknowledgment before the next send. The server recognizes the same tenant, workflow and canonical manifest hash while the candidate exists.
+- Serialize every change to the extension account, including token rotation and device removal. A late revocation must still match the current enrollment. Sign-out always wins: interrupt requests, clear local access first and notify the server best effort. Device removal stops device work immediately but lets an outstanding rotation commit before clearing the device. A lost rotation response requires fresh sign-in, not reconnect. Account requests have a 15-second deadline through body consumption.
+- When a page save gets HTTP 401, refresh once and retry once for that enrollment. Hold the batch if authentication still fails. Keep failed batches separate, at most 25 items each and 200 total, in memory only. A newer read supersedes any held copy of that page for the same enrollment, including a retry returning from an in-flight request. A refusal discards only its batch. Drop the oldest batch on overflow and discard retired enrollments. Show the number lost. A helper restart loses held saves.
+- Show each browser's own account, server response and loop state together.
+- A press of Sign in in the popup starts authorization. The Account tab owns the return from sign-in because opening a tab closes the popup. A removed browser's popup shows signed out without the retained account name.
+- Show Take workflows above Workflow sources immediately after sign-in and in the popup while off. Only a person's press turns it on.
+
 ## What this replaces
 
 `docs/features/extension_runner/SPEC.md` asked for approval of a four-task demonstration and held the wider cutover. That hold is lifted. The demonstration branch is the starting point for the real path, laid out in `whole-job-cutover-plan`.

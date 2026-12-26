@@ -43,6 +43,7 @@ export type FleetClientStatus =
 
 /** What the Account page shows. Persisted so a restarted service worker keeps a stop. */
 export interface FleetClientState {
+  revokedDevice?: {id: string; origin: string};
   status: FleetClientStatus;
   /** The server's answer to the last failed check-in; null when it gave none. */
   httpStatus: number | null;
@@ -107,7 +108,7 @@ export interface AccountsSource {
   force?(system: string): void;
 }
 
-interface Device { origin: string; token: string }
+interface Device { id?: string; origin: string; token: string }
 
 export interface FleetClientDeps {
   /** Read both fields from a single account record in the service worker. */
@@ -168,7 +169,7 @@ export function createFleetClient(deps: FleetClientDeps): FleetClient {
   const credentials = async (): Promise<Device | null> => {
     if (deps.getCredentials) {
       const snapshot = await deps.getCredentials();
-      return snapshot && {origin: snapshot.origin, token: snapshot.token};
+      return snapshot;
     }
     const token = await deps.getDeviceToken();
     if (!token) return null;
@@ -182,9 +183,10 @@ export function createFleetClient(deps: FleetClientDeps): FleetClient {
     return next;
   };
 
-  async function stopWith(status: 'stopped_revoked' | 'stopped_dormant', reason: string) {
+  async function stopWith(status: 'stopped_revoked' | 'stopped_dormant', reason: string, revoked?: Device) {
     await alarms().clear(CHECK_IN_ALARM);
-    return patch({ status, reason, failures: 0, nextAttemptMs: 0 });
+    return patch({ status, reason, failures: 0, nextAttemptMs: 0,
+      revokedDevice: revoked?.id ? {id: revoked.id, origin: revoked.origin} : undefined });
   }
 
   async function post({origin, token}: Device, body: FleetPollRequest): Promise<FleetPollResponse> {
@@ -280,7 +282,7 @@ export function createFleetClient(deps: FleetClientDeps): FleetClient {
       if (!await current()) return getState();
       if (error instanceof StopError) {
         return error.code === ERROR_CODES.DEVICE_DORMANT
-          ? stopWith('stopped_dormant', 'device dormant') : stopWith('stopped_revoked', 'device revoked');
+          ? stopWith('stopped_dormant', 'device dormant') : stopWith('stopped_revoked', 'device revoked', to);
       }
       const failures = state.failures + 1;
       // A device holding a job retries at the normal cadence: a blip must not look like a dead device.
@@ -295,7 +297,7 @@ export function createFleetClient(deps: FleetClientDeps): FleetClient {
     }
 
     if (!await current()) return getState();
-    if (response.device_status === 'revoked') return stopWith('stopped_revoked', 'device revoked');
+    if (response.device_status === 'revoked') return stopWith('stopped_revoked', 'device revoked', to);
     if (response.device_status === 'dormant') return stopWith('stopped_dormant', 'device dormant');
 
     if (cleared.length > 0) {

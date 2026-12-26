@@ -17,6 +17,7 @@ describe('Account tab', () => {
     const signIn = vi.fn().mockResolvedValue({ ok: true });
     const dispose = await mountAccount(root as any, call, route('account'), { signIn });
     expect(root.innerHTML).toContain('Sign in to RZN'); expect(root.innerHTML).not.toContain('app.rzn.ai'); expect(root.innerHTML).not.toContain('Enrollment code');
+    expect(root.innerHTML).toContain('Take workflows');
     expect(root.innerHTML).toContain('data-local-source checked');
     expect(root.innerHTML).not.toContain('data-cloud-source');
     await button.fire('click');

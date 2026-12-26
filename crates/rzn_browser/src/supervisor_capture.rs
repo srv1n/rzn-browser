@@ -100,90 +100,46 @@ const SCRIPT_STEPS: [&str; 3] = [
 /// Where batches go: a pushed source of the owner's own index.
 #[derive(Debug, Clone)]
 pub(super) struct CaptureTarget {
-    pub server_url: String,
+    pub browser: String,
     pub index_id: String,
     pub source_key: String,
-    /// The signed-in owner's access token.
-    pub token: String,
+    pub device: String,
 }
 
 /// Where the next batch goes, asked at each send; a seam for tests.
 #[async_trait]
 pub(super) trait Targets: Send + Sync {
-    async fn target(&self) -> Result<CaptureTarget>;
+    async fn target(&self, owner: &Owner) -> Result<CaptureTarget>;
 }
 
-/// The signed-in owner's target (BFL-T-0012, replacing the hand-written `capture.json`): the
-/// server and access token of the RZN account this browser signed in with
-/// (`fleet_cli::signin`), the index and pushed source from Settings (`capture_index`,
-/// `capture_source`). A browser revoked in the app sends nothing until it signs in again.
+/// A batch can only be sent back to its original browser and enrollment.
+type Owner = (String, String);
 pub(super) struct SignedIn(pub SettingsStore);
 
 #[async_trait]
 impl Targets for SignedIn {
-    async fn target(&self) -> Result<CaptureTarget> {
+    async fn target(&self, owner: &Owner) -> Result<CaptureTarget> {
         let settings = self.0.get();
         if settings.capture_index.is_empty() || settings.capture_source.is_empty() {
             bail!("choose the index and pushed source for captured pages in Settings");
         }
-        if crate::supervisor_fleet::fleet_status_rpc(&serde_json::json!({}))["state"]
-            == "stopped_revoked"
-        {
-            bail!("this browser was signed out from the app; sign in again on the Account page");
-        }
-        let (server_url, token) = crate::fleet_cli::signin::access_token().await?;
         Ok(CaptureTarget {
-            server_url,
+            browser: owner.0.clone(),
+            device: owner.1.clone(),
             index_id: settings.capture_index,
             source_key: settings.capture_source,
-            token,
         })
     }
 }
 
-/// Items waiting to be pushed; one key at most once (a later read of a page replaces the earlier).
-#[derive(Debug, Default)]
-pub(super) struct Batcher {
+const MAX_HELD: usize = 200;
+
+struct Batch {
+    id: u64,
+    owner: Owner,
     items: Vec<Value>,
-    first_at: Option<i64>,
-}
-
-impl Batcher {
-    /// Add one item; a full batch comes back to be sent.
-    pub(super) fn add(&mut self, item: Value, now: i64) -> Option<Vec<Value>> {
-        let key = item.get("key").cloned();
-        self.items.retain(|held| held.get("key") != key.as_ref());
-        self.items.push(item);
-        self.first_at.get_or_insert(now);
-        (self.items.len() >= BATCH_MAX_ITEMS).then(|| self.take())
-    }
-
-    /// The batch, when its first item has waited [`BATCH_MAX_AGE_MS`].
-    pub(super) fn due(&mut self, now: i64) -> Option<Vec<Value>> {
-        let first = self.first_at?;
-        (now - first >= BATCH_MAX_AGE_MS).then(|| self.take())
-    }
-
-    /// Everything waiting, now; `None` when empty.
-    pub(super) fn take_any(&mut self) -> Option<Vec<Value>> {
-        (!self.items.is_empty()).then(|| self.take())
-    }
-
-    /// Put a batch that could not be sent back in front; it is tried again one batch age after
-    /// `now` (a door that is down is asked once a minute).
-    fn put_back(&mut self, batch: Vec<Value>, now: i64) {
-        let mut items = batch;
-        let newer = std::mem::take(&mut self.items);
-        items.retain(|held| !newer.iter().any(|n| n.get("key") == held.get("key")));
-        items.extend(newer);
-        self.items = items;
-        self.first_at = Some(now);
-    }
-
-    fn take(&mut self) -> Vec<Value> {
-        self.first_at = None;
-        std::mem::take(&mut self.items)
-    }
+    due: i64,
+    sealed: bool,
 }
 
 /// What the push door answered.
@@ -200,41 +156,39 @@ pub(super) trait Door: Send + Sync {
     async fn push(&self, target: &CaptureTarget, items: &[Value]) -> Result<Pushed>;
 }
 
-/// The backend's push door over HTTP.
-pub(super) struct HttpDoor(reqwest::Client);
+struct ExtensionDoor;
 
 #[async_trait]
-impl Door for HttpDoor {
+impl Door for ExtensionDoor {
     async fn push(&self, target: &CaptureTarget, items: &[Value]) -> Result<Pushed> {
-        let url = format!(
-            "{}/api/indexes/{}/sources/{}/items",
-            target.server_url.trim_end_matches('/'),
-            target.index_id,
-            target.source_key
-        );
-        let response = self
-            .0
-            .post(&url)
-            .bearer_auth(&target.token)
-            .json(&json!({"type": "rzn.items/v2", "items": items}))
-            .timeout(std::time::Duration::from_secs(60))
-            .send()
-            .await
-            .with_context(|| format!("push to {url}"))?;
-        let status = response.status();
-        let body = response.text().await.unwrap_or_default();
-        if status.is_success() {
-            return Ok(Pushed::Accepted(
-                serde_json::from_str(&body).unwrap_or(Value::String(body)),
-            ));
+        let reply = crate::supervisor_fleet::request(
+            &target.browser,
+            json!({
+                "op":"capture", "device":target.device, "index":target.index_id,
+                "source":target.source_key, "items":items
+            }),
+        )
+        .await?;
+        if reply["retired"] == true {
+            return Ok(Pushed::Refused("browser enrollment ended".into()));
         }
-        let retry = matches!(status.as_u16(), 401 | 408 | 429) || status.is_server_error();
-        let detail = format!("{status}: {}", body.chars().take(2000).collect::<String>());
-        if retry {
-            Err(anyhow!("push door answered {detail}"))
-        } else {
-            Ok(Pushed::Refused(detail))
+        save_outcome(reply["status"].as_u64().unwrap_or_default())
+    }
+}
+
+#[test]
+fn authentication_is_not_a_content_refusal() {
+    assert!(save_outcome(401).is_err());
+    assert!(matches!(save_outcome(422), Ok(Pushed::Refused(_))));
+}
+
+fn save_outcome(status: u64) -> Result<Pushed> {
+    match status {
+        200..=299 => Ok(Pushed::Accepted(Value::Null)),
+        status @ (400 | 403 | 404 | 410 | 413 | 415 | 422) => {
+            Ok(Pushed::Refused(format!("save refused (HTTP {status})")))
         }
+        _ => bail!("save service unavailable"),
     }
 }
 
@@ -242,11 +196,14 @@ impl Door for HttpDoor {
 pub(super) struct Capture {
     dir: PathBuf,
     targets: Arc<dyn Targets>,
-    batch: StdMutex<Batcher>,
+    batch: StdMutex<Vec<Batch>>,
+    sending: tokio::sync::Mutex<()>,
+    lost: StdMutex<usize>,
+    next_id: std::sync::atomic::AtomicU64,
     /// When each page was last read, to skip a reload.
-    recent: StdMutex<HashMap<String, i64>>,
+    recent: StdMutex<HashMap<(Owner, String), i64>>,
     /// The fingerprint of each item queued (its content without counts), to skip it unchanged.
-    seen: StdMutex<HashMap<String, u64>>,
+    seen: StdMutex<HashMap<(Owner, String), u64>>,
     /// The account each site was first read as, for a site whose account is not known.
     accounts: StdMutex<HashMap<String, String>>,
     door: Arc<dyn Door>,
@@ -259,13 +216,14 @@ pub(super) struct Capture {
 #[derive(Debug, Default)]
 pub(super) struct WholeQueue {
     waiting: std::collections::VecDeque<(WholeReader, String)>,
-    asked: std::collections::HashSet<(String, String)>,
+    asked: std::collections::HashSet<(Owner, String)>,
     running: bool,
 }
 
 /// A fresh tab must still belong to the profile that supplied the original page.
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct WholeReader {
+    device: String,
     reader: Reader,
     browser: String,
 }
@@ -274,7 +232,7 @@ impl Capture {
     pub(super) fn open(app_base: &Path, settings: SettingsStore) -> Self {
         Self::with_door(
             app_base,
-            Arc::new(HttpDoor(reqwest::Client::new())),
+            Arc::new(ExtensionDoor),
             Arc::new(SignedIn(settings)),
         )
     }
@@ -287,7 +245,10 @@ impl Capture {
         Capture {
             dir: app_base.join("capture"),
             targets,
-            batch: StdMutex::new(Batcher::default()),
+            batch: StdMutex::new(Vec::new()),
+            sending: tokio::sync::Mutex::new(()),
+            lost: StdMutex::new(0),
+            next_id: Default::default(),
             recent: StdMutex::new(HashMap::new()),
             seen: StdMutex::new(HashMap::new()),
             accounts: StdMutex::new(HashMap::new()),
@@ -299,18 +260,26 @@ impl Capture {
 
     #[cfg(test)]
     fn want_whole(&self, reader: Reader, urls: Vec<String>) -> bool {
-        self.want_whole_in(reader, "test", urls)
+        self.want_whole_in(reader, "test", "test", urls)
     }
 
     /// Ask for each URL once per browser. Start a worker only if the queue was idle.
-    fn want_whole_in(&self, reader: Reader, browser: &str, urls: Vec<String>) -> bool {
+    fn want_whole_in(
+        &self,
+        reader: Reader,
+        browser: &str,
+        device: &str,
+        urls: Vec<String>,
+    ) -> bool {
         let mut whole = lock(&self.whole);
         if whole.asked.len() > SEEN_MAX {
             whole.asked.clear();
         }
         for url in urls {
             if whole.waiting.len() >= WHOLE_QUEUE_MAX
-                || !whole.asked.insert((browser.to_owned(), url.clone()))
+                || !whole
+                    .asked
+                    .insert(((browser.to_owned(), device.to_owned()), url.clone()))
             {
                 continue;
             }
@@ -318,6 +287,7 @@ impl Capture {
                 WholeReader {
                     reader,
                     browser: browser.to_owned(),
+                    device: device.to_owned(),
                 },
                 url,
             ));
@@ -336,18 +306,19 @@ impl Capture {
     }
 
     /// Note a read of `url`; `false` when it was read within `window` ms.
-    fn fresh(&self, url: &str, now: i64, window: i64) -> bool {
+    fn fresh(&self, owner: &Owner, url: &str, now: i64, window: i64) -> bool {
         let mut recent = lock(&self.recent);
         recent.retain(|_, at| now - *at < REREAD_AFTER_MS);
-        if recent.get(url).is_some_and(|at| now - *at < window) {
+        let key = (owner.clone(), url.to_owned());
+        if recent.get(&key).is_some_and(|at| now - *at < window) {
             return false;
         }
-        recent.insert(url.to_string(), now);
+        recent.insert(key, now);
         true
     }
 
     /// The items not queued before with the same content (counts aside); each is remembered.
-    pub(super) fn unseen(&self, items: Vec<Value>) -> Vec<Value> {
+    pub(super) fn unseen(&self, owner: &Owner, items: Vec<Value>) -> Vec<Value> {
         let mut seen = lock(&self.seen);
         if seen.len() > SEEN_MAX {
             seen.clear();
@@ -359,7 +330,7 @@ impl Capture {
                     return true;
                 };
                 let print = fingerprint(item);
-                seen.insert(key.to_string(), print) != Some(print)
+                seen.insert((owner.clone(), key.to_string()), print) != Some(print)
             })
             .collect()
     }
@@ -395,70 +366,122 @@ impl Capture {
         })
     }
 
-    /// Queue the items of one read; send the batch when it is full.
-    pub(super) async fn offer(&self, items: Vec<Value>, now: i64) {
-        let mut full = Vec::new();
+    pub(super) fn lost(&self) -> usize {
+        *lock(&self.lost)
+    }
+
+    fn lost_batch(&self, n: usize, reason: &str) {
+        *lock(&self.lost) += n;
+        self.log(json!({"event":"batch_refused","items":n,"error":reason}));
+    }
+
+    pub(super) async fn offer(&self, owner: &Owner, items: Vec<Value>, now: i64) {
+        // Queue the whole read before yielding to a send. Otherwise its tail
+        // could resume after a newer read and overwrite that read's pages.
+        let mut flush = false;
         {
-            let mut batch = lock(&self.batch);
+            let mut queue = lock(&self.batch);
             for item in items {
-                if let Some(ready) = batch.add(item, now) {
-                    full.push(ready);
+                // Supersede even sealed retries, but never another enrollment's page.
+                for batch in queue.iter_mut().filter(|b| &b.owner == owner) {
+                    batch.items.retain(|old| old.get("key") != item.get("key"));
+                }
+                queue.retain(|b| !b.items.is_empty());
+                let index = queue
+                    .iter()
+                    .rposition(|b| &b.owner == owner && !b.sealed)
+                    .unwrap_or_else(|| {
+                        queue.push(Batch {
+                            id: self
+                                .next_id
+                                .fetch_add(1, std::sync::atomic::Ordering::Relaxed),
+                            owner: owner.clone(),
+                            items: vec![],
+                            due: now + BATCH_MAX_AGE_MS,
+                            sealed: false,
+                        });
+                        queue.len() - 1
+                    });
+                let batch = &mut queue[index];
+                batch.items.push(item);
+                if batch.items.len() == BATCH_MAX_ITEMS {
+                    flush = true;
+                    batch.sealed = true;
+                    batch.due = now;
+                }
+                if queue.iter().map(|b| b.items.len()).sum::<usize>() > MAX_HELD {
+                    self.lost_batch(queue.remove(0).items.len(), "save queue full");
                 }
             }
         }
-        for ready in full {
-            self.send(ready, now).await;
+        if flush {
+            self.tick(now, false).await;
         }
     }
 
-    /// Send the batch if it waited long enough (`force`: whatever is waiting).
+    /// Keep a failed batch sealed in its original position. A flush attempts it once.
     pub(super) async fn tick(&self, now: i64, force: bool) -> usize {
-        let ready = {
-            let mut batch = lock(&self.batch);
-            if force {
-                batch.take_any()
-            } else {
-                batch.due(now)
+        let _sender = self.sending.lock().await;
+        let mut count = 0;
+        let due: Vec<_> = lock(&self.batch)
+            .iter()
+            .filter(|b| force || b.due <= now)
+            .map(|b| b.id)
+            .collect();
+        for id in due {
+            let mut batch = {
+                let mut queue = lock(&self.batch);
+                let Some(i) = queue.iter().position(|b| b.id == id) else {
+                    continue;
+                };
+                queue.remove(i)
+            };
+            let n = batch.items.len();
+            count += n;
+            let mut place = Value::Null;
+            let result = match self.targets.target(&batch.owner).await {
+                Ok(target) => {
+                    place = json!({"index_id":target.index_id,"source_key":target.source_key});
+                    self.door.push(&target, &batch.items).await
+                }
+                Err(error) => Err(error),
+            };
+            match result {
+                Ok(Pushed::Accepted(answer)) => {
+                    let keys: Vec<_> = batch.items.iter().filter_map(|i| i.get("key")).collect();
+                    self.log(json!({"event":"batch_sent","to":place,"items":n,"keys":keys,"job_id":answer.get("job_id")}));
+                }
+                Ok(Pushed::Refused(reason)) => self.lost_batch(n, &reason),
+                Err(_) => {
+                    self.log(json!({"event":"batch_held","to":place,"items":n}));
+                    let mut queue = lock(&self.batch);
+                    // The sender is serialized, and offer removes older copies
+                    // atomically. Any matching page still queued must be newer.
+                    batch.items.retain(|old| {
+                        !queue.iter().any(|b| {
+                            b.owner == batch.owner
+                                && b.items.iter().any(|new| new.get("key") == old.get("key"))
+                        })
+                    });
+                    if batch.items.is_empty() {
+                        continue;
+                    }
+                    let pos = queue.partition_point(|b| b.id < id);
+                    queue.insert(
+                        pos,
+                        Batch {
+                            sealed: true,
+                            due: now + BATCH_MAX_AGE_MS,
+                            ..batch
+                        },
+                    );
+                    while queue.iter().map(|b| b.items.len()).sum::<usize>() > MAX_HELD {
+                        self.lost_batch(queue.remove(0).items.len(), "save queue full");
+                    }
+                }
             }
-        };
-        match ready {
-            Some(ready) => {
-                let n = ready.len();
-                self.send(ready, now).await;
-                n
-            }
-            None => 0,
         }
-    }
-
-    async fn send(&self, batch: Vec<Value>, now: i64) {
-        let keys: Vec<Value> = batch.iter().filter_map(|i| i.get("key").cloned()).collect();
-        let target = match self.targets.target().await {
-            Ok(target) => target,
-            Err(error) => {
-                self.log(json!({"event": "batch_held", "items": keys.len(), "error": format!("{error:#}")}));
-                lock(&self.batch).put_back(batch, now);
-                return;
-            }
-        };
-        let place = json!({"index_id": target.index_id, "source_key": target.source_key});
-        match self.door.push(&target, &batch).await {
-            Ok(Pushed::Accepted(answer)) => self.log(json!({
-                "event": "batch_sent", "to": place, "items": keys.len(), "keys": keys,
-                "job_id": answer.get("job_id"),
-            })),
-            Ok(Pushed::Refused(detail)) => self.log(json!({
-                "event": "batch_refused", "to": place, "items": keys.len(), "keys": keys,
-                "error": detail,
-            })),
-            Err(error) => {
-                self.log(json!({
-                    "event": "batch_held", "to": place, "items": keys.len(),
-                    "error": format!("{error:#}"),
-                }));
-                lock(&self.batch).put_back(batch, now);
-            }
-        }
+        count
     }
 
     /// Whether to read `url`: its site and reader, or why not (one `page_skipped` line each).
@@ -467,6 +490,7 @@ impl Capture {
     /// with no line: it is no new page, and its load left its line.
     pub(super) fn admit(
         &self,
+        owner: &Owner,
         sites: &[String],
         paused: bool,
         url: &str,
@@ -490,7 +514,7 @@ impl Capture {
         if rendered {
             return match reader_for(url) {
                 Some(reader)
-                    if reader.rendered && self.fresh(url, now, RENDERED_REREAD_AFTER_MS) =>
+                    if reader.rendered && self.fresh(owner, url, now, RENDERED_REREAD_AFTER_MS) =>
                 {
                     Ok((site, reader))
                 }
@@ -505,7 +529,7 @@ impl Capture {
         } else {
             REREAD_AFTER_MS
         };
-        if !self.fresh(url, now, window) {
+        if !self.fresh(owner, url, now, window) {
             return refuse("read_recently", json!({}));
         }
         Ok((site, reader))
@@ -566,11 +590,19 @@ pub(super) async fn page(state: &Arc<SupervisorState>, params: Value) -> Result<
         state.capture.skipped(&url, reason, json!({}));
         return Ok(json!({"read": false, "reason": reason}));
     };
+    let Some(device) = params["device_id"]
+        .as_str()
+        .filter(|id| !id.is_empty())
+        .map(str::to_owned)
+    else {
+        return Ok(json!({"read":false,"reason":"Update the RZN extension to save pages"}));
+    };
     let tab_ref = tab_ref.to_string();
     let from = params.get("from").and_then(Value::as_str);
     let rendered = params.get("rendered").and_then(Value::as_bool) == Some(true);
     let sites = state.settings.get().capture_sites;
     let (site, reader) = match state.capture.admit(
+        &(tab.browser_instance_id.clone(), device.clone()),
         &sites,
         state.control.paused(),
         &url,
@@ -593,8 +625,17 @@ pub(super) async fn page(state: &Arc<SupervisorState>, params: Value) -> Result<
                 let (whole, held) = whole_items(items);
                 let again = to_read_whole(reader, &whole, &held);
                 // A scroll that found nothing new leaves no line; the page's load left one.
-                keep(&owned, entry, whole, held, started, rendered).await;
-                if owned.capture.want_whole_in(reader, browser, again) {
+                keep(
+                    &owned,
+                    &(browser.clone(), device.clone()),
+                    entry,
+                    whole,
+                    held,
+                    started,
+                    rendered,
+                )
+                .await;
+                if owned.capture.want_whole_in(reader, browser, &device, again) {
                     read_whole_in_background(owned);
                 }
             }
@@ -608,13 +649,14 @@ pub(super) async fn page(state: &Arc<SupervisorState>, params: Value) -> Result<
 /// line naming them and what was held back (none when `quiet` and nothing came of it).
 async fn keep(
     state: &Arc<SupervisorState>,
+    owner: &Owner,
     mut entry: Value,
     whole: Vec<Value>,
     mut held: Vec<Value>,
     started: i64,
     quiet: bool,
 ) {
-    let (fresh, invalid) = valid_items(state.capture.unseen(whole));
+    let (fresh, invalid) = valid_items(state.capture.unseen(owner, whole));
     held.extend(invalid);
     if quiet && fresh.is_empty() && held.is_empty() {
         return;
@@ -630,7 +672,7 @@ async fn keep(
         entry["truncated"] = Value::Array(held);
     }
     state.capture.log(entry);
-    state.capture.offer(fresh, now_ms()).await;
+    state.capture.offer(owner, fresh, now_ms()).await;
 }
 
 fn read_failed(mut entry: Value, error: &anyhow::Error, started: i64) -> Value {
@@ -645,7 +687,15 @@ fn read_failed(mut entry: Value, error: &anyhow::Error, started: i64) -> Value {
 /// automation is paused (the posts waiting are dropped).
 fn read_whole_in_background(state: Arc<SupervisorState>) {
     tokio::spawn(async move {
-        while let Some((WholeReader { reader, browser }, url)) = state.capture.next_whole() {
+        while let Some((
+            WholeReader {
+                reader,
+                browser,
+                device,
+            },
+            url,
+        )) = state.capture.next_whole()
+        {
             if state.control.paused() {
                 continue;
             }
@@ -655,7 +705,16 @@ fn read_whole_in_background(state: Arc<SupervisorState>) {
             match read(&state, reader, &url, &browser, None).await {
                 Ok(items) => {
                     let (whole, held) = whole_items(items);
-                    keep(&state, entry, whole, held, started, false).await;
+                    keep(
+                        &state,
+                        &(browser, device),
+                        entry,
+                        whole,
+                        held,
+                        started,
+                        false,
+                    )
+                    .await;
                 }
                 Err(error) => state.capture.log(read_failed(entry, &error, started)),
             }
@@ -1090,7 +1149,10 @@ async fn dashboard_and_capture_use_whole_jobs_capture() {
     let url = "https://x.com/ada/status/1";
     let tab = "rzn://browser/profile-chrome/tab/42";
     let reply = state
-        .dispatch_shared("capture.page", json!({"url":url,"tab_ref":tab}))
+        .dispatch_shared(
+            "capture.page",
+            json!({"url":url,"tab_ref":tab,"device_id":"device"}),
+        )
         .await
         .unwrap();
     assert_eq!(reply["read"], true);
@@ -1121,7 +1183,7 @@ async fn dashboard_and_capture_use_whole_jobs_capture() {
         } else {
             assert!(job["options"].get("tab_ref").is_none());
             assert_eq!(job["manifest"], manifest);
-            assert_eq!(lock(&state.capture.batch).items, vec![item.clone()]);
+            assert_eq!(lock(&state.capture.batch)[0].items, vec![item.clone()]);
         }
         let run = json!({"version":RUN_RESULT_CONTRACT,"run_id":job["job_id"],
             "workflow_id":"x/open","status":"succeeded","output":item});

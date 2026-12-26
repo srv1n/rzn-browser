@@ -221,7 +221,7 @@ describe('fleet account (BFL-T-0034)', () => {
   it('forgetDevice drops a server-revoked device and keeps the session for a re-enroll', async () => {
     const { account } = harness(happy());
     await account.signIn(params);
-    await account.forgetDevice();
+    await account.forgetDevice('dev_1','https://app.rzn.ai');
     expect(await account.getDeviceToken()).toBeNull();
     expect(await account.state()).toMatchObject({ signed_in: false, machine_signed_in: true });
   });
@@ -229,5 +229,191 @@ describe('fleet account (BFL-T-0034)', () => {
   it('not signed in: no access token', async () => {
     const { account } = harness(happy());
     await expect(account.userAccessToken()).rejects.toThrow('not signed in');
+  });
+});
+
+describe('extension-owned helper access', () => {
+  const route = {browser:'b1b1b1b1-0000-4000-8000-000000000001', device:'dev_1'};
+  const save = {...route, op:'capture', index:'reading', source:'main', items:[{key:'page'}]};
+  it('saves after one login, refreshes in the worker, and never relays a reflected body', async () => {
+    const {account, calls, advance} = harness(happy({
+      '/api/indexes/reading/sources/main/items': () => json(202,{job_id:'ACC2'}),
+      '/v1/fleet/catalog': () => json(403,{message:'fld_secret'}),
+    }));
+    await account.signIn(params);
+    advance(3600_000);
+    expect(await account.helperRequest(save)).toEqual({status:202});
+    expect(calls.at(-1)?.headers.authorization).toBe('Bearer ACC2');
+    expect(await account.helperRequest({...route,op:'catalog'})).toEqual({status:403});
+    expect(calls.at(-1)?.headers.authorization).toBe('Bearer fld_secret');
+    const state = await account.helperRequest({...route,op:'status'});
+    for (const secret of SECRETS) expect(JSON.stringify(state)).not.toContain(secret);
+    await account.signOut();
+    const count = calls.length;
+    expect(await account.helperRequest(save)).toEqual({status:401,retired:true});
+    expect(calls).toHaveLength(count);
+  });
+
+  it.each([202,401])('refreshes once on a rejected save and returns the retry status %s', async status => {
+    let attempts = 0;
+    const {account, calls} = harness(happy({
+      '/api/indexes/reading/sources/main/items': () => json(++attempts === 1 ? 401 : status,{}),
+    }));
+    await account.signIn(params);
+    expect(await account.helperRequest(save)).toEqual({status});
+    expect(attempts).toBe(2);
+    expect(calls.at(-1)?.headers.authorization).toBe('Bearer ACC2');
+    expect(calls.filter(c => form(c).grant_type === 'refresh_token')).toHaveLength(1);
+  });
+
+  it('serializes revocation with a save rotation and ignores stale device removal', async () => {
+    let release!: () => void;
+    const pending = new Promise<void>(resolve => release = resolve);
+    const {account,store,advance,calls} = harness(happy({
+      '/oauth/token': async c => {
+        if (form(c).grant_type === 'refresh_token') await pending;
+        return happy()['/oauth/token'](c);
+      },
+    }));
+    await account.signIn(params);
+    expect(await account.forgetDevice('old','https://app.rzn.ai')).toBe(false);
+    advance(3600_000);
+    const saving = account.helperRequest(save);
+    await vi.waitFor(() => expect(calls).toHaveLength(4));
+    const revoke = account.forgetDevice('dev_1','https://app.rzn.ai');
+    await vi.waitFor(async () => expect(await account.getDeviceToken()).toBeNull());
+    expect((await account.helperRequest(save)).status).not.toBe(200);
+    release();
+    await Promise.all([saving,revoke]);
+    expect(store[STORAGE_KEY]).toMatchObject({device:null, refresh_token:'REF2'});
+    expect(calls).toHaveLength(4);
+  });
+
+  it.each(['out first','removal first','removal only'])('stalled rotation: %s', async order => {
+    const {account,advance,fetchMock,store} = harness(happy());
+    await account.signIn(params);
+    advance(3600_000);
+    vi.useFakeTimers();
+    try {
+      fetchMock.mockResolvedValueOnce(new Response(new ReadableStream()));
+      const rotating = account.refresh().catch(()=>null);
+      await vi.advanceTimersByTimeAsync(0);
+      expect(fetchMock).toHaveBeenCalledTimes(4);
+      const remove = () => account.forgetDevice('dev_1','https://app.rzn.ai');
+      if (order === 'removal only') {
+        const removing = remove();
+        await vi.advanceTimersByTimeAsync(15000);
+        await Promise.all([rotating,removing]);
+        expect(await account.state()).toMatchObject({machine_signed_in:false,notice:expect.stringContaining('Sign in again')});
+      } else {
+        const first = order === 'out first' ? account.signOut() : remove();
+        await Promise.resolve();
+        const second = order === 'out first' ? remove() : account.signOut();
+        await vi.advanceTimersByTimeAsync(0);
+        expect(store).toEqual({});
+        await Promise.all([first,second,rotating]);
+        expect(store).toEqual({});
+      }
+    } finally { vi.useRealTimers(); }
+  });
+
+  it.each(['save','enroll'])('stops a pending %s on either teardown', async work => {
+    for (const out of [false,true]) {
+      const {account,fetchMock,store} = harness(happy());
+      await account.signIn(params);
+      fetchMock.mockImplementationOnce(()=>new Promise<Response>(()=>{}));
+      const pending = work === 'save' ? account.helperRequest(save) : account.enroll().catch(()=>null);
+      await vi.waitFor(()=>expect(fetchMock).toHaveBeenCalledTimes(4));
+      if (out) await account.signOut();
+      else await account.forgetDevice('dev_1','https://app.rzn.ai');
+      expect(await pending).toEqual(work === 'save' ? {status:0} : null);
+      if (out) expect(store).toEqual({});
+      else expect(store[STORAGE_KEY]).toMatchObject({device:null,refresh_token:'REF1'});
+    }
+  });
+
+  it('queues enrollment behind a rotating save and rejects the old device retry', async () => {
+    let replacement = false;
+    const {account,advance,fetchMock,store,calls} = harness(happy({
+      '/v1/fleet/enroll': () => json(200,{device_id: replacement ? 'new' : 'dev_1',device_token:'new-secret'}),
+      '/api/indexes/reading/sources/main/items': () => json(401,{}),
+    }));
+    await account.signIn(params);
+    advance(3600_000);
+    let release!: (response:Response)=>void;
+    fetchMock.mockImplementationOnce(()=>new Promise<Response>(resolve=>release=resolve));
+    const saving = account.helperRequest(save);
+    await vi.waitFor(()=>expect(fetchMock).toHaveBeenCalledTimes(4));
+    replacement = true;
+    const enrolling = account.enroll();
+    release(json(200,{access_token:'ACC2',refresh_token:'REF2',expires_in:3600}));
+    await Promise.all([saving,enrolling]);
+    expect(store[STORAGE_KEY]).toMatchObject({refresh_token:'REF2',device:{device_id:'new'}});
+    expect(fetchMock.mock.calls.filter(([,init])=>new URLSearchParams(init.body).get('grant_type')==='refresh_token')).toHaveLength(1);
+    expect(calls.filter(c=>c.url.endsWith('/items')).length).toBeLessThanOrEqual(1);
+    expect((await account.helperRequest(save)).retired).toBe(true);
+  });
+
+  it('bounds body reads and interrupts refresh before waiting for remote sign-out', async () => {
+    const {account,fetchMock,advance,store} = harness(happy());
+    const stalled = () => new Response(new ReadableStream());
+    vi.useFakeTimers();
+    try {
+      fetchMock.mockResolvedValueOnce(stalled());
+      const expired = expect(account.signIn(params)).rejects.toThrow(/could not reach/);
+      await vi.advanceTimersByTimeAsync(15000);
+      await expired;
+      await account.signIn(params);
+      advance(3600_000);
+      fetchMock.mockResolvedValueOnce(stalled()).mockResolvedValueOnce(stalled());
+      const refresh = account.refresh().catch(()=>null);
+      await vi.advanceTimersByTimeAsync(0);
+      const out = account.signOut();
+      await vi.advanceTimersByTimeAsync(0);
+      expect(store).toEqual({});
+      await vi.advanceTimersByTimeAsync(15000);
+      await Promise.all([refresh,out]);
+      expect(fetchMock.mock.calls.at(-1)?.[0]).toMatch(/oauth\/revoke$/);
+    } finally { vi.useRealTimers(); }
+  });
+
+  it('signing out one profile leaves the other working', async () => {
+    const first = harness(happy()).account;
+    const second = harness(happy({'/v1/fleet/catalog': () => json(200, {workflows:[]})})).account;
+    await Promise.all([first.signIn(params), second.signIn(params)]);
+    await first.signOut();
+    expect(await first.helperRequest({...route,op:'catalog'})).toEqual({status:401});
+    expect(await second.helperRequest({...route,op:'catalog'})).toEqual({status:200,data:{workflows:[]}});
+  });
+
+  it('refuses enrollment metadata reflecting a credential', async () => {
+    const {account} = harness(happy({
+      '/v1/fleet/enroll': () => json(200,{device_id:'dev_1', device_token:'fld_secret', user_id:'ACC1'}),
+    }));
+    await expect(account.signIn(params)).rejects.toThrow('invalid enrollment identity');
+    expect((await account.state()).user_id).toBeNull();
+  });
+
+  it('only sends a repair from the original server, profile and enrollment', async () => {
+    const {account, calls} = harness(happy({'/v1/fleet/candidates': () => json(201,{candidate_id:'id'})}));
+    await account.signIn(params);
+    const proposal = {...route, op:'proposal', server:'https://app.rzn.ai', candidate:{reason:'fix'}};
+    for (const change of [{server:undefined},{server:'https://elsewhere.example'},{browser:'b'},{device:'old'}]) {
+      await account.helperRequest({...proposal,...change});
+    }
+    expect(calls).toHaveLength(3);
+    expect(await account.helperRequest(proposal)).toEqual({status:200,data:{candidate_id:'id'}});
+  });
+
+  it('rejects other profiles, replaced devices, arbitrary routes and page requests', async () => {
+    const {account,calls} = harness(happy());
+    await account.signIn(params);
+    for (const change of [{browser:'other'}, {device:'old'}, {op:'fetch'}, {index:'..'}]) {
+      expect((await account.helperRequest({...save,...change})).status).not.toBe(200);
+    }
+    const reply = await account.handleMessage({method:'rzn_account_request',params:save},
+      {id:'ext',url:'https://page.invalid/'},'ext','chrome-extension://ext/');
+    expect(reply.success).toBe(false);
+    expect(calls).toHaveLength(3);
   });
 });

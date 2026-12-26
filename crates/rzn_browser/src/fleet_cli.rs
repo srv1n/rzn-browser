@@ -1,27 +1,5 @@
-//! FLA-T-0005: operator-facing `rzn-browser fleet {enroll,status,disable}` CLI.
-//!
-//! These commands write and read `fleet_config.json` (the device identity the supervisor reads
-//! the workflow catalog with; it takes no job, see `supervisor_fleet`). The version-tagged config
-//! is written with 0600 permissions via `rzn_core::secure_files` and replaced
-//! atomically by renaming a temporary file.
-//!
-//! Config shape (shared contract with FLA-T-0003; one device per browser profile, spec 14.3):
-//! ```json
-//! {
-//!   "version": "rzn.fleet.device_config",
-//!   "server_url": "https://fleet.example.com",
-//!   "user_id": "usr_1",
-//!   "user_email": "me@example.com",
-//!   "poll_interval_seconds": 30,
-//!   "browsers": {"<browser_instance_id>": {"device_id": "dev_42", "device_token": "fld_...",
-//!                                          "name": "Air · Edge 1", "browser": "edge"}},
-//!   "device_id": "dev_7", "device_token": "fld_..."
-//! }
-//! ```
-//! The top-level `device_id`/`device_token` is a device not yet tied to a browser: one enrolled
-//! with a typed code, or the single device of a machine from before 2 Dec. The supervisor ties it
-//! to the first connected browser that has no device. `poll_interval_seconds` is omitted when the
-//! server did not pin one. The device token is never printed or logged.
+//! Fleet status comes from connected extensions. Legacy device files are
+//! removed on extension sign-in; the helper never signs in independently.
 
 use anyhow::{bail, Context, Result};
 use clap::{Args, Subcommand};
@@ -57,17 +35,16 @@ pub(crate) mod signin;
 
 #[derive(Subcommand, Debug)]
 pub enum FleetCommands {
-    /// Enroll this device with a one-time code, to keep its workflows in step with the server.
+    /// Retired: sign in on the extension Account page.
     /// Jobs run only in a browser signed in on the extension's Account page.
     Enroll(FleetEnrollArgs),
     /// Show this device's enrollment, and which browsers here take jobs or why not.
     Status(FleetStatusArgs),
-    /// Remove this device's local fleet enrollment.
+    /// Show where to stop workflows or sign out in the extension.
     Disable(FleetDisableArgs),
     /// Send your fixed copy of a workflow (a user fork) to the fleet as a repair candidate.
     Propose(FleetProposeArgs),
-    /// List user workflows that shadow a fleet or builtin version, with their diffs; moves a
-    /// fork the catalog already carries to the trash.
+    /// List user workflows that shadow a fleet or builtin version, with their diffs.
     Forks(FleetStatusArgs),
 }
 
@@ -105,14 +82,16 @@ pub struct FleetStatusArgs {
 
 #[derive(Args, Debug)]
 pub struct FleetDisableArgs {
-    /// Skip the interactive confirmation prompt.
+    /// Accepted for compatibility; no local file is removed.
     #[arg(long)]
     pub yes: bool,
 }
 
 pub async fn handle_fleet_commands(cmd: FleetCommands) -> Result<()> {
     match cmd {
-        FleetCommands::Enroll(args) => run_enroll(args).await,
+        FleetCommands::Enroll(_) => {
+            bail!("Sign in on the RZN extension Account page; the helper shares that sign-in")
+        }
         FleetCommands::Status(args) => run_status(args).await,
         FleetCommands::Disable(args) => run_disable(args).await,
         FleetCommands::Propose(args) => repair::run_propose(&args.workflow_id, &args.reason).await,
@@ -236,20 +215,6 @@ fn read_fleet_config(path: &Path) -> Result<Option<FleetDeviceConfig>> {
     }
 }
 
-/// `(server_url, device_token)` of one of this machine's devices, `None` when not enrolled.
-fn device_credentials() -> Result<Option<(String, String)>> {
-    Ok(read_fleet_config(&fleet_config_path())?
-        .and_then(|c| Some((c.server_url.clone(), c.any_device()?.1.to_string()))))
-}
-
-/// The machine's config for the supervisor; `None` (with a warning) when absent or unreadable.
-pub(crate) fn machine_config() -> Option<FleetDeviceConfig> {
-    read_fleet_config(&fleet_config_path())
-        .inspect_err(|err| tracing::warn!("fleet: ignoring {err:#}"))
-        .ok()
-        .flatten()
-}
-
 /// `<machine> · <browser> <n>`, e.g. `Air · Edge 2`, numbered past the machine's other browsers.
 pub(crate) fn browser_device_name(
     config: Option<&FleetDeviceConfig>,
@@ -312,107 +277,19 @@ fn remove_browser_device(path: &Path, browser_id: &str) -> Result<Option<Browser
     Ok(removed)
 }
 
-/// Delete the config; returns whether a file was actually removed (idempotent).
-fn delete_fleet_config(path: &Path) -> Result<bool> {
-    match std::fs::remove_file(path) {
-        Ok(()) => Ok(true),
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(false),
-        Err(err) => Err(err).with_context(|| format!("remove fleet config {}", path.display())),
-    }
-}
-
-/// `fleet.enroll`: with `browser` (`(browser_instance_id, kind)`) the code enrolls that browser,
-/// else the untied device.
-pub(crate) async fn enroll_from_rpc(
-    server: &str,
-    code: &str,
-    browser: Option<(&str, &str)>,
-) -> Result<Value> {
-    let server_url = normalize_fleet_server_url(server)?;
-    let config_path = fleet_config_path();
-    let device_name = match browser {
-        Some((id, kind)) => {
-            browser_device_name(read_fleet_config(&config_path)?.as_ref(), id, kind)
-        }
-        None => default_device_name(),
-    };
-    let request = FleetEnrollRequest {
-        code: code.to_string(),
-        device_name,
-        platform: device_platform(),
-        capabilities: device_capabilities(),
-        cli_version: cli_version(),
-        extension_version: detect_extension_version().await,
-    };
-    let config = perform_enroll(
-        &fleet_http_client()?,
-        &server_url,
-        &request,
-        &config_path,
-        false,
-        browser,
-    )
-    .await?;
-    // Start the catalog loop now with the new identity instead of on the next restart.
-    let loop_started = crate::supervisor_fleet::restart_fleet_loop().await;
-    let device_id = config.device_of(browser.map(|b| b.0));
-    Ok(
-        json!({"ok":true,"device_id":device_id,"user_id":config.user_id,"user_email":config.user_email,"server_url":config.server_url,"loop_started":loop_started}),
-    )
+fn operator_configured() -> bool {
+    std::env::var_os(FLEET_CONFIG_PATH_ENV).is_some()
 }
 
 pub(crate) fn unenroll_from_rpc() -> Result<Value> {
-    // Stop the loop first so it never polls again with the discarded token.
-    crate::supervisor_fleet::stop_fleet_loop("fleet unenrolled");
-    let removed = delete_fleet_config(&fleet_config_path())?;
-    Ok(json!({"ok":true,"removed":removed}))
+    anyhow::bail!("Open Account in the RZN extension and choose Stop taking workflows or Sign out.")
 }
 
 // ---------------------------------------------------------------------------
 // Enroll
 // ---------------------------------------------------------------------------
 
-async fn run_enroll(args: FleetEnrollArgs) -> Result<()> {
-    let server_url = normalize_fleet_server_url(&args.server)?;
-    let device_name = args.name.clone().unwrap_or_else(default_device_name);
-    let request = FleetEnrollRequest {
-        code: args.code.clone(),
-        device_name,
-        platform: device_platform(),
-        capabilities: device_capabilities(),
-        cli_version: cli_version(),
-        extension_version: detect_extension_version().await,
-    };
-    let config_path = fleet_config_path();
-    let config = perform_enroll(
-        &fleet_http_client()?,
-        &server_url,
-        &request,
-        &config_path,
-        args.force,
-        None,
-    )
-    .await?;
-
-    // Never print the device token.
-    println!("device_id={}", config.device_id);
-    println!("user_id={}", config.user_id);
-    println!("server={}", config.server_url);
-    println!("config written to {}", config_path.display());
-    if notify_supervisor_start().await {
-        println!("the helper keeps this machine's workflows in step with the server");
-    } else {
-        println!("supervisor not reachable; it will sync workflows the next time it starts");
-    }
-    println!("jobs run only in a browser signed in to RZN on the extension's Account page");
-    Ok(())
-}
-
-/// Core enroll: guard existing identity, POST the code, persist the config. With `browser`
-/// (`(browser_instance_id, kind)`) the device is that browser's, else the untied device.
-///
-/// Split from `run_enroll` so tests can drive it against a mock server without
-/// constructing the whole CLI arg surface or touching the local supervisor.
+#[cfg(test)]
 async fn perform_enroll(
     client: &reqwest::Client,
     server_url: &str,
@@ -571,49 +448,91 @@ async fn probe_jobs() -> JobsReport {
 }
 
 async fn run_status(args: FleetStatusArgs) -> Result<()> {
-    let config_path = fleet_config_path();
-    let config = read_fleet_config(&config_path)?.filter(|c| c.any_device().is_some());
     let jobs = probe_jobs().await;
-    let Some(config) = config else {
-        if args.json {
-            let mut report = serde_json::to_value(&jobs)?;
-            report["enrolled"] = json!(false);
-            println!("{}", serde_json::to_string_pretty(&report)?);
-        } else {
-            println!(
-                "helper not enrolled (no {} found): it does not update workflows for local runs",
-                config_path.display()
-            );
-            render_jobs_human(&jobs);
+    let mut reports = Vec::new();
+    for browser in &jobs.browsers {
+        let id = &browser.browser_instance_id;
+        let call = crate::supervisor::call(
+            crate::supervisor::SupervisorConfig { app_base: None },
+            "fleet.account",
+            json!({"browser_instance_id":id}),
+        );
+        let account = tokio::time::timeout(std::time::Duration::from_secs(38), call)
+            .await.ok().and_then(Result::ok)
+            .unwrap_or_else(|| json!({"notice":"Connect or update the desktop helper to see the extension account."}));
+        let single = JobsReport {
+            browsers: vec![browser.clone()],
+            jobs_note: None,
+        };
+        let mut row = serde_json::to_value(browser)?;
+        if !args.json {
+            println!("Browser {id}");
         }
-        return Ok(());
-    };
-
-    let client = fleet_http_client()?;
-    let token = config.any_device().map_or("", |d| d.1);
-    let self_result = fetch_device_self(&client, &config.server_url, token).await;
-    let server_reachable = self_result.is_ok();
-    if !server_reachable && !args.json {
-        eprintln!("warning: could not reach fleet server");
+        if let Some(note) = account["notice"].as_str() {
+            row["notice"] = json!(note);
+            if !args.json {
+                println!("{note}");
+            }
+        }
+        if account["signed_in"] == true {
+            let report = account_report(&account, single);
+            if !args.json {
+                render_status_human(&report);
+            }
+            let mut fields = serde_json::to_value(report)?;
+            fields.as_object_mut().unwrap().remove("browsers");
+            row.as_object_mut()
+                .unwrap()
+                .extend(fields.as_object().unwrap().clone());
+        } else {
+            row["enrolled"] = json!(false);
+            if row["notice"].is_null() {
+                row["notice"] = json!("Sign in on the RZN extension Account page.");
+                if !args.json {
+                    println!("Sign in on the RZN extension Account page.");
+                }
+            }
+            if !args.json {
+                render_jobs_human(&single);
+            }
+        }
+        reports.push(row);
     }
-    let device_self = self_result.ok();
+    if args.json {
+        let mut output = match reports.as_slice() {
+            [row] => row.clone(),
+            [] => json!({"enrolled":false,"jobs_note":jobs.jobs_note}),
+            _ => json!({}),
+        };
+        output["browsers"] = json!(reports);
+        println!("{}", serde_json::to_string_pretty(&output)?);
+    } else if reports.is_empty() {
+        render_jobs_human(&jobs);
+    }
+    Ok(())
+}
 
-    let loop_state = probe_fleet_loop_state().await;
-    let report = build_status_report(
+fn account_report(account: &Value, jobs: JobsReport) -> FleetStatusReport {
+    let text = |key: &str| account[key].as_str().unwrap_or_default().to_owned();
+    let config = FleetDeviceConfig {
+        device_id: text("device_id"),
+        user_id: text("user_id"),
+        server_url: text("server_url"),
+        user_email: account["user_email"].as_str().map(str::to_owned),
+        ..Default::default()
+    };
+    let device_self =
+        serde_json::from_value::<FleetDeviceSelf>(account["device_self"].clone()).ok();
+    let server_reachable = account["server_status"]
+        .as_u64()
+        .is_some_and(|code| code > 0);
+    build_status_report(
         &config,
         device_self.as_ref(),
         server_reachable,
-        loop_state,
+        account["loop_state"].clone(),
         jobs,
-    );
-
-    if args.json {
-        println!("{}", serde_json::to_string_pretty(&report)?);
-    } else {
-        render_status_human(&report);
-    }
-    // Graceful degradation: status always exits 0.
-    Ok(())
+    )
 }
 
 async fn fetch_device_self(
@@ -730,60 +649,13 @@ fn render_jobs_human(jobs: &JobsReport) {
 // Disable
 // ---------------------------------------------------------------------------
 
-async fn run_disable(args: FleetDisableArgs) -> Result<()> {
-    let config_path = fleet_config_path();
-    if !config_path.exists() {
-        println!("not enrolled (nothing to disable)");
-        return Ok(());
-    }
-    if !args.yes && !confirm("Disable fleet enrollment on this device and delete its config?")? {
-        println!("aborted");
-        return Ok(());
-    }
-
-    // Best effort: tell a running supervisor to stop the catalog loop.
-    notify_supervisor_disable().await;
-
-    let removed = delete_fleet_config(&config_path)?;
-    if removed {
-        println!("fleet enrollment removed ({})", config_path.display());
-    } else {
-        println!("not enrolled (nothing to disable)");
-    }
-    println!(
-        "note: this opts out locally only; an operator must revoke this device server-side in the dashboard/API"
-    );
-    Ok(())
-}
-
-fn confirm(prompt: &str) -> Result<bool> {
-    use std::io::Write;
-    print!("{prompt} [y/N] ");
-    std::io::stdout().flush().ok();
-    let mut line = String::new();
-    std::io::stdin()
-        .read_line(&mut line)
-        .context("read confirmation from stdin")?;
-    let answer = line.trim().to_ascii_lowercase();
-    Ok(answer == "y" || answer == "yes")
+async fn run_disable(_args: FleetDisableArgs) -> Result<()> {
+    unenroll_from_rpc().map(|_| ())
 }
 
 // ---------------------------------------------------------------------------
 // Local supervisor RPC (best effort — FLA-T-0003 provides the methods)
 // ---------------------------------------------------------------------------
-
-/// Query the supervisor's `fleet.status` RPC. Any failure (supervisor down or the
-/// method not yet registered) degrades to an `available: false` marker so the CLI
-/// keeps working before FLA-T-0003 lands.
-async fn probe_fleet_loop_state() -> Value {
-    let config = crate::supervisor::SupervisorConfig { app_base: None };
-    let future = crate::supervisor::call(config, "fleet.status", json!({}));
-    match tokio::time::timeout(SUPERVISOR_PROBE_TIMEOUT, future).await {
-        Ok(Ok(value)) => value,
-        Ok(Err(err)) => json!({ "available": false, "reason": describe_rpc_error(&err) }),
-        Err(_) => json!({ "available": false, "reason": "supervisor did not respond" }),
-    }
-}
 
 /// Ask a running supervisor to (re)start its fleet loop from the new config.
 async fn notify_supervisor_start() -> bool {
@@ -795,12 +667,6 @@ async fn notify_supervisor_start() -> bool {
     )
 }
 
-async fn notify_supervisor_disable() {
-    let config = crate::supervisor::SupervisorConfig { app_base: None };
-    let future = crate::supervisor::call(config, "fleet.disable", json!({}));
-    let _ = tokio::time::timeout(SUPERVISOR_PROBE_TIMEOUT, future).await;
-}
-
 /// Best-effort extension version the supervisor last saw; empty when unavailable.
 async fn detect_extension_version() -> String {
     let config = crate::supervisor::SupervisorConfig { app_base: None };
@@ -810,18 +676,6 @@ async fn detect_extension_version() -> String {
             .or_else(|| find_string_field(&value, "extension_build_signature"))
             .unwrap_or_default(),
         _ => String::new(),
-    }
-}
-
-fn describe_rpc_error(err: &anyhow::Error) -> String {
-    let text = err.to_string().to_ascii_lowercase();
-    if text.contains("-32601")
-        || text.contains("method not found")
-        || text.contains("unknown method")
-    {
-        "loop state unavailable (supervisor lacks fleet mode)".to_string()
-    } else {
-        "loop state unavailable (supervisor not running)".to_string()
     }
 }
 
@@ -1378,24 +1232,10 @@ mod tests {
         assert!(value.get("last_seen_at_ms").is_none());
     }
 
-    // A3: disable removes the config and is idempotent when not enrolled.
     #[test]
-    fn disable_deletes_config_and_is_idempotent() {
-        let dir = temp_dir("disable");
-        let path = dir.join(FLEET_CONFIG_FILENAME);
-        write_fleet_config(&path, &sample_config()).unwrap();
-
-        assert!(
-            delete_fleet_config(&path).unwrap(),
-            "first delete removes the file"
-        );
-        assert!(!path.exists());
-        assert!(
-            !delete_fleet_config(&path).unwrap(),
-            "second delete is a no-op (idempotent)"
-        );
-
-        let _ = std::fs::remove_dir_all(dir);
+    fn disable_directs_active_browsers_to_account() {
+        let message = unenroll_from_rpc().unwrap_err().to_string();
+        assert!(message.contains("Stop taking workflows") && message.contains("Sign out"));
     }
 
     // A1/A4: only loopback URLs can use HTTP.

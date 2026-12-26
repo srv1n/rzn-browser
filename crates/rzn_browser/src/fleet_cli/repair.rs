@@ -149,7 +149,16 @@ pub(crate) struct Proposals {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub(crate) struct Owner {
+    pub server_url: String,
+    pub browser_instance_id: String,
+    pub device_id: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub(crate) struct Proposal {
+    #[serde(default)]
+    pub owner: Option<Owner>,
     pub workflow_id: String,
     /// Content hash of the proposed manifest.
     pub fork_hash: String,
@@ -183,10 +192,14 @@ impl Proposals {
     }
 
     /// Queue `candidate`, replacing an unsent proposal of the same workflow.
-    fn queue(&mut self, candidate: FleetRepairCandidate, fork_hash: String) {
-        self.entries
-            .retain(|p| !(p.workflow_id == candidate.workflow_id && p.pending.is_some()));
+    fn queue(&mut self, candidate: FleetRepairCandidate, fork_hash: String, owner: Owner) {
+        self.entries.retain(|p| {
+            !(p.workflow_id == candidate.workflow_id
+                && p.pending.is_some()
+                && p.owner.as_ref().is_none_or(|o| o == &owner))
+        });
         self.entries.push(Proposal {
+            owner: Some(owner),
             workflow_id: candidate.workflow_id.clone(),
             fork_hash,
             candidate_id: None,
@@ -203,6 +216,9 @@ impl Proposals {
             .find(|p| p.workflow_id == fork.workflow_id && p.fork_hash == fork.hash)?;
         Some(match &p.candidate_id {
             Some(id) => format!("proposed as candidate {id}"),
+            None if p.owner.is_none() => {
+                "unbound proposal held; run fleet propose again".to_string()
+            }
             None => "proposal queued; sent with the next catalog read".to_string(),
         })
     }
@@ -212,28 +228,33 @@ impl Proposals {
 /// Returns the errors of the ones still queued.
 pub(crate) async fn send_pending<F, Fut>(path: &Path, post: F) -> Vec<String>
 where
-    F: Fn(FleetRepairCandidate) -> Fut,
+    F: Fn(Owner, FleetRepairCandidate) -> Fut,
     Fut: Future<Output = Result<FleetRepairCandidateAck, String>>,
 {
     let mut proposals = Proposals::load(path);
     let mut errors = Vec::new();
-    let mut changed = false;
-    for entry in proposals.entries.iter_mut() {
+    for index in 0..proposals.entries.len() {
+        let entry = &mut proposals.entries[index];
         let Some(candidate) = entry.pending.clone() else {
             continue;
         };
-        match post(candidate).await {
+        let Some(owner) = entry.owner.clone() else {
+            errors.push(format!(
+                "{}: unbound proposal held; run fleet propose again",
+                entry.workflow_id
+            ));
+            continue;
+        };
+        match post(owner, candidate).await {
             Ok(ack) => {
                 entry.candidate_id = Some(ack.candidate_id);
                 entry.pending = None;
-                changed = true;
+                if let Err(err) = proposals.save(path) {
+                    errors.push(format!("save {}: {err}", path.display()));
+                    break;
+                }
             }
             Err(err) => errors.push(format!("{}: {err}", entry.workflow_id)),
-        }
-    }
-    if changed {
-        if let Err(err) = proposals.save(path) {
-            errors.push(format!("save {}: {err}", path.display()));
         }
     }
     errors
@@ -250,30 +271,12 @@ pub(crate) async fn send_queued(app_base: &Path) -> Vec<String> {
     {
         return Vec::new();
     }
-    let (server_url, token) = match super::device_credentials() {
-        Ok(Some(credentials)) => credentials,
-        Ok(None) => return vec!["this device is not enrolled in a fleet".to_string()],
-        Err(err) => return vec![format!("{err:#}")],
-    };
-    let client = match super::fleet_http_client() {
-        Ok(client) => client,
-        Err(err) => return vec![format!("{err:#}")],
-    };
-    let url = format!("{}/v1/fleet/candidates", server_url.trim_end_matches('/'));
-    send_pending(&path, |candidate| {
-        let request = client.post(&url).bearer_auth(&token).json(&candidate);
-        async move {
-            let response = request.send().await.map_err(|e| e.to_string())?;
-            let status = response.status();
-            if !status.is_success() {
-                let body = response.text().await.unwrap_or_default();
-                return Err(format!("status {status}: {body}"));
-            }
-            response
-                .json::<FleetRepairCandidateAck>()
-                .await
-                .map_err(|e| e.to_string())
-        }
+    send_pending(&path, |owner, candidate| async move {
+        let reply = crate::supervisor_fleet::propose(owner, candidate)
+            .await
+            .map_err(|_| "connect the original signed-in browser to send a proposal".to_owned())?;
+        serde_json::from_value::<FleetRepairCandidateAck>(reply)
+            .map_err(|_| "proposal not acknowledged".to_owned())
     })
     .await
 }
@@ -371,22 +374,87 @@ pub(crate) async fn run_propose(workflow_id: &str, reason: &str) -> Result<()> {
         eprintln!("warning: {workflow_id} has no local run; the candidate carries none");
     }
     let candidate = build_candidate(&fork, reason, run)?;
-    let path = rzn_core::runtime_paths::default_app_base_dir().join(PROPOSALS_FILENAME);
-    let mut proposals = Proposals::load(&path);
-    proposals.queue(candidate, fork.hash.clone());
-    proposals
-        .save(&path)
-        .with_context(|| format!("save {}", path.display()))?;
-    let errors = send_queued(&rzn_core::runtime_paths::default_app_base_dir()).await;
-    let proposals = Proposals::load(&path);
-    match proposals.status_of(&fork) {
-        Some(status) if errors.is_empty() => println!("{workflow_id}: {status}"),
-        _ => println!(
-            "{workflow_id}: queued ({}); the supervisor sends it with its next catalog read",
-            errors.join("; ")
-        ),
+    let jobs = super::probe_jobs().await;
+    let [browser] = jobs.browsers.as_slice() else {
+        bail!("connect exactly one signed-in browser to propose a repair");
+    };
+    let account = crate::supervisor::call(
+        crate::supervisor::SupervisorConfig { app_base: None },
+        "account.status",
+        serde_json::json!({"browser_instance_id":browser.browser_instance_id}),
+    )
+    .await?;
+    if account["extension_account"] != true || account["signed_in"] != true {
+        bail!("sign in with the current extension to propose a repair");
     }
+    let owner: Owner = serde_json::from_value(account).context("missing repair account")?;
+    let reply = crate::supervisor::call(
+        crate::supervisor::SupervisorConfig { app_base: None },
+        "fleet.propose",
+        serde_json::json!({"owner":owner,"candidate":candidate}),
+    )
+    .await?;
+    println!(
+        "{workflow_id}: {}",
+        reply.as_str().context("missing proposal status")?
+    );
     Ok(())
+}
+
+// Only the supervisor enters this path, under the same lock as catalog delivery and tidy.
+pub(crate) async fn submit(app_base: &Path, params: &Value) -> Result<Value> {
+    let owner: Owner = serde_json::from_value(params["owner"].clone())?;
+    let candidate: FleetRepairCandidate = serde_json::from_value(params["candidate"].clone())?;
+    let current =
+        crate::supervisor_fleet::extension_status(Some(&owner.browser_instance_id), false).await;
+    if current["signed_in"] != true || serde_json::from_value::<Owner>(current)? != owner {
+        bail!("browser account changed; propose the repair again");
+    }
+    enqueue(app_base, owner, candidate, crate::supervisor_fleet::propose).await
+}
+
+async fn enqueue<F, Fut>(
+    app_base: &Path,
+    owner: Owner,
+    candidate: FleetRepairCandidate,
+    post: F,
+) -> Result<Value>
+where
+    F: FnOnce(Owner, FleetRepairCandidate) -> Fut,
+    Fut: Future<Output = Result<Value>>,
+{
+    let _guard = crate::supervisor_fleet::CATALOG_LOCK.lock().await;
+    let path = app_base.join(PROPOSALS_FILENAME);
+    let mut proposals = Proposals::load(&path);
+    // The server deduplicates this workflow by canonical manifest hash within the tenant.
+    let hash = manifest_content_hash(&candidate.manifest);
+    proposals.queue(candidate.clone(), hash, owner.clone());
+    if proposals
+        .entries
+        .iter()
+        .filter(|p| p.pending.is_some())
+        .count()
+        > 100
+    {
+        bail!("repair queue full; reconnect the original browser before proposing more repairs");
+    }
+    proposals.save(&path)?;
+    let result = post(owner, candidate)
+        .await
+        .and_then(|v| Ok(serde_json::from_value::<FleetRepairCandidateAck>(v)?));
+    let Ok(ack) = result else {
+        return Ok(Value::from(
+            "proposal queued; sent with the next catalog read",
+        ));
+    };
+    let entry = proposals.entries.last_mut().expect("just queued");
+    entry.pending = None;
+    entry.candidate_id = Some(ack.candidate_id.clone());
+    proposals.save(&path)?;
+    Ok(Value::from(format!(
+        "proposed as candidate {}",
+        ack.candidate_id
+    )))
 }
 
 // ---------------------------------------------------------------------------
@@ -493,16 +561,17 @@ pub(crate) fn tidy_after_pull(dirs: &Dirs, app_base: &Path) {
     }
 }
 
-/// `rzn-browser fleet forks`: tidy, then print each remaining shadowing fork with its diff.
+/// `rzn-browser fleet forks`: read only; print each remaining shadowing fork with its diff.
 pub(crate) fn run_forks(json: bool) -> Result<()> {
     let app_base = rzn_core::runtime_paths::default_app_base_dir();
     let proposals_path = app_base.join(PROPOSALS_FILENAME);
-    let report = tidy(
-        &Dirs::installed(),
-        &app_base.join(HELD_CATALOG_FILENAME),
-        &proposals_path,
-        now_ms(),
-    );
+    let report = Tidy {
+        kept: forks(&Dirs::installed())
+            .into_iter()
+            .filter(|f| f.base.is_some())
+            .collect(),
+        ..Tidy::default()
+    };
     let proposals = Proposals::load(&proposals_path);
     if json {
         let value = serde_json::json!({
@@ -634,6 +703,7 @@ mod tests {
         let fixed_hash = manifest_content_hash(&fixed);
         let mut queue = Proposals::default();
         queue.entries.push(Proposal {
+            owner: None,
             workflow_id: "s/fixed".into(),
             fork_hash: fixed_hash.clone(),
             candidate_id: Some("cand-1".into()),
@@ -669,6 +739,57 @@ mod tests {
         let _ = fs::remove_dir_all(root);
     }
 
+    #[tokio::test]
+    async fn enqueue_waits_for_delivery_and_each_ack_survives_interruption() {
+        let root = temp("overlap");
+        let path = root.join(PROPOSALS_FILENAME);
+        let owner = Owner {
+            server_url: "https://one.example".into(),
+            browser_instance_id: "a".into(),
+            device_id: "d".into(),
+        };
+        let candidate = |id: &str| FleetRepairCandidate {
+            workflow_id: id.into(),
+            manifest: smoke(id, "1"),
+            reason: "fix".into(),
+            base_hash: None,
+            last_run: None,
+        };
+        let mut queue = Proposals::default();
+        for id in ["s/a", "s/b"] {
+            queue.queue(candidate(id), id.into(), owner.clone());
+        }
+        queue.save(&path).unwrap();
+        let guard = crate::supervisor_fleet::CATALOG_LOCK.lock().await;
+        let pending = enqueue(&root, owner, candidate("s/c"), |_, _| async {
+            bail!("offline")
+        });
+        tokio::pin!(pending);
+        let delivery = send_pending(&path, |_, c| async move {
+            if c.workflow_id == "s/b" {
+                std::future::pending::<()>().await;
+            }
+            Ok(FleetRepairCandidateAck {
+                candidate_id: "ack".into(),
+                content_hash: "h".into(),
+                deduped: false,
+            })
+        });
+        tokio::select! {
+            biased;
+            _ = delivery => panic!("second delivery should be pending"),
+            _ = &mut pending => panic!("enqueue raced the catalog writer"),
+            _ = tokio::task::yield_now() => {}
+        }
+        drop(guard);
+        pending.await.unwrap();
+        let saved = Proposals::load(&path);
+        assert_eq!(saved.entries.len(), 3);
+        assert_eq!(saved.entries[0].candidate_id.as_deref(), Some("ack"));
+        assert!(saved.entries[1..].iter().all(|p| p.pending.is_some()));
+        let _ = fs::remove_dir_all(&root);
+    }
+
     /// A2: a proposal sends the fork's manifest, base hash, reason and last run; offline it
     /// stays queued and the next send (the supervisor's) delivers it.
     #[tokio::test]
@@ -693,15 +814,29 @@ mod tests {
 
         let path = root.join(PROPOSALS_FILENAME);
         let mut queue = Proposals::default();
-        queue.queue(candidate, fork.hash.clone());
+        let owner = Owner {
+            server_url: "https://one.example".into(),
+            browser_instance_id: "a".into(),
+            device_id: "d".into(),
+        };
+        queue.queue(candidate, fork.hash.clone(), owner.clone());
+        queue.entries[0].owner = None;
+        queue.save(&path).unwrap();
+        let held = send_pending(&path, |_, _| async { panic!("sent legacy proposal") }).await;
+        assert!(held[0].contains("held"));
+        queue.entries[0].owner = Some(owner.clone());
         queue.save(&path).unwrap();
 
-        let errors = send_pending(&path, |_| async { Err("connection refused".to_string()) }).await;
+        let errors = send_pending(&path, |_, _| async {
+            Err("connection refused".to_string())
+        })
+        .await;
         assert_eq!(errors, ["s/a: connection refused"]);
         assert!(Proposals::load(&path).entries[0].pending.is_some());
 
         let sent = Mutex::new(Vec::new());
-        let errors = send_pending(&path, |c| {
+        let errors = send_pending(&path, |bound, c| {
+            assert_eq!(bound, owner);
             sent.lock().unwrap().push(c.clone());
             async {
                 Ok(FleetRepairCandidateAck {
@@ -725,7 +860,7 @@ mod tests {
             Some("proposed as candidate cand-9")
         );
         // Nothing left to send.
-        let errors = send_pending(&path, |_| async { Err("unused".to_string()) }).await;
+        let errors = send_pending(&path, |_, _| async { Err("unused".to_string()) }).await;
         assert!(errors.is_empty());
         let _ = fs::remove_dir_all(root);
     }

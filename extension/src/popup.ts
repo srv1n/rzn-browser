@@ -3,7 +3,7 @@ import { RZN_STANDALONE_FIXTURE } from './buildInfo';
 import { siteOf } from './capture';
 import { rpc } from './ui/rpc';
 import { standaloneCall } from './dashboard/account/standalone';
-import { bindPopupActions, popupHtml, problemHtml, type Account, type OwnAccount, type PopupState, type Settings, type Snapshot } from './ui/popupView';
+import { bindPopupActions, popupHtml, problemHtml, type Account, type PopupState, type Settings, type Snapshot } from './ui/popupView';
 
 const app=document.querySelector<HTMLElement>('#app')!;
 let shown='';
@@ -17,8 +17,11 @@ function show(html:string,bind:()=>void){if(html===shown)return;const focused=(d
 export async function refresh(){
   if(refreshTimer)clearTimeout(refreshTimer);
   try{
-    const [snapshot,account,own,settings,{site,icon}]=await Promise.all([rpc<Snapshot>('status.snapshot'),rpc<Account>('account.status'),standaloneCall<OwnAccount>('account.status').catch(()=>null),rpc<Settings>('settings.get'),activeSite()]);
-    const state:PopupState={snapshot,account,own,settings,site,icon};
+    const [account,{site,icon}]=await Promise.all([standaloneCall<Account>('account.status'),activeSite()]);
+    const [snapshot,settings]=account.helper_access === 'ready'
+      ? await Promise.all([rpc<Snapshot>('status.snapshot').catch(()=>null),rpc<Settings>('settings.get').catch(()=>null)])
+      : [null,null];
+    const state:PopupState={snapshot,account,settings:settings??{},site,icon};
     show(popupHtml(state),()=>bindPopupActions(app,state,refresh));
   }catch(error){
     const retry=()=>app.querySelector('#retry')?.addEventListener('click',async()=>{await chrome.runtime.sendMessage({type:'RZN_WAKE_NATIVE',resetTerminal:true});await refresh();});
