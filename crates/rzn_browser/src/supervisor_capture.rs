@@ -132,49 +132,14 @@ impl Targets for SignedIn {
     }
 }
 
-/// Items waiting to be pushed; one key at most once (a later read of a page replaces the earlier).
-#[derive(Debug, Default)]
-pub(super) struct Batcher {
+const MAX_HELD: usize = 200;
+
+struct Batch {
+    id: u64,
+    owner: Owner,
     items: Vec<Value>,
-    first_at: Option<i64>,
-}
-
-impl Batcher {
-    /// Add one item; a full batch comes back to be sent.
-    pub(super) fn add(&mut self, item: Value, now: i64) -> Option<Vec<Value>> {
-        let key = item.get("key").cloned();
-        self.items.retain(|held| held.get("key") != key.as_ref());
-        self.items.push(item);
-        self.first_at.get_or_insert(now);
-        (self.items.len() >= BATCH_MAX_ITEMS).then(|| self.take())
-    }
-
-    /// The batch, when its first item has waited [`BATCH_MAX_AGE_MS`].
-    pub(super) fn due(&mut self, now: i64) -> Option<Vec<Value>> {
-        let first = self.first_at?;
-        (now - first >= BATCH_MAX_AGE_MS).then(|| self.take())
-    }
-
-    /// Everything waiting, now; `None` when empty.
-    pub(super) fn take_any(&mut self) -> Option<Vec<Value>> {
-        (!self.items.is_empty()).then(|| self.take())
-    }
-
-    /// Put a batch that could not be sent back in front; it is tried again one batch age after
-    /// `now` (a door that is down is asked once a minute).
-    fn put_back(&mut self, batch: Vec<Value>, now: i64) {
-        let mut items = batch;
-        let newer = std::mem::take(&mut self.items);
-        items.retain(|held| !newer.iter().any(|n| n.get("key") == held.get("key")));
-        items.extend(newer);
-        self.items = items;
-        self.first_at = Some(now);
-    }
-
-    fn take(&mut self) -> Vec<Value> {
-        self.first_at = None;
-        std::mem::take(&mut self.items)
-    }
+    due: i64,
+    sealed: bool,
 }
 
 /// What the push door answered.
@@ -204,6 +169,9 @@ impl Door for ExtensionDoor {
             }),
         )
         .await?;
+        if reply["retired"] == true {
+            return Ok(Pushed::Refused("browser enrollment ended".into()));
+        }
         save_outcome(reply["status"].as_u64().unwrap_or_default())
     }
 }
@@ -228,7 +196,10 @@ fn save_outcome(status: u64) -> Result<Pushed> {
 pub(super) struct Capture {
     dir: PathBuf,
     targets: Arc<dyn Targets>,
-    batch: StdMutex<HashMap<Owner, Batcher>>,
+    batch: StdMutex<Vec<Batch>>,
+    sending: tokio::sync::Mutex<()>,
+    lost: StdMutex<usize>,
+    next_id: std::sync::atomic::AtomicU64,
     /// When each page was last read, to skip a reload.
     recent: StdMutex<HashMap<(Owner, String), i64>>,
     /// The fingerprint of each item queued (its content without counts), to skip it unchanged.
@@ -274,7 +245,10 @@ impl Capture {
         Capture {
             dir: app_base.join("capture"),
             targets,
-            batch: StdMutex::new(HashMap::new()),
+            batch: StdMutex::new(Vec::new()),
+            sending: tokio::sync::Mutex::new(()),
+            lost: StdMutex::new(0),
+            next_id: Default::default(),
             recent: StdMutex::new(HashMap::new()),
             seen: StdMutex::new(HashMap::new()),
             accounts: StdMutex::new(HashMap::new()),
@@ -392,78 +366,105 @@ impl Capture {
         })
     }
 
-    /// Queue the items of one read; send the batch when it is full.
+    pub(super) fn lost(&self) -> usize {
+        *lock(&self.lost)
+    }
+
+    fn lost_batch(&self, n: usize, reason: &str) {
+        *lock(&self.lost) += n;
+        self.log(json!({"event":"batch_refused","items":n,"error":reason}));
+    }
+
     pub(super) async fn offer(&self, owner: &Owner, items: Vec<Value>, now: i64) {
-        let mut full = Vec::new();
-        {
-            let mut batches = lock(&self.batch);
-            let batch = batches.entry(owner.clone()).or_default();
-            for item in items {
-                if let Some(ready) = batch.add(item, now) {
-                    full.push(ready);
+        for item in items {
+            let full = {
+                let mut queue = lock(&self.batch);
+                let index = queue
+                    .iter()
+                    .rposition(|b| &b.owner == owner && !b.sealed)
+                    .unwrap_or_else(|| {
+                        queue.push(Batch {
+                            id: self
+                                .next_id
+                                .fetch_add(1, std::sync::atomic::Ordering::Relaxed),
+                            owner: owner.clone(),
+                            items: vec![],
+                            due: now + BATCH_MAX_AGE_MS,
+                            sealed: false,
+                        });
+                        queue.len() - 1
+                    });
+                let batch = &mut queue[index];
+                batch.items.retain(|old| old.get("key") != item.get("key"));
+                batch.items.push(item);
+                let full = batch.items.len() == BATCH_MAX_ITEMS;
+                if full {
+                    batch.sealed = true;
+                    batch.due = now;
+                }
+                if queue.iter().map(|b| b.items.len()).sum::<usize>() > MAX_HELD {
+                    self.lost_batch(queue.remove(0).items.len(), "save queue full");
+                }
+                full
+            };
+            if full {
+                self.tick(now, false).await;
+            }
+        }
+    }
+
+    /// Keep a failed batch sealed in its original position. A flush attempts it once.
+    pub(super) async fn tick(&self, now: i64, force: bool) -> usize {
+        let _sender = self.sending.lock().await;
+        let mut count = 0;
+        let due: Vec<_> = lock(&self.batch)
+            .iter()
+            .filter(|b| force || b.due <= now)
+            .map(|b| b.id)
+            .collect();
+        for id in due {
+            let batch = {
+                let mut queue = lock(&self.batch);
+                let Some(i) = queue.iter().position(|b| b.id == id) else {
+                    continue;
+                };
+                queue.remove(i)
+            };
+            let n = batch.items.len();
+            count += n;
+            let mut place = Value::Null;
+            let result = match self.targets.target(&batch.owner).await {
+                Ok(target) => {
+                    place = json!({"index_id":target.index_id,"source_key":target.source_key});
+                    self.door.push(&target, &batch.items).await
+                }
+                Err(error) => Err(error),
+            };
+            match result {
+                Ok(Pushed::Accepted(answer)) => {
+                    let keys: Vec<_> = batch.items.iter().filter_map(|i| i.get("key")).collect();
+                    self.log(json!({"event":"batch_sent","to":place,"items":n,"keys":keys,"job_id":answer.get("job_id")}));
+                }
+                Ok(Pushed::Refused(reason)) => self.lost_batch(n, &reason),
+                Err(_) => {
+                    self.log(json!({"event":"batch_held","to":place,"items":n}));
+                    let mut queue = lock(&self.batch);
+                    let pos = queue.partition_point(|b| b.id < id);
+                    queue.insert(
+                        pos,
+                        Batch {
+                            sealed: true,
+                            due: now + BATCH_MAX_AGE_MS,
+                            ..batch
+                        },
+                    );
+                    while queue.iter().map(|b| b.items.len()).sum::<usize>() > MAX_HELD {
+                        self.lost_batch(queue.remove(0).items.len(), "save queue full");
+                    }
                 }
             }
         }
-        for ready in full {
-            self.send(owner, ready, now).await;
-        }
-    }
-
-    /// Send the batch if it waited long enough (`force`: whatever is waiting).
-    pub(super) async fn tick(&self, now: i64, force: bool) -> usize {
-        let ready: Vec<_> = lock(&self.batch)
-            .iter_mut()
-            .filter_map(|(owner, batch)| {
-                let items = if force {
-                    batch.take_any()
-                } else {
-                    batch.due(now)
-                };
-                items.map(|items| (owner.clone(), items))
-            })
-            .collect();
-        let mut count = 0;
-        for (owner, items) in ready {
-            count += items.len();
-            self.send(&owner, items, now).await;
-        }
         count
-    }
-
-    async fn send(&self, owner: &Owner, batch: Vec<Value>, now: i64) {
-        let keys: Vec<Value> = batch.iter().filter_map(|i| i.get("key").cloned()).collect();
-        let target = match self.targets.target(owner).await {
-            Ok(target) => target,
-            Err(error) => {
-                self.log(json!({"event": "batch_held", "items": keys.len(), "error": format!("{error:#}")}));
-                lock(&self.batch)
-                    .entry(owner.clone())
-                    .or_default()
-                    .put_back(batch, now);
-                return;
-            }
-        };
-        let place = json!({"index_id": target.index_id, "source_key": target.source_key});
-        match self.door.push(&target, &batch).await {
-            Ok(Pushed::Accepted(answer)) => self.log(json!({
-                "event": "batch_sent", "to": place, "items": keys.len(), "keys": keys,
-                "job_id": answer.get("job_id"),
-            })),
-            Ok(Pushed::Refused(detail)) => self.log(json!({
-                "event": "batch_refused", "to": place, "items": keys.len(), "keys": keys,
-                "error": detail,
-            })),
-            Err(error) => {
-                self.log(json!({
-                    "event": "batch_held", "to": place, "items": keys.len(),
-                    "error": format!("{error:#}"),
-                }));
-                lock(&self.batch)
-                    .entry(owner.clone())
-                    .or_default()
-                    .put_back(batch, now);
-            }
-        }
     }
 
     /// Whether to read `url`: its site and reader, or why not (one `page_skipped` line each).
@@ -1165,10 +1166,7 @@ async fn dashboard_and_capture_use_whole_jobs_capture() {
         } else {
             assert!(job["options"].get("tab_ref").is_none());
             assert_eq!(job["manifest"], manifest);
-            assert_eq!(
-                lock(&state.capture.batch).values().next().unwrap().items,
-                vec![item.clone()]
-            );
+            assert_eq!(lock(&state.capture.batch)[0].items, vec![item.clone()]);
         }
         let run = json!({"version":RUN_RESULT_CONTRACT,"run_id":job["job_id"],
             "workflow_id":"x/open","status":"succeeded","output":item});

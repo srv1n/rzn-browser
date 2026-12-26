@@ -455,6 +455,10 @@ for (const pairing of ['current', 'accounts', 'older helper', 'older extension']
       expect(saves).toBe(1);
       const log = await fs.readFile(path.join(fx.appBase,'capture/activity.jsonl'),'utf8');
       expect(log).toContain('batch_held');
+      expect(log).toContain('browser enrollment ended');
+      const loss = await fx.context.newPage();
+      await loss.goto(fx.extensionOrigin+'popup.html');
+      await expect(loss.locator('[role=alert]')).toContainText('Saves lost since the helper started: 1');
       expect(secrets.test(log)).toBe(false);
       expect(exposed).toBe(false);
       await fx.assertPrivate();

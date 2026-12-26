@@ -34,14 +34,19 @@ fn retire_at(base: &Path, overridden: bool) -> Result<bool> {
         let bytes = std::fs::read(&path)?;
         let old = if path == config {
             serde_json::from_slice::<super::FleetDeviceConfig>(&bytes).is_ok_and(|c| {
-                c.version == super::FLEET_DEVICE_CONFIG_CONTRACT && !c.server_url.is_empty()
+                c.version == super::FLEET_DEVICE_CONFIG_CONTRACT
+                    && !c.server_url.is_empty()
                     && ((!c.device_id.is_empty() && !c.device_token.is_empty())
-                        || c.browsers.values().any(|d| !d.device_id.is_empty() && !d.device_token.is_empty()))
+                        || c.browsers
+                            .values()
+                            .any(|d| !d.device_id.is_empty() && !d.device_token.is_empty()))
             })
         } else {
             let data: Value = serde_json::from_slice(&bytes).unwrap_or_default();
             data["version"] == "rzn.account.session"
-                && data["refresh_token"].as_str().is_some_and(|v| !v.is_empty())
+                && data["refresh_token"]
+                    .as_str()
+                    .is_some_and(|v| !v.is_empty())
                 && data["server_url"].as_str().is_some_and(|v| !v.is_empty())
         };
         if !old {
@@ -86,7 +91,11 @@ fn retirement_requires_legacy_content_in_selected_app_base() {
     assert!(!retire_at(&dir, true).unwrap());
     assert!(!retire_at(&dir, false).unwrap());
     assert!(config.exists() && account.exists());
-    std::fs::write(&account, br#"{"version":"rzn.account.session","server_url":"https://x","refresh_token":"fake"}"#).unwrap();
+    std::fs::write(
+        &account,
+        br#"{"version":"rzn.account.session","server_url":"https://x","refresh_token":"fake"}"#,
+    )
+    .unwrap();
     assert!(!retire_at(&dir, false).unwrap());
     assert!(!account.exists() && config.exists());
     std::fs::write(&config, br#"{"version":"rzn.fleet.device_config","server_url":"https://x","device_id":"id","device_token":"fake"}"#).unwrap();

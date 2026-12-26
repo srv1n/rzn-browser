@@ -6,7 +6,7 @@ import { standaloneCall } from '../dashboard/account/standalone';
 import { loginWallsBanner } from '../dashboard/account/accounts';
 
 export type Snapshot = {
-  supervisor_version:string; native_host_connected:boolean; extension_connected:boolean; paused:boolean;
+  lost_saves?:number; supervisor_version:string; native_host_connected:boolean; extension_connected:boolean; paused:boolean;
   now_running:(Record<string, unknown> & { run_id?:string; workflow_id?:string })|null;
   fleet:Record<string, unknown>|null;
   recent_runs:unknown[]; flagged_workflows:number;
@@ -56,7 +56,9 @@ export function popupHtml(state:PopupState):string{
   const {account}=state;
   const loop=account.fleet?.state;
   const removed=loop==='stopped_revoked'||loop==='revoked';
-  if(!account.signed_in||removed)return signedOutHtml(removed);
+  const lost=state.snapshot?.lost_saves;
+  const warning=lost ? `<p role="alert">Saves lost since the helper started: ${esc(lost)}.</p>` : '';
+  if(!account.signed_in||removed)return signedOutHtml(removed)+warning;
   const who=account.user_email||account.user_id||'your account';
   const take=account.sources?.cloud===false && loop!=='stopped_dormant'?
     '<button class="primary wide" id="take-workflows">Take workflows</button><span id="workflow-error" role="alert" hidden></span>':'';
@@ -65,7 +67,7 @@ export function popupHtml(state:PopupState):string{
     state.snapshot?siteCard(state):'<p>Connect the desktop helper to save pages.</p>';
   const status=loop==='stopped_dormant'?'<span class="chip warn">Inactive</span>':'<span class="chip ok">Connected</span>';
   const server=(account.server_url||state.settings.server_url||DEFAULT_SERVER).replace(/\/+$/,'');
-  return `${header}<main><section class="account">${avatar(who)}<div class="account-text"><span class="label">Signed in as</span><span class="who" title="${esc(who)}">${esc(who)}</span></div>${status}</section>${take}${capture}${notices(state.snapshot,account)}<a class="button primary wide" id="open-rzn" href="${esc(server)}" target="_blank" rel="noopener">Open RZN</a></main>`;
+  return `${header}<main><section class="account">${avatar(who)}<div class="account-text"><span class="label">Signed in as</span><span class="who" title="${esc(who)}">${esc(who)}</span></div>${status}</section>${warning}${take}${capture}${notices(state.snapshot,account)}<a class="button primary wide" id="open-rzn" href="${esc(server)}" target="_blank" rel="noopener">Open RZN</a></main>`;
 }
 
 export function bindPopupActions(root:ParentNode,state:PopupState,refresh:()=>void|Promise<void>,call=rpc,own=standaloneCall):void{

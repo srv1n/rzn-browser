@@ -10,6 +10,7 @@ struct CountingDoor {
     calls: AtomicUsize,
     batches: StdMutex<Vec<Vec<Value>>>,
     fail: AtomicBool,
+    refuse: AtomicBool,
 }
 
 #[async_trait]
@@ -18,6 +19,9 @@ impl Door for CountingDoor {
         self.calls.fetch_add(1, Ordering::SeqCst);
         if self.fail.swap(false, Ordering::SeqCst) {
             return Err(anyhow!("door down"));
+        }
+        if self.refuse.swap(false, Ordering::SeqCst) {
+            return save_outcome(413);
         }
         lock(&self.batches).push(items.to_vec());
         Ok(Pushed::Accepted(json!({"job_id": "j1"})))
@@ -118,7 +122,7 @@ async fn a2_thirty_pages_make_at_most_two_push_calls() {
 }
 
 #[tokio::test]
-async fn a_failed_push_is_held_and_sent_with_the_next_batch() {
+async fn a_failed_push_is_never_merged_with_the_next_batch() {
     let dir = base();
     let door = Arc::new(CountingDoor::default());
     let capture = Capture::with_door(&dir, door.clone(), signed_in());
@@ -131,7 +135,7 @@ async fn a_failed_push_is_held_and_sent_with_the_next_batch() {
         lock(&door.batches).is_empty(),
         "the failed batch was not taken"
     );
-    // The same page read again replaces its held copy: one key, once.
+    // New reads form their own batch.
     capture
         .offer(
             &Owner::default(),
@@ -144,12 +148,40 @@ async fn a_failed_push_is_held_and_sent_with_the_next_batch() {
         0,
         "retried a minute later"
     );
-    assert_eq!(capture.tick(2 * BATCH_MAX_AGE_MS, false).await, 2);
+    assert_eq!(capture.tick(2 * BATCH_MAX_AGE_MS, false).await, 1);
+    assert_eq!(capture.tick(2 * BATCH_MAX_AGE_MS + 1, false).await, 2);
     let batches = lock(&door.batches).clone();
-    assert_eq!(batches.len(), 1);
-    assert_eq!(batches[0].len(), 2);
+    assert_eq!(batches.len(), 2);
+    assert_eq!(batches[0].len(), 1);
+    assert_eq!(batches[1].len(), 2);
     assert!(activity(&dir).iter().any(|e| e["event"] == "batch_held"));
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn outage_caps_held_items_and_size_refusal_only_discards_one_batch() {
+    let dir = base();
+    let door = Arc::new(CountingDoor::default());
+    let capture = Capture::with_door(&dir, door.clone(), signed_in());
+    for start in (0..225).step_by(25) {
+        door.fail.store(true, Ordering::SeqCst);
+        capture
+            .offer(
+                &Owner::default(),
+                (start..start + 25).map(page_item).collect(),
+                0,
+            )
+            .await;
+    }
+    assert_eq!(capture.lost(), 25);
+    assert_eq!(lock(&capture.batch)[0].items[0], page_item(25));
+    door.refuse.store(true, Ordering::SeqCst);
+    assert_eq!(capture.tick(1, true).await, 200);
+    assert_eq!(capture.lost(), 50);
+    assert_eq!(lock(&door.batches).len(), 7);
+    assert!(lock(&door.batches).iter().all(|b| b.len() == 25));
+    assert_eq!(lock(&door.batches)[0][0], page_item(50));
+    let _ = std::fs::remove_dir_all(dir);
 }
 
 #[tokio::test]
@@ -162,11 +194,7 @@ async fn no_target_holds_the_batch() {
         .await;
     capture.tick(0, true).await;
     assert_eq!(door.calls.load(Ordering::SeqCst), 0);
-    assert_eq!(
-        lock(&capture.batch)[&Owner::default()].items.len(),
-        1,
-        "still waiting"
-    );
+    assert_eq!(lock(&capture.batch)[0].items.len(), 1, "still waiting");
     let _ = std::fs::remove_dir_all(&dir);
 }
 

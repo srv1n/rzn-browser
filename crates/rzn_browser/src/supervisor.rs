@@ -2355,6 +2355,7 @@ impl SupervisorState {
                     self.has_extension_connection().await,
                     crate::supervisor_fleet::fleet_status_rpc(&json!({})),
                 )?;
+                snapshot["lost_saves"] = json!(self.capture.lost());
                 self.add_job_snapshot(&mut snapshot).await;
                 Ok(snapshot)
             }
