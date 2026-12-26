@@ -458,28 +458,70 @@ async fn probe_jobs() -> JobsReport {
 
 async fn run_status(args: FleetStatusArgs) -> Result<()> {
     let jobs = probe_jobs().await;
-    let call = crate::supervisor::call(
-        crate::supervisor::SupervisorConfig { app_base: None },
-        "fleet.account",
-        json!({}),
-    );
-    let account = tokio::time::timeout(std::time::Duration::from_secs(38),call).await.ok().and_then(Result::ok)
-        .unwrap_or_else(|| json!({"notice":"Connect or update the desktop helper to see the extension account."}));
-    if account["signed_in"] != true {
-        let note = account["notice"]
-            .as_str()
-            .unwrap_or("Sign in on the RZN extension Account page.");
-        if args.json {
-            let mut report = serde_json::to_value(&jobs)?;
-            report["enrolled"] = json!(false);
-            report["notice"] = json!(note);
-            println!("{}", serde_json::to_string_pretty(&report)?);
-        } else {
-            println!("{note}");
-            render_jobs_human(&jobs);
+    let mut reports = Vec::new();
+    for browser in &jobs.browsers {
+        let id = &browser.browser_instance_id;
+        let call = crate::supervisor::call(
+            crate::supervisor::SupervisorConfig { app_base: None },
+            "fleet.account",
+            json!({"browser_instance_id":id}),
+        );
+        let account = tokio::time::timeout(std::time::Duration::from_secs(38), call)
+            .await.ok().and_then(Result::ok)
+            .unwrap_or_else(|| json!({"notice":"Connect or update the desktop helper to see the extension account."}));
+        let single = JobsReport {
+            browsers: vec![browser.clone()],
+            jobs_note: None,
+        };
+        let mut row = serde_json::to_value(browser)?;
+        if !args.json {
+            println!("Browser {id}");
         }
-        return Ok(());
+        if let Some(note) = account["notice"].as_str() {
+            row["notice"] = json!(note);
+            if !args.json {
+                println!("{note}");
+            }
+        }
+        if account["signed_in"] == true {
+            let report = account_report(&account, single);
+            if !args.json {
+                render_status_human(&report);
+            }
+            let mut fields = serde_json::to_value(report)?;
+            fields.as_object_mut().unwrap().remove("browsers");
+            row.as_object_mut()
+                .unwrap()
+                .extend(fields.as_object().unwrap().clone());
+        } else {
+            row["enrolled"] = json!(false);
+            if row["notice"].is_null() {
+                row["notice"] = json!("Sign in on the RZN extension Account page.");
+                if !args.json {
+                    println!("Sign in on the RZN extension Account page.");
+                }
+            }
+            if !args.json {
+                render_jobs_human(&single);
+            }
+        }
+        reports.push(row);
     }
+    if args.json {
+        let mut output = match reports.as_slice() {
+            [row] => row.clone(),
+            [] => json!({"enrolled":false,"jobs_note":jobs.jobs_note}),
+            _ => json!({}),
+        };
+        output["browsers"] = json!(reports);
+        println!("{}", serde_json::to_string_pretty(&output)?);
+    } else if reports.is_empty() {
+        render_jobs_human(&jobs);
+    }
+    Ok(())
+}
+
+fn account_report(account: &Value, jobs: JobsReport) -> FleetStatusReport {
     let text = |key: &str| account[key].as_str().unwrap_or_default().to_owned();
     let config = FleetDeviceConfig {
         device_id: text("device_id"),
@@ -493,22 +535,13 @@ async fn run_status(args: FleetStatusArgs) -> Result<()> {
     let server_reachable = account["server_status"]
         .as_u64()
         .is_some_and(|code| code > 0);
-    let loop_state = probe_fleet_loop_state().await;
-    let report = build_status_report(
+    build_status_report(
         &config,
         device_self.as_ref(),
         server_reachable,
-        loop_state,
+        account["loop_state"].clone(),
         jobs,
-    );
-
-    if args.json {
-        println!("{}", serde_json::to_string_pretty(&report)?);
-    } else {
-        render_status_human(&report);
-    }
-    // Graceful degradation: status always exits 0.
-    Ok(())
+    )
 }
 
 async fn fetch_device_self(
@@ -666,19 +699,6 @@ fn confirm(prompt: &str) -> Result<bool> {
 // ---------------------------------------------------------------------------
 // Local supervisor RPC (best effort — FLA-T-0003 provides the methods)
 // ---------------------------------------------------------------------------
-
-/// Query the supervisor's `fleet.status` RPC. Any failure (supervisor down or the
-/// method not yet registered) degrades to an `available: false` marker so the CLI
-/// keeps working before FLA-T-0003 lands.
-async fn probe_fleet_loop_state() -> Value {
-    let config = crate::supervisor::SupervisorConfig { app_base: None };
-    let future = crate::supervisor::call(config, "fleet.status", json!({}));
-    match tokio::time::timeout(SUPERVISOR_PROBE_TIMEOUT, future).await {
-        Ok(Ok(value)) => value,
-        Ok(Err(err)) => json!({ "available": false, "reason": describe_rpc_error(&err) }),
-        Err(_) => json!({ "available": false, "reason": "supervisor did not respond" }),
-    }
-}
 
 /// Ask a running supervisor to (re)start its fleet loop from the new config.
 async fn notify_supervisor_start() -> bool {

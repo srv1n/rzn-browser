@@ -70,7 +70,10 @@ async fn status(browser: &ConnectedBrowser) -> Option<Value> {
     if data["signed_in"] == true {
         match crate::fleet_cli::signin::retire_legacy() {
             Ok(true) => (),
-            Ok(false) => data["notice"] = json!("RZN_FLEET_CONFIG_PATH is set. Retire the old helper files manually."),
+            Ok(false) => {
+                data["notice"] =
+                    json!("RZN_FLEET_CONFIG_PATH is set. Retire the old helper files manually.")
+            }
             Err(_) => data["notice"] = json!("Could not retire old helper credentials."),
         }
     }
@@ -109,29 +112,31 @@ pub(crate) async fn extension_status(id: Option<&str>, probe: bool) -> Value {
                 view["device_self"] = reply["data"].clone();
             }
         }
+        view["browser_instance_id"] = json!(browser.id);
+        view["loop_state"] = FLEET_RUNTIME
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get(&browser.id)
+            .filter(|rt| view["device_id"] == rt.device_id)
+            .map(|rt| rt.shared.status_json())
+            .unwrap_or_else(|| json!({"state":"disabled"}));
         return view;
     }
     result
 }
 
-/// Machine-wide proposals have no implicit choice between multiple profiles.
+/// Never choose a replacement browser for an offline proposal.
 pub(crate) async fn propose(
+    owner: crate::fleet_cli::repair::Owner,
     candidate: rzn_contracts::fleet::FleetRepairCandidate,
 ) -> Result<Value> {
-    let state = supervisor().ok_or_else(|| anyhow!("not connected"))?;
-    let browsers = connected_browsers(&state).await;
-    let [browser] = browsers.as_slice() else {
-        return Err(anyhow!("select one browser"));
-    };
-    let view = status(browser).await.ok_or_else(|| anyhow!("no account"))?;
-    if view["signed_in"] != true {
-        return Err(anyhow!("signed out"));
-    }
     let reply = request(
-        &browser.id,
-        json!({"op":"proposal","device":view["device_id"],"candidate":candidate}),
-    )
-    .await?;
+        &owner.browser_instance_id,
+        json!({"op":"proposal","server":owner.server_url,"device":owner.device_id,"candidate":candidate}),
+    ).await?;
+    if reply["status"] != 200 {
+        return Err(anyhow!("proposal not acknowledged"));
+    }
     Ok(reply["data"].clone())
 }
 

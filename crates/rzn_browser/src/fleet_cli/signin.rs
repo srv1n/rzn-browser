@@ -12,7 +12,10 @@ pub(crate) fn browser_param(params: &Value) -> Option<&str> {
 }
 
 pub(crate) fn retire_legacy() -> Result<bool> {
-    retire_at(&super::default_app_base_dir(), std::env::var_os(super::FLEET_CONFIG_PATH_ENV).is_some())
+    retire_at(
+        &super::default_app_base_dir(),
+        std::env::var_os(super::FLEET_CONFIG_PATH_ENV).is_some(),
+    )
 }
 
 fn retire_at(base: &Path, overridden: bool) -> Result<bool> {

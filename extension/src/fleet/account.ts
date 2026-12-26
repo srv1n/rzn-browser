@@ -378,6 +378,7 @@ export function createFleetAccount(overrides: Partial<AccountDeps> = {}) {
         case 'catalog': path = '/v1/fleet/catalog'; break;
         case 'manifest': path = '/v1/fleet/workflows/' + segment(input.workflow) + '/' + segment(input.hash); break;
         case 'proposal':
+          if (input.server !== stored.server_url) return {status: 403};
           path = '/v1/fleet/candidates';
           body = JSON.stringify(input.candidate);
           if (!body) return {status: 400};
@@ -393,7 +394,8 @@ export function createFleetAccount(overrides: Partial<AccountDeps> = {}) {
           break;
         default: return {status: 400};
       }
-      if ((await read())?.device?.device_id !== input.device) return {status: 401};
+      const current = await read();
+      if (current?.device?.device_id !== input.device || current?.server_url !== stored.server_url) return {status: 401};
       const response = await d.fetch(stored.server_url + path, {
         method: body ? 'POST' : 'GET', credentials: 'omit', redirect: 'error',
         headers: {authorization: 'Bearer ' + bearer, ...(body && {'content-type': 'application/json'})},

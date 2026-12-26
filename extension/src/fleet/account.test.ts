@@ -271,6 +271,17 @@ describe('extension-owned helper access', () => {
     expect((await account.state()).user_id).toBeNull();
   });
 
+  it('only sends a repair from the original server, profile and enrollment', async () => {
+    const {account, calls} = harness(happy({'/v1/fleet/candidates': () => json(201,{candidate_id:'id'})}));
+    await account.signIn(params);
+    const proposal = {...route, op:'proposal', server:'https://app.rzn.ai', candidate:{reason:'fix'}};
+    for (const change of [{server:undefined},{server:'https://elsewhere.example'},{browser:'b'},{device:'old'}]) {
+      await account.helperRequest({...proposal,...change});
+    }
+    expect(calls).toHaveLength(3);
+    expect(await account.helperRequest(proposal)).toEqual({status:200,data:{candidate_id:'id'}});
+  });
+
   it('rejects other profiles, replaced devices, arbitrary routes and page requests', async () => {
     const {account,calls} = harness(happy());
     await account.signIn(params);
