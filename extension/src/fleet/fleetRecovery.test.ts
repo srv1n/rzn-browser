@@ -291,7 +291,7 @@ it('a job waiting for its site does not start once the session ended, the device
 
 it('a job whose result the server accepted never runs again, however late the lease and through restarts', async () => {
   const minutes = 60_000;
-  for (const after of [3 * minutes, 7 * 60 * minutes, 23 * 60 * minutes]) for (const how of [{}, {restart: true}, {browserRestart: true}]) {
+  for (const after of [3 * minutes, 7 * 60 * minutes, 47 * 60 * minutes]) for (const how of [{}, {restart: true}, {browserRestart: true}]) {
     for (const [first, effects] of [[{status: 'succeeded'}, ['read_only']], [{status: 'succeeded'}, ['external_write']], [{status: 'failed'}, ['external_write']]] as const) {
       runWithStep.mockReset().mockResolvedValue(success);
       const {posts} = await handedOutAgain(first, [...effects], {after, ...how});

@@ -18,10 +18,10 @@ const RECONNECT_MS = 2 * 60_000;
 /**
  * How long an ended server job is remembered. The server deletes a job whose final result it accepted
  * (backend `crates/rzn-fleet/src/routes/results.rs`, "DELETE FROM fleet_jobs"), and hands any other out
- * only until `queue_expires_at` (`routes/poll.rs`), which is 6 h after the submit unless the caller asks
- * for more (`submit.rs`, DEFAULT_QUEUE_TTL_MS). A day leaves room for that.
+ * only until `queue_expires_at` (`routes/poll.rs`): 6 h after the submit by default (`submit.rs`,
+ * DEFAULT_QUEUE_TTL_MS), a day for the longest, the daily canary (`release.rs`). Twice that here.
  */
-export const FINISHED_MS = 24 * 60 * 60_000;
+const FINISHED_MS = 48 * 60 * 60_000;
 const FINISHED = 'fleet.finishedJobs';
 /** `again`: a read that ended without a result, so a later lease than `leaseMs` may run it once more. */
 interface Finished { until: number; leaseMs: number; again: boolean }
