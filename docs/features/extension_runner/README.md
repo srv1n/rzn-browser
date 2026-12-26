@@ -251,11 +251,20 @@ of the script's text. The page's policy does not govern those. Local jobs still 
 
 - A server job whose script the extension has no copy of is refused: "A managed read cannot attach the
   debugger, and this extension has no copy of the script. Update the RZN extension."
+- Each copy knows the workflows it was packed for, their arguments and the site. It runs for no other
+  workflow or argument and does nothing on another site. `extension/src/serverScript.ts` decides.
+- A script without a CDP flag runs as the catalog's text (Sarav, 26 Dec 2026), so a broken site can be
+  repaired without an extension release. Packed or text, it goes into the exact document that was
+  checked for the job's site; a page that changed meanwhile refuses it.
+- The debugger is refused where it attaches (`extension/src/cdp/attach.ts`), for every step kind, in a
+  tab opened for a server job, an account Check or a test run on the Activity page. The mark stays
+  until the tab is closed.
 - So a changed script in a live LinkedIn workflow, or in `x/whoami`, needs an extension release first,
   then the catalog.
 - Before a workflow goes live: add its id to `live-workflows.json` and give it a page in
   `extension/tests/fixtures/liveSites.ts`. `src/runner/liveCatalog.test.ts` names any workflow a server
-  job would refuse. The publisher in the backend repo does not run this check.
+  job would refuse. The publisher in the backend repo does not run this check: run
+  `make check-live-workflows` by hand (`docs/system/release.md`, "Publish the workflow catalog").
 - Proven on fixture pages with LinkedIn's signed-in policy. Not yet confirmed on the live site.
 
 Not used: `chrome.userScripts.execute` (Chrome 135 and later) runs a code string under a policy the

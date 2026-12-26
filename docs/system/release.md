@@ -62,6 +62,33 @@ check fails, inspect the changed files. Do not reset them without approval.
 Plugin build and verify targets have recipes. Plugin publish targets do not.
 Do not document them as working publish commands.
 
+## Publish the workflow catalog
+
+The catalog on the server is published from the backend repo, apart from the extension. Three rules:
+
+1. **Before every catalog publish, run the check by hand:**
+
+   ```sh
+   make check-live-workflows
+   ```
+
+   It fails for a workflow in `extension/live-workflows.json` that a server job would refuse, and for a
+   click, form submit, sent event or request in its scripts that nobody has looked at. It lists each
+   with workflow, step and line. Look at it, then record it with its reason in
+   `extension/live-workflows-reviewed.json`. A record belongs to the hash of the script, so a changed
+   script is looked at again. The check searches the text: it does not see a hidden call. The
+   publisher does not run it, and the server's own check (backend BFL-T-0057) is not there yet.
+2. **A changed packed script needs the extension release first, then the catalog publish.** Packed are
+   the scripts with a CDP flag: today in `linkedin/open`, `linkedin/posts`, `linkedin/whoami` and
+   `x/whoami`. The same holds for their arguments, parameters and ids. In the other order server jobs
+   and the account Check are refused until the browsers have the new extension. Every other script can
+   be repaired in the catalog alone.
+3. **What starts an extension release:** a change on `origin/main` under `RELEASE_SOURCE_PATHS` in
+   `extension/scripts/release.ts`: `extension/` without its tests, `crates/rzn_runner/`, the packed
+   workflow files, the whoami workflows compiled into the runner, and `workflows/*/policies/`. The
+   release job (`scripts/auto_release_extension.sh`) runs from an installed copy: a changed script
+   takes effect only after `make install-auto-release`.
+
 ## Proof
 
 Report these gates separately:

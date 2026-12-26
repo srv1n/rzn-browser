@@ -215,6 +215,8 @@ the draft or review step unless the operator approved the final action. Read
 
 ## Submit
 
+Before a workflow goes to the live catalog, follow [Publish the workflow catalog](release.md#publish-the-workflow-catalog).
+
 Include the workflow JSON, pack documentation when needed, a focused check or
 smoke result, the browser and login state used, and the input class. Do not
 include page content, credentials, or private account data.
