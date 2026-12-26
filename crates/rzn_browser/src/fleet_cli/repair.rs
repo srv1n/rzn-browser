@@ -787,7 +787,7 @@ mod tests {
         assert_eq!(saved.entries.len(), 3);
         assert_eq!(saved.entries[0].candidate_id.as_deref(), Some("ack"));
         assert!(saved.entries[1..].iter().all(|p| p.pending.is_some()));
-        let _ = fs::remove_dir_all(root);
+        let _ = fs::remove_dir_all(&root);
     }
 
     /// A2: a proposal sends the fork's manifest, base hash, reason and last run; offline it
