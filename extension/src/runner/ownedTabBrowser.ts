@@ -144,7 +144,8 @@ export function installOwnedWorkflowTabs(
         if (needsRendering(job.site)) await keepRendered(tab.id);
       } else {
         refuseDebugger(tab.id);
-        if (job) await jobs?.opened(tab.id, job.site);
+        // Not awaited: a redirect that lands before the caller knows the tab would be missed.
+        if (job) void jobs?.opened(tab.id, job.site);
       }
       return tab;
     } : dedicated ? async url => {

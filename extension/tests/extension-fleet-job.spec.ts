@@ -260,7 +260,18 @@ async function stopWorkers(page: Page) {
 test('a read that failed runs again when the server hands it out again; one that succeeded does not', async () => {
   const visits = () => sitesSeen.filter((url) => url.startsWith('old.reddit.com/r/Flaky/')).length;
   const again = () => postedFor('job_again', { subreddit: 'Flaky', limit: 25 });
-  expect(await again()).toMatchObject({ status: 'failed' });
+  // The first page redirects to a sign-in. Noting the job's tab must not hold up the watch for that.
+  await worker.evaluate(() => {
+    const set = chrome.storage.session.set.bind(chrome.storage.session);
+    (chrome.storage.session as any).set = async (items: object) => {
+      if ('rzn_server_job_tabs_v1' in items) await new Promise((r) => setTimeout(r, 1000));
+      return set(items);
+    };
+    (globalThis as any).__restoreSet = () => { (chrome.storage.session as any).set = set; };
+  });
+  const refused = await again();
+  await worker.evaluate(() => (globalThis as any).__restoreSet());
+  expect(refused).toMatchObject({ status: 'failed', run_result: { failure_summary: { error_class: 'auth_wall' } } });
   const first = visits();
   expect(first).toBeGreaterThan(0);
   expect(await again()).toMatchObject({ status: 'succeeded' });
@@ -361,11 +372,11 @@ test.describe('the live catalog', () => {
     for (const id of ['linkedin/whoami', 'reddit/whoami']) {
       await replacePage();
       expect((await run(id)).status, id).toBe('failed');
-      expect(await worker.evaluate(() => (globalThis as any).__replaced), id).toMatch(/^No document with id/i);
+      await expect.poll(() => worker.evaluate(() => String((globalThis as any).__replaced)), { message: id }).toMatch(/^No document with id/i);
     }
     await replacePage();
     expect((await account('account.check_site', { system: 'linkedin' })).result?.result).not.toBe('signed_in');
-    expect(await worker.evaluate(() => (globalThis as any).__replaced)).toMatch(/^No document with id/i);
+    await expect.poll(() => worker.evaluate(() => String((globalThis as any).__replaced))).toMatch(/^No document with id/i);
   });
 
   test('a changed revision cannot take a packed script to another site, workflow or argument', async () => {
