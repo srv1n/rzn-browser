@@ -48,6 +48,9 @@ export const LISTING_HASH = createHash('sha256').update(JSON.stringify(canonical
 /** The live catalog's manifests from this checkout (`live-workflows.json`), by workflow id. */
 export const LIVE = Object.fromEntries(readWorkflows(liveWorkflowIds).map(({ manifest }) =>
   [manifest.id as string, { manifest, hash: createHash('sha256').update(JSON.stringify(canonical(manifest))).digest('hex') }]));
+/** Not live, and the one workflow that may open any site. */
+export const ARTICLE = readWorkflows(['web/article']).map(({ manifest }) =>
+  ({ manifest, hash: createHash('sha256').update(JSON.stringify(canonical(manifest))).digest('hex') }))[0];
 /** A revision of a live workflow: `edit` changes a copy of the manifest. */
 function revision(id: string, edit: (manifest: any) => void) {
   const manifest = structuredClone(LIVE[id].manifest);
@@ -93,7 +96,7 @@ export const DEBUGGER_STEPS = {
 };
 const listed = Object.values(LIVE).filter(({ manifest }) => manifest.id !== 'reddit/listing');
 /** Only a job names the refused revisions: the catalog's own list never does, so nothing else runs them. */
-const others = [...listed, ...Object.values(REFUSED), ...Object.values(DEBUGGER_STEPS)];
+const others = [...listed, ARTICLE, ...Object.values(REFUSED), ...Object.values(DEBUGGER_STEPS)];
 
 type Post = { path: string; auth: string | undefined; body: any };
 

@@ -58,13 +58,22 @@ function validateTabScope(manifest: ResolvedWholeJob['manifest']): void {
 /** The hosts a workflow declares in the scopes of its manifest. */
 function declaredHosts(manifest: ResolvedWholeJob['manifest']): string[] {
   const effects = Array.isArray(manifest.side_effects) ? manifest.side_effects as { scopes?: unknown }[] : [];
-  return effects.flatMap(effect => Array.isArray(effect?.scopes) ? effect.scopes : []).filter(scope => typeof scope === 'string' && scope);
+  const scopes = effects.flatMap(effect => Array.isArray(effect?.scopes) ? effect.scopes : []);
+  return [...new Set(scopes.filter(scope => typeof scope === 'string' && scope))];
 }
 
+/** A site's name: no IP address and none of the names of this computer or its network. */
+function publicName(host: string): boolean {
+  return /\.[a-z][a-z0-9-]*$/.test(host) && !/\.(localhost|local|internal|lan|home\.arpa)$/.test(host);
+}
+
+/** `hosts` are scopes: a host stands for itself and what is under it, `*` for any public https site, and
+ * a word without a dot ("local_output") for no site. */
 function onHosts(url: unknown, hosts: string[]): boolean {
   if (typeof url !== 'string' || !URL.canParse(url)) return false;
   const { protocol, hostname } = new URL(url);
-  return protocol === 'https:' && hosts.some(host => hostname === host || hostname.endsWith('.' + host));
+  const at = hostname.replace(/\.$/, '');
+  return protocol === 'https:' && hosts.some(host => host === '*' ? publicName(at) : host.includes('.') && (at === host || at.endsWith('.' + host)));
 }
 
 /**
@@ -85,7 +94,7 @@ export function siteAccess(manifest: ResolvedWholeJob['manifest'], site: string,
         // which has the same signed-in session, so the mark is dropped and the person's tab stays theirs.
         if (session && payload?.use_current_tab === true) payload = { ...payload, use_current_tab: false };
         if ((session || hosts.length) && ['navigate_to_url', 'open_new_tab'].includes(payload?.step?.type) && !onHosts(payload.step.url, hosts)) {
-          throw new JobConsumerError('outside_grant', `outside_grant: this workflow opens only ${hosts.join(', ') || 'the site it declares, and it declares none'}`);
+          throw new JobConsumerError('outside_grant', `outside_grant: this workflow opens only ${hosts.map(host => host === '*' ? 'any public https site' : host).join(', ') || 'the site it declares, and it declares none'}`);
         }
       }
       if (selectsTab(payload) || selectsTab(payload?.step) || payload?.step?.type === 'switch_to_tab' ||

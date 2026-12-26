@@ -6,11 +6,11 @@ import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import { liveScripts, reviewed, scriptHits, unread } from '../../liveScriptHits';
 import { liveWorkflowIds, readWorkflows } from '../../packagedScriptsBuild';
 import { LIVE_JOBS } from '../../tests/fixtures/liveSites';
+import { stepRefusal } from '../../tests/fixtures/stepRefusal';
 import { MemoryCatalogStorage, MemoryKeyValueStore } from '../fleet/catalog';
 import { manifestContentHash, onlyReads } from '../fleet/contract';
 import { createJobGate } from '../fleet/gate';
 import { createSiteQueue } from '../fleet/queue';
-import { serverScript } from '../serverScript';
 import { createFleetConsumer } from './fleetConsumer';
 
 beforeEach(() => {
@@ -19,13 +19,6 @@ beforeEach(() => {
   vi.stubGlobal('fetch', async () => new Response(bytes, { headers: { 'content-type': 'application/wasm' } }));
 });
 afterEach(() => { vi.unstubAllGlobals(); });
-
-/** What a server job may not ask of a step: the debugger, by any of its names. */
-async function refusal(workflow: string, step: any): Promise<string | undefined> {
-  if (step.use_cdp === true || step.backend === 'cdp' || step.execution_backend === 'cdp' ||
-      ['take_screenshot', 'type_text', 'press_key', 'press_special_key', 'upload_file'].includes(step.type)) return `${step.type} uses the debugger`;
-  if (typeof step.script === 'string') return serverScript(step, workflow, step.use_cdp_eval === true).then(() => undefined, error => error.message);
-}
 
 for (const id of liveWorkflowIds) it(`${id} passes the checks of a server job`, { timeout: 60_000 }, async () => {
   const [{ manifest }] = readWorkflows([id]);
@@ -55,7 +48,7 @@ for (const id of liveWorkflowIds) it(`${id} passes the checks of a server job`, 
   // A refused step never gets here. The pages, not this test, decide what the scripts return.
   const scripts = manifest.steps.map((step: any) => step.action.inputs?.script).filter(Boolean);
   expect(steps.map(step => step.script).filter(Boolean), JSON.stringify(run_result.error)).toEqual(scripts);
-  expect((await Promise.all(steps.map(step => refusal(id, step)))).filter(Boolean)).toEqual([]);
+  expect((await Promise.all(steps.map(step => stepRefusal(id, step)))).filter(Boolean)).toEqual([]);
 });
 
 it('every script of the live workflows has been read as it is now', () => {

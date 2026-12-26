@@ -11,7 +11,7 @@ import { attachWorker, startNativeJobs } from './fixtures/nativeJobs';
 // extension-runner-spike.spec.ts. The browser is signed in by seeding the account record the
 // extension keeps after a real sign-in (fleet/account.ts), so no OAuth runs here.
 import { chromium, test, expect, type BrowserContext, type Page, type Worker } from '@playwright/test';
-import { CHECK_IN_ALARM, FakeFleet, CUT_HASH, SEARCH_HASH, LISTING_HASH, LISTING_HTML, DEBUGGER_STEPS, LIVE, REFUSED } from './fixtures/fake-reddit-fleet';
+import { CHECK_IN_ALARM, FakeFleet, CUT_HASH, SEARCH_HASH, LISTING_HASH, LISTING_HTML, ARTICLE, DEBUGGER_STEPS, LIVE, REFUSED } from './fixtures/fake-reddit-fleet';
 import { answerLiveSite, LIVE_HOSTS, LIVE_JOBS } from './fixtures/liveSites';
 import { execFileSync } from 'child_process';
 import fs from 'fs';
@@ -41,6 +41,10 @@ async function startRedditFixture(dir: string): Promise<number> {
   fixture = https.createServer({ key: fs.readFileSync(key), cert: fs.readFileSync(cert) }, (req, res) => {
     sitesSeen.push(req.headers.host + (req.url ?? ''));
     if (answerLiveSite(req, res)) return;
+    if (req.headers.host === 'arxiv.org' && req.url === '/article') {
+      res.writeHead(200, {'Content-Type': 'text/html'}).end(`<!doctype html><html><head><title>Fixture</title></head><body><article><h1>Fixture</h1>${'<p>Words of the fixture article, long enough to be a paragraph of its own.</p>'.repeat(30)}</article></body></html>`);
+      return;
+    }
     if (req.headers.host === 'arxiv.org') {
       res.writeHead(200, {'Content-Type': 'text/html'}).end(arxivHtml('fixture query'));
       return;
@@ -384,20 +388,42 @@ test.describe('the live catalog', () => {
     expect((await run(LIVE_JOBS['x/open'].params.url as string)).result.entry).toMatchObject({ status: 'succeeded' });
   });
 
-  test('a tab the person takes over from a job can use the debugger once the job has ended', async () => {
+  test('a tab the person takes over from a job never gets the debugger, and a local workflow there says what to do', async () => {
     test.setTimeout(120_000);
     const job = run('x/profile_posts');
     let tab: any;
     await expect.poll(async () => (tab = (await worker.evaluate(() => chrome.tabs.query({ url: 'https://x.com/*' })))[0])?.status).toBe('complete');
     await worker.evaluate((id) => chrome.tabs.update(id, { active: true }), tab.id);
     expect((await job).status).toBe('failed');
+    for (const step of [
+      { type: 'take_screenshot', full_page: true },
+      { type: 'execute_javascript', script: 'return 1;', use_cdp_eval: true },
+      { type: 'click_element', selector: 'a', use_cdp: true },
+      { type: 'capture_responses', url_pattern: 'x', backend: 'cdp' },
+    ]) {
+      const own = await worker.evaluate(async ([tabId, step]) => (globalThis as any).__rznTestHandleBrokerMessage({ cmd: 'execute_step', req_id: 'own-' + (step as any).type,
+        payload: { session_id: 'own', current_tab_id: tabId, tab_ref_target: true, step } }), [tab.id, step] as const);
+      console.log('taken tab', step.type, own.error_msg);
+      expect(own.success, step.type).toBe(false);
+      expect(own.error_msg, step.type).toMatch(/^([A-Z_]+: )?Open the page in a new tab to run this\.$/);
+    }
     expect(await attaches()).toBe(0);
-    const click = await worker.evaluate(async (tabId) => (globalThis as any).__rznTestHandleBrokerMessage({ cmd: 'execute_step', req_id: 'own-click',
-      payload: { session_id: 'own', current_tab_id: tabId, tab_ref_target: true, step: { type: 'take_screenshot', full_page: true } } }), tab.id);
-    expect(click.success, JSON.stringify(click).slice(0, 300)).toBe(true);
-    expect(await attaches()).toBeGreaterThan(0);
-    await worker.evaluate((id) => { (globalThis as any).__debuggerAttaches.length = 0; return chrome.tabs.remove(id); }, tab.id);
+    await worker.evaluate((id) => chrome.tabs.remove(id), tab.id);
     await person.bringToFront();
+  });
+
+  test('web/article, with no site of its own, reads an https page without an account', async () => {
+    test.setTimeout(120_000);
+    const opened = sitesSeen.length;
+    const body = await run('web/article', { url: 'https://arxiv.org/article' }, ARTICLE);
+    expect(body.status, JSON.stringify(body.run_result?.error) + JSON.stringify(body.run_result?.failure_summary)).toBe('succeeded');
+    expect(JSON.stringify(body.run_result.output)).toContain('Words of the fixture article');
+    const after = sitesSeen.length;
+    expect(after).toBeGreaterThan(opened);
+    const away = await run('web/article', { url: 'https://127.0.0.1/article' }, ARTICLE);
+    expect(away).toMatchObject({ status: 'failed', error: expect.stringContaining('any public https site') });
+    expect(sitesSeen.slice(after)).toEqual([]);
+    expect(await attaches()).toBe(0);
   });
 
   test('a changed revision cannot take a packed script to another site, workflow or argument', async () => {
