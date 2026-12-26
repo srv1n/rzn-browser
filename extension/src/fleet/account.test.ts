@@ -281,11 +281,77 @@ describe('extension-owned helper access', () => {
     const saving = account.helperRequest(save);
     await vi.waitFor(() => expect(calls).toHaveLength(4));
     const revoke = account.forgetDevice('dev_1','https://app.rzn.ai');
-    await revoke;
-    expect(store[STORAGE_KEY].device).toBeNull();
+    await vi.waitFor(async () => expect(await account.getDeviceToken()).toBeNull());
+    expect((await account.helperRequest(save)).status).not.toBe(200);
     release();
-    await saving;
-    expect(store[STORAGE_KEY].device).toBeNull();
+    await Promise.all([saving,revoke]);
+    expect(store[STORAGE_KEY]).toMatchObject({device:null, refresh_token:'REF2'});
+    expect(calls).toHaveLength(4);
+  });
+
+  it.each(['out first','removal first','removal only'])('stalled rotation: %s', async order => {
+    const {account,advance,fetchMock,store} = harness(happy());
+    await account.signIn(params);
+    advance(3600_000);
+    vi.useFakeTimers();
+    try {
+      fetchMock.mockResolvedValueOnce(new Response(new ReadableStream()));
+      const rotating = account.refresh().catch(()=>null);
+      await vi.advanceTimersByTimeAsync(0);
+      expect(fetchMock).toHaveBeenCalledTimes(4);
+      const remove = () => account.forgetDevice('dev_1','https://app.rzn.ai');
+      if (order === 'removal only') {
+        const removing = remove();
+        await vi.advanceTimersByTimeAsync(15000);
+        await Promise.all([rotating,removing]);
+        expect(await account.state()).toMatchObject({machine_signed_in:false,notice:expect.stringContaining('Sign in again')});
+      } else {
+        const first = order === 'out first' ? account.signOut() : remove();
+        await Promise.resolve();
+        const second = order === 'out first' ? remove() : account.signOut();
+        await vi.advanceTimersByTimeAsync(0);
+        expect(store).toEqual({});
+        await Promise.all([first,second,rotating]);
+        expect(store).toEqual({});
+      }
+    } finally { vi.useRealTimers(); }
+  });
+
+  it.each(['save','enroll'])('stops a pending %s on either teardown', async work => {
+    for (const out of [false,true]) {
+      const {account,fetchMock,store} = harness(happy());
+      await account.signIn(params);
+      fetchMock.mockImplementationOnce(()=>new Promise<Response>(()=>{}));
+      const pending = work === 'save' ? account.helperRequest(save) : account.enroll().catch(()=>null);
+      await vi.waitFor(()=>expect(fetchMock).toHaveBeenCalledTimes(4));
+      if (out) await account.signOut();
+      else await account.forgetDevice('dev_1','https://app.rzn.ai');
+      expect(await pending).toEqual(work === 'save' ? {status:0} : null);
+      if (out) expect(store).toEqual({});
+      else expect(store[STORAGE_KEY]).toMatchObject({device:null,refresh_token:'REF1'});
+    }
+  });
+
+  it('queues enrollment behind a rotating save and rejects the old device retry', async () => {
+    let replacement = false;
+    const {account,advance,fetchMock,store,calls} = harness(happy({
+      '/v1/fleet/enroll': () => json(200,{device_id: replacement ? 'new' : 'dev_1',device_token:'new-secret'}),
+      '/api/indexes/reading/sources/main/items': () => json(401,{}),
+    }));
+    await account.signIn(params);
+    advance(3600_000);
+    let release!: (response:Response)=>void;
+    fetchMock.mockImplementationOnce(()=>new Promise<Response>(resolve=>release=resolve));
+    const saving = account.helperRequest(save);
+    await vi.waitFor(()=>expect(fetchMock).toHaveBeenCalledTimes(4));
+    replacement = true;
+    const enrolling = account.enroll();
+    release(json(200,{access_token:'ACC2',refresh_token:'REF2',expires_in:3600}));
+    await Promise.all([saving,enrolling]);
+    expect(store[STORAGE_KEY]).toMatchObject({refresh_token:'REF2',device:{device_id:'new'}});
+    expect(fetchMock.mock.calls.filter(([,init])=>new URLSearchParams(init.body).get('grant_type')==='refresh_token')).toHaveLength(1);
+    expect(calls.filter(c=>c.url.endsWith('/items')).length).toBeLessThanOrEqual(1);
+    expect((await account.helperRequest(save)).retired).toBe(true);
   });
 
   it('bounds body reads and interrupts refresh before waiting for remote sign-out', async () => {
@@ -307,6 +373,7 @@ describe('extension-owned helper access', () => {
       expect(store).toEqual({});
       await vi.advanceTimersByTimeAsync(15000);
       await Promise.all([refresh,out]);
+      expect(fetchMock.mock.calls.at(-1)?.[0]).toMatch(/oauth\/revoke$/);
     } finally { vi.useRealTimers(); }
   });
 

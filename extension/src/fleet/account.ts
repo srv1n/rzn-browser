@@ -1,6 +1,13 @@
 // The extension's own RZN account and fleet enrollment (backend docs/plans/browser-fleet/
 // extension-runner.md section 3.3, BFL-T-0034). The service worker owns the session, with or without a helper.
 //
+// Overlap rules (all stored changes use one FIFO):
+// Sign-out   | abort device and session work; unconditional clear wins over every operation.
+// Removal    | stop saves/enrollment now; wait for a started rotation; keep only the session.
+// Refresh    | one rotation at a time; commit before use; lost response requires fresh sign-in.
+// Save       | queue token acquisition/retry; bind sends to the original device generation.
+// Enrollment | wait for rotation; replace device on success; saves recheck identity.
+//
 // 1. `signIn` trades the code the Account page got from `/oauth/authorize` (public client
 //    `rzn-browser`, PKCE) at `/oauth/token` for the user's access token and rotating refresh token.
 // 2. `enroll` mints a one-time code (`POST /v1/fleet/enrollment-codes`) and redeems it
@@ -161,10 +168,8 @@ export function createFleetAccount(overrides: Partial<AccountDeps> = {}) {
   // Interrupt network waits, never the serialized storage commit itself.
   let generation = new AbortController();
   let active = generation.signal;
-  function interrupt() {
-    generation.abort();
-    generation = new AbortController();
-  }
+  let session = new AbortController();
+  class LostResponse extends AccountError {}
 
   async function bounded<T>(run: (signal: AbortSignal) => Promise<T>, parent = active): Promise<T> {
     const controller = new AbortController();
@@ -174,7 +179,7 @@ export function createFleetAccount(overrides: Partial<AccountDeps> = {}) {
     const timer = setTimeout(cancel, 15_000);
     try {
       const stopped = new Promise<never>((_, reject) =>
-        controller.signal.addEventListener('abort', () => reject(new AccountError('account request stopped'))));
+        controller.signal.addEventListener('abort', () => reject(new LostResponse('account request stopped'))));
       return await Promise.race([run(controller.signal), stopped]);
     } finally {
       clearTimeout(timer);
@@ -182,7 +187,7 @@ export function createFleetAccount(overrides: Partial<AccountDeps> = {}) {
     }
   }
 
-  async function request(method: 'POST', url: string, init: { form?: Record<string, string>; json?: unknown; bearer?: string }): Promise<{ ok: boolean; status: number; body: string }> {
+  async function request(method: 'POST', url: string, init: { form?: Record<string, string>; json?: unknown; bearer?: string }, parent = active): Promise<{ ok: boolean; status: number; body: string }> {
     const headers: Record<string, string> = {};
     let body: string;
     if (init.form) { headers['content-type'] = 'application/x-www-form-urlencoded'; body = new URLSearchParams(init.form).toString(); }
@@ -191,20 +196,24 @@ export function createFleetAccount(overrides: Partial<AccountDeps> = {}) {
     try {
       return await bounded(async signal => {
         const response = await d.fetch(url, { method, headers, body, signal, credentials: 'omit', redirect: 'error' });
-        return { ok: response.ok, status: response.status, body: await response.text() };
-      });
-    } catch {
+        try { return { ok: response.ok, status: response.status, body: await response.text() }; }
+        catch { throw new LostResponse('account response interrupted'); }
+      }, parent);
+    } catch (error) {
+      if (!parent.aborted && error instanceof LostResponse) throw new LostResponse('could not reach server before the response ended');
       throw new AccountError(`could not reach ${new URL(url).host}; check the connection and try again`);
     }
   }
 
   type Granted = { access_token: string; refresh_token: string; expires_in: number };
   async function tokenRequest(server: string, form: Record<string, string>): Promise<Granted> {
-    const res = await request('POST', `${server}/oauth/token`, { form });
+    active.throwIfAborted();
+    const res = await request('POST', `${server}/oauth/token`, { form },
+      form.grant_type === 'refresh_token' ? session.signal : active);
     if (!res.ok) throw new AccountError(`sign-in refused: ${describe(res.status)}`, res.status);
     let json: any;
-    try { json = JSON.parse(res.body); } catch { throw new AccountError('sign-in answer could not be read'); }
-    if (typeof json?.access_token !== 'string' || typeof json?.refresh_token !== 'string') throw new AccountError('sign-in answer had no tokens');
+    try { json = JSON.parse(res.body); } catch { throw new LostResponse('sign-in answer could not be read'); }
+    if (typeof json?.access_token !== 'string' || typeof json?.refresh_token !== 'string') throw new LostResponse('sign-in answer had no tokens');
     return { access_token: json.access_token, refresh_token: json.refresh_token, expires_in: Number(json.expires_in) || 0 };
   }
 
@@ -246,8 +255,9 @@ export function createFleetAccount(overrides: Partial<AccountDeps> = {}) {
       try {
         granted = await tokenRequest(stored.server_url, { grant_type: 'refresh_token', refresh_token: stored.refresh_token, client_id: CLIENT_ID });
       } catch (error) {
-        // The server said no (not "could not reach it"): the session is over; this browser stops checking in.
-        if (error instanceof AccountError && error.status !== undefined && error.status >= 400 && error.status < 500 && error.status !== 408 && error.status !== 429) {
+        // A refused or lost rotation cannot be retried with a possibly spent token.
+        if (error instanceof LostResponse || (error instanceof AccountError && error.status !== undefined
+            && error.status >= 400 && error.status < 500 && error.status !== 408 && error.status !== 429)) {
           await endSession('Your RZN session ended. Sign in again.');
         }
         throw error;
@@ -285,6 +295,7 @@ export function createFleetAccount(overrides: Partial<AccountDeps> = {}) {
     if ([device.device_token, stored.refresh_token, token].some(secret => secret && identity.includes(secret))) {
       throw new AccountError('invalid enrollment identity');
     }
+    active.throwIfAborted();
     await write({ ...stored, user_id: enrolled.user_id, user_email: enrolled.user_email ?? null, device });
     return device;
   }
@@ -295,22 +306,24 @@ export function createFleetAccount(overrides: Partial<AccountDeps> = {}) {
   }
 
   async function signOut(waitForServer = true) {
-    interrupt();
-    const stored = await serial(async () => {
+    session.abort();
+    session = new AbortController();
+    const stored = await retire(async () => {
       const previous = await read();
       await d.storage.remove(STORAGE_KEY);
       return previous;
     });
+    const remoteSignal = session.signal;
     const revoke = async () => {
       let device_revoked = false, session_revoked = false;
       if (stored?.refresh_token && stored.server_url) {
         if (stored.device && stored.access_token) {
           try {
-            device_revoked = (await request('POST', `${stored.server_url}/v1/fleet/devices/${encodeURIComponent(stored.device.device_id)}/revoke`, { bearer: stored.access_token })).ok;
+            device_revoked = (await request('POST', `${stored.server_url}/v1/fleet/devices/${encodeURIComponent(stored.device.device_id)}/revoke`, { bearer: stored.access_token }, remoteSignal)).ok;
           } catch { /* best effort */ }
         }
         try {
-          session_revoked = (await request('POST', `${stored.server_url}/oauth/revoke`, { form: { token: stored.refresh_token } })).ok;
+          session_revoked = (await request('POST', `${stored.server_url}/oauth/revoke`, { form: { token: stored.refresh_token } }, remoteSignal)).ok;
         } catch { /* best effort */ }
       }
       return { ok: true as const, device_revoked, session_revoked };
@@ -323,8 +336,7 @@ export function createFleetAccount(overrides: Partial<AccountDeps> = {}) {
   async function forgetDevice(id: string, origin: string) {
     const current = await read();
     if (current?.server_url !== origin || current.device?.device_id !== id) return false;
-    interrupt();
-    return serial(async () => {
+    return retire(async () => {
       const stored = await read();
       if (!stored?.refresh_token || stored.server_url !== origin || stored.device?.device_id !== id) return false;
       await write({ ...stored, device: null });
@@ -335,7 +347,7 @@ export function createFleetAccount(overrides: Partial<AccountDeps> = {}) {
   /** The device credentials for check-ins; null when signed out or not enrolled. Worker code only. */
   async function getDeviceToken(): Promise<{ server_url: string; device_id: string; device_token: string; poll_interval_seconds: number } | null> {
     const stored = await read();
-    if (!stored?.refresh_token || !stored.server_url || !stored.device) return null;
+    if (generation.signal.aborted || !stored?.refresh_token || !stored.server_url || !stored.device) return null;
     const { device_id, device_token, poll_interval_seconds } = stored.device;
     return { server_url: stored.server_url, device_id, device_token, poll_interval_seconds };
   }
@@ -353,16 +365,33 @@ export function createFleetAccount(overrides: Partial<AccountDeps> = {}) {
   }
 
   let tail: Promise<unknown> = Promise.resolve();
-  /** Sign-in, enroll and sign-out run one after another. */
+  function enqueue<T>(job: () => Promise<T>): Promise<T> {
+    const next = tail.then(job);
+    tail = next.catch(() => undefined);
+    return next;
+  }
+
+  // Never cancel a local teardown. Keep admission closed until the last teardown commits.
+  function retire<T>(job: () => Promise<T>): Promise<T> {
+    generation.abort();
+    const closed = generation = new AbortController();
+    closed.abort();
+    return enqueue(async () => {
+      try { return await job(); }
+      finally {
+        if (generation === closed) generation = new AbortController();
+        active = generation.signal;
+      }
+    });
+  }
+
   function serial<T>(job: () => Promise<T>): Promise<T> {
     const signal = generation.signal;
-    const next = tail.then(() => {
+    return enqueue(() => {
       signal.throwIfAborted();
       active = signal;
       return job();
     });
-    tail = next.catch(() => undefined);
-    return next;
   }
 
   /**
@@ -397,7 +426,9 @@ export function createFleetAccount(overrides: Partial<AccountDeps> = {}) {
   // bearer or server error crosses the port. A new login invalidates old work.
   async function helperRequest(input: any): Promise<any> {
     try {
+      const deviceSignal = generation.signal;
       if (input?.browser !== await d.browserInstanceId()) return {status: 403};
+      deviceSignal.throwIfAborted();
       if (input.op === 'status') return {status: 200, data: await stateNow()};
       const stored = await read();
       const device = stored?.device;
@@ -423,6 +454,7 @@ export function createFleetAccount(overrides: Partial<AccountDeps> = {}) {
           if (!Array.isArray(input.items)) return {status: 400};
           path = '/api/indexes/' + segment(input.index) + '/sources/' + segment(input.source) + '/items';
           body = JSON.stringify({type: 'rzn.items/v2', items: input.items});
+          deviceSignal.throwIfAborted();
           bearer = (await serial(async () => {
             if ((await read())?.device?.device_id !== input.device) throw new Error();
             return userAccessToken();
@@ -440,7 +472,7 @@ export function createFleetAccount(overrides: Partial<AccountDeps> = {}) {
         });
         const data = result.ok && input.op !== 'capture' ? await result.json() : undefined;
         return {status:result.status, ok:result.ok, data};
-      }, generation.signal);
+      }, deviceSignal);
       let response = await send();
       if (input.op === 'capture' && response.status === 401) {
         return await serial(async () => {
