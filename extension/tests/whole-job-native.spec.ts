@@ -235,6 +235,8 @@ test('one sign-in: popup starts OAuth, offers workflows and forgets a removed br
     const settingsTab = await fx.context.newPage();
     await settingsTab.goto(fx.extensionOrigin+'dashboard.html#settings');
     await expect(settingsTab.locator('[data-identity]')).toContainText(email);
+    const deviceField = settingsTab.locator('[data-account-field="device_id"]');
+    await expect(deviceField).toHaveText('dev-casey');
     await account.bringToFront();
     removed = true;
     await account.evaluate(()=>chrome.alarms.create('rzn-fleet-check-in',{when:Date.now()+500}));
@@ -243,6 +245,7 @@ test('one sign-in: popup starts OAuth, offers workflows and forgets a removed br
     await expect(panel.locator('body')).not.toContainText('Signed in as');
     expect(await panel.content()).not.toContain('casey');
     await expect(settingsTab.locator('[data-identity]')).toHaveText('Sign in to RZN');
+    await expect(deviceField).toHaveText('—');
     await pictures('removed');
   } finally {
     await fixture.close();
@@ -359,6 +362,16 @@ for (const pairing of ['current', 'accounts', 'older helper', 'older extension']
         expect(configured.result.capture_sites).toEqual(['127.0.0.1']);
         await dashboard.reload();
         await expect(dashboard.locator('main')).toContainText(account.user_email);
+        if (pairing === 'older helper') await fx.worker.evaluate(() => {
+          const debug = console.debug;
+          console.debug = (...args) => {
+            if (args[0] === '[Capture] Skipped: desktop helper lacks extension account support') {
+              (globalThis as any).captureSkipped = true;
+              console.debug = debug;
+            }
+            debug(...args);
+          };
+        });
         const id = await openTab(server+'/article');
         const marker = path.join(fx.dir,'audit.capture');
         if (pairing === 'older extension') {
@@ -369,6 +382,7 @@ for (const pairing of ['current', 'accounts', 'older helper', 'older extension']
             .toMatchObject({read:false,reason:'Update the RZN extension to save pages'});
         } else {
           await expect(dashboard.locator('main')).toContainText('Update the desktop helper');
+          await expect.poll(()=>fx.worker.evaluate(() => !!(globalThis as any).captureSkipped),{timeout:12000}).toBe(true);
           await expect(fs.stat(marker)).rejects.toMatchObject({code:'ENOENT'});
         }
         await cli('supervisor','call','capture.flush','--app-base',fx.appBase);

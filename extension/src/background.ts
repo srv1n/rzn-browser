@@ -8949,7 +8949,10 @@ async function capturePageLoad(details: { tabId: number; frameId: number; url: s
       const device = await getDeviceToken();
       if (!device) return;
       const status: any = await callNativeHostControl('supervisor_rpc', {method:'account.status', params:{browser_instance_id:await ensureBrowserInstanceId()}}, {timeoutMs:5000});
-      if (status?.result?.extension_account !== true) return;
+      if (status?.result?.extension_account !== true) {
+        console.debug('[Capture] Skipped: desktop helper lacks extension account support');
+        return;
+      }
       params = {...params, device_id:device.device_id};
       const response: any = await callNativeHostControl('supervisor_rpc', { method, params }, { timeoutMs: 10_000 });
       if (response?.success === false) throw new Error(String(response?.error || `${method} failed`));

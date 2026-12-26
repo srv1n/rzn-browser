@@ -50,7 +50,12 @@ export async function mountSettings(root: HTMLElement, call: RpcClient, _route: 
       if (!link) return;
       link.textContent = 'Account';
       const state = await own<any>('account.status', {}).catch(()=>({}));
-      if (version === revision) link.textContent = label(state);
+      if (version !== revision) return;
+      link.textContent = label(state);
+      for (const field of ['device_id','server_url']) {
+        const value = root.querySelector(`[data-account-field="${field}"]`);
+        if (value) value.textContent = state[field] || '—';
+      }
     };
     changes?.addListener(update);
     return () => changes?.removeListener(update);
@@ -73,7 +78,7 @@ ${card('Email', 'RZN can email you when your browser stops working for it.', ema
 ${card('Save to index', 'Pages from the sites above go to this RZN index.', field('Index name', `<input name="capture_index" placeholder="my-index" value="${esc(current.capture_index || '')}" spellcheck="false">`, 'Use the name of an index you can write to, such as <b>reading</b>.'))}
 <details class="advanced" data-advanced><summary><span class="summary-text"><b>Advanced</b><span>Server, this browser's details, history and tools</span></span></summary>
 <div class="advanced-body">
-${card('This browser', '', `<dl class="facts"><dt>Device ID</dt><dd><code>${esc(account.device_id || '—')}</code></dd><dt>Server</dt><dd><code>${esc(account.server_url || '—')}</code></dd><dt>Last check-in</dt><dd>${relativeTime(account.fleet?.last_check_in_ms)}</dd><dt>Helper version</dt><dd><code>${esc(snapshot.supervisor_version || '—')}</code></dd></dl>`)}
+${card('This browser', '', `<dl class="facts"><dt>Device ID</dt><dd><code data-account-field="device_id">${esc(account.device_id || '—')}</code></dd><dt>Server</dt><dd><code data-account-field="server_url">${esc(account.server_url || '—')}</code></dd><dt>Last check-in</dt><dd>${relativeTime(account.fleet?.last_check_in_ms)}</dd><dt>Helper version</dt><dd><code>${esc(snapshot.supervisor_version || '—')}</code></dd></dl>`)}
 ${card('Server and source', '', `<div class="stack">
 ${field('RZN server', `<input name="server_url" placeholder="https://app.rzn.ai" value="${esc(current.server_url || '')}">`, 'Empty uses https://app.rzn.ai. After changing it, sign in again on the Account page.')}
 ${field('Source', `<input name="capture_source" placeholder="main" value="${esc(current.capture_source || 'main')}">`, 'The pushed source inside the index; <b>main</b> is the index&#39;s first source. Every page read and batch sent is listed in <code>capture/activity.jsonl</code>.')}
