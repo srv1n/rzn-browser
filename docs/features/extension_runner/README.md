@@ -257,12 +257,20 @@ of the script's text. The page's policy does not govern those. Local jobs still 
   repaired without an extension release. Packed or text, it goes into the exact document that was
   checked for the job's site; a page that changed meanwhile refuses it.
 - The debugger is refused where it attaches (`extension/src/cdp/attach.ts`), for every step kind, in a
-  tab opened for a server job, an account Check or a test run on the Activity page. If the
-  person takes the tab over, the job ends first; once its last step has come back the refusal is
-  lifted, and the person's own workflows may use the debugger there.
+  tab opened for a server job, an account Check or a test run on the Activity page. It
+  stays refused until the tab is closed, also after the job ended and the person took the tab over: a
+  script the job put into the page can still be running there (WAS-T-0057).
+- Known limit: a local workflow that needs the debugger, or needs the tab drawn (X, LinkedIn), fails in
+  such a tab with "Open the page in a new tab to run this." The list of such tabs outlives the
+  extension's worker, but not a reload or an update of the extension.
 - A test run on the Activity page passes the same checks as a server job (`siteAccess` in
   `extension/src/runner/fleetConsumer.ts`): the added account, where the workflow uses the signed-in
   session, and only the site its manifest declares, whatever address a parameter holds.
+- A scope that is a host stands for that host and what is under it, on https. `*` (only `web/article`)
+  stands for any public https site and needs no account: no IP address, `localhost`, `.local`,
+  `.internal`, `.lan`, `.home.arpa` or name without a dot. A public name that resolves to a private
+  address is not caught. A word ("local_output") stands for no site. A workflow with the signed-in
+  session and no scope opens nothing. `src/runner/siteAccess.test.ts` has a row for every workflow.
 - Known limit: a job closes its own tab when it ends, but if the extension's worker dies during the job
   the tab stays open, unselected, until the person closes it. A new worker cannot tell a job's tab from
   one the person has taken over since, so it closes none.
