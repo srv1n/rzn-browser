@@ -40,10 +40,10 @@ His words: "it's supposed to take jobs both by something external, currently it'
 
 ### Account boundaries (Sarav, 26 December 2026, WAS-T-0054)
 
-- The helper may retire old credentials only in RZN's default location or after proving the old format. Never delete an operator override or its neighbours. Report the override for manual cleanup.
-- A repair belongs to its original server, browser and device. Hold unbound repairs until the person submits them again.
-- Serialize every change to the extension account, including token rotation and device removal. A late revocation must still match the current enrollment.
-- When a page save gets HTTP 401, refresh once and retry once for that enrollment. Hold the batch if authentication still fails. Only a clear refusal discards it.
+- The helper may retire old credentials only in RZN's default location or after proving the old format. An app base selected by an option or environment variable is never the built-in default. Check the format in all directories and never delete an explicit RZN_FLEET_CONFIG_PATH or its neighbours. Report it for manual cleanup.
+- A repair belongs to its original server, browser and device. Hold unbound repairs until the person submits them again. Only the supervisor writes proposals. Save each acknowledgment before the next send. The server recognizes the same tenant, workflow and canonical manifest hash while the candidate exists.
+- Serialize every change to the extension account, including token rotation and device removal. A late revocation must still match the current enrollment. Interrupt network waits on sign-out or removal, clear local access first and notify the server best effort. Account requests have a 15-second deadline through body consumption.
+- When a page save gets HTTP 401, refresh once and retry once for that enrollment. Hold the batch if authentication still fails. Keep failed batches separate, at most 25 items each and 200 total, in memory only. A refusal discards only its batch. Drop the oldest batch on overflow and discard retired enrollments. Show the number lost. A helper restart loses held saves.
 - Show each browser's own account, server response and loop state together.
 - A press of Sign in in the popup starts authorization. The Account tab owns the return from sign-in because opening a tab closes the popup. A removed browser's popup shows signed out without the retained account name.
 - Show Take workflows above Workflow sources immediately after sign-in and in the popup while off. Only a person's press turns it on.
