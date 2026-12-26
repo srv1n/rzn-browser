@@ -422,6 +422,12 @@ test.describe('the live catalog', () => {
     expect(after).toBeGreaterThan(opened);
     const away = await run('web/article', { url: 'https://127.0.0.1/article' }, ARTICLE);
     expect(away).toMatchObject({ status: 'failed', error: expect.stringContaining('any public https site') });
+    // The tab's own address check, after the site check let these pass.
+    for (const url of ['https://user:secret@arxiv.org/article', 'https://arxiv.org/article#part']) {
+      const body = await run('web/article', { url }, ARTICLE);
+      console.log('tab address check', body.status, body.run_result?.failure_summary?.message);
+      expect(JSON.stringify(body.run_result), url).toContain('WORK_TAB_TARGET_NOT_APPROVED');
+    }
     expect(sitesSeen.slice(after)).toEqual([]);
     expect(await attaches()).toBe(0);
   });
