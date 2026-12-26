@@ -11,7 +11,8 @@ import { attachWorker, startNativeJobs } from './fixtures/nativeJobs';
 // extension-runner-spike.spec.ts. The browser is signed in by seeding the account record the
 // extension keeps after a real sign-in (fleet/account.ts), so no OAuth runs here.
 import { chromium, test, expect, type BrowserContext, type Page, type Worker } from '@playwright/test';
-import { CHECK_IN_ALARM, FakeFleet, CUT_HASH, SEARCH_HASH, LISTING_HASH, LISTING_HTML } from './fixtures/fake-reddit-fleet';
+import { CHECK_IN_ALARM, FakeFleet, CUT_HASH, SEARCH_HASH, LISTING_HASH, LISTING_HTML, LIVE, UNPACKAGED } from './fixtures/fake-reddit-fleet';
+import { answerLiveSite, LIVE_HOSTS, LIVE_JOBS } from './fixtures/liveSites';
 import { execFileSync } from 'child_process';
 import fs from 'fs';
 import https from 'https';
@@ -29,12 +30,17 @@ let fleet: FakeFleet;
 let serverUrl: string;
 let fixture: https.Server;
 let hangSeen = false;
+let flakySeen = false;
+/** Every page and file the sites were asked for. */
+const sitesSeen: string[] = [];
 
 async function startRedditFixture(dir: string): Promise<number> {
   const key = path.join(dir, 'key.pem');
   const cert = path.join(dir, 'cert.pem');
   execFileSync('openssl', ['req', '-x509', '-newkey', 'rsa:2048', '-nodes', '-keyout', key, '-out', cert, '-days', '1', '-subj', '/CN=old.reddit.com'], { stdio: 'ignore' });
   fixture = https.createServer({ key: fs.readFileSync(key), cert: fs.readFileSync(cert) }, (req, res) => {
+    sitesSeen.push(req.headers.host + (req.url ?? ''));
+    if (answerLiveSite(req, res)) return;
     if (req.headers.host === 'arxiv.org') {
       res.writeHead(200, {'Content-Type': 'text/html'}).end(arxivHtml('fixture query'));
       return;
@@ -49,7 +55,9 @@ async function startRedditFixture(dir: string): Promise<number> {
       res.writeHead(200, { 'Content-Type': 'text/html' });
       res.end(`<!doctype html><html><body>${body}</body></html>`);
     };
-    if (req.url?.startsWith('/r/Login/')) {
+    // /r/Flaky/ asks for a sign-in the first time only.
+    if (req.url?.startsWith('/r/Login/') || (req.url?.startsWith('/r/Flaky/') && !flakySeen)) {
+      flakySeen ||= req.url.startsWith('/r/Flaky/');
       res.writeHead(302, { Location: 'https://old.reddit.com/login/?dest=listing' });
       return void res.end();
     }
@@ -130,7 +138,7 @@ test.beforeAll(async () => {
     args: [
       `--disable-extensions-except=${extensionPath}`,
       `--load-extension=${extensionPath}`,
-      `--host-resolver-rules=MAP arxiv.org 127.0.0.1:${port}, MAP old.reddit.com 127.0.0.1:${port}, MAP www.google.com 127.0.0.1:${port}, EXCLUDE 127.0.0.1, MAP * ~NOTFOUND`, '--no-proxy-server', '--disable-background-networking', '--disable-component-update',
+      `--host-resolver-rules=MAP arxiv.org 127.0.0.1:${port}, MAP old.reddit.com 127.0.0.1:${port}, MAP www.google.com 127.0.0.1:${port}, ${LIVE_HOSTS.map((host) => `MAP ${host} 127.0.0.1:${port}, `).join('')}EXCLUDE 127.0.0.1, MAP * ~NOTFOUND`, '--no-proxy-server', '--disable-background-networking', '--disable-component-update',
       '--ignore-certificate-errors',
     ],
   });
@@ -248,6 +256,90 @@ async function stopWorkers(page: Page) {
   await expect.poll(() => versions.length, { timeout: 5_000 }).toBeGreaterThan(0);
   for (const versionId of new Set(versions)) await cdp.send('ServiceWorker.stopWorker', { versionId });
 }
+
+test('a read that failed runs again when the server hands it out again; one that succeeded does not', async () => {
+  const visits = () => sitesSeen.filter((url) => url.startsWith('old.reddit.com/r/Flaky/')).length;
+  const again = () => postedFor('job_again', { subreddit: 'Flaky', limit: 25 });
+  expect(await again()).toMatchObject({ status: 'failed' });
+  const first = visits();
+  expect(first).toBeGreaterThan(0);
+  expect(await again()).toMatchObject({ status: 'succeeded' });
+  const second = visits();
+  expect(second).toBeGreaterThan(first);
+  await again();
+  expect(visits()).toBe(second);
+});
+
+// WAS-T-0055: the real manifests of the live catalog, from the check-in to the site's page and back.
+test.describe('the live catalog', () => {
+  const run = (id: string, params = LIVE_JOBS[id].params, { manifest, hash } = LIVE[id]) =>
+    postedFor(`live_${id.replace('/', '_')}_${++count}`, params, { workflow_id: manifest.id, workflow_hash: hash });
+  let count = 0;
+  let person: Page;
+  let extensionPage: Page;
+  const account = (method: string, params: Record<string, unknown>) =>
+    extensionPage.evaluate((message) => chrome.runtime.sendMessage({ cmd: 'fleet_account', ...message }), { method, params });
+  const attaches = () => worker.evaluate(() => (globalThis as any).__debuggerAttaches.length as number);
+
+  test.beforeAll(async () => {
+    // A tab the person has open on the same site, and in front.
+    extensionPage = await context.newPage();
+    await extensionPage.goto(`chrome-extension://${extensionId}/popup.html`);
+    person = await context.newPage();
+    await person.goto('https://www.linkedin.com/feed/');
+    await person.bringToFront();
+    await worker.evaluate(() => {
+      const g = globalThis as any;
+      g.__debuggerAttaches = [];
+      const attach = chrome.debugger.attach.bind(chrome.debugger);
+      (chrome.debugger as any).attach = (...args: any[]) => { g.__debuggerAttaches.push(args[0]); return (attach as any)(...args); };
+    });
+  });
+  test.afterAll(async () => { await person?.close(); await extensionPage?.close(); });
+
+  test('a workflow that uses the signed-in session is refused until the person added an account for the site', async () => {
+    const seen = sitesSeen.length;
+    const body = await run('linkedin/posts');
+    expect(body).toMatchObject({ status: 'failed', error: expect.stringContaining('no linkedin account is added in this browser') });
+    expect(sitesSeen.slice(seen)).toEqual([]);
+  });
+
+  test('Check reads the account of a site whose scripts need the debugger as a string', async () => {
+    test.setTimeout(90_000);
+    for (const [system, handle] of [['linkedin', 'alice'], ['x', 'reader_account']]) {
+      expect(await account('account.check_site', { system })).toMatchObject({ success: true, result: { result: 'signed_in', handle } });
+      expect(await account('account.add_site', { system, handle, source: 'checked' })).toMatchObject({ success: true, result: { ok: true } });
+    }
+    expect(await attaches()).toBe(0);
+    expect(person.url()).toBe('https://www.linkedin.com/feed/');
+  });
+
+  for (const id of Object.keys(LIVE)) test(`${id} runs in the job's own tab and never attaches the debugger`, async () => {
+    test.setTimeout(120_000);
+    expect(LIVE_JOBS, `${id} is live: give it a page in fixtures/liveSites.ts`).toHaveProperty([id]);
+    const pages = context.pages().length;
+    const body = await run(id);
+    expect(body.status, JSON.stringify(body.run_result?.error) + JSON.stringify(body.run_result?.failure_summary)).toBe('succeeded');
+    expect(JSON.stringify(body.run_result.output)).toContain(LIVE_JOBS[id].holds);
+    expect(await attaches()).toBe(0);
+    expect(person.url()).toBe('https://www.linkedin.com/feed/');
+    await expect.poll(() => context.pages().length).toBe(pages);
+  });
+
+  test('a job with the signed-in session opens no other site', async () => {
+    const seen = sitesSeen.length;
+    const body = await run('linkedin/open', { url: 'https://old.reddit.com/r/NewParents/urn:li:activity:7270000000000000000/' });
+    expect(body.status).toBe('failed');
+    expect(sitesSeen.slice(seen)).toEqual([]);
+  });
+
+  test('a script this extension has no copy of is refused, not run through the debugger', async () => {
+    const body = await run('linkedin/unpackaged', {}, UNPACKAGED);
+    expect(body.status).toBe('failed');
+    expect(body.run_result.failure_summary.message).toContain('Update the RZN extension');
+    expect(await attaches()).toBe(0);
+  });
+});
 
 // Runs before the listing stops: their bot check puts reddit on a challenge cooldown (fleet/queue.ts).
 test('A3: stopping the service worker mid-job posts an interrupted result on restart', async () => {

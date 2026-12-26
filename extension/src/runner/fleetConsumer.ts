@@ -30,6 +30,8 @@ interface FleetConsumerDeps {
   run?: typeof runWithStep;
   /** Asked just before a job starts: a browser that no longer takes jobs for this device gives it back. */
   paused?: (recipient: string) => Promise<boolean>;
+  /** The person added an account for this site in this browser. */
+  accountAdded?: (site: string) => Promise<boolean>;
 }
 
 export type FleetWholeJobResult = JobResult & { run_result: JobRunResult & RunResultLike };
@@ -52,14 +54,34 @@ function validateTabScope(resolved: ResolvedWholeJob): void {
       throw new JobConsumerError('outside_grant');
     }
   }
-  const runtime = manifest.runtime;
-  if (runtime && typeof runtime === 'object' && !Array.isArray(runtime) && runtime.requires_existing_session === true) {
-    throw new JobConsumerError('outside_grant');
-  }
 }
 
-function fleetStep(step: StepFunction): StepFunction {
+/**
+ * The hosts of a workflow that uses the person's signed-in session, from the scopes of the verified
+ * manifest; null for a workflow that asks for no session.
+ */
+function sessionHosts({ manifest }: ResolvedWholeJob): string[] | null {
+  if ((manifest.runtime as { requires_existing_session?: unknown } | undefined)?.requires_existing_session !== true) return null;
+  const effects = Array.isArray(manifest.side_effects) ? manifest.side_effects as { scopes?: unknown }[] : [];
+  return effects.flatMap(effect => Array.isArray(effect?.scopes) ? effect.scopes : []).filter(scope => typeof scope === 'string' && scope);
+}
+
+function onHosts(url: unknown, hosts: string[]): boolean {
+  if (typeof url !== 'string' || !URL.canParse(url)) return false;
+  const { protocol, hostname } = new URL(url);
+  return protocol === 'https:' && hosts.some(host => hostname === host || hostname.endsWith('.' + host));
+}
+
+function fleetStep(step: StepFunction, hosts: string[] | null): StepFunction {
   return async (method, payload, timeoutMs) => {
+    if (hosts && method === 'browser.execute_step') {
+      // The runner marks every step of such a workflow "use the current tab". A job has its own tab,
+      // which has the same signed-in session, so the mark is dropped and the person's tab stays theirs.
+      if (payload?.use_current_tab === true) payload = { ...payload, use_current_tab: false };
+      if (['navigate_to_url', 'open_new_tab'].includes(payload?.step?.type) && !onHosts(payload.step.url, hosts)) {
+        throw new JobConsumerError('outside_grant');
+      }
+    }
     if (selectsTab(payload) || selectsTab(payload?.step) || payload?.step?.type === 'switch_to_tab' ||
         (method === 'browser.session_close' && payload?.keep_tab === true)) {
       throw new JobConsumerError('outside_grant');
@@ -86,6 +108,10 @@ export function createFleetConsumer(deps: FleetConsumerDeps) {
     const resolved = await resolveWholeJob({ job_id, workflow_id, workflow_hash, params, options: { deadline_ms: deadlineAt } },
       { source: 'cloud', lane, leaseExpiresAtMs: lease_expires_at_ms, isCancelled }, { loadManifest: saved?.manifest ? async () => saved.manifest : lookup, now });
     validateTabScope(resolved);
+    const hosts = sessionHosts(resolved);
+    if (hosts && !await deps.accountAdded?.(resolved.site)) {
+      throw new JobConsumerError('outside_grant', `outside_grant: no ${resolved.site} account is added in this browser; add it on the RZN extension's Account page`);
+    }
     if (isCancelled()) throw new JobConsumerError('cancelled');
     let handler: AbortableStepFunction | undefined;
     const execute = async (cancelled: () => boolean) => {
@@ -95,7 +121,7 @@ export function createFleetConsumer(deps: FleetConsumerDeps) {
       if (current.isCancelled()) throw new JobConsumerError('cancelled');
       handler = deps.stepFor(current);
       const result = await runWholeJob(current, {
-        step: fleetStep(handler),
+        step: fleetStep(handler, hosts),
         now,
         // Keep the production fleet RunResult identity. Job IDs are still unchanged in the session.
         run: (manifest, params, options, step, onEvent) =>

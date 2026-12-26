@@ -41,11 +41,37 @@ async function fixture(revision = manifest) {
 beforeEach(() => { runWithStep.mockReset(); });
 
 describe('fleet whole-job adapter', () => {
-  it('explicit_tab_local_only: refuses a cloud manifest requiring the active session before any step', async () => {
-    const { deps, wire, stepFor } = await fixture({...manifest, runtime: {requires_existing_session: true}});
-    await expect(createFleetConsumer(deps)(wire, 1000, () => false, 'device')).rejects.toMatchObject({code: 'outside_grant'});
+  const session = { ...manifest, runtime: { requires_existing_session: true },
+    side_effects: [{ class: 'read_only', scopes: ['example.com'] }, { class: 'auth', scopes: ['example.com'] }] };
+
+  it('explicit_tab_local_only: a cloud manifest that uses the signed-in session needs an added account for its site', async () => {
+    const { deps, wire, stepFor } = await fixture(session);
+    for (const accountAdded of [undefined, async (site: string) => site !== 'example']) {
+      await expect(createFleetConsumer({ ...deps, accountAdded })(wire, 1000, () => false, 'device'))
+        .rejects.toMatchObject({ code: 'outside_grant', message: expect.stringContaining('no example account is added') });
+    }
     expect(stepFor).not.toHaveBeenCalled();
     expect(runWithStep).not.toHaveBeenCalled();
+  });
+
+  it('runs a signed-in session job in its own tab, on its own site only', async () => {
+    const { deps, wire, step } = await fixture(session);
+    const refused: string[] = [];
+    runWithStep.mockImplementationOnce(async (_manifest, _params, opts, guarded) => {
+      const send = (step: object, tab = {}) => guarded('browser.execute_step', { use_current_tab: true, ...tab, step }, 100);
+      await send({ type: 'navigate_to_url', url: 'https://www.example.com/post' });
+      await send({ type: 'execute_javascript', script: 'return 1' });
+      for (const url of ['https://example.com.evil.test/', 'https://notexample.com/', 'http://example.com/', 'https://example.com@evil.test/', 'chrome://settings', undefined]) {
+        await send({ type: 'navigate_to_url', url }).catch(() => refused.push(String(url)));
+        await send({ type: 'open_new_tab', url }).catch(() => refused.push(String(url)));
+      }
+      await send({ type: 'execute_javascript' }, { tab_id: 5 }).catch(() => refused.push('tab_id'));
+      await send({ type: 'execute_javascript', use_current_tab: true }).catch(() => refused.push('step tab'));
+      return { version: 'rzn.run_result', run_id: opts.runId, workflow_id: wire.workflow_id, status: 'succeeded', output: {} };
+    });
+    await createFleetConsumer({ ...deps, accountAdded: async (site) => site === 'example' })(wire, 5000, () => false, 'device');
+    expect(step.mock.calls.map(([, payload]: any) => [payload.use_current_tab, payload.step.type])).toEqual([[false, 'navigate_to_url'], [false, 'execute_javascript']]);
+    expect(refused).toHaveLength(14);
   });
 
   it('fetches exactly the assigned revision and preserves the production RunResult', async () => {

@@ -4,6 +4,8 @@ import http from 'node:http';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
+import { liveWorkflowIds, readWorkflows } from '../../packagedScriptsBuild';
+
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const listing = JSON.parse(fs.readFileSync(path.resolve(__dirname, '../../../workflows/reddit/reddit-listing.json'), 'utf8'));
 export const CHECK_IN_ALARM = 'rzn-fleet-check-in';
@@ -43,6 +45,18 @@ const cut = {
 export const CUT_HASH = createHash('sha256').update(JSON.stringify(canonical(cut))).digest('hex');
 export const LISTING_HASH = createHash('sha256').update(JSON.stringify(canonical(listing))).digest('hex');
 
+/** The live catalog's manifests from this checkout (`live-workflows.json`), by workflow id. */
+export const LIVE = Object.fromEntries(readWorkflows(liveWorkflowIds).map(({ manifest }) =>
+  [manifest.id as string, { manifest, hash: createHash('sha256').update(JSON.stringify(canonical(manifest))).digest('hex') }]));
+/** A LinkedIn read whose script this extension has no copy of. */
+export const UNPACKAGED = (() => {
+  const manifest = structuredClone(LIVE['linkedin/whoami'].manifest);
+  manifest.id = 'linkedin/unpackaged';
+  for (const step of manifest.steps) if (step.action.inputs?.script) step.action.inputs.script += '\n// changed after this extension was built';
+  return { manifest, hash: createHash('sha256').update(JSON.stringify(canonical(manifest))).digest('hex') };
+})();
+const others = [...Object.values(LIVE).filter(({ manifest }) => manifest.id !== 'reddit/listing'), UNPACKAGED];
+
 type Post = { path: string; auth: string | undefined; body: any };
 
 /** The fake fleet: hands out queued jobs on check-in and records every result. */
@@ -75,7 +89,8 @@ export class FakeFleet {
         return reply(200, { device_status: 'active', jobs, catalog_changed: this.syncCatalog && body.catalog_hash !== 'cat1' });
       }
       if (url.pathname === '/v1/fleet/catalog') {
-        return reply(200, { catalog_hash: 'cat1', workflows: [{ workflow_id: 'reddit/listing', content_hash: LISTING_HASH, status: 'active', system: 'reddit' }, {workflow_id: search.id, content_hash: SEARCH_HASH, status: 'active', system: search.system }, { workflow_id: cut.id, content_hash: CUT_HASH, status: 'active', system: cut.system }] });
+        return reply(200, { catalog_hash: 'cat1', workflows: [{ workflow_id: 'reddit/listing', content_hash: LISTING_HASH, status: 'active', system: 'reddit' }, {workflow_id: search.id, content_hash: SEARCH_HASH, status: 'active', system: search.system }, { workflow_id: cut.id, content_hash: CUT_HASH, status: 'active', system: cut.system },
+          ...others.map(({ manifest, hash }) => ({ workflow_id: manifest.id, content_hash: hash, status: 'active', system: manifest.system }))] });
       }
       if (url.pathname === '/v1/fleet/workflows/' + encodeURIComponent(search.id) + '/' + SEARCH_HASH) {
         return reply(200, {workflow_id: search.id, content_hash: SEARCH_HASH, manifest: search});
@@ -84,6 +99,8 @@ export class FakeFleet {
       if (url.pathname === `/v1/fleet/workflows/reddit%2Flisting/${LISTING_HASH}`) {
         return reply(200, { workflow_id: 'reddit/listing', content_hash: LISTING_HASH, manifest: listing });
       }
+      const live = others.find(({ manifest, hash }) => url.pathname === `/v1/fleet/workflows/${encodeURIComponent(manifest.id)}/${hash}`);
+      if (live) return reply(200, { workflow_id: live.manifest.id, content_hash: live.hash, manifest: live.manifest });
       const m = /^\/v1\/fleet\/jobs\/([^/]+)\/result$/.exec(url.pathname);
       if (m && req.method === 'POST') {
         this.results.push({ path: url.pathname, auth: req.headers.authorization, body: JSON.parse(raw) });

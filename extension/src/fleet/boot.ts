@@ -272,6 +272,7 @@ export function createFleetBoot(deps: FleetBootDeps): FleetBoot {
     }, deps.abortSession),
     now: deps.now,
     paused: async (recipient) => !await mayStart(recipient),
+    accountAdded: async (site) => (await accounts?.list())?.some(({ system }) => system === site) ?? false,
     run: fleetRunWithFiles(deps.helperConnected ?? (() => false)),
   }) : deps.wholeJob;
   let jobsState: FleetJobsState = JOBS_STATES.starting;

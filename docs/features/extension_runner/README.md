@@ -244,17 +244,23 @@ script step needs the debugger. No flag was removed; `linkedin_whoami` gained th
   the same way on a signed-in browser. It now sets `use_cdp_eval`. Not yet confirmed live: no
   LinkedIn login was available.
 
-Ways to drop the banner for LinkedIn, none built:
+**26 Dec 2026, WAS-T-0055: server jobs and the account Check run these scripts without the debugger.**
+The build (`extension/packagedScriptsBuild.ts`) turns the scripts with a CDP flag, of the read-only
+workflows listed in `extension/live-workflows.json`, into functions of the extension, found by the hash
+of the script's text. The page's policy does not govern those. Local jobs still use the debugger.
 
-1. Ship the extractors as extension functions passed to `chrome.scripting.executeScript({ func })`.
-   That injects compiled code, not a string, so the page's policy does not apply. The cost: a
-   LinkedIn selector fix becomes an extension release, and a Load-unpacked extension does not update
-   itself (section "Updating the extension").
-2. `chrome.userScripts.execute` (Chrome 135 and later) runs a code string in a `USER_SCRIPT` world
-   whose policy the extension sets. It needs the `userScripts` permission and the person must switch
-   on "Allow user scripts" for the extension. Whether that world can read everything the extractors
-   use is not yet checked.
-3. Keep the banner on LinkedIn jobs. This is the current state.
+- A server job whose script the extension has no copy of is refused: "A managed read cannot attach the
+  debugger, and this extension has no copy of the script. Update the RZN extension."
+- So a changed script in a live LinkedIn workflow, or in `x/whoami`, needs an extension release first,
+  then the catalog.
+- Before a workflow goes live: add its id to `live-workflows.json` and give it a page in
+  `extension/tests/fixtures/liveSites.ts`. `src/runner/liveCatalog.test.ts` names any workflow a server
+  job would refuse. The publisher in the backend repo does not run this check.
+- Proven on fixture pages with LinkedIn's signed-in policy. Not yet confirmed on the live site.
+
+Not used: `chrome.userScripts.execute` (Chrome 135 and later) runs a code string under a policy the
+extension sets, but needs the `userScripts` permission and the person must switch on "Allow user
+scripts".
 
 ## Updating the extension
 

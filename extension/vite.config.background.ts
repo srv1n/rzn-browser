@@ -1,11 +1,12 @@
 import { defineConfig } from 'vite';
 import { fixtureBuildSettings, fixtureDefines } from './fixtureBuild';
+import { packagedScripts } from './packagedScriptsBuild';
 import { workTabPolicyRegistry } from './workTabPolicyBuild';
 
 const { documentCapture, offlineFixture, testBridge } = fixtureBuildSettings();
 
 export default defineConfig({
-  plugins: [workTabPolicyRegistry()],
+  plugins: [workTabPolicyRegistry(), packagedScripts()],
   define: {
     __RZN_DOCUMENT_CAPTURE__: JSON.stringify(documentCapture),
     ...fixtureDefines,

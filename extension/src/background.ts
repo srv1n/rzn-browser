@@ -35,6 +35,8 @@ declare const __RZN_DOCUMENT_CAPTURE__: boolean;
 import { captureOwnedFetch, waitInOwnedDocument } from './runner/documentCapture';
 const isolatedFixture = (typeof __RZN_OFFLINE_FIXTURE__ !== 'undefined' && __RZN_OFFLINE_FIXTURE__);
 import { installOwnedWorkflowTabs } from './runner/ownedTabBrowser';
+import { packagedScripts } from 'virtual:rzn-packaged-scripts';
+import { sha256Hex } from './fleet/release_verify';
 import { installRunnerSpike, loadRunner, type ManagedTabGuard } from './runner'; // BFL-T-0033 extension-runner spike
 import { helperRequest, getDeviceToken } from './fleet/account';
 import { openGrantedFiles } from './fleet/files';
@@ -3428,10 +3430,19 @@ async function injectedRznScriptingEval(
   }
 }
 
+type PackagedScript = (typeof packagedScripts)[string];
+
+/** The extension's own copy of a workflow script (`packagedScriptsBuild.ts`): the page's policy does not block it. */
+async function packagedScript(script: unknown): Promise<PackagedScript | undefined> {
+  const hash = await sha256Hex(new TextEncoder().encode(String(script ?? '')));
+  return Object.prototype.hasOwnProperty.call(packagedScripts, hash) ? packagedScripts[hash] : undefined;
+}
+
 async function runScriptingEval(
   sender: chrome.runtime.MessageSender | undefined,
   message: any,
   managed?: ManagedTabGuard,
+  packaged?: PackagedScript,
 ): Promise<{
   success: true;
   execution_backend: string;
@@ -3469,8 +3480,8 @@ async function runScriptingEval(
     const scriptEvalPromise: Promise<ScriptEvalSettled> = chrome.scripting.executeScript({
         target: managed ? { tabId, documentIds: [managed.documentId] } : { tabId },
         world,
-        func: injectedRznScriptingEval,
-        args: [script, args, params, wantsReturn, RZN_EVAL_ERROR_KEY],
+        ...(packaged ? { func: packaged, args: [args, params, wantsReturn, RZN_EVAL_ERROR_KEY] }
+          : { func: injectedRznScriptingEval, args: [script, args, params, wantsReturn, RZN_EVAL_ERROR_KEY] }),
     } as chrome.scripting.ScriptInjection<any[], any>)
       .then(value => ({ status: 'fulfilled' as const, value }))
       .catch(reason => ({ status: 'rejected' as const, reason }));
@@ -3541,7 +3552,7 @@ async function runScriptingEval(
 
     return {
       success: true,
-      execution_backend:
+      execution_backend: packaged ? 'chrome_scripting_packaged' :
         requestedWorld === 'isolated'
           ? 'chrome_scripting_main_world_for_isolated_eval'
           : 'chrome_scripting_main_world',
@@ -5582,11 +5593,17 @@ async function handleBrokerMessage(
         step?.type === 'eval_isolated_world'
       ) {
         try {
-          const wantsCdpEval = shouldUseCdpEvalForStep(step);
-          if (managedTab && !managedTab.localWorkflow && wantsCdpEval) throw new Error('A managed read cannot attach the debugger.');
+          // A server job or an account check never attaches the debugger for a script: it runs the extension's own copy.
+          const serverJob = managedTab && !managedTab.localWorkflow;
+          const packaged = (serverJob || (inWorker && !managedTab && !borrowedTab)) && shouldUseCdpEvalForStep(step)
+            ? await packagedScript(step.script) : undefined;
+          const wantsCdpEval = !packaged && shouldUseCdpEvalForStep(step);
+          if (serverJob && wantsCdpEval) {
+            throw new Error('A managed read cannot attach the debugger, and this extension has no copy of the script. Update the RZN extension.');
+          }
           const evalRunner = (options: any) => wantsCdpEval
             ? runCdpEval(undefined, options, managedTab)
-            : runScriptingEval(undefined, options, managedTab);
+            : runScriptingEval(undefined, options, managedTab, packaged);
           // `captured_responses: true` hands the script what capture_responses kept.
           const params = step.captured_responses === true
             ? { ...(step.params ?? {}), captured_responses: await networkCapture.read(workflowSessionId) }
