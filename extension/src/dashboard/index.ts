@@ -46,7 +46,7 @@ export async function render(): Promise<void> {
     else if (current.tab === 'account') adopt(await mountAccount(main, standaloneCall, current, { settings: rpc }));
     else if (current.tab === 'activity') adopt(await mountActivity(main));
     else if (current.tab === 'logs') adopt(await mountLogs(main, rpc, current));
-    else await mountSettings(main, rpc, current);
+    else adopt(await mountSettings(main, rpc, current));
   } catch (error) {
     if (error instanceof SupervisorUnreachable) unavailable(main, error);
     else applicationError(main, error);

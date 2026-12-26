@@ -158,19 +158,44 @@ export function createFleetAccount(overrides: Partial<AccountDeps> = {}) {
   const write = (stored: Stored) => d.storage.set({ [STORAGE_KEY]: stored });
   const endSession = (notice: string) => write({ version: CONTRACT, notice });
 
+  // Interrupt network waits, never the serialized storage commit itself.
+  let generation = new AbortController();
+  let active = generation.signal;
+  function interrupt() {
+    generation.abort();
+    generation = new AbortController();
+  }
+
+  async function bounded<T>(run: (signal: AbortSignal) => Promise<T>, parent = active): Promise<T> {
+    const controller = new AbortController();
+    const cancel = () => controller.abort();
+    parent.throwIfAborted();
+    parent.addEventListener('abort', cancel);
+    const timer = setTimeout(cancel, 15_000);
+    try {
+      const stopped = new Promise<never>((_, reject) =>
+        controller.signal.addEventListener('abort', () => reject(new AccountError('account request stopped'))));
+      return await Promise.race([run(controller.signal), stopped]);
+    } finally {
+      clearTimeout(timer);
+      parent.removeEventListener('abort', cancel);
+    }
+  }
+
   async function request(method: 'POST', url: string, init: { form?: Record<string, string>; json?: unknown; bearer?: string }): Promise<{ ok: boolean; status: number; body: string }> {
     const headers: Record<string, string> = {};
     let body: string;
     if (init.form) { headers['content-type'] = 'application/x-www-form-urlencoded'; body = new URLSearchParams(init.form).toString(); }
     else { headers['content-type'] = 'application/json'; body = JSON.stringify(init.json ?? {}); }
     if (init.bearer) headers.authorization = `Bearer ${init.bearer}`;
-    let response: Response;
     try {
-      response = await d.fetch(url, { method, headers, body, credentials: 'omit', redirect: 'error' });
+      return await bounded(async signal => {
+        const response = await d.fetch(url, { method, headers, body, signal, credentials: 'omit', redirect: 'error' });
+        return { ok: response.ok, status: response.status, body: await response.text() };
+      });
     } catch {
       throw new AccountError(`could not reach ${new URL(url).host}; check the connection and try again`);
     }
-    return { ok: response.ok, status: response.status, body: await response.text().catch(() => '') };
   }
 
   type Granted = { access_token: string; refresh_token: string; expires_in: number };
@@ -269,34 +294,36 @@ export function createFleetAccount(overrides: Partial<AccountDeps> = {}) {
     return serial(async () => { await enrollNow(browserInstanceId); return stateNow(); });
   }
 
-  /** Revoke this browser's device and the session (best effort on the server), then clear the key. */
-  function signOut(): Promise<{ ok: true; device_revoked: boolean; session_revoked: boolean }> {
-    return serial(async () => {
-      const stored = await read();
-      let deviceRevoked = false;
-      let sessionRevoked = false;
+  async function signOut(waitForServer = true) {
+    interrupt();
+    const stored = await serial(async () => {
+      const previous = await read();
+      await d.storage.remove(STORAGE_KEY);
+      return previous;
+    });
+    const revoke = async () => {
+      let device_revoked = false, session_revoked = false;
       if (stored?.refresh_token && stored.server_url) {
-        const deviceId = stored.device?.device_id;
+        if (stored.device && stored.access_token) {
+          try {
+            device_revoked = (await request('POST', `${stored.server_url}/v1/fleet/devices/${encodeURIComponent(stored.device.device_id)}/revoke`, { bearer: stored.access_token })).ok;
+          } catch { /* best effort */ }
+        }
         try {
-          const { server_url, token } = await userAccessToken();
-          if (deviceId) {
-            deviceRevoked = (await request('POST', `${server_url}/v1/fleet/devices/${encodeURIComponent(deviceId)}/revoke`, { bearer: token, json: {} })).ok;
-          }
-        } catch { /* offline or session gone: still forget locally */ }
-        const latest = (await read()) || stored;
-        try {
-          sessionRevoked = latest.refresh_token
-            ? (await request('POST', `${stored.server_url}/oauth/revoke`, { form: { token: latest.refresh_token } })).ok
-            : false;
+          session_revoked = (await request('POST', `${stored.server_url}/oauth/revoke`, { form: { token: stored.refresh_token } })).ok;
         } catch { /* best effort */ }
       }
-      await d.storage.remove(STORAGE_KEY);
-      return { ok: true as const, device_revoked: deviceRevoked, session_revoked: sessionRevoked };
-    });
+      return { ok: true as const, device_revoked, session_revoked };
+    };
+    const remote = revoke();
+    if (waitForServer) return remote;
+    return {ok:true};
   }
 
-  /** Forget this browser's device after the server revoked it (a 403 `device_revoked` on a check-in). Keeps the session. */
-  function forgetDevice(id: string, origin: string) {
+  async function forgetDevice(id: string, origin: string) {
+    const current = await read();
+    if (current?.server_url !== origin || current.device?.device_id !== id) return false;
+    interrupt();
     return serial(async () => {
       const stored = await read();
       if (!stored?.refresh_token || stored.server_url !== origin || stored.device?.device_id !== id) return false;
@@ -328,7 +355,12 @@ export function createFleetAccount(overrides: Partial<AccountDeps> = {}) {
   let tail: Promise<unknown> = Promise.resolve();
   /** Sign-in, enroll and sign-out run one after another. */
   function serial<T>(job: () => Promise<T>): Promise<T> {
-    const next = tail.then(job, job);
+    const signal = generation.signal;
+    const next = tail.then(() => {
+      signal.throwIfAborted();
+      active = signal;
+      return job();
+    });
     tail = next.catch(() => undefined);
     return next;
   }
@@ -353,7 +385,7 @@ export function createFleetAccount(overrides: Partial<AccountDeps> = {}) {
           return { success: true, result: { ok: true } };
         }
         case 'account.add_browser': await enroll(params.browser_instance_id); return { success: true, result: { ok: true } };
-        case 'account.sign_out': return { success: true, result: await signOut() };
+        case 'account.sign_out': return { success: true, result: await signOut(false) };
         default: return { success: false, error: 'unknown account method' };
       }
     } catch (error) {
@@ -369,7 +401,7 @@ export function createFleetAccount(overrides: Partial<AccountDeps> = {}) {
       if (input.op === 'status') return {status: 200, data: await stateNow()};
       const stored = await read();
       const device = stored?.device;
-      if (!stored?.refresh_token || !stored.server_url || !device || input.device !== device.device_id) return {status: 401};
+      if (!stored?.refresh_token || !stored.server_url || !device || input.device !== device.device_id) return input.op === 'capture' ? {status:401, retired:true} : {status:401};
       const segment = (s: unknown) => {
         if (typeof s !== 'string' || !s || s === '.' || s === '..') throw new Error();
         return encodeURIComponent(s);
@@ -400,11 +432,15 @@ export function createFleetAccount(overrides: Partial<AccountDeps> = {}) {
       }
       const current = await read();
       if (current?.device?.device_id !== input.device || current?.server_url !== stored.server_url) return {status: 401};
-      const send = () => d.fetch(stored.server_url + path, {
-        method: body ? 'POST' : 'GET', credentials: 'omit', redirect: 'error',
-        headers: {authorization: 'Bearer ' + bearer, ...(body && {'content-type': 'application/json'})},
-        body, signal: AbortSignal.timeout(30_000),
-      });
+      const send = () => bounded(async signal => {
+        const result = await d.fetch(stored.server_url + path, {
+          method: body ? 'POST' : 'GET', credentials: 'omit', redirect: 'error',
+          headers: {authorization: 'Bearer ' + bearer, ...(body && {'content-type': 'application/json'})},
+          body, signal,
+        });
+        const data = result.ok && input.op !== 'capture' ? await result.json() : undefined;
+        return {status:result.status, ok:result.ok, data};
+      }, generation.signal);
       let response = await send();
       if (input.op === 'capture' && response.status === 401) {
         return await serial(async () => {
@@ -416,7 +452,7 @@ export function createFleetAccount(overrides: Partial<AccountDeps> = {}) {
         });
       }
       if (!response.ok || input.op === 'capture') return {status: response.status};
-      const data = await response.json();
+      const data = response.data;
       const serialized = JSON.stringify(data);
       if ([bearer, stored.refresh_token, stored.access_token].some(secret => secret && serialized.includes(secret))) return {status: 502};
       if (input.op === 'self') {

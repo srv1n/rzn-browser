@@ -31,18 +31,33 @@ function valueOf(input: HTMLInputElement): unknown {
   return input.value.trim();
 }
 
-export async function mountSettings(root: HTMLElement, call: RpcClient, _route: DashboardRoute, options: { own?: RpcClient } = {}): Promise<void> {
+export async function mountSettings(root: HTMLElement, call: RpcClient, _route: DashboardRoute, options: { own?: RpcClient } = {}): Promise<() => void> {
   let current: any = await call('settings.get', {}).catch(() => null);
   // The extension's own "Notify me when RZN needs me" switch; absent when the extension does not answer.
   const own = options.own || standaloneCall;
   const notify: { on: boolean } | null = await own<any>('account.get_notify', {}).then(r => ({ on: r?.on !== false })).catch(() => null);
   const email = await readEmailAlerts(own);
   const { account, snapshot } = await facts(call, own);
-  const identity = '<p><a href="#account">' + (account.machine_signed_in || account.signed_in
-    ? 'Signed in as ' + esc(account.user_email || account.user_id || 'your account') : 'Sign in to RZN') + '</a></p>';
+  const label = (state:any) => state.signed_in ? 'Signed in as ' + (state.user_email || state.user_id || 'your account') : 'Sign in to RZN';
+  const identity = '<p><a data-identity href="#account">' + esc(label(account)) + '</a></p>';
+  function watchIdentity() {
+    const changes = globalThis.chrome?.storage?.onChanged;
+    let revision = 0;
+    const update = async (keys:Record<string,unknown>, area:string) => {
+      if (area !== 'local' || !('rzn_fleet_account' in keys)) return;
+      const version = ++revision;
+      const link = root.querySelector('[data-identity]');
+      if (!link) return;
+      link.textContent = 'Account';
+      const state = await own<any>('account.status', {}).catch(()=>({}));
+      if (version === revision) link.textContent = label(state);
+    };
+    changes?.addListener(update);
+    return () => changes?.removeListener(update);
+  }
   if (!current) {
     root.innerHTML = '<h1>Settings</h1>' + identity + '<p>Connect the desktop helper to change save settings.</p>';
-    return;
+    return watchIdentity();
   }
   // Switched-off rows stay listed until the page reloads, so a slip can be undone.
   const sites: Site[] = (current.capture_sites || []).map((site: string) => ({ site, on: true }));
@@ -151,4 +166,5 @@ ${card('Tools', '', `<p class="tools"><a href="#runs">Runs</a><a href="#workflow
       else show(input, `Saved for tasks from RZN. The desktop helper did not answer, so tasks started on this computer ${input.checked ? 'still run until it does' : 'may stay paused'}.`, true);
     } catch (cause) { input.checked = !input.checked; show(input, `Couldn't save. ${friendly(cause, 'RZN settings').line}`, true); }
   });
+  return watchIdentity();
 }

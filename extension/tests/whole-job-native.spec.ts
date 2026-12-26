@@ -223,12 +223,17 @@ test('one sign-in: popup starts OAuth, offers workflows and forgets a removed br
     await expect(stop).toBeVisible();
     await expect(panel.locator('#take-workflows')).toHaveCount(0,{timeout:10000});
     await pictures('enabled');
+    const settingsTab = await fx.context.newPage();
+    await settingsTab.goto(fx.extensionOrigin+'dashboard.html#settings');
+    await expect(settingsTab.locator('[data-identity]')).toContainText(email);
+    await account.bringToFront();
     removed = true;
     await account.evaluate(()=>chrome.alarms.create('rzn-fleet-check-in',{when:Date.now()+500}));
     await expect(account.locator('[data-add-browser]')).toBeVisible({timeout:45000});
     await expect(panel.locator('#sign-in')).toBeVisible({timeout:10000});
     await expect(panel.locator('body')).not.toContainText('Signed in as');
     expect(await panel.content()).not.toContain('casey');
+    await expect(settingsTab.locator('[data-identity]')).toHaveText('Sign in to RZN');
     await pictures('removed');
   } finally {
     await fixture.close();

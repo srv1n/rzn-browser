@@ -250,7 +250,7 @@ describe('extension-owned helper access', () => {
     for (const secret of SECRETS) expect(JSON.stringify(state)).not.toContain(secret);
     await account.signOut();
     const count = calls.length;
-    expect(await account.helperRequest(save)).toEqual({status:401});
+    expect(await account.helperRequest(save)).toEqual({status:401,retired:true});
     expect(calls).toHaveLength(count);
   });
 
@@ -281,9 +281,33 @@ describe('extension-owned helper access', () => {
     const saving = account.helperRequest(save);
     await vi.waitFor(() => expect(calls).toHaveLength(4));
     const revoke = account.forgetDevice('dev_1','https://app.rzn.ai');
+    await revoke;
+    expect(store[STORAGE_KEY].device).toBeNull();
     release();
-    await Promise.all([saving,revoke]);
-    expect(store[STORAGE_KEY]).toMatchObject({refresh_token:'REF2',device:null});
+    await saving;
+    expect(store[STORAGE_KEY].device).toBeNull();
+  });
+
+  it('bounds body reads and interrupts refresh before waiting for remote sign-out', async () => {
+    const {account,fetchMock,advance,store} = harness(happy());
+    const stalled = () => new Response(new ReadableStream());
+    vi.useFakeTimers();
+    try {
+      fetchMock.mockResolvedValueOnce(stalled());
+      const expired = expect(account.signIn(params)).rejects.toThrow(/could not reach/);
+      await vi.advanceTimersByTimeAsync(15000);
+      await expired;
+      await account.signIn(params);
+      advance(3600_000);
+      fetchMock.mockResolvedValueOnce(stalled()).mockResolvedValueOnce(stalled());
+      const refresh = account.refresh().catch(()=>null);
+      await vi.advanceTimersByTimeAsync(0);
+      const out = account.signOut();
+      await vi.advanceTimersByTimeAsync(0);
+      expect(store).toEqual({});
+      await vi.advanceTimersByTimeAsync(15000);
+      await Promise.all([refresh,out]);
+    } finally { vi.useRealTimers(); }
   });
 
   it('signing out one profile leaves the other working', async () => {
