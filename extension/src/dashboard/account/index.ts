@@ -20,15 +20,15 @@ type SignIn = (server: string, call: RpcClient) => Promise<unknown>;
 /** `jobs`: whether this browser takes workflows and why not (fleet/boot.ts `JOBS_STATES`). */
 function sourcesCard(sources: SourceSettingsView, signedIn: boolean, jobs?: FleetJobsState, paused = false): string {
   const cloud = sources.cloud;
-  const cloudControl = signedIn ? `<div class="device-row"><div class="device-text"><b data-cloud-state>${cloud ? 'Taking cloud workflows' : 'Cloud workflows are off'}</b><p class="muted small">Accept workflows from RZN in this browser. When off, the browser still checks in.</p></div><button class="${cloud ? 'secondary' : 'primary'}" data-cloud-source>${cloud ? 'Stop taking workflows' : 'Take workflows'}</button></div>` : '';
-  return `<div class="card" data-source-settings><div class="card-head"><h2>Workflow sources</h2></div>${jobs && !jobs.taking ? `<p data-jobs-state role="status">${esc(jobs.message)}</p>` : ''}${paused ? '<button class="primary" data-resume>Resume</button>' : ''}${cloudControl}<label class="check"><input type="checkbox" data-local-source ${sources.local ? 'checked' : ''}> <b>Allow local workflows</b></label><p class="muted small">Accept workflows started from the command line on this computer.</p></div>`;
+  const cloudControl = signedIn ? `<div class="card device-row"><div class="device-text"><b data-cloud-state>${cloud ? 'Taking cloud workflows' : 'Cloud workflows are off'}</b><p class="muted small">Accept workflows from RZN in this browser. When off, the browser still checks in.</p></div><button class="${cloud ? 'secondary' : 'primary'}" data-cloud-source>${cloud ? 'Stop taking workflows' : 'Take workflows'}</button></div>` : '';
+  return `${cloudControl}<div class="card" data-source-settings><div class="card-head"><h2>Workflow sources</h2></div>${jobs && !jobs.taking ? `<p data-jobs-state role="status">${esc(jobs.message)}</p>` : ''}${paused ? '<button class="primary" data-resume>Resume</button>' : ''}<label class="check"><input type="checkbox" data-local-source ${sources.local ? 'checked' : ''}> <b>Allow local workflows</b></label><p class="muted small">Accept workflows started from the command line on this computer.</p></div>`;
 }
 
 /**
  * `call` answers the `account.*` methods: the extension's own worker (`standaloneCall`) in the
  * dashboard. `settings` reads the server override (Settings, under Advanced); it defaults to `call`.
  */
-export async function mountAccount(root: HTMLElement, call: RpcClient, _route: DashboardRoute, options: { signIn?: SignIn; settings?: RpcClient } = {}): Promise<() => void> {
+export async function mountAccount(root: HTMLElement, call: RpcClient, route: DashboardRoute, options: { signIn?: SignIn; settings?: RpcClient } = {}): Promise<() => void> {
   if (RZN_STANDALONE_FIXTURE) {
     const status = await call<{ runner_ready?: boolean }>('account.status', {});
     root.innerHTML = `<section class="narrow"><div class="card welcome"><span class="welcome-mark">${markSvg(44)}</span><h1>Standalone mode</h1><p class="lede" role="status">${status.runner_ready ? 'Ready for offline checks.' : 'The workflow runner could not start.'}</p><p class="muted small">This fixture runs offline without a desktop helper, account, or site permissions.</p></div></section>`;
@@ -107,11 +107,19 @@ ${sources}${pool ? poolAccountCard(pool) : ''}${fa ? accountsCard(fa, view) : ''
       try { await call('account.set_paused', { paused: false }); await render(); }
       catch (cause) { await render(`Couldn't resume. ${friendly(cause, 'RZN account').line}`); }
     });
-    root.querySelector('[data-sign-in]')?.addEventListener('click', async () => {
+    const beginSignIn = async () => {
+      if (busy) return;
       busy = true;
       try { if (account.enrolled) await call('account.sign_out', {}); await startSignIn(server, call); busy = false; await render(); }
       catch (cause) { busy = false; await render(`Couldn't sign in. ${friendly(cause, 'RZN account').line}`); }
-    });
+    };
+    root.querySelector('[data-sign-in]')?.addEventListener('click', beginSignIn);
+    // The popup closes when a tab opens. Keep the OAuth listener here and consume the intent once.
+    if (route.query.get('signin') === '1') {
+      route.query.delete('signin');
+      history.replaceState(null, '', '#account');
+      if (!account.signed_in) void beginSignIn();
+    }
     root.querySelector('[data-add-browser]')?.addEventListener('click', async () => {
       busy = true;
       try { await call('account.add_browser', {}); busy = false; await render(); }

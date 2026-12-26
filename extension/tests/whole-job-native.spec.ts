@@ -150,6 +150,92 @@ test('large_result_spills_to_artifact and the hard limit fails without hanging',
   }
 });
 
+test('one sign-in: popup starts OAuth, offers workflows and forgets a removed browser', async () => {
+  test.setTimeout(150_000);
+  const fx = await startNativeJobs({});
+  const email = 'casey@example.org';
+  let removed = false;
+  const fixture = await serve((req,res) => {
+    const url = new URL(req.url!, 'http://localhost');
+    const answer = (data:unknown) => res.writeHead(200,{'content-type':'application/json'}).end(JSON.stringify(data));
+    if (url.pathname === '/oauth/authorize') {
+      const redirect = new URL(url.searchParams.get('redirect_uri')!);
+      redirect.searchParams.set('state',url.searchParams.get('state')!);
+      redirect.searchParams.set('code','fixture');
+      return res.writeHead(200,{'content-type':'text/html'}).end(`<a href="${redirect}">Continue as Casey</a>`);
+    }
+    if (req.url === '/oauth/token') return answer({access_token:'fake-access',refresh_token:'fake-refresh',expires_in:3600});
+    if (req.url === '/v1/fleet/enrollment-codes') return answer({code:'single'});
+    if (req.url === '/v1/fleet/enroll') return answer({user_email:email,user_id:'casey',device_id:'dev-casey',device_token:'fake-device'});
+    if (req.url === '/v1/fleet/device/email-alerts') return answer({enabled:false});
+    if (req.url === '/v1/fleet/catalog') return answer({catalog_hash:'test',workflows:[]});
+    if (req.url === '/v1/fleet/poll') return answer({device_status:removed?'revoked':'active',jobs:[],catalog_changed:false});
+    res.writeHead(404).end();
+  });
+  try {
+    const server = new URL(fixture.url).origin;
+    const popup = async () => {
+      const p = await fx.context.newPage();
+      await p.setViewportSize({width:360,height:600});
+      await p.goto(fx.extensionOrigin+'popup.html');
+      return p;
+    };
+    let panel = await popup();
+    const settings = await panel.evaluate(server_url => chrome.runtime.sendMessage({cmd:'supervisor_rpc',
+      payload:{method:'settings.set',params:{patch:{server_url}}}}),server);
+    expect(settings.success).toBe(true);
+    let account = await fx.context.newPage();
+    await account.goto(fx.extensionOrigin+'dashboard.html#account');
+    const pictures = async (state:string) => {
+      const dir = process.env.RZN_ACCOUNT_PICTURES;
+      if (!dir) return;
+      await panel.locator('#app').screenshot({path:path.join(dir,state+'-popup.png')});
+      await account.screenshot({path:path.join(dir,state+'-account.png'),fullPage:true});
+    };
+    await expect(account.locator('[data-sign-in]')).toBeVisible();
+    await expect(account.locator('main')).toContainText(server.slice(7));
+    await expect(panel.locator('#sign-in')).toBeVisible();
+    await pictures('signed-out');
+    await account.close();
+    const opened = fx.context.waitForEvent('page',p=>p.url().startsWith(fx.extensionOrigin+'dashboard.html'));
+    const authorization = fx.context.waitForEvent('page',p=>p.url().startsWith(server+'/oauth/authorize'));
+    await panel.locator('#sign-in').click();
+    account = await opened;
+    await panel.close();
+    const auth = await authorization;
+    await auth.getByText('Continue as Casey').click({noWaitAfter:true});
+    const take = account.getByRole('button',{name:'Take workflows',exact:true});
+    await expect(take).toBeInViewport({timeout:20000});
+    await expect(account.locator('[data-source-settings] [data-cloud-source]')).toHaveCount(0);
+    panel = await popup();
+    await expect(panel.locator('.who')).toHaveText(email);
+    await expect(panel.locator('#take-workflows')).toBeInViewport();
+    await pictures('signed-in');
+    await panel.locator('#take-workflows').click();
+    await expect(panel.locator('#take-workflows')).toHaveCount(0);
+    await account.bringToFront();
+    const stop = account.getByRole('button',{name:'Stop taking workflows'});
+    await expect(stop).toBeVisible({timeout:12000});
+    await stop.click();
+    await expect(take).toBeVisible();
+    await expect(panel.locator('#take-workflows')).toBeVisible({timeout:10000});
+    await take.click();
+    await expect(stop).toBeVisible();
+    await expect(panel.locator('#take-workflows')).toHaveCount(0,{timeout:10000});
+    await pictures('enabled');
+    removed = true;
+    await account.evaluate(()=>chrome.alarms.create('rzn-fleet-check-in',{when:Date.now()+500}));
+    await expect(account.locator('[data-add-browser]')).toBeVisible({timeout:45000});
+    await expect(panel.locator('#sign-in')).toBeVisible({timeout:10000});
+    await expect(panel.locator('body')).not.toContainText('Signed in as');
+    expect(await panel.content()).not.toContain('casey');
+    await pictures('removed');
+  } finally {
+    await fixture.close();
+    await fx.close();
+  }
+});
+
 for (const pairing of ['current', 'accounts', 'older helper', 'older extension']) {
   test('one sign-in: ' + pairing, async () => {
     test.skip(pairing === 'older helper' && !process.env.RZN_BASE_BROWSER_BIN);

@@ -15,7 +15,7 @@ const rootWith = (map: Record<string, ElementStub>, all: ElementStub[] = []) => 
 describe('popup states', () => {
   it('signed out: one friendly sign-in action, no site switch', () => {
     const html = popupHtml(state({ account: { signed_in: false } }));
-    expect(html).toContain('Sign in to RZN'); expect(html).not.toContain('capture-switch');
+    expect(html).toContain('dashboard.html#account?signin=1'); expect(html).toContain('Sign in to RZN'); expect(html).not.toContain('capture-switch');
   });
 
   it('signed in: who, this site switch, where pages go, one primary action', () => {
@@ -58,6 +58,12 @@ describe('popup states', () => {
   });
 
   it('a page that is not a website says so', () => { expect(popupHtml(state({ site: null }))).toContain("can't be saved"); });
+
+  it('does not expose a retained account after removal', () => {
+    const html = popupHtml(state({account:{...signedIn,signed_in:false,machine_signed_in:true,sources:{cloud:false}}}));
+    expect(html).not.toMatch(/me@example|Signed in as|Take workflows|capture-switch/);
+    expect(html).toContain('Sign in to RZN');
+  });
 
   it('a revoked browser says it was signed out from the app', () => {
     expect(popupHtml(state({ account: { ...signedIn, fleet: { state: 'stopped_revoked' } } }))).toContain('Signed out from the app');

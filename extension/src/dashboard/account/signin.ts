@@ -2,8 +2,7 @@
 // The server's own sign-in page opens in a tab as the public OAuth client `rzn-browser` with
 // PKCE. Its last step returns to the extension's reserved address
 // (https://<extension id>.chromiumapp.org/), which never loads: the tab is closed as soon as it
-// reaches it, and the code it carries goes to the helper, which trades it for this browser's
-// device token (`account.sign_in`).
+// reaches it, and the extension trades the code for a session and enrolls this browser (`account.sign_in`).
 import type { RpcClient } from '../shared';
 
 export const DEFAULT_SERVER_URL = 'https://app.rzn.ai';

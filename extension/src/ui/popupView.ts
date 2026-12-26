@@ -11,7 +11,7 @@ export type Snapshot = {
   fleet:Record<string, unknown>|null;
   recent_runs:unknown[]; flagged_workflows:number;
 };
-export type Account = { helper_access?:string; machine_signed_in?:boolean; signed_in:boolean; user_email?:string|null; user_id?:string|null; server_url?:string|null; fleet?:{ state?:string; login_walls?:string[] }|null };
+export type Account = { sources?:{cloud:boolean}; helper_access?:string; machine_signed_in?:boolean; signed_in:boolean; user_email?:string|null; user_id?:string|null; server_url?:string|null; fleet?:{ state?:string; login_walls?:string[] }|null };
 export type Settings = { capture_sites?:string[]; capture_index?:string; server_url?:string };
 /** Everything the popup shows: the helper's snapshot, the account, settings and the active tab's site. */
 export type PopupState = { snapshot:Snapshot|null; account:Account; settings:Settings; site:string|null; icon?:string|null };
@@ -21,7 +21,7 @@ const DEFAULT_SERVER='https://app.rzn.ai';
 
 const header=`<header class="top"><span class="mark">${mark(22)}</span><a class="top-link" href="dashboard.html#settings" target="_blank">Settings</a></header>`;
 
-export const signedOutHtml=`${header}<main class="hero"><span class="hero-mark">${markSvg(40)}</span><h1>Welcome to RZN</h1><p>Sign in to save the pages you choose and search them any time.</p><a class="button primary wide" id="sign-in" href="dashboard.html#account" target="_blank">Sign in to RZN</a></main>`;
+const signedOutHtml=(removed:boolean)=>`${header}<main class="hero"><span class="hero-mark">${markSvg(40)}</span><h1>${removed?'Signed out from the app':'Welcome to RZN'}</h1><p>Sign in to save the pages you choose and search them any time.</p><a class="button primary wide" id="sign-in" href="dashboard.html#account?signin=1" target="_blank">Sign in to RZN</a></main>`;
 
 /** A problem as one title, one plain sentence and a retry; the raw detail goes to the console. */
 export function problemHtml(error:unknown):string{
@@ -54,19 +54,31 @@ function notices(snapshot:Snapshot|null,own:Account):string{
 
 export function popupHtml(state:PopupState):string{
   const {account}=state;
-  if(!account.signed_in && !account.machine_signed_in)return signedOutHtml;
-  const who=account.user_email||account.user_id||'your account';
   const loop=account.fleet?.state;
-  const removed=!account.signed_in||loop==='stopped_revoked';
-  const capture=removed?'':account.helper_access==='update'?
+  const removed=loop==='stopped_revoked'||loop==='revoked';
+  if(!account.signed_in||removed)return signedOutHtml(removed);
+  const who=account.user_email||account.user_id||'your account';
+  const take=account.sources?.cloud===false && loop!=='stopped_dormant'?
+    '<button class="primary wide" id="take-workflows">Take workflows</button><span id="workflow-error" role="alert" hidden></span>':'';
+  const capture=account.helper_access==='update'?
     '<p>Update the desktop helper to save pages and get workflow updates.</p>':
     state.snapshot?siteCard(state):'<p>Connect the desktop helper to save pages.</p>';
-  const status=removed?'<span class="chip bad">Signed out from the app</span>':loop==='stopped_dormant'?'<span class="chip warn">Inactive</span>':'<span class="chip ok">Connected</span>';
+  const status=loop==='stopped_dormant'?'<span class="chip warn">Inactive</span>':'<span class="chip ok">Connected</span>';
   const server=(account.server_url||state.settings.server_url||DEFAULT_SERVER).replace(/\/+$/,'');
-  return `${header}<main><section class="account">${avatar(who)}<div class="account-text"><span class="label">Signed in as</span><span class="who" title="${esc(who)}">${esc(who)}</span></div>${status}</section>${capture}${notices(state.snapshot,account)}<a class="button primary wide" id="open-rzn" href="${esc(server)}" target="_blank" rel="noopener">Open RZN</a></main>`;
+  return `${header}<main><section class="account">${avatar(who)}<div class="account-text"><span class="label">Signed in as</span><span class="who" title="${esc(who)}">${esc(who)}</span></div>${status}</section>${take}${capture}${notices(state.snapshot,account)}<a class="button primary wide" id="open-rzn" href="${esc(server)}" target="_blank" rel="noopener">Open RZN</a></main>`;
 }
 
 export function bindPopupActions(root:ParentNode,state:PopupState,refresh:()=>void|Promise<void>,call=rpc,own=standaloneCall):void{
+  root.querySelector('#take-workflows')?.addEventListener('click',async event=>{
+    const button=event.currentTarget as HTMLButtonElement;
+    button.disabled=true;
+    try{await own('account.set_source',{source:'cloud',enabled:true});await refresh();}
+    catch{
+      button.disabled=false;
+      const error=root.querySelector<HTMLElement>('#workflow-error');
+      if(error){error.hidden=false;error.textContent="Couldn't turn on workflows. Try again.";}
+    }
+  });
   // A site icon that fails to load falls back to the letter underneath it.
   root.querySelector('.avatar img')?.addEventListener('error',event=>(event.target as HTMLElement).remove());
   root.querySelectorAll?.('[data-site-cleared]').forEach(button=>button.addEventListener('click',()=>{void own('account.site_cleared',{system:(button as HTMLElement).dataset.siteCleared}).then(refresh);}));
