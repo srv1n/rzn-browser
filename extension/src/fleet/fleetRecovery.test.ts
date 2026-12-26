@@ -213,14 +213,15 @@ it('a cloud job already running goes on after a pause', async () => {
 });
 
 /** The job ends with `first`, and the server hands it out again `after` ms later under a newer lease. */
-async function handedOutAgain(first: Partial<JobRunResult>, sideEffects?: string[], {single = false, restart = false, lease = 90_000} = {}) {
+async function handedOutAgain(first: Partial<JobRunResult>, sideEffects?: string[], {single = false, restart = false, lease = 90_000, after = 30_000, browserRestart = false} = {}) {
   const state = await fixture(sideEffects, single);
   runWithStep.mockResolvedValueOnce({...success, ...first});
   let worker = state.boot();
   await worker.jobs!.onAssignments([state.job]);
   await worker.jobs!.idle();
-  if (restart) { worker = state.boot(); await worker.jobs!.recover(); }
-  await vi.advanceTimersByTimeAsync(30_000);
+  await vi.advanceTimersByTimeAsync(after);
+  if (browserRestart) state.session.data.clear();
+  if (restart || browserRestart) { worker = state.boot(); await worker.jobs!.recover(); }
   await worker.jobs!.onAssignments([{...state.job, lease_expires_at_ms: lease === 0 ? state.job.lease_expires_at_ms : Date.now() + lease}]);
   await worker.jobs!.idle();
   return state;
@@ -285,5 +286,20 @@ it('a job waiting for its site does not start once the session ended, the device
     done();
     await state.original.jobs!.idle();
     expect(runWithStep, name).toHaveBeenCalledTimes(name === 'nothing changed' ? 1 : 0);
+  }
+});
+
+it('a job whose result the server accepted never runs again, however late the lease and through restarts', async () => {
+  const minutes = 60_000;
+  for (const after of [3 * minutes, 7 * 60 * minutes, 23 * 60 * minutes]) for (const how of [{}, {restart: true}, {browserRestart: true}]) {
+    for (const [first, effects] of [[{status: 'succeeded'}, ['read_only']], [{status: 'succeeded'}, ['external_write']], [{status: 'failed'}, ['external_write']]] as const) {
+      runWithStep.mockReset().mockResolvedValue(success);
+      const {posts} = await handedOutAgain(first, [...effects], {after, ...how});
+      expect(posts[0], String(after)).toMatchObject({status: first.status});
+      expect(runWithStep, JSON.stringify([after, how, first, effects])).toHaveBeenCalledOnce();
+    }
+    runWithStep.mockReset().mockResolvedValue(success);
+    await handedOutAgain({status: 'failed'}, ['read_only'], {after, ...how});
+    expect(runWithStep, 'a failed read may run again').toHaveBeenCalledTimes(2);
   }
 });

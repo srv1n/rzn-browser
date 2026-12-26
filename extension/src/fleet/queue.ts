@@ -15,6 +15,16 @@ export const QUEUE_ABORT_GRACE_MS = 2_000;
 const COOLDOWNS = 'fleet.siteCooldowns';
 const NO_DEADLINE = Number.MAX_SAFE_INTEGER;
 const RECONNECT_MS = 2 * 60_000;
+/**
+ * How long an ended server job is remembered. The server deletes a job whose final result it accepted
+ * (backend `crates/rzn-fleet/src/routes/results.rs`, "DELETE FROM fleet_jobs"), and hands any other out
+ * only until `queue_expires_at` (`routes/poll.rs`), which is 6 h after the submit unless the caller asks
+ * for more (`submit.rs`, DEFAULT_QUEUE_TTL_MS). A day leaves room for that.
+ */
+export const FINISHED_MS = 24 * 60 * 60_000;
+const FINISHED = 'fleet.finishedJobs';
+/** `again`: a read that ended without a result, so a later lease than `leaseMs` may run it once more. */
+interface Finished { until: number; leaseMs: number; again: boolean }
 
 export interface QueueRequest {
   requester: string;
@@ -110,6 +120,7 @@ export function createSiteQueue(
   let timer: ReturnType<typeof setTimeout> | undefined;
   let initialized = false;
   let unavailable = false;
+  let finished: Record<string, Finished> = {};
   let pauses = new Map<string, number>();
   const cooldowns = new Map<string, number>();
 
@@ -167,6 +178,18 @@ export function createSiteQueue(
     void kv.set(COOLDOWNS, Object.fromEntries(cooldowns)).catch(failedStorage);
   }
 
+  /** Kept in local storage, so a restart of the worker or of the browser does not lose it. */
+  async function remember(entry: Entry): Promise<void> {
+    if (!isFleet(entry.requester) || !entry.durable) return;
+    const {status, error_code} = compactReply(entry.reply);
+    // Nothing ran, or a read was cut off: the server's next hand-out decides.
+    if (error_code === HELD_BACK || (status === 'cancelled' && !entry.started) || (status === 'interrupted' && entry.rerun)) return;
+    for (const [id, row] of Object.entries(finished)) if (row.until <= now()) delete finished[id];
+    finished[key(entry.requester, entry.reply.job_id)] = {until: now() + FINISHED_MS, leaseMs: entry.leaseMs ?? Infinity,
+      again: entry.rerun === true && ['failed', 'expired', 'backpressure'].includes(status)};
+    await kv.set(FINISHED, finished).catch(error => { failedStorage(); throw error; });
+  }
+
   function finish(entry: Entry, outcome: Omit<QueueReply, 'job_id'>, persist = true) {
     if (entry.forgetAt !== undefined) return;
     entry.reply = {job_id: entry.reply.job_id, ...outcome};
@@ -176,7 +199,7 @@ export function createSiteQueue(
       entry.lease.fence?.();
       entry.abortAt = (outcome.status === 'expired' ? Math.min(now(), entry.deadline) : now()) + QUEUE_ABORT_GRACE_MS;
     }
-    const settled = persist && entry.durable && !unavailable ? checkpoint() : Promise.resolve();
+    const settled = Promise.all([remember(entry), persist && entry.durable && !unavailable ? checkpoint() : undefined]);
     // Record cancellation immediately for crash recovery, but do not tell the
     // local requester cleanup is complete until the runner or broker releases.
     const drain = entry.durable && !isFleet(entry.requester) && entry.lease && outcome.status === 'cancelled'
@@ -326,8 +349,9 @@ export function createSiteQueue(
 
   const ready = Promise.all([
     gate.ready, activeSitePauses(kv, now()), kv.get<Record<string, number>>(COOLDOWNS),
-    session && readQueueJournal(session),
-  ]).then(async ([, stored, local, journal]) => {
+    session && readQueueJournal(session), kv.get<typeof finished>(FINISHED),
+  ]).then(async ([, stored, local, journal, ended]) => {
+    finished = ended ?? {};
     for (const [site, until] of Object.entries(local ?? {})) if (until > now()) cooldowns.set(normalizeSiteKey(site), until);
     if (journal) {
       queueId = journal.id;
@@ -394,13 +418,6 @@ export function createSiteQueue(
     return result;
   }
 
-  /** A server job that only reads, ended without a result and came back under a newer lease. */
-  function mayRerun(requester: string, jobId: string, leaseMs = 0): boolean {
-    const entry = records.get(key(requester, jobId));
-    return isFleet(requester) && entry?.rerun === true && entry.forgetAt !== undefined && !entry.lease
-      && leaseMs > (entry.leaseMs ?? Infinity) && ['failed', 'expired', 'backpressure'].includes(compactReply(entry.reply).status);
-  }
-
   function waitingFleet(requester: string, jobId: string): JobEnvelope | undefined {
     const entry = records.get(key(requester, jobId));
     if (!isFleet(requester) || entry?.reply.status !== 'queued' || entry.execution || entry.lease) return;
@@ -432,7 +449,13 @@ export function createSiteQueue(
         await writes;
         return restored.reply;
       }
-      if (execution && mayRerun(request.requester, jobId, request.leaseMs)) records.delete(key(request.requester, jobId));
+      const id = key(request.requester, jobId);
+      const done = finished[id];
+      const known = records.get(id);
+      if (done && done.until > now() && !known?.lease && (!known || known.forgetAt !== undefined)) {
+        if (done.again && (request.leaseMs ?? 0) > done.leaseMs) records.delete(id);
+        else return failure(jobId, 'job_conflict');
+      }
       const {entry, reply} = admit(request, signature, execution, job);
       if (!entry) {
         await writes;
