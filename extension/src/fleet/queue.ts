@@ -54,7 +54,7 @@ export interface QueueReply {
 }
 
 /** Thrown by a run that has done nothing yet and gives its job back: the job may be queued again at once. */
-export class HeldBack extends Error {}
+export class HeldBack extends Error { readonly code = HELD_BACK; }
 export const HELD_BACK = 'held_back';
 
 type Run = (remainingMs: number, isCancelled: () => boolean, reservation: Reservation) => Promise<unknown>;
@@ -422,9 +422,21 @@ export function createSiteQueue(
     return result;
   }
 
-  function mayRerun(requester: string, jobId: string): boolean {
-    const entry = records.get(key(requester, jobId));
-    return isFleet(requester) && !!entry && cutOffRead(entry);
+  /**
+   * Whether a server job that was here before may run under this lease. Yes when nothing of it ran, or
+   * when it only reads and ended without a result; except for a job this browser does not know, only
+   * under a later lease than before. The check-in asks this too, before it drops a held result.
+   */
+  function mayRun(requester: string, jobId: string, leaseMs = 0): boolean {
+    pump();
+    if (!initialized || unavailable) return false;
+    const id = key(requester, jobId);
+    const known = records.get(id);
+    if (known && (known.forgetAt === undefined || known.lease)) return false;
+    const done = finished[id];
+    if (done && done.until > now()) return done.again && leaseMs > done.leaseMs;
+    // Ended and not in `finished`: given back, cancelled before it started, or a read cut off once.
+    return !known || leaseMs > (known.leaseMs ?? Infinity);
   }
 
   function waitingFleet(requester: string, jobId: string): JobEnvelope | undefined {
@@ -459,15 +471,12 @@ export function createSiteQueue(
         return restored.reply;
       }
       const id = key(request.requester, jobId);
-      const done = finished[id];
       const known = records.get(id);
-      if (done && done.until > now() && !known?.lease && (!known || known.forgetAt !== undefined)) {
-        if (done.again && (request.leaseMs ?? 0) > done.leaseMs) records.delete(id);
-        else return failure(jobId, 'job_conflict');
+      const cut = !!known && cutOffRead(known);
+      if (isFleet(request.requester) && !known?.lease && (!known || known.forgetAt !== undefined)) {
+        if (mayRun(request.requester, jobId, request.leaseMs)) records.delete(id);
+        else if ((finished[id]?.until ?? 0) > now()) return failure(jobId, 'job_conflict');
       }
-      // Cut off, so it has no result, and it changed nothing: one more run.
-      const cut = mayRerun(request.requester, jobId) && (request.leaseMs ?? 0) > (known?.leaseMs ?? 0);
-      if (cut) records.delete(id);
       const {entry, reply} = admit(request, signature, execution, job);
       if (entry && cut) entry.cut = true;
       if (!entry) {
@@ -520,7 +529,7 @@ export function createSiteQueue(
   }
 
   return {
-    ready, submit, submitDurable, submitFleet, waitingFleet, mayRerun, updatePauses, observe, status, cancel,
+    ready, submit, submitDurable, submitFleet, waitingFleet, mayRun, updatePauses, observe, status, cancel,
     position(requester: string, jobId: string): number | undefined {
       pump();
       const entry = records.get(key(requester, jobId));

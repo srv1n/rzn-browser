@@ -45,8 +45,6 @@ interface HeldResult extends FleetResultPost {
   recipient?: string;
   /** A compact failure report; delivery does not change the original Activity outcome. */
   failure_receipt?: true;
-  /** Nothing of the job ran, or it only reads: this report does not stop it from running again. */
-  may_run?: boolean;
 }
 
 /** What `chrome.storage.session` holds while a job runs. */
@@ -190,7 +188,6 @@ export function createJobRunner(deps: JobRunnerDeps): JobRunner {
     const body = {...result};
     delete body.recipient;
     delete body.failure_receipt;
-    delete body.may_run;
     let response: Response;
     try {
       response = await doFetch(`${origin.replace(/\/+$/, '')}/v1/fleet/jobs/${encodeURIComponent(result.job_id)}/result`, {
@@ -218,15 +215,18 @@ export function createJobRunner(deps: JobRunnerDeps): JobRunner {
     now() >= Math.min(result.lease_expires_at_ms ?? (result.finished_at_ms ?? 0) + UNLEASED_RESULT_TTL_MS,
       (result.finished_at_ms ?? 0) + MAX_PENDING_RESULT_MS);
 
-  async function offer(result: HeldResult, signal: AbortSignal, key = heldKey(result)) {
+  async function offer(result: HeldResult, signal: AbortSignal, key = heldKey(result), stored = true) {
     if (signal.aborted) return;
     let outcome = expired(result) ? 'delivery_expired' : await post(result, signal);
     if (signal.aborted) return;
     if (outcome === 'delivery_pending' && expired(result)) outcome = 'delivery_expired';
-    if (outcome !== 'delivery_pending') await serialized(held => {
-      // Not the result of a later run of the job, stored while this one was on its way.
-      if (!signal.aborted && held[key]?.lease_expires_at_ms === result.lease_expires_at_ms) delete held[key];
+    const latest = await serialized(held => {
+      // While this one was on its way the job may have come back under a later lease.
+      if (signal.aborted || held[key]?.lease_expires_at_ms !== result.lease_expires_at_ms) return false;
+      if (outcome !== 'delivery_pending') delete held[key];
+      return true;
     });
+    if (stored && !latest) return;
     // Acknowledging the failure receipt did not deliver the original output.
     if (!result.failure_receipt) {
       await delivery(result, outcome);
@@ -278,7 +278,7 @@ export function createJobRunner(deps: JobRunnerDeps): JobRunner {
     }
     if (state.signal.aborted) return;
     if (heldBack && !cancelled()) {
-      return deliver({...await interruptedPost(record, now(), 'tasks_paused', 'tasks were paused before this one started'), may_run: true}, state);
+      return deliver(await interruptedPost(record, now(), 'tasks_paused', 'tasks were paused before this one started'), state);
     }
     if (state.cancelled && result.status !== 'cancelled') {
       result = {...failedResult(runId, job.workflow_id, 'cancelled', 'Workflow was cancelled'), status: 'cancelled'};
@@ -351,14 +351,18 @@ export function createJobRunner(deps: JobRunnerDeps): JobRunner {
       const live = await check;
       if (!live || (pollRecipient !== undefined && pollRecipient !== live)) return;
       record.recipient = live;
-      // A held reply owns this job until delivery completes, even across a restart. A new lease
-      // shows that the server is done with the last one: a give-back whose answer was lost goes.
+      // A held result owns this job until it is delivered, even across a restart. A later lease shows
+      // that the server is done with the earlier one, whose answer was lost: the job runs again if it
+      // may, else its result is handed in under the new lease, the only one the server still takes.
       if (await hasResult(record)) {
+        const again = deps.queue?.mayRun('fleet:' + live, job.job_id, lease) ?? false;
         const owned = await serialized(held => {
           const post = held[heldKey(record)];
-          if (post && (!post.may_run || post.lease_expires_at_ms === lease)) return true;
-          delete held[heldKey(record)];
-          return false;
+          if (!post) return false;
+          const later = lease > (post.lease_expires_at_ms ?? Infinity);
+          if (later && again) delete held[heldKey(record)];
+          else if (later) held[heldKey(record)] = {...post, lease_expires_at_ms: lease};
+          return !(later && again);
         });
         if (owned) return;
       }
@@ -440,7 +444,7 @@ export function createJobRunner(deps: JobRunnerDeps): JobRunner {
               run_result: {...run, status: outcome}, error: message, started_at_ms: record.started_at_ms,
               finished_at_ms: now(), lease_expires_at_ms: record.lease_expires_at_ms}, signal);
           } else {
-            await hold({...await interruptedPost(record, now()), may_run: !!owner && deps.queue?.mayRerun(owner, record.job_id)}, signal);
+            await hold(await interruptedPost(record, now()), signal);
           }
         }
         await deps.session.set(JOB_RECORD_KEY, null);
@@ -467,7 +471,10 @@ export function createJobRunner(deps: JobRunnerDeps): JobRunner {
     async interrupt() {
       const slot = current;
       if (slot?.delivering) await slot.done;
-      else if (slot) await offer(await interruptedPost(slot.record, now()), slot.signal);
+      else if (slot) {
+        const post = await interruptedPost(slot.record, now());
+        await offer(post, slot.signal, heldKey(post), false);
+      }
     },
   };
 }

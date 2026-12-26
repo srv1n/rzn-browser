@@ -121,8 +121,12 @@ export function createFleetConsumer(deps: FleetConsumerDeps) {
     if (!Number.isSafeInteger(deadlineMs) || !Number.isSafeInteger(deadlineAt) || deadlineMs <= 0 || lease_expires_at_ms === undefined) {
       throw new JobConsumerError('execution_deadline_exceeded');
     }
+    const givenBack = async () => { if (await deps.paused?.(recipient)) throw new HeldBack(); };
+    // Before the workflow is fetched, which can take its time, and again when that fails.
+    await givenBack();
     const resolved = await resolveWholeJob({ job_id, workflow_id, workflow_hash, params, options: { deadline_ms: deadlineAt } },
-      { source: 'cloud', lane, leaseExpiresAtMs: lease_expires_at_ms, isCancelled }, { loadManifest: saved?.manifest ? async () => saved.manifest : lookup, now });
+      { source: 'cloud', lane, leaseExpiresAtMs: lease_expires_at_ms, isCancelled }, { loadManifest: saved?.manifest ? async () => saved.manifest : lookup, now })
+      .catch(async error => { await givenBack(); throw error; });
     const access = siteAccess(resolved.manifest, resolved.site, deps.accountAdded);
     if (await access.accountMissing()) {
       throw new JobConsumerError('outside_grant', `outside_grant: no ${resolved.site} account is added in this browser; add it on the RZN extension's Account page`);

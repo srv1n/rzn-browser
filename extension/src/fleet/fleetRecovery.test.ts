@@ -40,6 +40,7 @@ async function fixture(sideEffects?: string[], single_delivery = true) {
   const owner = 'fleet:' + await fixtureRecipientBinding(server, 'first');
   const posts: FleetResultPost[] = [];
   let response = 200;
+  const answers: Promise<Response>[] = [];
   const poll = vi.fn(async (): Promise<object> => ({device_status: 'active'}));
   let device: string | undefined = 'd';
   const forgetDevice = vi.fn(async (id: string) => {
@@ -58,14 +59,16 @@ async function fixture(sideEffects?: string[], single_delivery = true) {
     },
     fetch: async (url, init) => {
       if (String(url).endsWith('/poll')) return Response.json(await poll());
+      // The catalog and its workflows never come.
+      if (/\/catalog$|\/workflows\//.test(String(url))) return new Promise<Response>(() => {});
       expect(String(url)).toBe(server + '/v1/fleet/jobs/cloud/result');
       posts.push(JSON.parse(String(init?.body)));
-      return Response.json({}, {status: response});
+      return answers.shift() ?? Response.json({}, {status: response});
     },
     jobDispatch: vi.fn(),
     alarms: {get: async () => ({}), create: () => undefined, clear: () => undefined},
   });
-  return {session, kv, poll, forgetDevice, endSession: () => { device = undefined; }, changeToken: (token: string) => { changed = token; }, catalog, job, owner, posts, boot, respond: (status: number) => {response = status;}};
+  return {session, kv, poll, answers, forgetDevice, endSession: () => { device = undefined; }, changeToken: (token: string) => { changed = token; }, catalog, job, owner, posts, boot, respond: (status: number) => {response = status;}};
 }
 
 async function waiting(ahead: Promise<unknown> = new Promise(() => {})) {
@@ -347,7 +350,7 @@ it('a restart report whose answer was lost lets a read run again, never a write'
 });
 
 it('a finished result not yet delivered keeps the job, whatever the lease', async () => {
-  const {boot, job, respond, posts} = await fixture(['read_only'], false);
+  const {boot, job, respond, posts, session} = await fixture(['read_only'], false);
   const worker = boot();
   respond(503);
   await worker.jobs!.onAssignments([job]);
@@ -357,7 +360,101 @@ it('a finished result not yet delivered keeps the job, whatever the lease', asyn
   await worker.jobs!.idle();
   expect(runWithStep).toHaveBeenCalledOnce();
   await worker.jobs!.flushPending();
-  expect(posts.map(post => post.status)).toEqual(['succeeded', 'succeeded']);
+  // Under the new lease: the server takes no result that names an earlier one.
+  expect(posts).toMatchObject([{status: 'succeeded', lease_expires_at_ms: job.lease_expires_at_ms},
+    {status: 'succeeded', lease_expires_at_ms: job.lease_expires_at_ms + 60_000}]);
+  expect(await session.get(PENDING_RESULTS_KEY)).toEqual({});
+});
+
+it('a failed job whose answer was lost: a read runs again under the new lease, a write hands its result in again', async () => {
+  for (const restart of [false, true]) for (const [effect, runs, last] of [['read_only', 2, 'succeeded'], ['external_write', 1, 'failed']] as const) {
+    runWithStep.mockReset().mockResolvedValueOnce({...success, status: 'failed', output: undefined}).mockResolvedValue(success);
+    const {boot, job, respond, posts, session} = await fixture([effect], false);
+    let worker = boot();
+    respond(503);
+    await worker.jobs!.onAssignments([job]);
+    await worker.jobs!.idle();
+    if (restart) { worker = boot(); await worker.jobs!.recover(); }
+    respond(200);
+    const lease = job.lease_expires_at_ms + 60_000;
+    await worker.jobs!.onAssignments([{...job, lease_expires_at_ms: lease}]);
+    await worker.jobs!.idle();
+    await worker.jobs!.flushPending();
+    expect(runWithStep, effect + restart).toHaveBeenCalledTimes(runs);
+    expect(posts[0], effect + restart).toMatchObject({status: 'failed', lease_expires_at_ms: job.lease_expires_at_ms});
+    expect(posts.at(-1), effect + restart).toMatchObject({status: last, lease_expires_at_ms: lease});
+    expect(await session.get(PENDING_RESULTS_KEY)).toEqual({});
+  }
+});
+
+it('a job whose worker died before the queue took it runs under a new lease although the report\'s answer was lost', async () => {
+  for (const effect of ['read_only', 'external_write']) {
+    runWithStep.mockReset().mockResolvedValue(success);
+    const {boot, job, respond, posts, catalog} = await fixture([effect], false);
+    const held = (await catalog.getWorkflow(manifest.id))!;
+    await catalog.deleteWorkflow(manifest.id);
+    // It waits for the workflow, and there the worker stops.
+    await boot().jobs!.onAssignments([job]);
+    respond(503);
+    const next = boot();
+    await next.jobs!.recover();
+    expect(posts).toMatchObject([{status: 'aborted'}]);
+    respond(200);
+    await catalog.putWorkflow(held);
+    await next.jobs!.onAssignments([{...job, lease_expires_at_ms: job.lease_expires_at_ms + 60_000}]);
+    await next.jobs!.idle();
+    expect(runWithStep, effect).toHaveBeenCalledOnce();
+    expect(posts.at(-1), effect).toMatchObject({status: 'succeeded', lease_expires_at_ms: job.lease_expires_at_ms + 60_000});
+  }
+});
+
+it('a pause gives an arriving job back although the catalog or its workflow never comes', async () => {
+  const back = {job_id: 'cloud', status: 'aborted', run_result: {error: {code: 'tasks_paused'}}};
+  // The pause lands during the check-in, and the answer also announces a new catalog.
+  for (const known of [true, false]) {
+    const {boot, job, posts, poll, catalog} = await fixture();
+    if (!known) await catalog.deleteWorkflow(manifest.id);
+    const only = boot();
+    poll.mockImplementationOnce(async () => { await setPaused(only, true); return {device_status: 'active', catalog_changed: true, jobs: [job]}; });
+    void only.client.checkIn();
+    await vi.waitFor(() => expect(posts, String(known)).toMatchObject([back]));
+    // The check-in ends too, or there would be no other.
+    await vi.advanceTimersByTimeAsync(70_000);
+    await only.client.checkIn();
+    expect(poll).toHaveBeenCalledTimes(2);
+  }
+  // The pause lands while the job waits for its workflow.
+  const {boot, job, posts, catalog} = await fixture();
+  await catalog.deleteWorkflow(manifest.id);
+  const only = boot();
+  await only.jobs!.onAssignments([job]);
+  await setPaused(only, true);
+  await vi.advanceTimersByTimeAsync(30_000);
+  await only.jobs!.idle();
+  expect(posts).toMatchObject([back]);
+  expect(Date.now()).toBeLessThan(job.lease_expires_at_ms);
+  expect(runWithStep).not.toHaveBeenCalled();
+});
+
+it('a late answer to a give-back leaves the later run in Activity', async () => {
+  let done!: () => void;
+  const {original, job, respond, answers, kv, session} = await waiting(new Promise<void>(resolve => { done = resolve; }));
+  await setPaused(original, true);
+  respond(503);
+  done();
+  await original.jobs!.idle();
+  let answer!: (response: Response) => void;
+  answers.push(new Promise(resolve => { answer = resolve; }));
+  const flush = original.jobs!.flushPending();
+  await vi.waitFor(() => expect(answers).toHaveLength(0));
+  respond(200);
+  await setPaused(original, false);
+  await original.jobs!.onAssignments([{...job, lease_expires_at_ms: job.lease_expires_at_ms + 60_000}]);
+  await vi.waitFor(async () => expect(await kv.get('fleet.activity')).toMatchObject([{id: 'cloud', status: 'succeeded', delivery: 'delivered'}]));
+  answer(Response.json({}));
+  await flush;
+  expect(await kv.get('fleet.activity')).toMatchObject([{id: 'cloud', status: 'succeeded', delivery: 'delivered'}]);
+  expect(await session.get(PENDING_RESULTS_KEY)).toEqual({});
 });
 
 /** The job ends with `first`, and the server hands it out again `after` ms later under a newer lease. */
