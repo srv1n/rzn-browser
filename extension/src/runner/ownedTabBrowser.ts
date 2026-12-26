@@ -1,7 +1,7 @@
 import { createOwnedInactiveTab } from '../ui/fleetWindow';
 import { isAlreadyMissingTabError, OwnedWorkflowTabs, WorkTabError } from '../workflowTabLifecycle';
 import { inspectWorkPage } from './homePolicy';
-import { forgetTab, liftRefusal, refuseDebugger } from '../cdp/attach';
+import { forgetTab, refuseDebugger, tabTaken } from '../cdp/attach';
 import { isRendered, keepRendered, needsRendering, stopRendering } from './renderedTab';
 
 const SWEEP_ALARM = 'rzn_owned_work_tabs_sweep';
@@ -101,8 +101,7 @@ export function installOwnedWorkflowTabs(
   };
   const tabs = new OwnedWorkflowTabs({
     closeAfterRun: options.mode === 'shared',
-    released: tabId => { void stopRendering(tabId); },
-    ended: liftRefusal,
+    released: tabId => { tabTaken(tabId); void stopRendering(tabId); },
     create: options.mode === 'shared' ? async (url, job) => {
       const open = async () => chrome.tabs.create({ windowId: await hostWindow(blankTabs), active: false, url });
       // The chosen window can close first, for example when the last job in it ends.

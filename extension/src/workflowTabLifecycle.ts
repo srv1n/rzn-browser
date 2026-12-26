@@ -106,8 +106,6 @@ export interface OwnedTabBrowser {
   readonly closeAfterRun?: boolean;
   /** Ownership of the tab ended, by takeover, hand-off or close. */
   released?(tabId: number): void;
-  /** The run that opened the tab is over and does not own it any more. */
-  ended?(tabId: number): void;
   create(url: string, job?: { source: string; site: string }): Promise<{ id?: number; windowId?: number }>;
   check(tabId: number, windowId: number, url: string, policy: WorkTabPolicy, token?: string): Promise<WorkTabPage | null>;
   clickHome?(tabId: number, windowId: number, page: WorkTabPage, policy: WorkTabPolicy, assertOwned: () => void, token?: string): Promise<(WorkTabPage & { homeClicked: boolean }) | null>;
@@ -955,7 +953,7 @@ export class OwnedWorkflowTabs {
       const confirmed = !run.unidentifiedCreation && closed.every(Boolean);
       if (confirmed && this.runs.get(sessionId) === run) this.runs.delete(sessionId);
       return confirmed;
-    })().finally(() => { run.aborting = undefined; this.reportEnded(run); });
+    })().finally(() => { run.aborting = undefined; });
     run.aborting = aborting;
     return aborting;
   }
@@ -975,14 +973,8 @@ export class OwnedWorkflowTabs {
     for (const tab of run.members) this.revokeCapture(tab);
     run.finishing = this.finishRun(run, keepTab, handOff).finally(() => {
       if (!run.aborting && this.runs.get(sessionId) === run) this.runs.delete(sessionId);
-      this.reportEnded(run);
     });
     return run.finishing;
-  }
-
-  /** `run.closed` is set: nothing the run still asks for reaches a tab. */
-  private reportEnded(run: ManagedRun): void {
-    for (const tab of run.targets) if (this.tabs.get(tab.id) !== tab) this.browser.ended?.(tab.id);
   }
 
   private async finishRun(run: ManagedRun, keepTab: boolean, handOff: boolean): Promise<void> {

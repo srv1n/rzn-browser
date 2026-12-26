@@ -3,6 +3,7 @@
 // the browser already received through the CDP Network domain; it never issues a
 // request. Nothing here is site-specific: a workflow names a URL pattern and maps the
 // captured bodies in its own script.
+import { TAKEN } from './cdp/attach';
 
 export interface CaptureSpec {
   url_pattern?: unknown;
@@ -313,7 +314,7 @@ export class NetworkCapture {
       await this.releaseAttachment(capture);
       throw captureError(
         'CAPTURE_ATTACH_FAILED',
-        `cannot watch the page's responses on tab ${tabId} (${error?.message || error}); ` +
+        error?.message === TAKEN ? TAKEN : `cannot watch the page's responses on tab ${tabId} (${error?.message || error}); ` +
           'close DevTools or other debuggers on that tab and retry',
       );
     }

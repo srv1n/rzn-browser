@@ -27,7 +27,7 @@ import { createLocalJobConsumer } from './runner/localConsumer';
 import { resolveWholeJob, runWholeJob } from './runner/jobConsumer';
 import { createAgentSessions } from './runner/agentSessions';
 import { brokerStepFunction as wholeJobSteps, type BrokerSessionLifetime } from './runner';
-import { keepRendered, lentTabNeedsRendering, stopRendering } from './runner/renderedTab';
+import { renderLentTab, stopRendering } from './runner/renderedTab';
 import { matchTabs } from './tabLookup';
 declare const __RZN_OFFLINE_FIXTURE__: boolean;
 declare const __RZN_DOCUMENT_CAPTURE__: boolean;
@@ -37,7 +37,6 @@ const isolatedFixture = (typeof __RZN_OFFLINE_FIXTURE__ !== 'undefined' && __RZN
 import { installOwnedWorkflowTabs } from './runner/ownedTabBrowser';
 import type { PackagedScript } from 'virtual:rzn-packaged-scripts';
 import { serverScript } from './serverScript';
-import { jobWork } from './cdp/attach';
 import { installRunnerSpike, loadRunner, type ManagedTabGuard } from './runner'; // BFL-T-0033 extension-runner spike
 import { helperRequest, getDeviceToken } from './fleet/account';
 import { openGrantedFiles } from './fleet/files';
@@ -1626,8 +1625,6 @@ async function guardedBrokerSideEffect<T>(
   assertBrokerLeaseCurrent(lease, `before ${where}`);
   if (lease) lease.lastOperation = where;
   const operationPromise = operation();
-  const managed = lease && managedBrokerTabGuards.get(lease);
-  if (managed) jobWork(managed.tabId, operationPromise);
   const abortRace = createBrokerLeaseAbortRace<T>(lease, where);
   if (!abortRace) {
     const result = await operationPromise;
@@ -7471,9 +7468,7 @@ async function dispatchBrokerMessageInWorker(
       if (lease && lifetime) inWorkerBrokerLifetimes.set(lease, lifetime);
       try {
         if (lifetime && (session !== lifetime.id || !lifetime.current())) throw new Error('Browser job session ended before dispatch');
-        const handled = handleBrokerMessage(request, session, lease);
-        if (managed) jobWork(managed.tabId, handled);
-        await handled;
+        await handleBrokerMessage(request, session, lease);
       } catch (error: any) {
         sendResponseToBrokerRaw({
           req_id: request.req_id,
@@ -7587,7 +7582,7 @@ const lentTab = (jobId: string, system: string) => jobId.startsWith('capture-') 
     const tab = await chrome.tabs.get(tabId).catch(() => undefined);
     if (!tab) return; // the step itself reports TAB_MISSING
     lentTabs.add(tabId);
-    if (lentTabNeedsRendering(system, tab.url)) await keepRendered(tabId);
+    await renderLentTab(tabId, system, tab.url);
   },
   end: async (tabId: number) => { lentTabs.delete(tabId); await stopRendering(tabId); },
 };

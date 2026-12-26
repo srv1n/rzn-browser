@@ -4,7 +4,7 @@ import { fileURLToPath } from 'node:url';
 import { afterEach, expect, it, vi } from 'vitest';
 import { packagedScripts } from 'virtual:rzn-packaged-scripts';
 import { liveWorkflowIds, readWorkflows } from '../packagedScriptsBuild';
-import { attachDebugger, forgetTab, jobWork, liftRefusal, refuseDebugger } from './cdp/attach';
+import { attachDebugger, forgetTab, refuseDebugger } from './cdp/attach';
 import { serverScript } from './serverScript';
 
 afterEach(() => { vi.unstubAllGlobals(); });
@@ -65,18 +65,32 @@ it('a server job\'s tab never gets the debugger; every attach in the extension g
   expect(callers).toEqual(['cdp/attach.ts']);
 });
 
-it('the refusal is lifted after the job ended and its last work came back, never before', async () => {
+it('a tab a server job has used stays refused until it is closed, also in the next worker', async () => {
   const attach = vi.fn(async () => undefined);
-  vi.stubGlobal('chrome', { debugger: { attach } });
-  refuseDebugger(9);
-  let back!: () => void;
-  jobWork(9, new Promise<void>(resolve => { back = resolve; }));
-  await expect(attachDebugger(9)).rejects.toThrow('cannot attach');
-  liftRefusal(9);
-  await expect(attachDebugger(9), 'the job ended, its step is still out').rejects.toThrow('cannot attach');
+  const kept: Record<string, unknown> = {};
+  const session = { get: async (key: string) => ({ [key]: kept[key] }), set: async (values: object) => { Object.assign(kept, structuredClone(values)); } };
+  vi.stubGlobal('chrome', { debugger: { attach }, storage: { session } });
+  const worker = async () => { vi.resetModules(); return { ...await import('./cdp/attach'), ...await import('./runner/renderedTab') }; };
+  const settle = () => new Promise(resolve => setTimeout(resolve));
+  const sentence = /^Open the page in a new tab to run this\.$/;
+
+  const first = await worker();
+  first.refuseDebugger(9);
+  await expect(first.attachDebugger(9)).rejects.toThrow('A managed read cannot attach the debugger.');
+  first.tabTaken(9);
+  await expect(first.attachDebugger(9)).rejects.toThrow(sentence);
+  await expect(first.renderLentTab(9, 'x', 'https://x.com/home'), 'a workflow that needs the tab drawn').rejects.toThrow(sentence);
+  await first.renderLentTab(9, 'reddit', 'https://old.reddit.com/');
+  await settle();
+
+  const next = await worker();
+  await expect(next.attachDebugger(9)).rejects.toThrow(sentence);
   expect(attach).not.toHaveBeenCalled();
-  back();
-  await new Promise(resolve => setTimeout(resolve));
-  await attachDebugger(9);
-  expect(attach).toHaveBeenCalledOnce();
+  next.tabTaken(10);
+  next.forgetTab(9);
+  await settle();
+  const last = await worker();
+  await last.attachDebugger(9);
+  await last.attachDebugger(10);
+  expect(attach).toHaveBeenCalledTimes(2);
 });
