@@ -268,7 +268,7 @@ export function createFleetBoot(deps: FleetBootDeps): FleetBoot {
     catalog: deps.catalog, fetchManifest: (id, hash) => client.fetchManifest(id, hash),
     stepFor: resolved => brokerStepFunction(dispatch, resolved.isCancelled, undefined, deps.ownedTabs && {
       tabs: deps.ownedTabs, source: 'fleet', requester: resolved.job.job_id,
-      site: resolved.site, account: resolved.account, workflowHash: resolved.job.workflow_hash,
+      site: resolved.site, account: resolved.account, workflowHash: resolved.job.workflow_hash, workflowId: resolved.job.workflow_id,
     }, deps.abortSession),
     now: deps.now,
     paused: async (recipient) => !await mayStart(recipient),
@@ -765,7 +765,14 @@ export function installFleet(extra: Partial<FleetBootDeps> & { dispatch?: Broker
   const boot = createFleetBoot({
     storageReady: accessReady,
     jobDispatch: cloudDispatch,
-    runActivityJob: dispatch ? (manifest, params, options) => run(manifest, params, options, brokerStepFunction(dispatch, options.isCancelled)) : undefined,
+    // An account check and a test run get what a server job gets: their own tab, the checked document, no debugger.
+    runActivityJob: dispatch ? (manifest, params, options) => {
+      const {id, system: site} = manifest as {id: string; system: string};
+      return run(manifest, params, {...options, session: {origin: 'fleet', jobId: options.runId, site}},
+        brokerStepFunction(dispatch, options.isCancelled, undefined, extra.ownedTabs && {
+          tabs: extra.ownedTabs, source: 'fleet', requester: options.runId, site, workflowHash: options.workflowHash, workflowId: id,
+        }, extra.abortSession));
+    } : undefined,
     helperConnected: brokerConnected,
     session: chrome.storage?.session ? chromeKeyValueStore(chrome.storage.session) : undefined,
     keepalive: () => chrome.runtime.getPlatformInfo?.(),

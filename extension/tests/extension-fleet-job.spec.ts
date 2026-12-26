@@ -11,7 +11,7 @@ import { attachWorker, startNativeJobs } from './fixtures/nativeJobs';
 // extension-runner-spike.spec.ts. The browser is signed in by seeding the account record the
 // extension keeps after a real sign-in (fleet/account.ts), so no OAuth runs here.
 import { chromium, test, expect, type BrowserContext, type Page, type Worker } from '@playwright/test';
-import { CHECK_IN_ALARM, FakeFleet, CUT_HASH, SEARCH_HASH, LISTING_HASH, LISTING_HTML, LIVE, UNPACKAGED } from './fixtures/fake-reddit-fleet';
+import { CHECK_IN_ALARM, FakeFleet, CUT_HASH, SEARCH_HASH, LISTING_HASH, LISTING_HTML, DEBUGGER_STEPS, LIVE, REFUSED } from './fixtures/fake-reddit-fleet';
 import { answerLiveSite, LIVE_HOSTS, LIVE_JOBS } from './fixtures/liveSites';
 import { execFileSync } from 'child_process';
 import fs from 'fs';
@@ -333,11 +333,59 @@ test.describe('the live catalog', () => {
     expect(sitesSeen.slice(seen)).toEqual([]);
   });
 
-  test('a script this extension has no copy of is refused, not run through the debugger', async () => {
-    const body = await run('linkedin/unpackaged', {}, UNPACKAGED);
-    expect(body.status).toBe('failed');
-    expect(body.run_result.failure_summary.message).toContain('Update the RZN extension');
+  /** The next script goes to a tab whose page was replaced by another site's just before. */
+  const replacePage = () => worker.evaluate(() => {
+    const g = globalThis as any;
+    const original = chrome.scripting.executeScript;
+    g.__replaced = null;
+    (chrome.scripting as any).executeScript = async (injection: any) => {
+      if (injection.world !== 'MAIN' || !Array.isArray(injection.args) || injection.args.at(-1) !== '__rzn_eval_error') return original.call(chrome.scripting, injection);
+      (chrome.scripting as any).executeScript = original;
+      const { tabId } = injection.target;
+      await chrome.tabs.update(tabId, { url: 'https://arxiv.org/replacement' });
+      for (let i = 0; i < 100; i++) {
+        const tab = await chrome.tabs.get(tabId);
+        if (tab.url === 'https://arxiv.org/replacement' && tab.status === 'complete') break;
+        await new Promise((r) => setTimeout(r, 50));
+      }
+      // A refusal comes at once; a script that got in can wait for its page for seconds.
+      const accepted = setTimeout(() => { g.__replaced ??= 'ran in the wrong page'; }, 500);
+      return original.call(chrome.scripting, injection).then(
+        (value: any) => { g.__replaced ??= 'ran in the wrong page'; return value; },
+        (error: any) => { clearTimeout(accepted); g.__replaced ??= String(error?.message ?? error); throw error; });
+    };
+  });
+
+  test('a script is refused when its page was replaced: a packed and a text script of a job, and an account check', async () => {
+    test.setTimeout(120_000);
+    for (const id of ['linkedin/whoami', 'reddit/whoami']) {
+      await replacePage();
+      expect((await run(id)).status, id).toBe('failed');
+      expect(await worker.evaluate(() => (globalThis as any).__replaced), id).toMatch(/^No document with id/i);
+    }
+    await replacePage();
+    expect((await account('account.check_site', { system: 'linkedin' })).result?.result).not.toBe('signed_in');
+    expect(await worker.evaluate(() => (globalThis as any).__replaced)).toMatch(/^No document with id/i);
+  });
+
+  test('a changed revision cannot take a packed script to another site, workflow or argument', async () => {
+    test.setTimeout(120_000);
+    const why = { unpackaged: 'Update the RZN extension', moved: 'only for https://www.linkedin.com', borrowed: 'not for this workflow', arguments: 'not for this workflow' };
+    for (const [name, revision] of Object.entries(REFUSED)) {
+      const body = await run(revision.manifest.id, {}, revision);
+      expect(body.status, name).toBe('failed');
+      expect(body.run_result.failure_summary.message, name).toContain(why[name as keyof typeof why]);
+    }
     expect(await attaches()).toBe(0);
+  });
+
+  test('no step of a server job gets the debugger', async () => {
+    test.setTimeout(180_000);
+    for (const [name, revision] of Object.entries(DEBUGGER_STEPS)) {
+      const body = await run(revision.manifest.id, name === 'capture' ? { handle: 'jack' } : {}, revision);
+      console.log(name, body.status, body.run_result?.failure_summary?.message);
+      expect(await attaches(), name).toBe(0);
+    }
   });
 });
 
@@ -358,6 +406,12 @@ test('A3: stopping the service worker mid-job posts an interrupted result on res
   expect(fleet.polls.at(-1)).toMatchObject({ active_job_ids: ['job_a3'], max_jobs: 0 });
   expect(await worker.evaluate(async () => (await chrome.storage.session.get('fleet.job'))['fleet.job']?.job_id)).toBe('job_a3');
 
+  // Chrome's own list: Playwright does not know a tab whose page never came.
+  const tabs = async (from: Worker | Page) => (await from.evaluate(async () =>
+    (await chrome.tabs.query({})).map((tab) => ({ id: tab.id, url: tab.pendingUrl || tab.url || '' })))) as { id: number; url: string }[];
+  const before = await tabs(worker);
+  const left = before.filter((tab) => tab.url.includes('/r/Hang/'));
+  expect(left).toHaveLength(1);
   // Stop every service worker, as Chrome does to an idle or crashed one.
   // The ServiceWorker domain sees the workers of its page's origin: open an extension page.
   const page = await context.newPage();
@@ -375,6 +429,11 @@ test('A3: stopping the service worker mid-job posts an interrupted result on res
   expect(body.run_result).toMatchObject({ run_id: 'fleet-abort-job_a3', status: 'failed', error: { code: 'extension_restarted' } });
   expect(body.run_result.failure_summary).toMatchObject({ error_class: 'browser_unavailable', failing_step_index: null });
   expect(await page.evaluate(async () => (await chrome.storage.session.get('fleet.job'))['fleet.job'] ?? null)).toBeNull();
+  // The job's own tab is closed; every other tab stays.
+  await expect.poll(async () => {
+    const open = (await tabs(page)).map((tab) => tab.id);
+    return before.filter((tab) => !open.includes(tab.id));
+  }).toEqual(left);
   // Later tests drive the worker this restart started; Playwright keeps listing only the stopped one.
   worker = await attachWorker(context, `chrome-extension://${extensionId}/background.js`);
   await expect.poll(() => worker.evaluate(() => typeof (globalThis as any).__rznFleet?.handleAlarm).catch(() => null)).toBe('function');

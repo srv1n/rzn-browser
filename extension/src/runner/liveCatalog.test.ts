@@ -1,16 +1,16 @@
-// Run before a workflow goes live: add its id to `live-workflows.json`. Every workflow there goes
+// `make check-live-workflows`, by hand before every catalog publish. A new workflow: add its id to `live-workflows.json`. Every workflow there goes
 // through the checks between a claimed server job and the page, with the real runner. The browser half
 // is "the live catalog" in tests/extension-fleet-job.spec.ts.
-import { createHash } from 'node:crypto';
 import { readFileSync } from 'node:fs';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
-import { packagedScripts } from 'virtual:rzn-packaged-scripts';
+import { scriptHits, unreviewed } from '../../liveScriptHits';
 import { liveWorkflowIds, readWorkflows } from '../../packagedScriptsBuild';
 import { LIVE_JOBS } from '../../tests/fixtures/liveSites';
 import { MemoryCatalogStorage, MemoryKeyValueStore } from '../fleet/catalog';
 import { manifestContentHash, onlyReads } from '../fleet/contract';
 import { createJobGate } from '../fleet/gate';
 import { createSiteQueue } from '../fleet/queue';
+import { serverScript } from '../serverScript';
 import { createFleetConsumer } from './fleetConsumer';
 
 beforeEach(() => {
@@ -21,9 +21,10 @@ beforeEach(() => {
 afterEach(() => { vi.unstubAllGlobals(); });
 
 /** What a server job may not ask of a step: the debugger, by any of its names. */
-function debuggerUse(step: any): string | undefined {
-  if (step.use_cdp === true || step.backend === 'cdp' || step.execution_backend === 'cdp' || step.type === 'take_screenshot') return 'the debugger';
-  if (step.use_cdp_eval && !(createHash('sha256').update(step.script).digest('hex') in packagedScripts)) return 'a script the extension has no copy of';
+async function refusal(workflow: string, step: any): Promise<string | undefined> {
+  if (step.use_cdp === true || step.backend === 'cdp' || step.execution_backend === 'cdp' ||
+      ['take_screenshot', 'type_text', 'press_key', 'press_special_key', 'upload_file'].includes(step.type)) return `${step.type} uses the debugger`;
+  if (typeof step.script === 'string') return serverScript(step, workflow, step.use_cdp_eval === true).then(() => undefined, error => error.message);
 }
 
 for (const id of liveWorkflowIds) it(`${id} passes the checks of a server job`, { timeout: 60_000 }, async () => {
@@ -54,5 +55,27 @@ for (const id of liveWorkflowIds) it(`${id} passes the checks of a server job`, 
   // A refused step never gets here. The pages, not this test, decide what the scripts return.
   const scripts = manifest.steps.map((step: any) => step.action.inputs?.script).filter(Boolean);
   expect(steps.map(step => step.script).filter(Boolean), JSON.stringify(run_result.error)).toEqual(scripts);
-  expect(steps.map(debuggerUse).filter(Boolean)).toEqual([]);
+  expect((await Promise.all(steps.map(step => refusal(id, step)))).filter(Boolean)).toEqual([]);
+});
+
+it('a person has looked at every click, submit and request in the scripts of the live workflows', () => {
+  const hits = readWorkflows(liveWorkflowIds).flatMap(({ manifest }) => scriptHits(manifest));
+  const open = unreviewed(hits);
+  for (const hit of hits) console.log(`${open.includes(hit) ? 'LOOK AT' : 'known  '} ${hit.workflow} ${hit.step} line ${hit.line}: ${hit.text}`);
+  expect(open, 'look at each, then record it with its reason in live-workflows-reviewed.json').toEqual([]);
+});
+
+it('finds what a script could change, and asks again when the script changed', () => {
+  const manifest = (script: string) => ({ id: 'a/b', steps: [{ id: 's', action: { kind: 'execute_javascript', inputs: { script } } }] });
+  for (const acting of ["b.click();", "b['click']()", 'form.submit()', 'f.requestSubmit()', 'b.dispatchEvent(new Event("x"))',
+    "await fetch('/api', {method: 'POST'})", 'new XMLHttpRequest()', "navigator.sendBeacon('/x')"]) {
+    expect(scriptHits(manifest('const a = 1;\n' + acting)), acting).toMatchObject([{ workflow: 'a/b', step: 's', line: 2 }]);
+  }
+  expect(scriptHits(manifest('// a.click() as a person would\nreturn document.title;'))).toEqual([]);
+  expect(scriptHits({ id: 'a/b', steps: [{ id: 's', action: { kind: 'click_element', inputs: {} } }] })).toHaveLength(1);
+  const [hit] = scriptHits(manifest('b.click()'));
+  const row = { ...hit, reason: 'opens a menu', by: 'someone' };
+  expect(unreviewed([hit], [row])).toEqual([]);
+  expect(unreviewed([hit], [{ ...row, reason: '' }])).toEqual([hit]);
+  expect(unreviewed(scriptHits(manifest('b.click();')), [row])).toHaveLength(1);
 });

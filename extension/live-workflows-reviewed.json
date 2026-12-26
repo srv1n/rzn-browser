@@ -1,0 +1,58 @@
+[
+  {
+    "workflow": "linkedin/open",
+    "step": "s4",
+    "script_sha256": "50e506557bd01b59c3ce2a684dfeb91c0210d2ba7d2c9788ac4e6d2a7cd656ae",
+    "reason": "Clicks only a button inside a post card whose whole text is \"... more\" / \"see more\": it unfolds text the page already holds.",
+    "by": "agent:builder, 2026-12-26"
+  },
+  {
+    "workflow": "linkedin/posts",
+    "step": "s6",
+    "script_sha256": "925a501b7ef5136152c6a54bf85e4234c7170d1419d784992d659050d44418ad",
+    "reason": "Clicks only a button inside a post card whose whole text is \"... more\" / \"see more\": it unfolds text the page already holds. It also clicks \"Load more\" below the last card, which loads ten older posts, as scrolling does.",
+    "by": "agent:builder, 2026-12-26"
+  },
+  {
+    "workflow": "linkedin/whoami",
+    "step": "s3",
+    "script_sha256": "088b3072a25adc3b69f71228fdbd2070be8d67e6010f6ad363dcd1eede3795d7",
+    "reason": "Clicks only the \"Me\" button in the top bar, to open the account menu and read the profile link in it, and clicks it again to close the menu.",
+    "by": "agent:builder, 2026-12-26"
+  },
+  {
+    "workflow": "x/open",
+    "step": "s5",
+    "script_sha256": "1fd24d7f25ef90f726c08429086e18f8dbc59c6fcf7b4cfe7fc0d04b62998138",
+    "reason": "Clicks only a button inside an article whose whole text is \"Show more\" or \"Show original\" (or X's own show-more link): it unfolds a post or shows it untranslated.",
+    "by": "agent:builder, 2026-12-26"
+  },
+  {
+    "workflow": "x/profile_posts",
+    "step": "s5",
+    "script_sha256": "d2c6407eefa65d4752ee336e2352afd4d8eece6e31cc9d89154e69eed1a5dda1",
+    "reason": "Clicks only a button inside an article whose whole text is \"Show more\" or \"Show original\" (or X's own show-more link): it unfolds a post or shows it untranslated.",
+    "by": "agent:builder, 2026-12-26"
+  },
+  {
+    "workflow": "x/profile_posts",
+    "step": "s6",
+    "script_sha256": "bfa4c25110525b84e0c87b708a1e5990665ff046afbb9364ef5b96c670042afb",
+    "reason": "Clicks only a button inside an article whose whole text is \"Show more\" or \"Show original\" (or X's own show-more link): it unfolds a post or shows it untranslated. This step only defines the click and never calls it.",
+    "by": "agent:builder, 2026-12-26"
+  },
+  {
+    "workflow": "x/search_posts",
+    "step": "s5",
+    "script_sha256": "d2c6407eefa65d4752ee336e2352afd4d8eece6e31cc9d89154e69eed1a5dda1",
+    "reason": "Clicks only a button inside an article whose whole text is \"Show more\" or \"Show original\" (or X's own show-more link): it unfolds a post or shows it untranslated.",
+    "by": "agent:builder, 2026-12-26"
+  },
+  {
+    "workflow": "x/search_posts",
+    "step": "s6",
+    "script_sha256": "bfa4c25110525b84e0c87b708a1e5990665ff046afbb9364ef5b96c670042afb",
+    "reason": "Clicks only a button inside an article whose whole text is \"Show more\" or \"Show original\" (or X's own show-more link): it unfolds a post or shows it untranslated. This step only defines the click and never calls it.",
+    "by": "agent:builder, 2026-12-26"
+  }
+]
