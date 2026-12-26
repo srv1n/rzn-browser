@@ -182,15 +182,15 @@ So the build runs the Rust runner over the `execute_step` dispatcher and does no
   helper's restart result (aborted, `browser_unavailable`), so the job is requeued unspent.
   Handed back to the same browser, it runs once more only when its manifest only reads
   (`onlyReads` in `fleet/contract.ts`, the helper's rule too) and it is not single-delivery. An ended
-  job is remembered for 48 hours, also across a full browser restart (`fleet.finishedJobs`).
+  job that may have changed something is remembered for 48 hours, also across a full browser restart
+  (`fleet.finishedJobs`), and never runs again. A read is not remembered: handed out again under a
+  later lease, it runs again. Only one that stopped the worker twice within two minutes is kept there too.
   When a job comes back under a later lease while its result is still held, the answer to that
-  result was lost. `mayRun` in `fleet/queue.ts` decides: if nothing of the job ran, or it only reads
-  and has no result, the held one goes and the job runs; else the held result is handed in under the
-  new lease. A held result carries the workflow hash it was made under. When the new lease names
+  result was lost. It is handed in under the new lease, the only one the server still takes. A
+  held give-back or restart report is no result: the job runs again if `mayRun` in `fleet/queue.ts`
+  allows it. A held result carries the workflow hash it was made under. When the new lease names
   another hash, or the result names none (held before this rule), it is never handed in: a read runs
-  again, anything else is reported as `job_conflict`. When a read's result is thrown away undelivered
-  (its lease ran out, or a 409), its entry in `fleet.finishedJobs` goes too, so a later lease reads
-  again; for a job that may have changed something the entry stays. A job that is paused before
+  again, anything else is reported as `job_conflict`. A job that is paused before
   anything of it ran is always answered with `tasks_paused`, also when its deadline ran out or the
   worker restarted meanwhile. Known limit: a job that was running when the whole browser stopped leaves no record. A
   read may then run again; for a write only the server's single delivery stops a second run. A

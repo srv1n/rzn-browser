@@ -23,11 +23,8 @@ const RECONNECT_MS = 2 * 60_000;
  */
 const FINISHED_MS = 48 * 60 * 60_000;
 const FINISHED = 'fleet.finishedJobs';
-/**
- * `again`: a read that ended without a result, so a later lease than `leaseMs` may run it once more.
- * `read`: a read that has a result; `forget` drops it when that result never reached the server.
- */
-interface Finished { until: number; leaseMs: number; again: boolean; read?: boolean }
+/** A job that may have changed something and must not run again; or, `cut`, a read that stopped the worker twice. */
+interface Finished { until: number; cut?: true }
 
 export interface QueueRequest {
   requester: string;
@@ -42,7 +39,7 @@ export interface QueueRequest {
 
 export interface DurableQueueRequest extends Omit<QueueRequest, 'payload'> {
   job: JobEnvelope;
-  /** The job only reads: it may run again when the server hands it out again after a failure or, once, after a worker restart cut it off. */
+  /** The job only reads: it runs again whenever the server hands it out again; after a worker restart cut it off, once. */
   rerun?: boolean;
   /** When the server's lease ends. A later one shows that the server handed the job out again. */
   leaseMs?: number;
@@ -189,12 +186,11 @@ export function createSiteQueue(
   async function remember(entry: Entry): Promise<void> {
     if (!isFleet(entry.requester) || !entry.durable) return;
     const {status, error_code} = compactReply(entry.reply);
-    // Nothing ran, or a read was cut off for the first time: the server's next hand-out decides.
-    if (error_code === HELD_BACK || (status === 'cancelled' && !entry.started) || cutOffRead(entry)) return;
+    // Nothing ran, or it only reads: the server's next hand-out decides, except after a second cut.
+    const cut = status === 'interrupted' && entry.cut;
+    if (error_code === HELD_BACK || (status === 'cancelled' && !entry.started) || (entry.rerun && !cut)) return;
     for (const [id, row] of Object.entries(finished)) if (row.until <= now()) delete finished[id];
-    finished[key(entry.requester, entry.reply.job_id)] = {until: now() + FINISHED_MS, leaseMs: entry.leaseMs ?? Infinity,
-      again: entry.rerun === true && ['failed', 'expired', 'backpressure'].includes(status),
-      ...(entry.rerun === true && status === 'succeeded' && {read: true})};
+    finished[key(entry.requester, entry.reply.job_id)] = {until: now() + FINISHED_MS, ...(cut && {cut})};
     await kv.set(FINISHED, finished).catch(error => { failedStorage(); throw error; });
   }
 
@@ -431,8 +427,8 @@ export function createSiteQueue(
 
   /**
    * Whether a server job that was here before may run under this lease. Yes when nothing of it ran, or
-   * when it only reads and ended without a result; except for a job this browser does not know, only
-   * under a later lease than before. The check-in asks this too, before it drops a held result.
+   * when it only reads and did not stop the worker twice; for a job still on record only under a later
+   * lease than before. The check-in asks this too, before it drops a held result.
    */
   function mayRun(requester: string, jobId: string, leaseMs = 0): boolean {
     pump();
@@ -440,9 +436,8 @@ export function createSiteQueue(
     const id = key(requester, jobId);
     const known = records.get(id);
     if (known && (known.forgetAt === undefined || known.lease)) return false;
-    const done = finished[id];
-    if (done && done.until > now()) return done.again && leaseMs > done.leaseMs;
-    // Ended and not in `finished`: given back, cancelled before it started, or a read cut off once.
+    if (finished[id]?.until > now()) return false;
+    // Ended and not in `finished`: given back, cancelled before it started, or a read.
     return !known || leaseMs > (known.leaseMs ?? Infinity);
   }
 
@@ -453,18 +448,13 @@ export function createSiteQueue(
     const id = key(requester, jobId);
     const known = records.get(id);
     if (known) return !known.started && !known.lease;
-    const done = finished[id];
-    return !done || done.until <= now() || done.again;
+    return !(finished[id]?.until > now());
   }
 
-  /**
-   * The server may hand this ended job out again and it runs: it is given back unstarted, or, with
-   * `lostResult`, its result never reached the server. The latter counts for a read only.
-   */
-  async function forget(requester: string, jobId: string, lostResult = false): Promise<void> {
+  /** The job is given back unstarted: it runs when the server hands it out again. */
+  async function forget(requester: string, jobId: string): Promise<void> {
     await ready;
     const id = key(requester, jobId);
-    if (lostResult && !finished[id]?.read) return;
     const known = records.get(id);
     if (known?.forgetAt !== undefined) known.forgetAt = now();
     if (finished[id]) {
@@ -509,6 +499,8 @@ export function createSiteQueue(
       const known = records.get(id);
       const cut = !!known && cutOffRead(known);
       if (isFleet(request.requester) && !known?.lease && (!known || known.forgetAt !== undefined)) {
+        // Before 27 Dec 2026 finished reads were kept here too.
+        if (request.rerun && !finished[id]?.cut) delete finished[id];
         if (mayRun(request.requester, jobId, request.leaseMs)) records.delete(id);
         else if ((finished[id]?.until ?? 0) > now()) return failure(jobId, 'job_conflict');
       }

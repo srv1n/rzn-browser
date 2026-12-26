@@ -286,7 +286,7 @@ async function restartWorker(): Promise<Page> {
   return page;
 }
 
-test('a read that failed runs again when the server hands it out again; one that succeeded does not', async () => {
+test('a read runs again whenever the server hands it out again, after a failure and after a success', async () => {
   const visits = () => sitesSeen.filter((url) => url.startsWith('old.reddit.com/r/Flaky/')).length;
   const again = () => postedFor('job_again', { subreddit: 'Flaky', limit: 25 });
   // The first page redirects to a sign-in: the job follows it and says so.
@@ -297,8 +297,8 @@ test('a read that failed runs again when the server hands it out again; one that
   expect(await again()).toMatchObject({ status: 'succeeded' });
   const second = visits();
   expect(second).toBeGreaterThan(first);
-  await again();
-  expect(visits()).toBe(second);
+  expect(await again()).toMatchObject({ status: 'succeeded' });
+  expect(visits()).toBeGreaterThan(second);
 });
 
 // WAS-T-0055: the real manifests of the live catalog, from the check-in to the site's page and back.

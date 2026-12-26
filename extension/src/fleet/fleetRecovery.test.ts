@@ -232,13 +232,9 @@ async function cutOffAndHandedBack(sideEffects?: string[], {single = false, afte
 }
 
 it('a reading job cut off by a restart runs again when handed back, and returns its result', async () => {
-  const {posts, next, job} = await cutOffAndHandedBack(['browser_state', 'network_access', 'auth', 'external_read']);
+  const {posts} = await cutOffAndHandedBack(['browser_state', 'network_access', 'auth', 'external_read']);
   expect(runWithStep).toHaveBeenCalledTimes(2);
   expect(posts).toMatchObject([{status: 'aborted'}, {job_id: 'cloud', status: 'succeeded', run_result: success}]);
-  // Finished now: the same job once more is not a third run.
-  await next.jobs!.onAssignments([{...job, lease_expires_at_ms: Date.now() + 80_000}]);
-  await next.jobs!.idle();
-  expect(runWithStep).toHaveBeenCalledTimes(2);
 });
 
 it('a job that may have written is not run again after a restart', async () => {
@@ -253,10 +249,10 @@ it('a job that may have written is not run again after a restart', async () => {
   }
 });
 
-it('a finished job handed back is not run again, with or without a restart', async () => {
+it('a finished write handed back is not run again, with or without a restart', async () => {
   for (const restart of [false, true]) {
     runWithStep.mockClear();
-    const {boot, job} = await fixture(['read_only'], false);
+    const {boot, job} = await fixture(['external_write'], false);
     const first = boot();
     await first.jobs!.onAssignments([job]);
     await first.jobs!.idle();
@@ -366,8 +362,8 @@ it('a finished result not yet delivered keeps the job, whatever the lease', asyn
   expect(await session.get(PENDING_RESULTS_KEY)).toEqual({});
 });
 
-it('a failed job whose answer was lost: a read runs again under the new lease, a write hands its result in again', async () => {
-  for (const restart of [false, true]) for (const [effect, runs, last] of [['read_only', 2, 'succeeded'], ['external_write', 1, 'failed']] as const) {
+it('a failed job whose answer was lost: its result is handed in again under the new lease, without a new run', async () => {
+  for (const restart of [false, true]) for (const effect of ['read_only', 'external_write']) {
     runWithStep.mockReset().mockResolvedValueOnce({...success, status: 'failed', output: undefined}).mockResolvedValue(success);
     const {boot, job, respond, posts, session} = await fixture([effect], false);
     let worker = boot();
@@ -380,9 +376,9 @@ it('a failed job whose answer was lost: a read runs again under the new lease, a
     await worker.jobs!.onAssignments([{...job, lease_expires_at_ms: lease}]);
     await worker.jobs!.idle();
     await worker.jobs!.flushPending();
-    expect(runWithStep, effect + restart).toHaveBeenCalledTimes(runs);
+    expect(runWithStep, effect + restart).toHaveBeenCalledOnce();
     expect(posts[0], effect + restart).toMatchObject({status: 'failed', lease_expires_at_ms: job.lease_expires_at_ms});
-    expect(posts.at(-1), effect + restart).toMatchObject({status: last, lease_expires_at_ms: lease});
+    expect(posts.at(-1), effect + restart).toMatchObject({status: 'failed', lease_expires_at_ms: lease});
     expect(await session.get(PENDING_RESULTS_KEY)).toEqual({});
   }
 });
@@ -481,11 +477,10 @@ it('a read that failed runs again when the server hands it out again, also after
   }
 });
 
-it('a write, a single delivery, a read that succeeded and the same lease do not run again', async () => {
+it('a write, a single delivery and the same lease do not run again', async () => {
   const cases: Array<Parameters<typeof handedOutAgain>> = [
     [{status: 'failed'}, ['read_only', 'external_write']], [{status: 'failed'}, ['browser_state']], [{status: 'failed'}, undefined],
-    [{status: 'failed'}, ['read_only'], {single: true}], [{status: 'succeeded'}, ['read_only']],
-    [{status: 'succeeded'}, ['read_only'], {restart: true}], [{status: 'failed'}, ['read_only'], {lease: 0}],
+    [{status: 'failed'}, ['read_only'], {single: true}], [{status: 'succeeded'}, ['read_only'], {lease: 0}], [{status: 'failed'}, ['read_only'], {lease: 0}],
   ];
   for (const args of cases) {
     runWithStep.mockReset().mockResolvedValue(success);
@@ -534,55 +529,24 @@ it('a job waiting for its site does not start once the session ended, the device
   }
 });
 
-it('a job whose result the server accepted never runs again, however late the lease and through restarts', async () => {
+it('a write whose result the server accepted never runs again, however late the lease and through restarts; a read does', async () => {
   const minutes = 60_000;
   for (const after of [3 * minutes, 7 * 60 * minutes, 47 * 60 * minutes]) for (const how of [{}, {restart: true}, {browserRestart: true}]) {
-    for (const [first, effects] of [[{status: 'succeeded'}, ['read_only']], [{status: 'succeeded'}, ['external_write']], [{status: 'failed'}, ['external_write']]] as const) {
+    for (const [first, effects] of [[{status: 'succeeded'}, ['external_write']], [{status: 'failed'}, ['external_write']]] as const) {
       runWithStep.mockReset().mockResolvedValue(success);
       const {posts} = await handedOutAgain(first, [...effects], {after, ...how});
       expect(posts[0], String(after)).toMatchObject({status: first.status});
       expect(runWithStep, JSON.stringify([after, how, first, effects])).toHaveBeenCalledOnce();
     }
-    runWithStep.mockReset().mockResolvedValue(success);
-    await handedOutAgain({status: 'failed'}, ['read_only'], {after, ...how});
-    expect(runWithStep, 'a failed read may run again').toHaveBeenCalledTimes(2);
+    for (const status of ['succeeded', 'failed'] as const) {
+      runWithStep.mockReset().mockResolvedValue(success);
+      await handedOutAgain({status}, ['read_only'], {after, ...how});
+      expect(runWithStep, status).toHaveBeenCalledTimes(2);
+    }
   }
 });
 
 const newLease = <T extends object>(job: T, more: Partial<T> = {}) => ({...job, lease_expires_at_ms: Date.now() + 90_000, ...more});
-
-it('a result thrown away undelivered: a read reads again under a later lease, what may have written stays a conflict', async () => {
-  for (const how of ['expiry alarm', 'expired at the check-in', 'refused'] as const) for (const restart of [false, true]) {
-    for (const [effect, runs, last] of [['read_only', 2, 'succeeded'], ['external_write', 1, 'failed']] as const) {
-      const name = [how, restart, effect].join();
-      runWithStep.mockReset().mockResolvedValue(success);
-      const {boot, job, respond, posts, session} = await fixture([effect], false);
-      let worker = boot();
-      respond(how === 'refused' ? 409 : 503);
-      await worker.jobs!.onAssignments([job]);
-      await worker.jobs!.idle();
-      if (how !== 'refused') {
-        // The server is out of reach until the lease has run out.
-        await vi.advanceTimersByTimeAsync(5 * 60_000);
-        if (how === 'expiry alarm') await worker.handleAlarm({name: 'rzn-whole-job-expiry'});
-        else await worker.jobs!.flushPending();
-      }
-      expect(await session.get(PENDING_RESULTS_KEY), name).toEqual({});
-      if (restart) { worker = boot(); await worker.jobs!.recover(); }
-      respond(200);
-      await worker.jobs!.onAssignments([newLease(job)]);
-      await worker.jobs!.idle();
-      expect(runWithStep, name).toHaveBeenCalledTimes(runs);
-      expect(posts[posts.length - 1], name).toMatchObject({status: last, ...(last === 'failed' && {error: 'job_conflict'})});
-      // Delivered now, so the read is not repeated either.
-      if (last === 'succeeded') {
-        await worker.jobs!.onAssignments([newLease(job, {lease_expires_at_ms: Date.now() + 100_000})]);
-        await worker.jobs!.idle();
-        expect(runWithStep, name).toHaveBeenCalledTimes(2);
-      }
-    }
-  }
-});
 
 it('a held result of another workflow revision, or of none it names, is never handed in: a read runs again, a write is a conflict', async () => {
   for (const held of ['other revision', 'no revision'] as const) for (const [effect, runs] of [['read_only', 2], ['external_write', 1]] as const) {
@@ -678,4 +642,43 @@ it('a write that already ran is never answered as paused, or the server would ha
   await setPaused(first, true);
   await cut.boot().jobs!.recover();
   expect(cut.posts).toMatchObject([{status: 'aborted', run_result: {error: {code: 'extension_restarted'}}}]);
+});
+
+it('a result that never reached the server: a read runs again under the next lease, a write does not', async () => {
+  for (const lost of ['extension reload', 'lease ran out', 'refused'] as const) for (const [effect, runs] of [['read_only', 2], ['external_write', 1]] as const) {
+    const name = lost + effect;
+    runWithStep.mockReset().mockResolvedValue(success);
+    const {boot, job, respond, posts, session} = await fixture([effect], false);
+    let worker = boot();
+    respond(lost === 'refused' ? 409 : 503);
+    await worker.jobs!.onAssignments([job]);
+    await worker.jobs!.idle();
+    expect(posts, name).toMatchObject([{status: 'succeeded'}]);
+    if (lost === 'extension reload') {
+      // Chrome clears session storage when the extension is reloaded or updated.
+      session.data.clear();
+      worker = boot();
+      await worker.jobs!.recover();
+    } else if (lost === 'lease ran out') {
+      await vi.advanceTimersByTimeAsync(5 * 60_000);
+      await worker.handleAlarm({name: 'rzn-whole-job-expiry'});
+    }
+    respond(200);
+    await worker.jobs!.onAssignments([newLease(job, {lease_expires_at_ms: Date.now() + 120_000})]);
+    await worker.jobs!.idle();
+    expect(runWithStep, name).toHaveBeenCalledTimes(runs);
+    expect(posts[posts.length - 1], name).toMatchObject(runs === 2 ? {status: 'succeeded', run_result: success} : {status: 'failed', error: 'job_conflict'});
+  }
+});
+
+it('an entry saved before reads were left out does not block a read, and still blocks a write', async () => {
+  for (const [effect, runs] of [['read_only', 1], ['external_write', 0]] as const) {
+    runWithStep.mockReset().mockResolvedValue(success);
+    const {boot, job, kv, owner} = await fixture([effect], false);
+    await kv.set('fleet.finishedJobs', {[JSON.stringify([owner, job.job_id])]: {until: Date.now() + 60 * 60_000, leaseMs: 1, again: false}});
+    const worker = boot();
+    await worker.jobs!.onAssignments([job]);
+    await worker.jobs!.idle();
+    expect(runWithStep, effect).toHaveBeenCalledTimes(runs);
+  }
 });

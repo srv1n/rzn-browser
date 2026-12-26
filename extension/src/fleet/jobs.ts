@@ -220,13 +220,6 @@ export function createJobRunner(deps: JobRunnerDeps): JobRunner {
     now() >= Math.min(result.lease_expires_at_ms ?? (result.finished_at_ms ?? 0) + UNLEASED_RESULT_TTL_MS,
       (result.finished_at_ms ?? 0) + MAX_PENDING_RESULT_MS);
 
-  /** A read's result that never reached the server is no reason to refuse the job: a later lease reads again. */
-  async function thrownAway(result: HeldResult) {
-    if (result.recipient && (result.status === 'succeeded' || result.failure_receipt)) {
-      await deps.queue?.forget('fleet:' + result.recipient, result.job_id, true);
-    }
-  }
-
   /** The job was paused, or cut short, and nothing of it ran here. */
   const pausedUnstarted = async ({recipient, job_id}: JobRecord) =>
     !!recipient && !!deps.queue?.neverStarted('fleet:' + recipient, job_id) && !!await deps.paused?.(recipient);
@@ -248,10 +241,9 @@ export function createJobRunner(deps: JobRunnerDeps): JobRunner {
     let outcome = expired(result) ? 'delivery_expired' : await post(result, signal);
     if (signal.aborted) return;
     if (outcome === 'delivery_pending' && expired(result)) outcome = 'delivery_expired';
-    const latest = await serialized(async held => {
+    const latest = await serialized(held => {
       // While this one was on its way the job may have come back under a later lease.
       if (signal.aborted || held[key]?.lease_expires_at_ms !== result.lease_expires_at_ms) return false;
-      if (outcome === 'delivery_expired' || outcome === 'delivery_refused') await thrownAway(result);
       if (outcome !== 'delivery_pending') delete held[key];
       return true;
     });
@@ -379,10 +371,9 @@ export function createJobRunner(deps: JobRunnerDeps): JobRunner {
       if (!live || (pollRecipient !== undefined && pollRecipient !== live)) return;
       record.recipient = live;
       // A held result owns this job until it is delivered, even across a restart. A later lease shows
-      // that the server is done with the earlier one, whose answer was lost: the job runs again if it
-      // may, else its result is handed in under the new lease, the only one the server still takes. A
-      // result of another revision, or too old to hand in, is thrown away; one that names no revision
-      // (held before results did) may be of another.
+      // that the server is done with the earlier one, whose answer was lost: a result of the same
+      // revision is handed in under the new lease, the only one the server still takes. Without one (a
+      // give-back, another or no revision, too old) the job runs again if it may, else it is a conflict.
       if (await hasResult(record)) {
         const key = heldKey(record);
         let replaced: HeldResult | undefined;
@@ -392,8 +383,7 @@ export function createJobRunner(deps: JobRunnerDeps): JobRunner {
           if (lease <= (post.lease_expires_at_ms ?? Infinity)) return true;
           const renewed = {...post, lease_expires_at_ms: lease};
           const usable = post.workflow_hash === record.workflow_hash && !expired(renewed);
-          if (!usable) await thrownAway(post);
-          if (deps.queue?.mayRun('fleet:' + live, job.job_id, lease)) {
+          if (!(usable && post.status !== 'aborted') && deps.queue?.mayRun('fleet:' + live, job.job_id, lease)) {
             delete held[key];
             return false;
           }
@@ -494,12 +484,11 @@ export function createJobRunner(deps: JobRunnerDeps): JobRunner {
     },
     flushPending,
     async expirePending() {
-      const removed = await serialized(async held => {
+      const removed = await serialized(held => {
         const expiredPosts: HeldResult[] = [];
         for (const [key, post] of Object.entries(held)) {
           if (!expired(post)) continue;
           expiredPosts.push(post);
-          await thrownAway(post);
           delete held[key];
         }
         return expiredPosts;
