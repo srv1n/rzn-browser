@@ -99,7 +99,7 @@ type DeviceCredentials = Awaited<ReturnType<typeof account.getDeviceToken>>;
 /** The slice of `account.ts` the boot uses (the module's shared instance in the extension). */
 export interface AccountApi {
   getDeviceToken(): Promise<DeviceCredentials>;
-  forgetDevice(): Promise<void>;
+  forgetDevice(id: string, origin: string): Promise<boolean | void>;
   handleMessage(message: any, sender: { id?: string; url?: string }): Promise<{ success: boolean; result?: any; error?: string }>;
 }
 
@@ -274,7 +274,7 @@ export function createFleetBoot(deps: FleetBootDeps): FleetBoot {
   const getDeviceToken = async () => (await deps.account.getDeviceToken())?.device_token ?? null;
   const getCredentials = async () => {
     const credentials = await deps.account.getDeviceToken();
-    return credentials ? {origin: credentials.server_url.replace(/\/+$/, ''), token: credentials.device_token} : null;
+    return credentials ? {id: credentials.device_id, origin: credentials.server_url.replace(/\/+$/, ''), token: credentials.device_token} : null;
   };
   const activityScope = wholeJob && (async () => {
     const to = await getCredentials();
@@ -441,9 +441,9 @@ export function createFleetBoot(deps: FleetBootDeps): FleetBoot {
 
   /** After a check-in: forget a revoked device, recompute the notice from the last reply. */
   async function settle(state: FleetClientState) {
-    if (state.status === 'stopped_revoked' && (await deps.account.getDeviceToken())) {
+    if (state.status === 'stopped_revoked' && state.revokedDevice) {
+      if (await deps.account.forgetDevice(state.revokedDevice.id, state.revokedDevice.origin) === false) return;
       await sources?.set('cloud', false);
-      await deps.account.forgetDevice();
       await jobs?.revoke();
     }
     if (state.status === 'stopped_revoked' || state.status === 'stopped_dormant') {

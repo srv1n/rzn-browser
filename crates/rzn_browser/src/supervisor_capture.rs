@@ -204,11 +204,23 @@ impl Door for ExtensionDoor {
             }),
         )
         .await?;
-        match reply["status"].as_u64().unwrap_or_default() {
-            200..=299 => Ok(Pushed::Accepted(Value::Null)),
-            0 | 408 | 429 | 500.. => bail!("save service unavailable"),
-            status => Ok(Pushed::Refused(format!("save refused (HTTP {status})"))),
+        save_outcome(reply["status"].as_u64().unwrap_or_default())
+    }
+}
+
+#[test]
+fn authentication_is_not_a_content_refusal() {
+    assert!(save_outcome(401).is_err());
+    assert!(matches!(save_outcome(422), Ok(Pushed::Refused(_))));
+}
+
+fn save_outcome(status: u64) -> Result<Pushed> {
+    match status {
+        200..=299 => Ok(Pushed::Accepted(Value::Null)),
+        status @ (400 | 403 | 404 | 410 | 413 | 415 | 422) => {
+            Ok(Pushed::Refused(format!("save refused (HTTP {status})")))
         }
+        _ => bail!("save service unavailable"),
     }
 }
 

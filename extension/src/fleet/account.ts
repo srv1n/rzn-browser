@@ -296,9 +296,13 @@ export function createFleetAccount(overrides: Partial<AccountDeps> = {}) {
   }
 
   /** Forget this browser's device after the server revoked it (a 403 `device_revoked` on a check-in). Keeps the session. */
-  async function forgetDevice(): Promise<void> {
-    const stored = await read();
-    if (stored?.refresh_token) await write({ ...stored, device: null });
+  function forgetDevice(id: string, origin: string) {
+    return serial(async () => {
+      const stored = await read();
+      if (!stored?.refresh_token || stored.server_url !== origin || stored.device?.device_id !== id) return false;
+      await write({ ...stored, device: null });
+      return true;
+    });
   }
 
   /** The device credentials for check-ins; null when signed out or not enrolled. Worker code only. */
@@ -396,11 +400,21 @@ export function createFleetAccount(overrides: Partial<AccountDeps> = {}) {
       }
       const current = await read();
       if (current?.device?.device_id !== input.device || current?.server_url !== stored.server_url) return {status: 401};
-      const response = await d.fetch(stored.server_url + path, {
+      const send = () => d.fetch(stored.server_url + path, {
         method: body ? 'POST' : 'GET', credentials: 'omit', redirect: 'error',
         headers: {authorization: 'Bearer ' + bearer, ...(body && {'content-type': 'application/json'})},
         body, signal: AbortSignal.timeout(30_000),
       });
+      let response = await send();
+      if (input.op === 'capture' && response.status === 401) {
+        return await serial(async () => {
+          const latest = await read();
+          if (latest?.server_url !== stored.server_url || latest?.device?.device_id !== input.device) return {status:401};
+          // A concurrent save may already have rotated this rejected token.
+          bearer = (await (latest.access_token === bearer ? refresh() : userAccessToken())).token;
+          return {status: (await send()).status};
+        });
+      }
       if (!response.ok || input.op === 'capture') return {status: response.status};
       const data = await response.json();
       const serialized = JSON.stringify(data);
@@ -413,7 +427,8 @@ export function createFleetAccount(overrides: Partial<AccountDeps> = {}) {
     } catch { return {status: 0}; }
   }
 
-  return { helperRequest, signIn, enroll, refresh: userAccessToken, signOut, getDeviceToken, forgetDevice, state: stateNow, userAccessToken, handleMessage };
+  const access = () => serial(userAccessToken);
+  return { helperRequest, signIn, enroll, refresh: access, signOut, getDeviceToken, forgetDevice, state: stateNow, userAccessToken: access, handleMessage };
 }
 
 let instance: ReturnType<typeof createFleetAccount> | null = null;
@@ -424,7 +439,7 @@ export const enroll = (browserInstanceId?: string) => shared().enroll(browserIns
 export const refresh = () => shared().refresh();
 export const signOut = () => shared().signOut();
 export const getDeviceToken = () => shared().getDeviceToken();
-export const forgetDevice = () => shared().forgetDevice();
+export const forgetDevice = (id: string, origin: string) => shared().forgetDevice(id, origin);
 export const state = () => shared().state();
 export const handleFleetAccountMessage = (message: any, sender: RuntimeSenderIdentity) => shared().handleMessage(message, sender);
 

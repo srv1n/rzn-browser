@@ -221,7 +221,7 @@ describe('fleet account (BFL-T-0034)', () => {
   it('forgetDevice drops a server-revoked device and keeps the session for a re-enroll', async () => {
     const { account } = harness(happy());
     await account.signIn(params);
-    await account.forgetDevice();
+    await account.forgetDevice('dev_1','https://app.rzn.ai');
     expect(await account.getDeviceToken()).toBeNull();
     expect(await account.state()).toMatchObject({ signed_in: false, machine_signed_in: true });
   });
@@ -252,6 +252,38 @@ describe('extension-owned helper access', () => {
     const count = calls.length;
     expect(await account.helperRequest(save)).toEqual({status:401});
     expect(calls).toHaveLength(count);
+  });
+
+  it.each([202,401])('refreshes once on a rejected save and returns the retry status %s', async status => {
+    let attempts = 0;
+    const {account, calls} = harness(happy({
+      '/api/indexes/reading/sources/main/items': () => json(++attempts === 1 ? 401 : status,{}),
+    }));
+    await account.signIn(params);
+    expect(await account.helperRequest(save)).toEqual({status});
+    expect(attempts).toBe(2);
+    expect(calls.at(-1)?.headers.authorization).toBe('Bearer ACC2');
+    expect(calls.filter(c => form(c).grant_type === 'refresh_token')).toHaveLength(1);
+  });
+
+  it('serializes revocation with a save rotation and ignores stale device removal', async () => {
+    let release!: () => void;
+    const pending = new Promise<void>(resolve => release = resolve);
+    const {account,store,advance,calls} = harness(happy({
+      '/oauth/token': async c => {
+        if (form(c).grant_type === 'refresh_token') await pending;
+        return happy()['/oauth/token'](c);
+      },
+    }));
+    await account.signIn(params);
+    expect(await account.forgetDevice('old','https://app.rzn.ai')).toBe(false);
+    advance(3600_000);
+    const saving = account.helperRequest(save);
+    await vi.waitFor(() => expect(calls).toHaveLength(4));
+    const revoke = account.forgetDevice('dev_1','https://app.rzn.ai');
+    release();
+    await Promise.all([saving,revoke]);
+    expect(store[STORAGE_KEY]).toMatchObject({refresh_token:'REF2',device:null});
   });
 
   it('signing out one profile leaves the other working', async () => {
