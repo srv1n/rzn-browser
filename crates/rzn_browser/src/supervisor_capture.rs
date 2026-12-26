@@ -376,9 +376,12 @@ impl Capture {
     }
 
     pub(super) async fn offer(&self, owner: &Owner, items: Vec<Value>, now: i64) {
-        for item in items {
-            let full = {
-                let mut queue = lock(&self.batch);
+        // Queue the whole read before yielding to a send. Otherwise its tail
+        // could resume after a newer read and overwrite that read's pages.
+        let mut flush = false;
+        {
+            let mut queue = lock(&self.batch);
+            for item in items {
                 // Supersede even sealed retries, but never another enrollment's page.
                 for batch in queue.iter_mut().filter(|b| &b.owner == owner) {
                     batch.items.retain(|old| old.get("key") != item.get("key"));
@@ -401,19 +404,18 @@ impl Capture {
                     });
                 let batch = &mut queue[index];
                 batch.items.push(item);
-                let full = batch.items.len() == BATCH_MAX_ITEMS;
-                if full {
+                if batch.items.len() == BATCH_MAX_ITEMS {
+                    flush = true;
                     batch.sealed = true;
                     batch.due = now;
                 }
                 if queue.iter().map(|b| b.items.len()).sum::<usize>() > MAX_HELD {
                     self.lost_batch(queue.remove(0).items.len(), "save queue full");
                 }
-                full
-            };
-            if full {
-                self.tick(now, false).await;
             }
+        }
+        if flush {
+            self.tick(now, false).await;
         }
     }
 
@@ -453,7 +455,8 @@ impl Capture {
                 Err(_) => {
                     self.log(json!({"event":"batch_held","to":place,"items":n}));
                     let mut queue = lock(&self.batch);
-                    // A newer read may have arrived while this push was in flight.
+                    // The sender is serialized, and offer removes older copies
+                    // atomically. Any matching page still queued must be newer.
                     batch.items.retain(|old| {
                         !queue.iter().any(|b| {
                             b.owner == batch.owner
