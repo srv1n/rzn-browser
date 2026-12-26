@@ -45,6 +45,8 @@ His words: "it's supposed to take jobs both by something external, currently it'
 - Serialize every change to the extension account, including token rotation and device removal. A late revocation must still match the current enrollment.
 - When a page save gets HTTP 401, refresh once and retry once for that enrollment. Hold the batch if authentication still fails. Only a clear refusal discards it.
 - Show each browser's own account, server response and loop state together.
+- A press of Sign in in the popup starts authorization. The Account tab owns the return from sign-in because opening a tab closes the popup. A removed browser's popup shows signed out without the retained account name.
+- Show Take workflows above Workflow sources immediately after sign-in and in the popup while off. Only a person's press turns it on.
 
 ## What this replaces
 
