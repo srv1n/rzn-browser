@@ -348,17 +348,6 @@ pub(super) fn status_of<'a>(
     }
 }
 
-/// Signal every loop to stop; status flips at once, the loops wind down on their own.
-pub(crate) fn stop_fleet_loop(reason: &str) {
-    for runtime in FLEET_RUNTIME
-        .lock()
-        .unwrap_or_else(PoisonError::into_inner)
-        .values()
-    {
-        runtime.shared.request_stop(reason);
-    }
-}
-
 // ---------------------------------------------------------------------------
 // The browsers connected now
 // ---------------------------------------------------------------------------

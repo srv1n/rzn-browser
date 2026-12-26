@@ -40,12 +40,11 @@ pub enum FleetCommands {
     Enroll(FleetEnrollArgs),
     /// Show this device's enrollment, and which browsers here take jobs or why not.
     Status(FleetStatusArgs),
-    /// Remove this device's local fleet enrollment.
+    /// Show where to stop workflows or sign out in the extension.
     Disable(FleetDisableArgs),
     /// Send your fixed copy of a workflow (a user fork) to the fleet as a repair candidate.
     Propose(FleetProposeArgs),
-    /// List user workflows that shadow a fleet or builtin version, with their diffs; moves a
-    /// fork the catalog already carries to the trash.
+    /// List user workflows that shadow a fleet or builtin version, with their diffs.
     Forks(FleetStatusArgs),
 }
 
@@ -83,7 +82,7 @@ pub struct FleetStatusArgs {
 
 #[derive(Args, Debug)]
 pub struct FleetDisableArgs {
-    /// Skip the interactive confirmation prompt.
+    /// Accepted for compatibility; no local file is removed.
     #[arg(long)]
     pub yes: bool,
 }

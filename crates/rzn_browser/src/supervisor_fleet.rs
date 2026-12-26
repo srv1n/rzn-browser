@@ -59,7 +59,6 @@ mod browsers;
 pub(crate) use accounts::{known_accounts, set_site_account_rpc, site_accounts};
 pub(crate) use browsers::{
     extension_status, fleet_rpc, fleet_status_rpc, maybe_spawn_fleet_loop, propose, request,
-    restart_fleet_loop, stop_fleet_loop,
 };
 
 /// One catalog per machine: the browsers' loops sync it one at a time.
