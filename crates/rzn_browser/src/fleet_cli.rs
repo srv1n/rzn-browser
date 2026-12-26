@@ -278,8 +278,15 @@ fn remove_browser_device(path: &Path, browser_id: &str) -> Result<Option<Browser
     Ok(removed)
 }
 
+fn operator_configured() -> bool {
+    std::env::var_os(FLEET_CONFIG_PATH_ENV).is_some()
+}
+
 /// Delete the config; returns whether a file was actually removed (idempotent).
 fn delete_fleet_config(path: &Path) -> Result<bool> {
+    if operator_configured() {
+        anyhow::bail!("RZN_FLEET_CONFIG_PATH is set. Retire the old helper files manually.");
+    }
     match std::fs::remove_file(path) {
         Ok(()) => Ok(true),
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(false),
@@ -725,18 +732,6 @@ async fn detect_extension_version() -> String {
             .or_else(|| find_string_field(&value, "extension_build_signature"))
             .unwrap_or_default(),
         _ => String::new(),
-    }
-}
-
-fn describe_rpc_error(err: &anyhow::Error) -> String {
-    let text = err.to_string().to_ascii_lowercase();
-    if text.contains("-32601")
-        || text.contains("method not found")
-        || text.contains("unknown method")
-    {
-        "loop state unavailable (supervisor lacks fleet mode)".to_string()
-    } else {
-        "loop state unavailable (supervisor not running)".to_string()
     }
 }
 

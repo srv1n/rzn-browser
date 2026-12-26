@@ -12,10 +12,7 @@ pub(crate) fn browser_param(params: &Value) -> Option<&str> {
 }
 
 pub(crate) fn retire_legacy() -> Result<bool> {
-    retire_at(
-        &super::default_app_base_dir(),
-        std::env::var_os(super::FLEET_CONFIG_PATH_ENV).is_some(),
-    )
+    retire_at(&super::default_app_base_dir(), super::operator_configured())
 }
 
 fn retire_at(base: &Path, overridden: bool) -> Result<bool> {
@@ -25,7 +22,7 @@ fn retire_at(base: &Path, overridden: bool) -> Result<bool> {
     let config = base.join(super::FLEET_CONFIG_FILENAME);
     for path in [config.with_file_name("account.json"), config.to_owned()] {
         match std::fs::remove_file(path) {
-            Ok(true) => (),
+            Ok(()) => (),
             Err(err) if err.kind() == std::io::ErrorKind::NotFound => (),
             Err(err) => return Err(err.into()),
         }
