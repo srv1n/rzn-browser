@@ -427,6 +427,27 @@ describe('activity and test runs', () => {
     expect((await boot.handleMessage({ method: 'account.activity' }, OWN_PAGE)).result.entries).toHaveLength(1);
   });
 
+  it('a test run needs the added account and keeps to the declared site, as a server job does', async () => {
+    const steps: any[] = [];
+    const runJob = vi.fn(async (manifest: any, params: any, o: any) => {
+      const step = o.bind(async (...args: any[]) => { steps.push(args); return { success: true }; });
+      const error = await step('browser.execute_step', { use_current_tab: true, step: { type: 'navigate_to_url', url: params.url } }, 1).then(() => undefined, (e: Error) => e.message);
+      return { version: 'rzn.run_result', run_id: o.runId, workflow_id: manifest.id, status: error ? 'failed' as const : 'succeeded' as const, ...(error && { error: { code: 'x', message: error } }) };
+    });
+    const { boot, catalog } = await jobBoot({}, runJob);
+    const manifest = { id: 'x/open', system: 'x', runtime: { requires_existing_session: true }, side_effects: [{ class: 'read_only', scopes: ['x.com'] }], params: { properties: { url: { kind: 'string', required: true } } }, steps: [] };
+    await catalog.putWorkflow({ workflow_id: 'x/open', content_hash: 'h1', manifest });
+    const open = (url: string) => boot.handleMessage({ method: 'account.test_run', params: { workflow_id: 'x/open', params: { url } } }, OWN_PAGE);
+    expect(await open('https://x.com/a/status/1')).toEqual({ success: false, error: 'This workflow needs your X account. Add it on the Account page, then run it again.' });
+    expect(runJob).not.toHaveBeenCalled();
+    expect(boot.gate.current()).toBeNull();
+    await boot.handleMessage({ method: 'account.add_site', params: { system: 'x', handle: 'a', source: 'typed' } }, OWN_PAGE);
+    expect((await open('https://evil.example/x.com')).result.entry).toMatchObject({ status: 'failed', message: expect.stringContaining('opens only x.com') });
+    expect(steps).toEqual([]);
+    expect((await open('https://x.com/a/status/1')).result.entry).toMatchObject({ status: 'succeeded' });
+    expect(steps).toEqual([['browser.execute_step', { use_current_tab: false, step: { type: 'navigate_to_url', url: 'https://x.com/a/status/1' } }, 1]]);
+  });
+
   it('refuses a workflow that writes, a missing input, and a busy browser', async () => {
     const runJob = vi.fn(async () => ({ version: 'rzn.run_result', run_id: 'r', workflow_id: 'w', status: 'succeeded' }));
     const { boot, catalog } = await jobBoot({}, runJob);

@@ -260,17 +260,8 @@ async function stopWorkers(page: Page) {
 test('a read that failed runs again when the server hands it out again; one that succeeded does not', async () => {
   const visits = () => sitesSeen.filter((url) => url.startsWith('old.reddit.com/r/Flaky/')).length;
   const again = () => postedFor('job_again', { subreddit: 'Flaky', limit: 25 });
-  // The first page redirects to a sign-in. Noting the job's tab must not hold up the watch for that.
-  await worker.evaluate(() => {
-    const set = chrome.storage.session.set.bind(chrome.storage.session);
-    (chrome.storage.session as any).set = async (items: object) => {
-      if ('rzn_server_job_tabs_v1' in items) await new Promise((r) => setTimeout(r, 1000));
-      return set(items);
-    };
-    (globalThis as any).__restoreSet = () => { (chrome.storage.session as any).set = set; };
-  });
+  // The first page redirects to a sign-in: the job follows it and says so.
   const refused = await again();
-  await worker.evaluate(() => (globalThis as any).__restoreSet());
   expect(refused).toMatchObject({ status: 'failed', run_result: { failure_summary: { error_class: 'auth_wall' } } });
   const first = visits();
   expect(first).toBeGreaterThan(0);
@@ -379,6 +370,36 @@ test.describe('the live catalog', () => {
     await expect.poll(() => worker.evaluate(() => String((globalThis as any).__replaced))).toMatch(/^No document with id/i);
   });
 
+  test('a test run from the Activity page opens only the site of its workflow', async () => {
+    const seen = sitesSeen.length;
+    const pages = (await worker.evaluate(() => chrome.tabs.query({}))).length;
+    const run = (url: string) => account('account.test_run', { workflow_id: 'x/open', params: { url } });
+    const away = await run('https://arxiv.org/x.com/status/20');
+    expect(away.result.entry).toMatchObject({ status: 'failed', message: expect.stringContaining('opens only x.com') });
+    await account('account.remove_site', { system: 'x' });
+    expect(await run(LIVE_JOBS['x/open'].params.url as string)).toEqual({ success: false, error: 'This workflow needs your X account. Add it on the Account page, then run it again.' });
+    expect(sitesSeen.slice(seen)).toEqual([]);
+    expect((await worker.evaluate(() => chrome.tabs.query({}))).length).toBe(pages);
+    await account('account.add_site', { system: 'x', handle: 'reader_account', source: 'checked' });
+    expect((await run(LIVE_JOBS['x/open'].params.url as string)).result.entry).toMatchObject({ status: 'succeeded' });
+  });
+
+  test('a tab the person takes over from a job can use the debugger once the job has ended', async () => {
+    test.setTimeout(120_000);
+    const job = run('x/profile_posts');
+    let tab: any;
+    await expect.poll(async () => (tab = (await worker.evaluate(() => chrome.tabs.query({ url: 'https://x.com/*' })))[0])?.status).toBe('complete');
+    await worker.evaluate((id) => chrome.tabs.update(id, { active: true }), tab.id);
+    expect((await job).status).toBe('failed');
+    expect(await attaches()).toBe(0);
+    const click = await worker.evaluate(async (tabId) => (globalThis as any).__rznTestHandleBrokerMessage({ cmd: 'execute_step', req_id: 'own-click',
+      payload: { session_id: 'own', current_tab_id: tabId, tab_ref_target: true, step: { type: 'take_screenshot', full_page: true } } }), tab.id);
+    expect(click.success, JSON.stringify(click).slice(0, 300)).toBe(true);
+    expect(await attaches()).toBeGreaterThan(0);
+    await worker.evaluate((id) => { (globalThis as any).__debuggerAttaches.length = 0; return chrome.tabs.remove(id); }, tab.id);
+    await person.bringToFront();
+  });
+
   test('a changed revision cannot take a packed script to another site, workflow or argument', async () => {
     test.setTimeout(120_000);
     const why = { unpackaged: 'Update the RZN extension', moved: 'only for https://www.linkedin.com', borrowed: 'not for this workflow', arguments: 'not for this workflow' };
@@ -440,11 +461,11 @@ test('A3: stopping the service worker mid-job posts an interrupted result on res
   expect(body.run_result).toMatchObject({ run_id: 'fleet-abort-job_a3', status: 'failed', error: { code: 'extension_restarted' } });
   expect(body.run_result.failure_summary).toMatchObject({ error_class: 'browser_unavailable', failing_step_index: null });
   expect(await page.evaluate(async () => (await chrome.storage.session.get('fleet.job'))['fleet.job'] ?? null)).toBeNull();
-  // The job's own tab is closed; every other tab stays.
-  await expect.poll(async () => {
-    const open = (await tabs(page)).map((tab) => tab.id);
-    return before.filter((tab) => !open.includes(tab.id));
-  }).toEqual(left);
+  // A new worker closes no tab: the job's own stays too, until the person closes it.
+  await page.waitForTimeout(1000);
+  const open = (await tabs(page)).map((tab) => tab.id);
+  expect(before.filter((tab) => !open.includes(tab.id))).toEqual([]);
+  await page.evaluate((id) => chrome.tabs.remove(id), left[0].id);
   // Later tests drive the worker this restart started; Playwright keeps listing only the stopped one.
   worker = await attachWorker(context, `chrome-extension://${extensionId}/background.js`);
   await expect.poll(() => worker.evaluate(() => typeof (globalThis as any).__rznFleet?.handleAlarm).catch(() => null)).toBe('function');

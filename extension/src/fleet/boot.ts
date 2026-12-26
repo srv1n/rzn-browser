@@ -8,7 +8,7 @@
 // - A revoked device is forgotten (the session stays), so the Account page offers "Add this browser".
 // - After each check-in the update notice is recomputed, stored and shown on the toolbar badge.
 
-import { createFleetConsumer } from '../runner/fleetConsumer';
+import { createFleetConsumer, siteAccess } from '../runner/fleetConsumer';
 import { createSourceSettings } from './sourceSettings';
 import * as account from './account';
 import { activeSitePauses, chromeKeyValueStore, idbCatalogStorage, type CatalogStorage, type KeyValueStore } from './catalog';
@@ -108,6 +108,8 @@ interface ActivityRunOptions {
   workflowHash: string;
   deadlineMs: number;
   isCancelled: () => boolean;
+  /** Keeps the run on its workflow's own site, as a server job is kept. */
+  bind: ReturnType<typeof siteAccess>['bind'];
 }
 
 export interface FleetBootDeps {
@@ -263,6 +265,7 @@ export function createFleetBoot(deps: FleetBootDeps): FleetBoot {
   };
   const dispatch = deps.jobDispatch;
   const queue = deps.wholeJob || dispatch || deps.localJobs ? createSiteQueue(gate, deps.kv, deps.now, {session}) : undefined;
+  const accountAdded = async (site: string) => (await accounts?.list())?.some(({ system }) => system === site) ?? false;
   const wholeJob = dispatch && queue ? createFleetConsumer({
     queue,
     catalog: deps.catalog, fetchManifest: (id, hash) => client.fetchManifest(id, hash),
@@ -272,7 +275,7 @@ export function createFleetBoot(deps: FleetBootDeps): FleetBoot {
     }, deps.abortSession),
     now: deps.now,
     paused: async (recipient) => !await mayStart(recipient),
-    accountAdded: async (site) => (await accounts?.list())?.some(({ system }) => system === site) ?? false,
+    accountAdded,
     run: fleetRunWithFiles(deps.helperConnected ?? (() => false)),
   }) : deps.wholeJob;
   let jobsState: FleetJobsState = JOBS_STATES.starting;
@@ -342,7 +345,13 @@ export function createFleetBoot(deps: FleetBootDeps): FleetBoot {
     }
     const started = now();
     try {
-      const result = await deps.runActivityJob!(held.manifest, params, { runId, workflowHash: held.content_hash, deadlineMs, isCancelled: () => false });
+      const site = (held.manifest as { system?: string }).system ?? workflowId.split('/')[0];
+      const access = siteAccess(held.manifest as Parameters<typeof siteAccess>[0], site, accountAdded);
+      if (await access.accountMissing()) {
+        const label = TOP_SITES.find(({ system }) => system === site)?.label ?? site;
+        throw new Error(`This workflow needs your ${label} account. Add it on the Account page, then run it again.`);
+      }
+      const result = await deps.runActivityJob!(held.manifest, params, { runId, workflowHash: held.content_hash, deadlineMs, isCancelled: () => false, bind: access.bind });
       await activity.record(activityEntry(kind, runId, workflowId, result.status, started, now(), result));
       return result;
     } finally {
@@ -766,12 +775,12 @@ export function installFleet(extra: Partial<FleetBootDeps> & { dispatch?: Broker
     storageReady: accessReady,
     jobDispatch: cloudDispatch,
     // An account check and a test run get what a server job gets: their own tab, the checked document, no debugger.
-    runActivityJob: dispatch ? (manifest, params, options) => {
+    runActivityJob: dispatch ? (manifest, params, {bind, ...options}) => {
       const {id, system: site} = manifest as {id: string; system: string};
       return run(manifest, params, {...options, session: {origin: 'fleet', jobId: options.runId, site}},
-        brokerStepFunction(dispatch, options.isCancelled, undefined, extra.ownedTabs && {
+        bind(brokerStepFunction(dispatch, options.isCancelled, undefined, extra.ownedTabs && {
           tabs: extra.ownedTabs, source: 'fleet', requester: options.runId, site, workflowHash: options.workflowHash, workflowId: id,
-        }, extra.abortSession));
+        }, extra.abortSession)));
     } : undefined,
     helperConnected: brokerConnected,
     session: chrome.storage?.session ? chromeKeyValueStore(chrome.storage.session) : undefined,

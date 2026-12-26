@@ -44,8 +44,7 @@ function selectsTab(value: unknown): boolean {
     fields.use_current_tab === true;
 }
 
-function validateTabScope(resolved: ResolvedWholeJob): void {
-  const { manifest } = resolved;
+function validateTabScope(manifest: ResolvedWholeJob['manifest']): void {
   for (const entry of Array.isArray(manifest.steps) ? manifest.steps : []) {
     const action = entry && typeof entry === 'object' && !Array.isArray(entry) && entry.action;
     if (!action || typeof action !== 'object' || Array.isArray(action)) continue;
@@ -56,12 +55,8 @@ function validateTabScope(resolved: ResolvedWholeJob): void {
   }
 }
 
-/**
- * The hosts of a workflow that uses the person's signed-in session, from the scopes of the verified
- * manifest; null for a workflow that asks for no session.
- */
-function sessionHosts({ manifest }: ResolvedWholeJob): string[] | null {
-  if ((manifest.runtime as { requires_existing_session?: unknown } | undefined)?.requires_existing_session !== true) return null;
+/** The hosts a workflow declares in the scopes of its manifest. */
+function declaredHosts(manifest: ResolvedWholeJob['manifest']): string[] {
   const effects = Array.isArray(manifest.side_effects) ? manifest.side_effects as { scopes?: unknown }[] : [];
   return effects.flatMap(effect => Array.isArray(effect?.scopes) ? effect.scopes : []).filter(scope => typeof scope === 'string' && scope);
 }
@@ -72,21 +67,33 @@ function onHosts(url: unknown, hosts: string[]): boolean {
   return protocol === 'https:' && hosts.some(host => hostname === host || hostname.endsWith('.' + host));
 }
 
-function fleetStep(step: StepFunction, hosts: string[] | null): StepFunction {
-  return async (method, payload, timeoutMs) => {
-    if (hosts && method === 'browser.execute_step') {
-      // The runner marks every step of such a workflow "use the current tab". A job has its own tab,
-      // which has the same signed-in session, so the mark is dropped and the person's tab stays theirs.
-      if (payload?.use_current_tab === true) payload = { ...payload, use_current_tab: false };
-      if (['navigate_to_url', 'open_new_tab'].includes(payload?.step?.type) && !onHosts(payload.step.url, hosts)) {
+/**
+ * What a workflow may use when nobody is at the tab: a server job, and a run from the Activity page.
+ * It opens only the site its manifest declares, whatever address a parameter holds, in its own tab.
+ * One that uses the person's signed-in session needs an account the person added for that site.
+ */
+export function siteAccess(manifest: ResolvedWholeJob['manifest'], site: string, accountAdded?: (site: string) => Promise<boolean>) {
+  validateTabScope(manifest);
+  const session = (manifest.runtime as { requires_existing_session?: unknown } | undefined)?.requires_existing_session === true;
+  const hosts = declaredHosts(manifest);
+  return {
+    /** Asked before any tab opens. */
+    accountMissing: async () => session && !await accountAdded?.(site),
+    bind: (step: StepFunction): StepFunction => async (method, payload, timeoutMs) => {
+      if (method === 'browser.execute_step') {
+        // The runner marks every step of a session workflow "use the current tab". A job has its own tab,
+        // which has the same signed-in session, so the mark is dropped and the person's tab stays theirs.
+        if (session && payload?.use_current_tab === true) payload = { ...payload, use_current_tab: false };
+        if ((session || hosts.length) && ['navigate_to_url', 'open_new_tab'].includes(payload?.step?.type) && !onHosts(payload.step.url, hosts)) {
+          throw new JobConsumerError('outside_grant', `outside_grant: this workflow opens only ${hosts.join(', ') || 'the site it declares, and it declares none'}`);
+        }
+      }
+      if (selectsTab(payload) || selectsTab(payload?.step) || payload?.step?.type === 'switch_to_tab' ||
+          (method === 'browser.session_close' && payload?.keep_tab === true)) {
         throw new JobConsumerError('outside_grant');
       }
-    }
-    if (selectsTab(payload) || selectsTab(payload?.step) || payload?.step?.type === 'switch_to_tab' ||
-        (method === 'browser.session_close' && payload?.keep_tab === true)) {
-      throw new JobConsumerError('outside_grant');
-    }
-    return step(method, payload, timeoutMs);
+      return step(method, payload, timeoutMs);
+    },
   };
 }
 
@@ -107,9 +114,8 @@ export function createFleetConsumer(deps: FleetConsumerDeps) {
     }
     const resolved = await resolveWholeJob({ job_id, workflow_id, workflow_hash, params, options: { deadline_ms: deadlineAt } },
       { source: 'cloud', lane, leaseExpiresAtMs: lease_expires_at_ms, isCancelled }, { loadManifest: saved?.manifest ? async () => saved.manifest : lookup, now });
-    validateTabScope(resolved);
-    const hosts = sessionHosts(resolved);
-    if (hosts && !await deps.accountAdded?.(resolved.site)) {
+    const access = siteAccess(resolved.manifest, resolved.site, deps.accountAdded);
+    if (await access.accountMissing()) {
       throw new JobConsumerError('outside_grant', `outside_grant: no ${resolved.site} account is added in this browser; add it on the RZN extension's Account page`);
     }
     if (isCancelled()) throw new JobConsumerError('cancelled');
@@ -118,11 +124,11 @@ export function createFleetConsumer(deps: FleetConsumerDeps) {
       const current = {...resolved, isCancelled: () => cancelled() || isCancelled()};
       if (current.isCancelled()) throw new JobConsumerError('cancelled');
       // An account removed meanwhile gives the job back too: if it comes again, the check above says why.
-      if (await deps.paused?.(recipient) || (hosts && !await deps.accountAdded?.(resolved.site))) throw new HeldBack();
+      if (await deps.paused?.(recipient) || await access.accountMissing()) throw new HeldBack();
       if (current.isCancelled()) throw new JobConsumerError('cancelled');
       handler = deps.stepFor(current);
       const result = await runWholeJob(current, {
-        step: fleetStep(handler, hosts),
+        step: access.bind(handler),
         now,
         // Keep the production fleet RunResult identity. Job IDs are still unchanged in the session.
         run: (manifest, params, options, step, onEvent) =>
