@@ -24,6 +24,8 @@ beforeEach(() => {
 });
 afterEach(() => { vi.clearAllTimers(); vi.useRealTimers(); });
 
+const realTimeout = globalThis.setTimeout;
+
 async function fixture(sideEffects?: string[], single_delivery = true) {
   const session = new MemoryKeyValueStore();
   const kv = new MemoryKeyValueStore();
@@ -39,7 +41,13 @@ async function fixture(sideEffects?: string[], single_delivery = true) {
   const posts: FleetResultPost[] = [];
   let response = 200;
   let device: string | undefined = 'd';
-  const forgetDevice = vi.fn(async (id: string) => { if (device !== id) return false; device = undefined; return true; });
+  const forgetDevice = vi.fn(async (id: string) => {
+    // It takes a moment, in which a job already let in would start.
+    await new Promise(resolve => realTimeout(resolve, 100));
+    if (device !== id) return false;
+    device = undefined;
+    return true;
+  });
   let changed: string | undefined;
   const boot = (token = 'first') => createFleetBoot({
     session, kv, catalog, extensionVersion: 'test', localJobs: true,
