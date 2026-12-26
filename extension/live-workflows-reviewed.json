@@ -1,58 +1,116 @@
 [
   {
-    "workflow": "linkedin/open",
-    "step": "s4",
     "script_sha256": "50e506557bd01b59c3ce2a684dfeb91c0210d2ba7d2c9788ac4e6d2a7cd656ae",
-    "reason": "Clicks only a button inside a post card whose whole text is \"... more\" / \"see more\": it unfolds text the page already holds.",
+    "used_by": [
+      "linkedin/open s4"
+    ],
+    "does": "Reads one post page: text, author, counts and media, from the page and its React data. Clicks \"... more\" inside post cards to unfold cut text; nothing else, and nothing when read in place.",
     "by": "agent:builder, 2026-12-26"
   },
   {
-    "workflow": "linkedin/posts",
-    "step": "s6",
+    "script_sha256": "fa007fb1a505a1befb05bbeee4cba21a3648b32fd5f2cdde6e0d34702cf8d6a6",
+    "used_by": [
+      "linkedin/posts s2"
+    ],
+    "does": "Works out the account's posts address from the current address and sends the tab there (a page load on linkedin.com). Reads who is signed in; stops at a sign-in or bot check.",
+    "by": "agent:builder, 2026-12-26"
+  },
+  {
+    "script_sha256": "d8d2bd13849caea4a0d625ac960876dc09bdd969d7637d30093851e4e5f74b10",
+    "used_by": [
+      "linkedin/posts s5"
+    ],
+    "does": "Waits up to 28 s for post cards to appear; stops at a sign-in or bot check. Only looks.",
+    "by": "agent:builder, 2026-12-26"
+  },
+  {
     "script_sha256": "925a501b7ef5136152c6a54bf85e4234c7170d1419d784992d659050d44418ad",
-    "reason": "Clicks only a button inside a post card whose whole text is \"... more\" / \"see more\": it unfolds text the page already holds. It also clicks \"Load more\" below the last card, which loads ten older posts, as scrolling does.",
+    "used_by": [
+      "linkedin/posts s6"
+    ],
+    "does": "Reads the account's listed posts. Scrolls, clicks \"Load more\" below the last card for older posts, and clicks \"... more\" inside post cards to unfold cut text.",
     "by": "agent:builder, 2026-12-26"
   },
   {
-    "workflow": "linkedin/whoami",
-    "step": "s3",
     "script_sha256": "088b3072a25adc3b69f71228fdbd2070be8d67e6010f6ad363dcd1eede3795d7",
-    "reason": "Clicks only the \"Me\" button in the top bar, to open the account menu and read the profile link in it, and clicks it again to close the menu.",
+    "used_by": [
+      "linkedin/whoami s3"
+    ],
+    "does": "Reads the signed-in profile name from the feed. If it is not there, clicks the \"Me\" button in the top bar to read the profile link in the menu, then clicks it again to close the menu.",
     "by": "agent:builder, 2026-12-26"
   },
   {
-    "workflow": "x/open",
-    "step": "s5",
+    "script_sha256": "c9ae7fade28eed56df22013ea9533b24901bd94994712e58f9f6074deacf9207",
+    "used_by": [
+      "reddit/listing s3"
+    ],
+    "does": "Reads the rows of an old.reddit.com listing, the next-page cursor and who is signed in. Only looks.",
+    "by": "agent:builder, 2026-12-26"
+  },
+  {
+    "script_sha256": "e66f34b13171136828eb3a330f5e4494c0286f03df3bdf057920fad1dea17b08",
+    "used_by": [
+      "reddit/thread s2"
+    ],
+    "does": "Builds the thread's old.reddit.com address from the post id, limit and sort, and sends the tab there (a page load).",
+    "by": "agent:builder, 2026-12-26"
+  },
+  {
+    "script_sha256": "b759af107c9bc6ea22364027f674599a31b7444d08099514fc806eb0f1208e15",
+    "used_by": [
+      "reddit/thread s5"
+    ],
+    "does": "Reads the post and its comments from the thread page, in old or new Reddit's markup. Only looks.",
+    "by": "agent:builder, 2026-12-26"
+  },
+  {
+    "script_sha256": "a1513fa62ff53f9fbf891c2d775e8f3ced669615ca6e12e5162c318c08bae4f6",
+    "used_by": [
+      "reddit/whoami s3"
+    ],
+    "does": "Waits up to 15 s for the signed-in user name in old Reddit's header or page config. Only looks.",
+    "by": "agent:builder, 2026-12-26"
+  },
+  {
     "script_sha256": "1fd24d7f25ef90f726c08429086e18f8dbc59c6fcf7b4cfe7fc0d04b62998138",
-    "reason": "Clicks only a button inside an article whose whole text is \"Show more\" or \"Show original\" (or X's own show-more link): it unfolds a post or shows it untranslated.",
+    "used_by": [
+      "x/open s5"
+    ],
+    "does": "Reads one post, its thread or article from the responses the page loaded and from the page. Clicks \"Show more\" and \"Show original\" inside posts when the page's own responses lack the post; nothing when read in place.",
     "by": "agent:builder, 2026-12-26"
   },
   {
-    "workflow": "x/profile_posts",
-    "step": "s5",
     "script_sha256": "d2c6407eefa65d4752ee336e2352afd4d8eece6e31cc9d89154e69eed1a5dda1",
-    "reason": "Clicks only a button inside an article whose whole text is \"Show more\" or \"Show original\" (or X's own show-more link): it unfolds a post or shows it untranslated.",
+    "used_by": [
+      "x/profile_posts s5",
+      "x/search_posts s5"
+    ],
+    "does": "Scrolls the list for up to 24 s and keeps each post card in a variable on the page. Clicks \"Show more\" and \"Show original\" inside posts.",
     "by": "agent:builder, 2026-12-26"
   },
   {
-    "workflow": "x/profile_posts",
-    "step": "s6",
     "script_sha256": "bfa4c25110525b84e0c87b708a1e5990665ff046afbb9364ef5b96c670042afb",
-    "reason": "Clicks only a button inside an article whose whole text is \"Show more\" or \"Show original\" (or X's own show-more link): it unfolds a post or shows it untranslated. This step only defines the click and never calls it.",
+    "used_by": [
+      "x/profile_posts s6",
+      "x/search_posts s6"
+    ],
+    "does": "Builds the result from the responses the page loaded and the kept cards. Only looks: the \"Show more\" click is defined in a shared block and never called here.",
     "by": "agent:builder, 2026-12-26"
   },
   {
-    "workflow": "x/search_posts",
-    "step": "s5",
-    "script_sha256": "d2c6407eefa65d4752ee336e2352afd4d8eece6e31cc9d89154e69eed1a5dda1",
-    "reason": "Clicks only a button inside an article whose whole text is \"Show more\" or \"Show original\" (or X's own show-more link): it unfolds a post or shows it untranslated.",
+    "script_sha256": "0d6b240815087ce9e102d1b29919812277e84b8a27004e41b532fe1bbaeedc5b",
+    "used_by": [
+      "x/search_posts s1"
+    ],
+    "does": "Builds an x.com search address from the handle, dates and order, and sends the tab there (a page load).",
     "by": "agent:builder, 2026-12-26"
   },
   {
-    "workflow": "x/search_posts",
-    "step": "s6",
-    "script_sha256": "bfa4c25110525b84e0c87b708a1e5990665ff046afbb9364ef5b96c670042afb",
-    "reason": "Clicks only a button inside an article whose whole text is \"Show more\" or \"Show original\" (or X's own show-more link): it unfolds a post or shows it untranslated. This step only defines the click and never calls it.",
+    "script_sha256": "8e9d56da43dbf9bc3b446c19cfc4a4894896f49425a7f423bcaaaa6a69ee6de1",
+    "used_by": [
+      "x/whoami s3"
+    ],
+    "does": "Waits up to 20 s for the signed-in handle in X's side menu. Only looks.",
     "by": "agent:builder, 2026-12-26"
   }
 ]
