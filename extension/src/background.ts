@@ -37,6 +37,7 @@ const isolatedFixture = (typeof __RZN_OFFLINE_FIXTURE__ !== 'undefined' && __RZN
 import { installOwnedWorkflowTabs } from './runner/ownedTabBrowser';
 import type { PackagedScript } from 'virtual:rzn-packaged-scripts';
 import { serverScript } from './serverScript';
+import { jobWork } from './cdp/attach';
 import { installRunnerSpike, loadRunner, type ManagedTabGuard } from './runner'; // BFL-T-0033 extension-runner spike
 import { helperRequest, getDeviceToken } from './fleet/account';
 import { openGrantedFiles } from './fleet/files';
@@ -1625,6 +1626,8 @@ async function guardedBrokerSideEffect<T>(
   assertBrokerLeaseCurrent(lease, `before ${where}`);
   if (lease) lease.lastOperation = where;
   const operationPromise = operation();
+  const managed = lease && managedBrokerTabGuards.get(lease);
+  if (managed) jobWork(managed.tabId, operationPromise);
   const abortRace = createBrokerLeaseAbortRace<T>(lease, where);
   if (!abortRace) {
     const result = await operationPromise;
@@ -7468,7 +7471,9 @@ async function dispatchBrokerMessageInWorker(
       if (lease && lifetime) inWorkerBrokerLifetimes.set(lease, lifetime);
       try {
         if (lifetime && (session !== lifetime.id || !lifetime.current())) throw new Error('Browser job session ended before dispatch');
-        await handleBrokerMessage(request, session, lease);
+        const handled = handleBrokerMessage(request, session, lease);
+        if (managed) jobWork(managed.tabId, handled);
+        await handled;
       } catch (error: any) {
         sendResponseToBrokerRaw({
           req_id: request.req_id,

@@ -101,12 +101,14 @@ function setup(takeOverDuringCreation = false, persistent = false, shared = fals
   const closed: number[] = [];
   const navigated: string[] = [];
   const homeClicks: string[] = [];
+  const ended: number[] = [];
   const tokens = new Map<number, string>();
   let onMark: ((id: number) => void) | undefined;
   const windows = new Map<number, number>();
   let stored: readonly ParkedWorkTab[] | undefined;
   const browser: OwnedTabBrowser = {
     closeAfterRun: shared,
+    ended: id => { ended.push(id); },
     create: async url => {
       const id = tabId++;
       pages.set(id, cleanPage(url));
@@ -161,7 +163,7 @@ function setup(takeOverDuringCreation = false, persistent = false, shared = fals
     return await tabs.navigate(id, url, 50);
   }
 
-  return { get tabs() { return tabs; }, pages, created, inspected, closed, navigated, homeClicks, patch, visit, tokens, windows,
+  return { get tabs() { return tabs; }, pages, created, inspected, closed, ended, navigated, homeClicks, patch, visit, tokens, windows,
     onMark: (hook: typeof onMark) => { onMark = hook; }, restart: () => { tabs = worker(); }, stored: () => stored,
     elapsed: (ms: number) => { now += ms; }, readyHome: () => { homeReady = true; },
     removeHomeLink: () => { homeLink = false; }, redirectHome: (url: string) => { homeArrival = url; } };
@@ -173,6 +175,18 @@ describe('owned whole-job tab lifecycle', () => {
     await expect(f.visit('selected')).rejects.toMatchObject({code: 'WORK_TAB_UNAVAILABLE'});
     expect(f.inspected).toEqual([]);
     expect(f.closed).toEqual([]);
+  });
+
+  it.each(['finish', 'abort'] as const)('a tab taken over is reported only after its run is over, by %s', async how => {
+    const f = setup(false, false, true);
+    await f.visit('job');
+    f.tabs.relinquish(10, 'it was selected in its window');
+    await expect(f.tabs.current('job')).rejects.toMatchObject({ code: 'WORK_TAB_UNAVAILABLE' });
+    expect(f.ended, 'the job is still running').toEqual([]);
+    await (how === 'finish' ? f.tabs.finish('job', false) : f.tabs.abort('job'));
+    expect(f.ended).toEqual([10]);
+    expect(f.closed).toEqual([]);
+    await expect(f.tabs.current('job')).rejects.toMatchObject({ code: 'WORK_TAB_UNAVAILABLE' });
   });
 
   it('owned_warm_reuse_only: reuses a verified owned document, ignoring exact matching personal tabs', async () => {

@@ -114,28 +114,17 @@ it.each(['pending navigation', 'missing token', 'focused window'])('rejects a lo
   expect(f.remove).not.toHaveBeenCalled();
 });
 
-it('after a worker restart closes the tab a server job left, and only that', async () => {
-  const session: Record<string, unknown> = { rzn_server_job_tabs_v1: { 11: 'https://a.test', 12: 'https://a.test', 13: 'https://a.test', 14: 'https://a.test', 15: 'https://a.test' } };
-  const open = new Map<number, object>([
-    [11, { active: false, url: 'https://a.test/job' }],
-    [12, { active: true, url: 'https://a.test/selected' }],
-    [13, { active: false, url: 'https://b.test/elsewhere' }],
-    [14, { active: false, url: 'https://a.test/just-moved' }],
-    // 15 is closed already; 16 is the person's own.
-    [16, { active: false, url: 'https://a.test/own' }],
-  ]);
-  const event = () => { const listeners: Function[] = []; return { addListener: (l: Function) => { listeners.push(l); }, fire: (...args: unknown[]) => listeners.forEach(l => l(...args)) }; };
-  const onMoved = event();
-  const removed: number[] = [];
+it('a new worker closes no tab: it cannot know whose a tab from before is', async () => {
+  const session: Record<string, unknown> = { rzn_server_job_tabs_v1: { 11: 'https://a.test' } };
+  const event = () => ({ addListener: () => {} });
   const events = new Proxy({}, { get: () => event() });
+  const remove = vi.fn(async () => {});
   vi.stubGlobal('chrome', {
     storage: { session: { get: async (key: string) => ({ [key]: session[key] }), set: async (row: object) => { Object.assign(session, row); } } },
-    tabs: new Proxy({ onMoved, get: async (id: number) => { if (!open.has(id)) throw new Error('No tab'); return open.get(id); }, remove: async (id: number) => { removed.push(id); } },
-      { get: (target: any, name) => target[name] ?? event() }),
+    tabs: new Proxy({ get: async () => ({ active: false, url: 'https://a.test/job' }), remove }, { get: (target: any, name) => target[name] ?? event() }),
     windows: events, webNavigation: events, alarms: { onAlarm: event(), create: async () => {} },
   });
   installOwnedWorkflowTabs(async () => {}, { mode: 'shared' });
-  onMoved.fire(14, {});
-  await vi.waitFor(() => expect(session.rzn_server_job_tabs_v1).toEqual({}));
-  expect(removed).toEqual([11]);
+  await new Promise(resolve => setTimeout(resolve, 20));
+  expect(remove).not.toHaveBeenCalled();
 });

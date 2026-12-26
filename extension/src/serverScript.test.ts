@@ -4,7 +4,7 @@ import { fileURLToPath } from 'node:url';
 import { afterEach, expect, it, vi } from 'vitest';
 import { packagedScripts } from 'virtual:rzn-packaged-scripts';
 import { liveWorkflowIds, readWorkflows } from '../packagedScriptsBuild';
-import { attachDebugger, forgetTab, refuseDebugger } from './cdp/attach';
+import { attachDebugger, forgetTab, jobWork, liftRefusal, refuseDebugger } from './cdp/attach';
 import { serverScript } from './serverScript';
 
 afterEach(() => { vi.unstubAllGlobals(); });
@@ -63,4 +63,20 @@ it('a server job\'s tab never gets the debugger; every attach in the extension g
     .filter(name => /\.tsx?$/.test(name) && !name.includes('.test.'))
     .filter(name => /debugger\s*(\?\.|\.)\s*attach\b|\bdebugger\b[^\n]*\[['"]attach/.test(readFileSync(join(src, name), 'utf8')));
   expect(callers).toEqual(['cdp/attach.ts']);
+});
+
+it('the refusal is lifted after the job ended and its last work came back, never before', async () => {
+  const attach = vi.fn(async () => undefined);
+  vi.stubGlobal('chrome', { debugger: { attach } });
+  refuseDebugger(9);
+  let back!: () => void;
+  jobWork(9, new Promise<void>(resolve => { back = resolve; }));
+  await expect(attachDebugger(9)).rejects.toThrow('cannot attach');
+  liftRefusal(9);
+  await expect(attachDebugger(9), 'the job ended, its step is still out').rejects.toThrow('cannot attach');
+  expect(attach).not.toHaveBeenCalled();
+  back();
+  await new Promise(resolve => setTimeout(resolve));
+  await attachDebugger(9);
+  expect(attach).toHaveBeenCalledOnce();
 });

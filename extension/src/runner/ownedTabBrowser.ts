@@ -1,43 +1,11 @@
 import { createOwnedInactiveTab } from '../ui/fleetWindow';
 import { isAlreadyMissingTabError, OwnedWorkflowTabs, WorkTabError } from '../workflowTabLifecycle';
 import { inspectWorkPage } from './homePolicy';
-import { forgetTab, refuseDebugger } from '../cdp/attach';
+import { forgetTab, liftRefusal, refuseDebugger } from '../cdp/attach';
 import { isRendered, keepRendered, needsRendering, stopRendering } from './renderedTab';
 
 const SWEEP_ALARM = 'rzn_owned_work_tabs_sweep';
 const PARKED_TABS_KEY = 'rzn_owned_work_tabs_v1';
-const JOB_TABS_KEY = 'rzn_server_job_tabs_v1';
-
-/**
- * The tabs opened for server jobs, by id, with the job's site. A worker that dies mid-job leaves its
- * tab open: the next worker closes it, unless the person selected, moved or took it to another site.
- */
-function jobTabs(store: chrome.storage.StorageArea) {
-  const read = async () => ((await store.get(JOB_TABS_KEY))[JOB_TABS_KEY] ?? {}) as Record<string, string>;
-  const taken = new Set<number>();
-  const mine = new Set<number>();
-  let last: Promise<void> = (async () => {
-    const left = Object.entries(await read());
-    if (!left.length) return;
-    for (const [id, site] of left) {
-      const tab = await chrome.tabs.get(Number(id)).catch(() => undefined);
-      const url = tab?.pendingUrl || tab?.url;
-      if (!tab || tab.active || taken.has(Number(id)) || !url || (url !== 'about:blank' && new URL(url).origin !== site)) continue;
-      await chrome.tabs.remove(Number(id)).catch(() => {});
-    }
-    await store.set({ [JOB_TABS_KEY]: {} });
-  })().catch(() => {});
-  const change = (edit: (tabs: Record<string, string>) => void) => last = last.then(async () => {
-    const tabs = await read();
-    edit(tabs);
-    await store.set({ [JOB_TABS_KEY]: tabs });
-  }).catch(() => {});
-  return {
-    opened(id: number, site: string) { mine.add(id); return change(tabs => { tabs[id] = site; }); },
-    /** Closed, or no longer the job's. */
-    drop(id: number) { taken.add(id); if (mine.delete(id)) void change(tabs => { delete tabs[id]; }); },
-  };
-}
 
 function available(tab: chrome.tabs.Tab, windowId: number, url: string, selected: boolean, rechecking: boolean): boolean {
   return tab.windowId === windowId && tab.active === selected && !tab.discarded &&
@@ -108,7 +76,6 @@ export function installOwnedWorkflowTabs(
   const production = options.mode !== 'demo';
   const dedicated = options.mode === 'production';
   const store = dedicated ? chrome.storage?.session : undefined;
-  const jobs = options.mode === 'shared' && chrome.storage?.session ? jobTabs(chrome.storage.session) : undefined;
   const surfaced = new Set<number>();
   /** Windows opened for jobs, by the blank tab each started with. */
   const blankTabs = new Map<number, number>();
@@ -134,19 +101,15 @@ export function installOwnedWorkflowTabs(
   };
   const tabs = new OwnedWorkflowTabs({
     closeAfterRun: options.mode === 'shared',
-    released: tabId => { void stopRendering(tabId); jobs?.drop(tabId); },
+    released: tabId => { void stopRendering(tabId); },
+    ended: liftRefusal,
     create: options.mode === 'shared' ? async (url, job) => {
       const open = async () => chrome.tabs.create({ windowId: await hostWindow(blankTabs), active: false, url });
       // The chosen window can close first, for example when the last job in it ends.
       const tab = await open().catch(error => /No window with id/i.test(String(error)) ? open() : Promise.reject(error));
       if (tab.id === undefined) return tab;
-      if (job?.source === 'local') {
-        if (needsRendering(job.site)) await keepRendered(tab.id);
-      } else {
-        refuseDebugger(tab.id);
-        // Not awaited: a redirect that lands before the caller knows the tab would be missed.
-        if (job) void jobs?.opened(tab.id, job.site);
-      }
+      if (job?.source !== 'local') refuseDebugger(tab.id);
+      else if (needsRendering(job.site)) await keepRendered(tab.id);
       return tab;
     } : dedicated ? async url => {
       const window = await chrome.windows.create({ url, focused: false, type: 'normal' });
@@ -261,7 +224,6 @@ export function installOwnedWorkflowTabs(
   });
 
   chrome.tabs.onActivated.addListener(({ tabId, windowId }) => {
-    jobs?.drop(tabId);
     if (dedicated) tabs.selectionChanged(windowId, tabId);
     else tabs.relinquish(tabId, 'it was selected in its window');
   });
@@ -270,11 +232,10 @@ export function installOwnedWorkflowTabs(
     chrome.windows.onRemoved.addListener(windowId => tabs.relinquishWindow(windowId));
     chrome.tabs.onCreated.addListener(tab => { if (tab.id !== undefined) tabs.selectionChanged(tab.windowId, tab.id); });
   }
-  chrome.tabs.onMoved.addListener((tabId) => { jobs?.drop(tabId); tabs.relinquish(tabId, 'it was moved'); });
+  chrome.tabs.onMoved.addListener((tabId) => tabs.relinquish(tabId, 'it was moved'));
   chrome.tabs.onRemoved.addListener((tabId, { windowId }) => {
     tabs.relinquish(tabId, 'it was closed');
     forgetTab(tabId);
-    jobs?.drop(tabId);
     const blank = blankTabs.get(windowId);
     if (blank === undefined) return;
     if (blank === tabId) { blankTabs.delete(windowId); return; }
@@ -284,7 +245,7 @@ export function installOwnedWorkflowTabs(
       await chrome.tabs.remove(blank);
     }).catch(() => {});
   });
-  chrome.tabs.onDetached.addListener((tabId) => { jobs?.drop(tabId); tabs.relinquish(tabId, 'it was moved to another window'); });
+  chrome.tabs.onDetached.addListener((tabId) => tabs.relinquish(tabId, 'it was moved to another window'));
   chrome.tabs.onReplaced.addListener((_, oldTabId) => tabs.relinquish(oldTabId, 'Chrome replaced it'));
   chrome.tabs.onUpdated.addListener((tabId, change) => {
     if (change.discarded || (change as chrome.tabs.TabChangeInfo & { frozen?: boolean }).frozen) tabs.relinquish(tabId, 'Chrome suspended it');
