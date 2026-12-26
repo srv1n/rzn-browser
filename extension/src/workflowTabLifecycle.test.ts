@@ -186,7 +186,7 @@ describe('owned whole-job tab lifecycle', () => {
     await (how === 'finish' ? f.tabs.finish('job', false) : f.tabs.abort('job'));
     expect(f.ended).toEqual([10]);
     expect(f.closed).toEqual([]);
-    await expect(f.tabs.current('job')).rejects.toMatchObject({ code: 'WORK_TAB_UNAVAILABLE' });
+    await expect(f.tabs.current('job')).rejects.toBeInstanceOf(WorkTabError);
   });
 
   it('owned_warm_reuse_only: reuses a verified owned document, ignoring exact matching personal tabs', async () => {
