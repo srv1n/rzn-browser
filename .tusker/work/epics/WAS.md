@@ -14,8 +14,8 @@ next_task_number: 1
 next_gate_number: 1
 next_decision_number: 1
 created_at: "2026-12-12T11:21:57Z"
-updated_at: "2026-12-26T14:01:27Z"
-state_rev: "sha256:2da45a1ad414d1e0395c683204f2804e4b39549199ef0ab64f4d8480912e0063"
+updated_at: "2026-12-26T14:19:36Z"
+state_rev: "sha256:5d4511f5b96ce04484b309fd1c1aa3e2a15af5fb35a42f7fb999812e9a6498a9"
 capsule:
   skip_when: "Skip when you need a specific task contract, proof row, gate, or attempt."
   use_when: "Use to triage this workstream's scope, active tasks, and durable direction."
@@ -97,4 +97,4 @@ TBD.
 | [[WAS-T-0047]] |  | 2026-12-15T07:20:47Z |
 | [[WAS-T-0048]] |  | 2026-12-15T06:09:55Z |
 | [[WAS-T-0049]] |  | 2026-12-15T06:06:45Z |
-| [[WAS-T-0054]] |  | 2026-12-26T14:01:27Z |
+| [[WAS-T-0054]] |  | 2026-12-26T14:19:36Z |
