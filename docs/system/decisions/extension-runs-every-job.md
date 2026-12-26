@@ -38,6 +38,14 @@ His words: "it's supposed to take jobs both by something external, currently it'
 
 - **One sign-in, shared.** A person signs in to RZN once and the extension and the desktop helper both use it. His words: "There needs to be only one sign in through and through that needs to be shared." The extension owns the session, because it must work without a helper. The build is WAS-T-0054.
 
+### Account boundaries (Sarav, 26 December 2026, WAS-T-0054)
+
+- The helper may retire old credentials only in RZN's default location or after proving the old format. Never delete an operator override or its neighbours. Report the override for manual cleanup.
+- A repair belongs to its original server, browser and device. Hold unbound repairs until the person submits them again.
+- Serialize every change to the extension account, including token rotation and device removal. A late revocation must still match the current enrollment.
+- When a page save gets HTTP 401, refresh once and retry once for that enrollment. Hold the batch if authentication still fails. Only a clear refusal discards it.
+- Show each browser's own account, server response and loop state together.
+
 ## What this replaces
 
 `docs/features/extension_runner/SPEC.md` asked for approval of a four-task demonstration and held the wider cutover. That hold is lifted. The demonstration branch is the starting point for the real path, laid out in `whole-job-cutover-plan`.
