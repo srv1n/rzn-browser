@@ -57,39 +57,61 @@ function packaged(script: string, where: string, origin: string): string {
   }`;
 }
 
+/** One step a script is packed for. The list of them is public: `packaged-scripts.json` in every release. */
+interface Use { step: string; args: (string | null)[]; workflow: string; params: string[] }
+
+/** The scripts to pack from the live workflows `live`, by the hash of their text. */
+function toPack(live: readonly any[]): Map<string, { script: string; steps: { where: string; system: string }[]; uses: Use[] }> {
+  const scripts: ReturnType<typeof toPack> = new Map();
+  for (const manifest of live) {
+    if (!onlyReads(manifest.side_effects)) continue;
+    // A run with `expect_account` starts with its site's whoami steps (crates/rzn_runner/src/expect_account.rs).
+    const runs = manifest.id === `${manifest.system}/whoami`
+      ? live.filter(other => other.system === manifest.system && other.params?.properties?.expect_account) : [];
+    for (const step of manifest.steps) {
+      const { script, use_cdp_eval, args = [] } = step.action?.inputs ?? {};
+      if (typeof script !== 'string' || use_cdp_eval !== true) continue;
+      const hash = createHash('sha256').update(script).digest('hex');
+      const known = scripts.get(hash) ?? { script, steps: [], uses: [] };
+      known.steps.push({ where: `${manifest.id} ${step.id}`, system: manifest.system });
+      const use = { step: step.id, args: args.map((arg: unknown) => /\{\w+\}/.test(String(arg)) ? null : String(arg)) };
+      known.uses.push({ ...use, workflow: manifest.id, params: Object.keys(manifest.params?.properties ?? {}) },
+        ...runs.map(other => ({ ...use, workflow: other.id, params: [] })));
+      scripts.set(hash, known);
+    }
+  }
+  return scripts;
+}
+
+/** What `packaged-scripts.json` holds for these live workflows. */
+export const packedUses = (live: readonly any[]): Map<string, Use[]> => new Map([...toPack(live)].map(([hash, { uses }]) => [hash, uses]));
+
 export function packagedScripts(): Plugin {
+  let building = false;
   return {
     name: 'rzn-packaged-scripts',
+    configResolved(config) { building = config.command === 'build'; },
     resolveId: (id) => id === moduleId ? resolvedId : undefined,
     load(id) {
       if (id !== resolvedId) return;
       this.addWatchFile(listPath);
-      const scripts = new Map<string, { origin: string; uses: object[]; source: string }>();
       const live = readWorkflows(liveWorkflowIds);
-      for (const { path, manifest } of live) {
-        this.addWatchFile(path);
-        if (!onlyReads(manifest.side_effects)) continue;
-        // A run with `expect_account` starts with its site's whoami steps (crates/rzn_runner/src/expect_account.rs).
-        const runs = manifest.id === `${manifest.system}/whoami`
-          ? live.filter(({ manifest: other }) => other.system === manifest.system && other.params?.properties?.expect_account) : [];
-        for (const step of manifest.steps) {
-          const { script, use_cdp_eval, args = [] } = step.action?.inputs ?? {};
-          if (typeof script !== 'string' || use_cdp_eval !== true) continue;
-          const where = `${manifest.id} ${step.id}`;
-          const policy = join(workflows, manifest.system, 'policies', 'work-tab.json');
-          const origin = readPolicy(policy, false)!.site as string;
+      for (const { path } of live) this.addWatchFile(path);
+      const scripts = toPack(live.map(({ manifest }) => manifest));
+      const packed = [...scripts].map(([hash, { script, steps, uses }]) => {
+        const origins = steps.map(({ system }) => {
+          const policy = join(workflows, system, 'policies', 'work-tab.json');
           this.addWatchFile(policy);
-          const hash = createHash('sha256').update(script).digest('hex');
-          const known = scripts.get(hash) ?? { origin, uses: [], source: packaged(script, where, origin) };
-          if (known.origin !== origin) throw new Error(`${where}: the same script is packed for ${known.origin}`);
-          const use = { step: step.id, args: args.map((arg: unknown) => /\{\w+\}/.test(String(arg)) ? null : String(arg)) };
-          known.uses.push({ ...use, workflow: manifest.id, params: Object.keys(manifest.params?.properties ?? {}) },
-            ...runs.map(({ manifest: other }) => ({ ...use, workflow: other.id, params: [] })));
-          scripts.set(hash, known);
-        }
-      }
-      return `export const packagedScripts = {${[...scripts].map(([hash, { origin, uses, source }]) =>
-        `"${hash}": { origin: ${JSON.stringify(origin)}, uses: ${JSON.stringify(uses)}, run: ${source} }`).join(',\n')}};`;
+          return readPolicy(policy, false)!.site as string;
+        });
+        const elsewhere = origins.findIndex(origin => origin !== origins[0]);
+        if (elsewhere > 0) throw new Error(`${steps[elsewhere].where}: the same script is packed for ${origins[0]}`);
+        return `"${hash}": { origin: ${JSON.stringify(origins[0])}, uses: ${JSON.stringify(uses)}, run: ${packaged(script, steps[0].where, origins[0])} }`;
+      });
+      // The server reads this file from the release, to know which scripts a published workflow may use.
+      // The unit tests load this module without a build, and there is nowhere to put a file.
+      if (building) this.emitFile({type: 'asset', fileName: 'packaged-scripts.json', source: JSON.stringify(Object.fromEntries([...scripts].map(([hash, {uses}]) => [hash, uses])))});
+      return `export const packagedScripts = {${packed.join(',\n')}};`;
     },
   };
 }
