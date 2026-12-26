@@ -1,17 +1,6 @@
-//! The helper's side of the fleet: it keeps the workflow catalog local runs use in step with the
-//! server, and closes what the claim loop it had before WAS-T-0052 left on disk.
-//!
-//! The helper takes no server job. The extension checks in, claims and runs every one
-//! (`docs/system/decisions/extension-runs-every-job.md`), so nothing here calls
-//! `/v1/fleet/poll`: a check-in, even one asking for no job, shows the device as online. When
-//! `fleet_config.json` (written by `fleet_cli`) holds a device, one loop per browser:
-//!   - reads `GET /v1/fleet/catalog` every ten minutes and syncs the workflow files (`fleet_catalog`),
-//!   - sends queued repair proposals (`fleet_cli::repair`),
-//!   - at start closes the old journal (`fleet_journal.jsonl`): a job left accepted or running
-//!     without a result is posted `aborted`, never run again, and a stored result
-//!     (`fleet_results/<job_id>.json`) is posted until the server acks it.
-//!
-//! The device token is never logged. All timestamps are epoch milliseconds.
+//! The extension checks in and takes server jobs. The supervisor follows connected
+//! profiles for catalog reads and queued repairs. It keeps the last catalog offline.
+//! Legacy result journals must never be replayed with another device's identity.
 
 use anyhow::anyhow;
 use async_trait::async_trait;
@@ -69,7 +58,7 @@ mod accounts;
 mod browsers;
 pub(crate) use accounts::{known_accounts, set_site_account_rpc, site_accounts};
 pub(crate) use browsers::{
-    browser_kind, fleet_rpc, fleet_status_rpc, forget_browsers, maybe_spawn_fleet_loop,
+    extension_status, fleet_rpc, fleet_status_rpc, maybe_spawn_fleet_loop, propose, request,
     restart_fleet_loop, stop_fleet_loop,
 };
 
@@ -617,9 +606,6 @@ impl FleetLoop {
         let mut failures: u32 = 0;
         while !self.shared.disabled.load(Ordering::SeqCst) {
             self.flush_pending().await;
-            for err in crate::fleet_cli::repair::send_queued(&self.app_base).await {
-                tracing::debug!("fleet repair proposal still queued: {err}");
-            }
             let answered = match self.sync_catalog().await {
                 Ok(()) => {
                     self.shared.set_last_sync(now_ms());
@@ -668,6 +654,7 @@ impl FleetLoop {
     async fn sync_catalog(&self) -> Result<(), FleetCallError> {
         let sync = &self.catalog_sync;
         let _one = CATALOG_LOCK.lock().await;
+        let _ = crate::fleet_cli::repair::send_queued(&self.app_base).await;
         let catalog = self.api.catalog().await?;
         // Read fresh: another browser's loop may have synced it.
         if HeldCatalog::load(&sync.held_path).catalog_hash.as_ref() == Some(&catalog.catalog_hash) {

@@ -29,7 +29,7 @@ struct Fixed(Option<CaptureTarget>);
 
 #[async_trait]
 impl Targets for Fixed {
-    async fn target(&self) -> Result<CaptureTarget> {
+    async fn target(&self, _owner: &Owner) -> Result<CaptureTarget> {
         self.0
             .clone()
             .ok_or_else(|| anyhow!("not signed in to RZN"))
@@ -38,10 +38,10 @@ impl Targets for Fixed {
 
 fn signed_in() -> Arc<dyn Targets> {
     Arc::new(Fixed(Some(CaptureTarget {
-        server_url: "http://127.0.0.1:1".into(),
+        browser: "browser".into(),
         index_id: "i".into(),
         source_key: "main".into(),
-        token: "t".into(),
+        device: "dev".into(),
     })))
 }
 
@@ -92,7 +92,9 @@ async fn a2_thirty_pages_make_at_most_two_push_calls() {
     // The owner opens 30 pages, one every two seconds, the timer ticking every 5 s.
     for n in 0..30 {
         let now = start + n as i64 * 2_000;
-        capture.offer(vec![page_item(n)], now).await;
+        capture
+            .offer(&Owner::default(), vec![page_item(n)], now)
+            .await;
         if n % 3 == 0 {
             capture.tick(now, false).await;
         }
@@ -121,7 +123,9 @@ async fn a_failed_push_is_held_and_sent_with_the_next_batch() {
     let door = Arc::new(CountingDoor::default());
     let capture = Capture::with_door(&dir, door.clone(), signed_in());
     door.fail.store(true, Ordering::SeqCst);
-    capture.offer(vec![page_item(1)], 0).await;
+    capture
+        .offer(&Owner::default(), vec![page_item(1)], 0)
+        .await;
     assert_eq!(capture.tick(BATCH_MAX_AGE_MS, false).await, 1);
     assert!(
         lock(&door.batches).is_empty(),
@@ -129,7 +133,11 @@ async fn a_failed_push_is_held_and_sent_with_the_next_batch() {
     );
     // The same page read again replaces its held copy: one key, once.
     capture
-        .offer(vec![page_item(1), page_item(2)], BATCH_MAX_AGE_MS + 1)
+        .offer(
+            &Owner::default(),
+            vec![page_item(1), page_item(2)],
+            BATCH_MAX_AGE_MS + 1,
+        )
         .await;
     assert_eq!(
         capture.tick(BATCH_MAX_AGE_MS + 5_000, false).await,
@@ -149,10 +157,16 @@ async fn no_target_holds_the_batch() {
     let dir = base();
     let door = Arc::new(CountingDoor::default());
     let capture = Capture::with_door(&dir, door.clone(), Arc::new(Fixed(None)));
-    capture.offer(vec![page_item(1)], 0).await;
+    capture
+        .offer(&Owner::default(), vec![page_item(1)], 0)
+        .await;
     capture.tick(0, true).await;
     assert_eq!(door.calls.load(Ordering::SeqCst), 0);
-    assert_eq!(lock(&capture.batch).items.len(), 1, "still waiting");
+    assert_eq!(
+        lock(&capture.batch)[&Owner::default()].items.len(),
+        1,
+        "still waiting"
+    );
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -165,24 +179,32 @@ fn every_page_not_read_leaves_one_line_saying_why() {
     let moved = "https://lambda.com/superintelligence";
     let from = Some("https://lambda.ai/superintelligence");
     assert_eq!(
-        capture.admit(&on, false, moved, from, false, 0),
+        capture.admit(&Owner::default(), &on, false, moved, from, false, 0),
         Err("site_off")
     );
     let post = "https://deeptalk.lambda.ai/t/slow/3743";
     assert_eq!(
-        capture.admit(&on, true, post, None, false, 0),
+        capture.admit(&Owner::default(), &on, true, post, None, false, 0),
         Err("automation_paused")
     );
     assert_eq!(
-        capture.admit(&on, false, "https://x.com/messages", None, false, 0),
+        capture.admit(
+            &Owner::default(),
+            &on,
+            false,
+            "https://x.com/messages",
+            None,
+            false,
+            0
+        ),
         Err("not_an_item_page")
     );
     assert_eq!(
-        capture.admit(&on, false, post, None, false, 0),
+        capture.admit(&Owner::default(), &on, false, post, None, false, 0),
         Ok(("deeptalk.lambda.ai".into(), web_page()))
     );
     assert_eq!(
-        capture.admit(&on, false, post, None, false, 1),
+        capture.admit(&Owner::default(), &on, false, post, None, false, 1),
         Err("read_recently")
     );
     let lines = activity(&dir);
@@ -210,9 +232,9 @@ fn every_page_not_read_leaves_one_line_saying_why() {
 fn a_reload_is_not_read_twice() {
     let capture = Capture::with_door(&base(), Arc::new(CountingDoor::default()), signed_in());
     let w = REREAD_AFTER_MS;
-    assert!(capture.fresh("https://example.com/a", 0, w));
-    assert!(!capture.fresh("https://example.com/a", w - 1, w));
-    assert!(capture.fresh("https://example.com/a", w, w));
+    assert!(capture.fresh(&Owner::default(), "https://example.com/a", 0, w));
+    assert!(!capture.fresh(&Owner::default(), "https://example.com/a", w - 1, w));
+    assert!(capture.fresh(&Owner::default(), "https://example.com/a", w, w));
 }
 
 #[test]
@@ -352,7 +374,7 @@ fn a_scrolled_list_is_read_again_and_other_scrolls_are_dropped() {
     let home = "https://x.com/home";
     let read = |url, rendered, at| {
         capture
-            .admit(&on, false, url, None, rendered, at)
+            .admit(&Owner::default(), &on, false, url, None, rendered, at)
             .map(|(_, r)| r.rendered)
     };
     assert_eq!(read(home, false, 0), Ok(true));
@@ -387,14 +409,25 @@ fn a_post_read_again_unchanged_is_not_queued_again() {
         json!({"type": "rzn.item/v2", "key": "x:post:1",
         "blocks": [{"id": "1", "kind": "post", "text": text}], "counts": {"likes": likes}})
     };
-    assert_eq!(capture.unseen(vec![post("a", 1)]).len(), 1);
     assert_eq!(
-        capture.unseen(vec![post("a", 2)]).len(),
+        capture.unseen(&Owner::default(), vec![post("a", 1)]).len(),
+        1
+    );
+    assert_eq!(
+        capture
+            .unseen(&("other".into(), "other-device".into()), vec![post("a", 1)])
+            .len(),
+        1
+    );
+    assert_eq!(
+        capture.unseen(&Owner::default(), vec![post("a", 2)]).len(),
         0,
         "counts alone are no change"
     );
     assert_eq!(
-        capture.unseen(vec![post("a b", 2)]).len(),
+        capture
+            .unseen(&Owner::default(), vec![post("a b", 2)])
+            .len(),
         1,
         "the thread grew"
     );

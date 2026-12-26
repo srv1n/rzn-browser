@@ -250,30 +250,12 @@ pub(crate) async fn send_queued(app_base: &Path) -> Vec<String> {
     {
         return Vec::new();
     }
-    let (server_url, token) = match super::device_credentials() {
-        Ok(Some(credentials)) => credentials,
-        Ok(None) => return vec!["this device is not enrolled in a fleet".to_string()],
-        Err(err) => return vec![format!("{err:#}")],
-    };
-    let client = match super::fleet_http_client() {
-        Ok(client) => client,
-        Err(err) => return vec![format!("{err:#}")],
-    };
-    let url = format!("{}/v1/fleet/candidates", server_url.trim_end_matches('/'));
-    send_pending(&path, |candidate| {
-        let request = client.post(&url).bearer_auth(&token).json(&candidate);
-        async move {
-            let response = request.send().await.map_err(|e| e.to_string())?;
-            let status = response.status();
-            if !status.is_success() {
-                let body = response.text().await.unwrap_or_default();
-                return Err(format!("status {status}: {body}"));
-            }
-            response
-                .json::<FleetRepairCandidateAck>()
-                .await
-                .map_err(|e| e.to_string())
-        }
+    send_pending(&path, |candidate| async move {
+        let reply = crate::supervisor_fleet::propose(candidate)
+            .await
+            .map_err(|_| "connect one signed-in browser to send a proposal".to_owned())?;
+        serde_json::from_value::<FleetRepairCandidateAck>(reply)
+            .map_err(|_| "proposal not acknowledged".to_owned())
     })
     .await
 }
@@ -377,7 +359,15 @@ pub(crate) async fn run_propose(workflow_id: &str, reason: &str) -> Result<()> {
     proposals
         .save(&path)
         .with_context(|| format!("save {}", path.display()))?;
-    let errors = send_queued(&rzn_core::runtime_paths::default_app_base_dir()).await;
+    let errors = crate::supervisor::call(
+        crate::supervisor::SupervisorConfig { app_base: None },
+        "fleet.send_queued",
+        serde_json::json!({}),
+    )
+    .await
+    .ok()
+    .and_then(|v| serde_json::from_value::<Vec<String>>(v).ok())
+    .unwrap_or_else(|| vec!["helper unavailable".into()]);
     let proposals = Proposals::load(&path);
     match proposals.status_of(&fork) {
         Some(status) if errors.is_empty() => println!("{workflow_id}: {status}"),

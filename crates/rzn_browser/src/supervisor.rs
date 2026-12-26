@@ -385,6 +385,7 @@ struct NativeHostBridgeMetadata {
     browser_diagnostics: Option<Value>,
     /// An extension before WAS-T-0052 sends only this: true once it takes server jobs itself.
     claims_fleet_jobs: bool,
+    extension_account: bool,
     /// Whether the extension takes server jobs, and in words why not: `{taking, message}`.
     fleet_jobs: Option<Value>,
     identity_match: Option<bool>,
@@ -554,6 +555,8 @@ impl NativeHostBridgeMetadata {
             .pointer("/result/browser_diagnostics")
             .filter(|value| !value.is_null())
             .cloned();
+        self.extension_account = ping_response.pointer("/result/capabilities/extension_account")
+            == Some(&Value::Bool(true));
         self.claims_fleet_jobs = ping_response
             .pointer("/result/capabilities/claims_fleet_jobs")
             .and_then(Value::as_bool)
@@ -2550,6 +2553,7 @@ impl SupervisorState {
                     "extension_target": metadata.extension_target.clone(),
                     "extension_target_hint": metadata.extension_target_hint.clone(),
                     "claims_fleet_jobs": metadata.claims_fleet_jobs,
+                    "extension_account": metadata.extension_account,
                     "fleet_jobs": metadata.fleet_jobs.clone(),
                     "extension_id": metadata
                         .extension_reported_id
@@ -3689,6 +3693,28 @@ impl SupervisorState {
             .await
     }
 
+    /// Internal only: never dispatch an arbitrary account operation from a local RPC.
+    pub(crate) async fn account_request(&self, browser: &str, mut request: Value) -> Result<Value> {
+        request["browser"] = json!(browser);
+        let reply = self
+            .try_call_native_bridge_raw_inner(
+                "rzn_account_request",
+                request,
+                None,
+                Some(35_000),
+                None,
+                false,
+                BridgeTarget::BrowserInstanceId(browser.to_owned()),
+            )
+            .await
+            .map_err(|_| anyhow!("extension unavailable"))?
+            .ok_or_else(|| anyhow!("browser disconnected"))?;
+        if reply["success"] != true {
+            return Err(anyhow!("Update the RZN extension to share sign-in"));
+        }
+        Ok(reply["result"].clone())
+    }
+
     async fn try_call_native_bridge_raw(
         &self,
         cmd: &str,
@@ -3759,7 +3785,11 @@ impl SupervisorState {
         // Job contracts are strict: routing metadata belongs to the transport.
         if !matches!(
             cmd,
-            "job_submit" | "job_status" | "job_cancel" | "job_artifact_read"
+            "job_submit"
+                | "job_status"
+                | "job_cancel"
+                | "job_artifact_read"
+                | "rzn_account_request"
         ) {
             inject_resolved_browser_target(&mut payload, resolved_target_json.clone());
         }
@@ -4038,7 +4068,11 @@ impl SupervisorState {
         let mut result = response.get("result").cloned().unwrap_or(response);
         if matches!(
             cmd,
-            "job_submit" | "job_status" | "job_cancel" | "job_artifact_read"
+            "job_submit"
+                | "job_status"
+                | "job_cancel"
+                | "job_artifact_read"
+                | "rzn_account_request"
         ) {
             // The strict JobMessage (and its hashed result fields) cannot carry
             // browser metadata or a synthetic native step RunResult.
@@ -6007,7 +6041,7 @@ pub(crate) async fn serve(config: SupervisorConfig) -> Result<SupervisorServeRep
     }
 
     // FLA-T-0003: start the fleet poll loop when this device is enrolled
-    // (`fleet_config.json` present). A no-op for local-only supervisors.
+    // while their extension is connected and signed in.
     crate::supervisor_fleet::maybe_spawn_fleet_loop(state.clone());
 
     if state.paths.socket_path.exists() {

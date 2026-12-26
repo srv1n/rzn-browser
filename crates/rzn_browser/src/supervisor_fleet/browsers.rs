@@ -1,19 +1,12 @@
-//! A fleet device is one browser profile (backend `docs/plans/browser-fleet/spec.md` 14.3,
-//! BFL-T-0027).
-//!
-//! `fleet_config.json` holds a device per `browser_instance_id`; this module runs one catalog
-//! loop per device, each with its own token, old journal and results. The machine holds one
-//! catalog. Every few seconds the supervisor ties an untied device (a typed code, or a machine's
-//! single device from before 2 Dec) to the first connected browser that has none, and starts
-//! loops for newly enrolled browsers.
-
+//! Only connected extensions supply access. No disk credential starts a loop.
 use std::collections::BTreeMap;
 
 use anyhow::Result;
 
 use super::*;
 use crate::fleet_cli::signin::browser_param;
-use crate::fleet_cli::{machine_config, BrowserDevice, FleetDeviceConfig};
+use crate::workflow_cache::FetchError;
+use rzn_contracts::fleet::FleetWorkflowFetchResponse;
 
 /// Per-browser state lives under `<runtime dir>/fleet_browsers/<browser_instance_id>/`.
 const BROWSERS_DIRNAME: &str = "fleet_browsers";
@@ -40,7 +33,7 @@ fn supervisor() -> Option<Arc<SupervisorState>> {
         .and_then(Weak::upgrade)
 }
 
-/// Record the supervisor and keep the browsers' loops in step with `fleet_config.json`. No loop
+/// Follow the signed-in devices of connected profiles. No loop
 /// starts when nothing is enrolled, so local-only supervisors are unchanged.
 pub(crate) fn maybe_spawn_fleet_loop(state: Arc<SupervisorState>) {
     *FLEET_SUPERVISOR
@@ -61,25 +54,99 @@ pub(crate) async fn restart_fleet_loop() -> bool {
     sync_loops(true).await
 }
 
-/// Tie an untied device to a connected browser; stop loops whose browser left the config or got
-/// a new device; start loops for enrolled browsers without one (with `restart`, also for loops
-/// that ended). Whether any loop runs.
+pub(crate) async fn request(browser: &str, input: Value) -> Result<Value> {
+    supervisor()
+        .ok_or_else(|| anyhow!("helper unavailable"))?
+        .account_request(browser, input)
+        .await
+}
+
+async fn status(browser: &ConnectedBrowser) -> Option<Value> {
+    if !browser.supported {
+        return None;
+    }
+    let reply = request(&browser.id, json!({"op":"status"})).await.ok()?;
+    let data = &reply["data"];
+    if data["signed_in"] == true {
+        if crate::fleet_cli::signin::retire_legacy(&crate::fleet_cli::fleet_config_path()).is_err()
+        {
+            tracing::warn!("could not retire old helper credentials");
+        }
+    }
+    (reply["status"] == 200).then(|| data.clone())
+}
+
+pub(crate) async fn extension_status(id: Option<&str>, probe: bool) -> Value {
+    let mut result = json!({"signed_in":false,"enrolled":false});
+    let Some(state) = supervisor() else {
+        return result;
+    };
+    for browser in connected_browsers(&state).await {
+        if id.is_some_and(|id| id != browser.id) {
+            continue;
+        }
+        if !browser.supported {
+            result["notice"] =
+                json!("Update the RZN extension to share sign-in. Local workflows still run.");
+            continue;
+        }
+        let Some(mut view) = status(&browser).await else {
+            continue;
+        };
+        if view["signed_in"] != true {
+            continue;
+        }
+        if probe {
+            let reply = request(&browser.id, json!({"op":"self","device":view["device_id"]}))
+                .await
+                .unwrap_or_default();
+            view["server_status"] = reply["status"].clone();
+            if reply["status"] == 200
+                && reply["data"]["device_id"] == view["device_id"]
+                && reply["data"]["user_id"] == view["user_id"]
+            {
+                view["device_self"] = reply["data"].clone();
+            }
+        }
+        return view;
+    }
+    result
+}
+
+/// Machine-wide proposals have no implicit choice between multiple profiles.
+pub(crate) async fn propose(
+    candidate: rzn_contracts::fleet::FleetRepairCandidate,
+) -> Result<Value> {
+    let state = supervisor().ok_or_else(|| anyhow!("not connected"))?;
+    let browsers = connected_browsers(&state).await;
+    let [browser] = browsers.as_slice() else {
+        return Err(anyhow!("select one browser"));
+    };
+    let view = status(browser).await.ok_or_else(|| anyhow!("no account"))?;
+    if view["signed_in"] != true {
+        return Err(anyhow!("signed out"));
+    }
+    let reply = request(
+        &browser.id,
+        json!({"op":"proposal","device":view["device_id"],"candidate":candidate}),
+    )
+    .await?;
+    Ok(reply["data"].clone())
+}
+
 async fn sync_loops(restart: bool) -> bool {
     let _serial = FLEET_START_LOCK.lock().await;
     let Some(state) = supervisor() else {
         return false;
     };
-    let Some(mut config) = machine_config() else {
-        stop_loops(None, "fleet unenrolled").await;
-        return false;
-    };
-    if config.has_untied_device() {
-        for browser in connected_browsers(&state).await {
-            if crate::fleet_cli::attach_untied_device(&browser.id, &browser.kind).unwrap_or(false) {
-                adopt_legacy_journal(&default_app_base_dir(), &browser.id);
-                tracing::info!(browser = %browser.id, "fleet: the machine's device is now this browser's");
-                config = machine_config().unwrap_or_default();
-                break;
+    let mut devices = BTreeMap::new();
+    for browser in connected_browsers(&state).await {
+        if let Some(view) = status(&browser).await {
+            if let Some(device) = view["device_id"]
+                .as_str()
+                .filter(|_| view["signed_in"] == true)
+            {
+                devices.insert(browser.id, device.to_owned());
             }
         }
     }
@@ -88,8 +155,7 @@ async fn sync_loops(restart: bool) -> bool {
         let stale: Vec<String> = runtimes
             .iter()
             .filter(|(id, rt)| {
-                config.browsers.get(*id).map(|d| &d.device_id) != Some(&rt.device_id)
-                    || (restart && rt.handle.is_finished())
+                devices.get(*id) != Some(&rt.device_id) || (restart && rt.handle.is_finished())
             })
             .map(|(id, _)| id.clone())
             .collect();
@@ -99,13 +165,13 @@ async fn sync_loops(restart: bool) -> bool {
         runtime.shared.request_stop("restarting");
         let _ = runtime.handle.await;
     }
-    for (id, device) in &config.browsers {
+    for (id, device) in &devices {
         let running = FLEET_RUNTIME
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .contains_key(id);
         if !running {
-            start_browser_loop(&config, id, device);
+            start_browser_loop(id, device);
         }
     }
     FLEET_RUNTIME
@@ -115,69 +181,73 @@ async fn sync_loops(restart: bool) -> bool {
         .any(|rt| !rt.handle.is_finished())
 }
 
-/// Stop (and wait for) the loop of `browser`, or every loop when `None`.
-async fn stop_loops(browser: Option<&str>, reason: &str) {
-    let stopped: Vec<FleetRuntime> = {
-        let mut runtimes = FLEET_RUNTIME.lock().unwrap_or_else(PoisonError::into_inner);
-        match browser {
-            Some(id) => runtimes.remove(id).into_iter().collect(),
-            None => std::mem::take(&mut *runtimes).into_values().collect(),
-        }
-    };
-    for runtime in stopped {
-        runtime.shared.request_stop(reason);
-        let _ = runtime.handle.await;
-    }
+struct ExtensionDevice {
+    browser: String,
+    device: String,
 }
 
-/// After a sign-out: stop the loop of `browser` (or all) and forget its site accounts.
-pub(crate) async fn forget_browsers(browser: Option<&str>) {
-    let _serial = FLEET_START_LOCK.lock().await;
-    stop_loops(browser, "signed out").await;
-    super::accounts::AccountStore::machine().forget(browser);
-}
-
-fn browser_dir(base: &Path, browser: &str) -> PathBuf {
-    base.join(BROWSERS_DIRNAME)
-        .join(result_filename(browser).trim_end_matches(".json"))
-}
-
-/// The single device's journal and unposted results (before 2 Dec) move with it to its browser.
-fn adopt_legacy_journal(base: &Path, browser: &str) {
-    let dir = browser_dir(base, browser);
-    let _ = fs::create_dir_all(&dir);
-    for (from, to) in [
-        (JOURNAL_FILENAME, JOURNAL_FILENAME),
-        (RESULTS_DIRNAME, RESULTS_DIRNAME),
-    ] {
-        let (from, to) = (base.join(from), dir.join(to));
-        if from.exists() && !to.exists() {
-            if let Err(err) = fs::rename(&from, &to) {
-                tracing::warn!("fleet: could not move {}: {err}", from.display());
-            }
+impl ExtensionDevice {
+    async fn read(&self, mut input: Value) -> Result<Value, FleetCallError> {
+        input["device"] = json!(self.device);
+        let reply = request(&self.browser, input)
+            .await
+            .map_err(|_| FleetCallError::Network("browser disconnected".into()))?;
+        match reply["status"].as_u64() {
+            Some(200) => Ok(reply["data"].clone()),
+            Some(401 | 403) => Err(FleetCallError::Refused("access denied".into())),
+            _ => Err(FleetCallError::Network(
+                "workflow service unavailable".into(),
+            )),
         }
     }
 }
 
-/// Build and spawn one browser's loop. Caller holds `FLEET_START_LOCK` and has no loop for it.
-fn start_browser_loop(config: &FleetDeviceConfig, browser: &str, device: &BrowserDevice) {
+#[async_trait]
+impl ManifestFetcher for ExtensionDevice {
+    async fn fetch(
+        &self,
+        workflow_id: &str,
+        content_hash: &str,
+    ) -> Result<FleetWorkflowFetchResponse, FetchError> {
+        let data = self
+            .read(json!({"op":"manifest","workflow":workflow_id,"hash":content_hash}))
+            .await
+            .map_err(|_| FetchError::new("manifest unavailable"))?;
+        serde_json::from_value(data).map_err(|_| FetchError::new("invalid manifest"))
+    }
+}
+
+#[async_trait]
+impl FleetApi for ExtensionDevice {
+    async fn catalog(&self) -> Result<FleetCatalog, FleetCallError> {
+        serde_json::from_value(self.read(json!({"op":"catalog"})).await?)
+            .map_err(|_| FleetCallError::Network("invalid catalog".into()))
+    }
+    async fn post_result(
+        &self,
+        _: &str,
+        _: &FleetResultPost,
+    ) -> Result<FleetResultAck, FleetCallError> {
+        Err(FleetCallError::Refused(
+            "old jobs cannot be posted by a new device".into(),
+        ))
+    }
+}
+
+fn start_browser_loop(browser: &str, device: &str) {
     let base = default_app_base_dir();
-    let dir = browser_dir(&base, browser);
-    let journal = match Journal::open(dir.join(JOURNAL_FILENAME)) {
-        Ok(journal) => Arc::new(journal),
-        Err(err) => {
-            tracing::warn!(
-                browser,
-                "fleet: could not open journal, loop not started: {err}"
-            );
-            return;
-        }
+    let dir = base
+        .join(BROWSERS_DIRNAME)
+        .join(result_filename(device).trim_end_matches(".json"));
+    let Ok(journal) = Journal::open(dir.join(JOURNAL_FILENAME)) else {
+        return;
     };
     let cache = Arc::new(WorkflowCache::new(base.join(WORKFLOW_CACHE_DIRNAME)));
-    let fetcher = Arc::new(HttpManifestFetcher::new(
-        config.server_url.clone(),
-        device.device_token.clone(),
-    ));
+    let api = Arc::new(ExtensionDevice {
+        browser: browser.into(),
+        device: device.into(),
+    });
+    let fetcher = api.clone();
     let catalog_sync = CatalogSync {
         cache: cache.clone(),
         fetcher,
@@ -185,26 +255,16 @@ fn start_browser_loop(config: &FleetDeviceConfig, browser: &str, device: &Browse
         workflows_dir: crate::workflow_catalog::fleet_workflows_dir(),
         forks: crate::fleet_cli::repair::Dirs::installed(),
     };
-    let api: Arc<dyn FleetApi> = Arc::new(HttpFleetApi::new(
-        config.server_url.clone(),
-        device.device_token.clone(),
-    ));
     let shared = Arc::new(FleetShared::new());
     let fleet = FleetLoop {
         api,
         shared: shared.clone(),
-        journal,
+        journal: Arc::new(journal),
         results_dir: dir.join(RESULTS_DIRNAME),
         interval_ms_override: None,
         app_base: base,
         catalog_sync,
     };
-    tracing::info!(
-        server = %config.server_url,
-        device_id = %device.device_id,
-        browser,
-        "fleet: starting this browser's catalog loop"
-    );
     let handle = spawn_supervised(fleet, Some(cache));
     FLEET_RUNTIME
         .lock()
@@ -212,7 +272,7 @@ fn start_browser_loop(config: &FleetDeviceConfig, browser: &str, device: &Browse
         .insert(
             browser.to_string(),
             FleetRuntime {
-                device_id: device.device_id.clone(),
+                device_id: device.into(),
                 shared,
                 handle,
             },
@@ -225,12 +285,6 @@ fn start_browser_loop(config: &FleetDeviceConfig, browser: &str, device: &Browse
 
 /// The local fleet RPCs. A call that names no browser (the CLI) acts on every browser.
 pub(crate) async fn fleet_rpc(method: &str, params: &Value) -> Result<Value> {
-    let text = |key: &str| {
-        params
-            .get(key)
-            .and_then(Value::as_str)
-            .ok_or_else(|| anyhow!("missing {key}"))
-    };
     match method {
         "fleet.status" => Ok(fleet_status_rpc(params)),
         "fleet.disable" => {
@@ -238,14 +292,14 @@ pub(crate) async fn fleet_rpc(method: &str, params: &Value) -> Result<Value> {
             Ok(json!({ "ok": true }))
         }
         "fleet.start" => Ok(json!({"ok": true, "loop_started": restart_fleet_loop().await})),
-        "fleet.enroll" => {
-            let browser = match browser_param(params) {
-                Some(id) => Some((id, browser_kind(id).await.unwrap_or_default())),
-                None => None,
-            };
-            let browser = browser.as_ref().map(|(id, kind)| (*id, kind.as_str()));
-            crate::fleet_cli::enroll_from_rpc(text("server_url")?, text("code")?, browser).await
+        "fleet.send_queued" => {
+            let _guard = CATALOG_LOCK.lock().await;
+            Ok(json!(
+                crate::fleet_cli::repair::send_queued(&default_app_base_dir()).await
+            ))
         }
+        "fleet.account" => Ok(extension_status(browser_param(params), true).await),
+        "fleet.enroll" => Err(anyhow!("Sign in on the RZN extension Account page")),
         "fleet.unenroll" => crate::fleet_cli::unenroll_from_rpc(),
         other => Err(anyhow!("unknown method: {other}")),
     }
@@ -310,7 +364,7 @@ pub(crate) fn stop_fleet_loop(reason: &str) {
 pub(super) struct ConnectedBrowser {
     pub(super) id: String,
     /// `chrome`, `edge`, `chromium`, ... as the extension build reports it.
-    pub(super) kind: String,
+    supported: bool,
 }
 
 /// Every connected bridge that names its browser profile.
@@ -325,18 +379,8 @@ pub(super) async fn connected_browsers(state: &SupervisorState) -> Vec<Connected
         .filter_map(|target| {
             Some(ConnectedBrowser {
                 id: target["browser_instance_id"].as_str()?.to_string(),
-                kind: target["browser"].as_str().unwrap_or_default().to_string(),
+                supported: target["extension_account"] == true,
             })
         })
         .collect()
-}
-
-/// The kind of browser `browser` is, while its bridge is connected.
-pub(crate) async fn browser_kind(browser: &str) -> Option<String> {
-    let state = supervisor()?;
-    connected_browsers(&state)
-        .await
-        .into_iter()
-        .find(|b| b.id == browser)
-        .map(|b| b.kind)
 }
