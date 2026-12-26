@@ -34,6 +34,10 @@ His words: "it's supposed to take jobs both by something external, currently it'
   - *Fixed recipes coded in Rust* (`quick-extract`, `test-browser`) are deleted; catalog workflows cover them.
   - *The paired-actor cloud control plane* (`rzn-browser cloud ...`) is deleted; "cloud" means the fleet service only.
 
+## Added 26 December 2026
+
+- **One sign-in, shared.** A person signs in to RZN once and the extension and the desktop helper both use it. His words: "There needs to be only one sign in through and through that needs to be shared." The extension owns the session, because it must work without a helper. The build is WAS-T-0054.
+
 ## What this replaces
 
 `docs/features/extension_runner/SPEC.md` asked for approval of a four-task demonstration and held the wider cutover. That hold is lifted. The demonstration branch is the starting point for the real path, laid out in `whole-job-cutover-plan`.
