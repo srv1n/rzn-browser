@@ -254,6 +254,13 @@ export function createFleetBoot(deps: FleetBootDeps): FleetBoot {
     setTimeout(resolve, HELPER_PAUSE_WAIT_MS);
   });
   const heldByPause = async () => { await helperKnown; return isPaused(); };
+  /** The last look before a job starts: it may have waited minutes for its site since it was let in. */
+  const mayStart = async (recipient: string) => {
+    if (!await enabled('cloud') || await heldByPause()) return false;
+    if ((await client.getState()).status.startsWith('stopped')) return false;
+    const to = await getCredentials();
+    return !!to && recipient === await fixtureRecipientBinding(to.origin, to.token);
+  };
   const dispatch = deps.jobDispatch;
   const queue = deps.wholeJob || dispatch || deps.localJobs ? createSiteQueue(gate, deps.kv, deps.now, {session}) : undefined;
   const wholeJob = dispatch && queue ? createFleetConsumer({
@@ -264,7 +271,7 @@ export function createFleetBoot(deps: FleetBootDeps): FleetBoot {
       site: resolved.site, account: resolved.account, workflowHash: resolved.job.workflow_hash,
     }, deps.abortSession),
     now: deps.now,
-    paused: heldByPause,
+    paused: async (recipient) => !await mayStart(recipient),
     run: fleetRunWithFiles(deps.helperConnected ?? (() => false)),
   }) : deps.wholeJob;
   let jobsState: FleetJobsState = JOBS_STATES.starting;

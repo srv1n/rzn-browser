@@ -40,10 +40,11 @@ async function fixture(sideEffects?: string[], single_delivery = true) {
   let response = 200;
   let device: string | undefined = 'd';
   const forgetDevice = vi.fn(async (id: string) => { if (device !== id) return false; device = undefined; return true; });
+  let changed: string | undefined;
   const boot = (token = 'first') => createFleetBoot({
     session, kv, catalog, extensionVersion: 'test', localJobs: true,
     account: {
-      getDeviceToken: async () => device ? {server_url: server, device_token: token, device_id: device, poll_interval_seconds: 30} : null,
+      getDeviceToken: async () => device ? {server_url: server, device_token: changed ?? token, device_id: device, poll_interval_seconds: 30} : null,
       forgetDevice, handleMessage: async () => ({success: true}),
     },
     fetch: async (url, init) => {
@@ -54,7 +55,7 @@ async function fixture(sideEffects?: string[], single_delivery = true) {
     jobDispatch: vi.fn(),
     alarms: {get: async () => ({}), create: () => undefined, clear: () => undefined},
   });
-  return {session, kv, forgetDevice, endSession: () => { device = undefined; }, catalog, job, owner, posts, boot, respond: (status: number) => {response = status;}};
+  return {session, kv, forgetDevice, endSession: () => { device = undefined; }, changeToken: (token: string) => { changed = token; }, catalog, job, owner, posts, boot, respond: (status: number) => {response = status;}};
 }
 
 async function waiting(ahead: Promise<unknown> = new Promise(() => {})) {
@@ -256,5 +257,25 @@ it('a browser the server removed starts no waiting job when the worker died befo
     expect(await kv.get('sources.cloud'), wake).toBe(false);
     expect(posts, wake).toEqual([]);
     expect(next.jobsState().taking, wake).toBe(false);
+  }
+});
+
+it('a job waiting for its site does not start once the session ended, the device changed, or cloud work stopped', async () => {
+  type Waiting = Awaited<ReturnType<typeof waiting>>;
+  const changes: Record<string, (state: Waiting) => unknown> = {
+    'session ended': state => state.endSession(),
+    'other device': state => state.changeToken('second'),
+    'removed': state => state.kv.set(STATE_KEY, removed),
+    'switched off': state => state.kv.set('sources.cloud', false),
+    'nothing changed': () => undefined,
+  };
+  for (const [name, change] of Object.entries(changes)) {
+    runWithStep.mockReset().mockResolvedValue(success);
+    let done!: () => void;
+    const state = await waiting(new Promise<void>(resolve => { done = resolve; }));
+    await change(state);
+    done();
+    await state.original.jobs!.idle();
+    expect(runWithStep, name).toHaveBeenCalledTimes(name === 'nothing changed' ? 1 : 0);
   }
 });

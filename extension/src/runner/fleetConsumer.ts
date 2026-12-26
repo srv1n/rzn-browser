@@ -28,8 +28,8 @@ interface FleetConsumerDeps {
   stepFor(resolved: ResolvedWholeJob): AbortableStepFunction;
   now?: () => number;
   run?: typeof runWithStep;
-  /** Asked just before a queued job starts: a paused browser gives it back. */
-  paused?: () => Promise<boolean>;
+  /** Asked just before a job starts: a browser that no longer takes jobs for this device gives it back. */
+  paused?: (recipient: string) => Promise<boolean>;
 }
 
 export type FleetWholeJobResult = JobResult & { run_result: JobRunResult & RunResultLike };
@@ -91,7 +91,8 @@ export function createFleetConsumer(deps: FleetConsumerDeps) {
     const execute = async (cancelled: () => boolean) => {
       const current = {...resolved, isCancelled: () => cancelled() || isCancelled()};
       if (current.isCancelled()) throw new JobConsumerError('cancelled');
-      if (await deps.paused?.()) throw new HeldBack();
+      if (await deps.paused?.(recipient)) throw new HeldBack();
+      if (current.isCancelled()) throw new JobConsumerError('cancelled');
       handler = deps.stepFor(current);
       const result = await runWholeJob(current, {
         step: fleetStep(handler),
