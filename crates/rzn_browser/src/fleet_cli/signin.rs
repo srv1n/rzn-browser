@@ -11,15 +11,23 @@ pub(crate) fn browser_param(params: &Value) -> Option<&str> {
         .filter(|v| !v.is_empty())
 }
 
-pub(crate) fn retire_legacy(config: &Path) -> Result<()> {
+pub(crate) fn retire_legacy() -> Result<bool> {
+    retire_at(&super::default_app_base_dir(), std::env::var_os(super::FLEET_CONFIG_PATH_ENV).is_some())
+}
+
+fn retire_at(base: &Path, overridden: bool) -> Result<bool> {
+    if overridden {
+        return Ok(false);
+    }
+    let config = base.join(super::FLEET_CONFIG_FILENAME);
     for path in [config.with_file_name("account.json"), config.to_owned()] {
         match std::fs::remove_file(path) {
-            Ok(()) => (),
+            Ok(true) => (),
             Err(err) if err.kind() == std::io::ErrorKind::NotFound => (),
             Err(err) => return Err(err.into()),
         }
     }
-    Ok(())
+    Ok(true)
 }
 
 pub(crate) async fn account_rpc(method: &str, params: &Value) -> Result<Value> {
@@ -48,8 +56,10 @@ fn retirement_discards_even_unreadable_sessions_and_preserves_workflows() {
     for file in [&account, &config, &workflow] {
         std::fs::write(file, b"invalid").unwrap();
     }
-    retire_legacy(&config).unwrap();
-    retire_legacy(&config).unwrap();
+    assert!(!retire_at(&dir, true).unwrap());
+    assert!(config.exists() && account.exists());
+    assert!(retire_at(&dir, false).unwrap());
+    assert!(retire_at(&dir, false).unwrap());
     assert!(!account.exists() && !config.exists() && workflow.exists());
     std::fs::remove_dir_all(dir).unwrap();
 }

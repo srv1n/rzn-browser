@@ -66,14 +66,15 @@ async fn status(browser: &ConnectedBrowser) -> Option<Value> {
         return None;
     }
     let reply = request(&browser.id, json!({"op":"status"})).await.ok()?;
-    let data = &reply["data"];
+    let mut data = reply["data"].clone();
     if data["signed_in"] == true {
-        if crate::fleet_cli::signin::retire_legacy(&crate::fleet_cli::fleet_config_path()).is_err()
-        {
-            tracing::warn!("could not retire old helper credentials");
+        match crate::fleet_cli::signin::retire_legacy() {
+            Ok(true) => (),
+            Ok(false) => data["notice"] = json!("RZN_FLEET_CONFIG_PATH is set. Retire the old helper files manually."),
+            Err(_) => data["notice"] = json!("Could not retire old helper credentials."),
         }
     }
-    (reply["status"] == 200).then(|| data.clone())
+    (reply["status"] == 200).then_some(data)
 }
 
 pub(crate) async fn extension_status(id: Option<&str>, probe: bool) -> Value {
