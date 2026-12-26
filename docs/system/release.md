@@ -72,12 +72,13 @@ The catalog on the server is published from the backend repo, apart from the ext
    make check-live-workflows
    ```
 
-   It fails for a workflow in `extension/live-workflows.json` that a server job would refuse, and for a
-   click, form submit, sent event or request in its scripts that nobody has looked at. It lists each
-   with workflow, step and line. Look at it, then record it with its reason in
-   `extension/live-workflows-reviewed.json`. A record belongs to the hash of the script, so a changed
-   script is looked at again. The check searches the text: it does not see a hidden call. The
-   publisher does not run it, and the server's own check (backend BFL-T-0057) is not there yet.
+   It fails for a workflow in `extension/live-workflows.json` that a server job would refuse, and for
+   every script in one that nobody has read as it is now. Read the whole script, then record in
+   `extension/live-workflows-reviewed.json` what it does, in one line, under the hash of its text. A
+   workflow declared a read must not post, send or change anything on the site: the extension runs a
+   failed read again and does not check that claim. The check also prints the clicks, submits, sent
+   events and requests it finds in the text. That is a hint for the reader, not proof. The publisher
+   does not run the check, and the server's own (backend BFL-T-0057) is not there yet.
 2. **A changed packed script needs the extension release first, then the catalog publish.** Packed are
    the scripts with a CDP flag: today in `linkedin/open`, `linkedin/posts`, `linkedin/whoami` and
    `x/whoami`. The same holds for their arguments, parameters and ids. In the other order server jobs

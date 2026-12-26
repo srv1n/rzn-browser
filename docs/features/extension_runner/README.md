@@ -253,12 +253,19 @@ of the script's text. The page's policy does not govern those. Local jobs still 
   debugger, and this extension has no copy of the script. Update the RZN extension."
 - Each copy knows the workflows it was packed for, their arguments and the site. It runs for no other
   workflow or argument and does nothing on another site. `extension/src/serverScript.ts` decides.
-- A script without a CDP flag runs as the catalog's text (Sarav, 26 Dec 2026), so a broken site can be
+- A script without a CDP flag runs as the catalog's text (ruled 26 Dec 2026), so a broken site can be
   repaired without an extension release. Packed or text, it goes into the exact document that was
   checked for the job's site; a page that changed meanwhile refuses it.
 - The debugger is refused where it attaches (`extension/src/cdp/attach.ts`), for every step kind, in a
-  tab opened for a server job, an account Check or a test run on the Activity page. The mark stays
-  until the tab is closed.
+  tab opened for a server job, an account Check or a test run on the Activity page. If the
+  person takes the tab over, the job ends first; once its last step has come back the refusal is
+  lifted, and the person's own workflows may use the debugger there.
+- A test run on the Activity page passes the same checks as a server job (`siteAccess` in
+  `extension/src/runner/fleetConsumer.ts`): the added account, where the workflow uses the signed-in
+  session, and only the site its manifest declares, whatever address a parameter holds.
+- Known limit: a job closes its own tab when it ends, but if the extension's worker dies during the job
+  the tab stays open, unselected, until the person closes it. A new worker cannot tell a job's tab from
+  one the person has taken over since, so it closes none.
 - So a changed script in a live LinkedIn workflow, or in `x/whoami`, needs an extension release first,
   then the catalog.
 - Before a workflow goes live: add its id to `live-workflows.json` and give it a page in
