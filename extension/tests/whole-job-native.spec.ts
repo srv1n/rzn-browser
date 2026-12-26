@@ -148,3 +148,118 @@ test('large_result_spills_to_artifact and the hard limit fails without hanging',
     try { await fixture?.close(); } finally { await fx.close(); }
   }
 });
+
+for (const pairing of ['current', 'older helper', 'older extension']) {
+  test('one sign-in: ' + pairing, async () => {
+    test.skip(pairing === 'older helper' && !process.env.RZN_BASE_BROWSER_BIN);
+    test.skip(pairing === 'older extension' && !process.env.RZN_BASE_EXTENSION);
+    test.setTimeout(210_000);
+    const articleHtml = await fs.readFile(new URL('./fixtures/capture/article.html', import.meta.url));
+    const fx = await startNativeJobs({
+      binary: pairing === 'older helper' ? process.env.RZN_BASE_BROWSER_BIN : undefined,
+      bundle: pairing === 'older extension' ? process.env.RZN_BASE_EXTENSION : undefined,
+    });
+    const account = {device_id:'dev-browser', user_id:'owner', user_email:'owner@example.org', name:'Browser'};
+    let trades = 0, saves = 0, catalogs = 0;
+    const fixture = await serve((req,res) => {
+      const answer = (value:unknown) => res.writeHead(200,{'content-type':'application/json'}).end(JSON.stringify(value));
+      const device = req.headers.authorization === 'Bearer fake-device';
+      if (req.url === '/fixture') return sendPage(res);
+      if (req.url === '/article') return res.writeHead(200,{'content-type':'text/html'}).end(articleHtml);
+      if (req.url === '/oauth/token') {
+        trades++;
+        return answer({access_token:'fake-access',refresh_token:'fake-refresh',expires_in:3600});
+      }
+      if (req.url === '/v1/fleet/enrollment-codes') return answer({code:'single'});
+      if (req.url === '/v1/fleet/enroll') return answer({...account,device_token:'fake-device'});
+      if (req.url === '/v1/fleet/device/self' && device) return answer({...account,status:'active'});
+      if (req.url === '/v1/fleet/catalog' && device) {
+        catalogs++;
+        return answer({catalog_hash:'test',workflows:[]});
+      }
+      if (req.url === '/v1/fleet/poll' && device) return answer({device_status:'active',jobs:[],catalog_changed:false});
+      if (req.url === '/api/indexes/reading/sources/main/items' && req.headers.authorization === 'Bearer fake-access') {
+        let body = '';
+        req.on('data',chunk=>body+=chunk).on('end',()=>{
+          if (JSON.parse(body).items?.length === 1) saves++;
+          answer({ok:true});
+        });
+        return;
+      }
+      res.writeHead(404).end();
+    });
+    const server = new URL(fixture.url).origin;
+    const cli = async (...args:string[]) => {
+      const result = await fx.command([...args,'--json']);
+      expect(result.code).toBe(0);
+      expect(/fake-(access|refresh|device)/.test(result.stdout+result.stderr)).toBe(false);
+      return JSON.parse(result.stdout);
+    };
+    try {
+      const dashboard = await fx.context.newPage();
+      await dashboard.goto(fx.extensionOrigin+'dashboard.html#account',{timeout:12000});
+      const openTab = async (url:string) => {
+        const tab = await fx.context.newPage();
+        await tab.goto(fx.extensionOrigin+'manifest.json');
+        const id = await tab.evaluate(async () => (await chrome.tabs.getCurrent())?.id);
+        await tab.goto(url,{timeout:12000});
+        if (pairing !== 'current') await dashboard.bringToFront();
+        return id;
+      };
+      if (pairing !== 'current') {
+        const tabId = await openTab(fixture.url);
+        expect(tabId).toBeDefined();
+        await cli('supervisor','call','runtime.ensure_ready','--app-base',fx.appBase,'--params','{"whole_jobs":1}');
+        const local = manifest('account-check', 'return {marker:document.querySelector("#capture").textContent};');
+        local.steps = local.steps.filter(step => step.id === 'read');
+        const workflow = await fx.writeManifest('account-check',{
+          ...local, runtime:{actor:'supervisor',requires_existing_session:true},
+          params:{properties:{},additional_params:false},
+        });
+        const ref = `rzn://browser/${fx.target.browser_instance_id}/tab/${tabId}`;
+        const result = resultFromCli(await fx.command(['run',workflow,'--app-base',fx.appBase,
+          '--browser-instance',fx.target.browser_instance_id,'--snapshot','none','--tab-ref',ref],{timeoutMs:110000}));
+        expect(result).toMatchObject({status:'succeeded',output:{marker:fixtureText}});
+      }
+      if (pairing === 'older extension') {
+        expect((await cli('fleet','status')).notice).toContain('Update the RZN extension');
+        return;
+      }
+      await expect(dashboard.locator('main')).toContainText('Take workflows');
+      const browser_instance_id = fx.target.browser_instance_id;
+      const call = (method:string, params:object={}) => dashboard.evaluate(({method,params,browser_instance_id}) =>
+        chrome.runtime.sendMessage({cmd:'fleet_account',method,params:{...params,browser_instance_id}}),
+        {method,params,browser_instance_id});
+      if (pairing === 'older helper') {
+        await expect(dashboard.locator('main')).toContainText('Update the desktop helper');
+        return;
+      }
+      const legacy = ['account.json','fleet_config.json'].map(name=>path.join(fx.appBase,name));
+      for (const file of legacy) await fs.writeFile(file,'{}');
+      const signed = await call('account.sign_in',{server_url:server,code:'fixture',code_verifier:'fixture',redirect_uri:server});
+      expect(signed.success).toBe(true);
+      expect((await call('account.status')).result).toMatchObject({signed_in:true,sources:{cloud:false},helper_access:'ready'});
+      expect(await cli('fleet','status')).toMatchObject({user_email:account.user_email,server_reachable:true,device_status:'active'});
+      await expect.poll(()=>catalogs,{timeout:20000}).toBeGreaterThan(0);
+      for (const file of legacy) await expect(fs.stat(file)).rejects.toMatchObject({code:'ENOENT'});
+      const settings = await dashboard.evaluate(()=>chrome.runtime.sendMessage({cmd:'supervisor_rpc',
+        payload:{method:'settings.set',params:{patch:{capture_sites:['127.0.0.1'],capture_index:'reading',capture_source:'main'}}}}));
+      expect(settings.result?.capture_sites).toEqual(['127.0.0.1']);
+      await dashboard.reload();
+      await expect(dashboard.locator('main')).toContainText(account.user_email);
+      await expect(dashboard.getByRole('button',{name:'Take workflows',exact:true})).toBeVisible();
+      const id = await openTab(server+'/article');
+      expect(id).toBeDefined();
+      await expect.poll(async()=>{
+        await cli('supervisor','call','capture.flush','--app-base',fx.appBase);
+        return saves;
+      },{timeout:75000}).toBe(1);
+      expect(trades).toBe(1);
+      expect((await call('account.sign_out')).success).toBe(true);
+      expect((await cli('fleet','status')).enrolled).toBe(false);
+    } finally {
+      await fixture.close();
+      await fx.close();
+    }
+  });
+}
