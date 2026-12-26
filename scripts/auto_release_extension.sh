@@ -9,7 +9,7 @@
 #   live in ~/Library/Application Support/rzn-release: macOS does not let a launchd job read
 #   ~/Downloads, where the working checkout is. `make install-auto-release` sets them up.
 # - Compares the commit named in the public latest.json with origin/main over the paths that
-#   go into the release (extension/ without its tests, crates/rzn_runner/). No change: nothing happens.
+#   go into the release (`paths` below; without the extension's tests). No change: nothing happens.
 # - Runs the extension unit tests first; a red run publishes nothing, notifies, and is not
 #   retried until main moves again. Each test gets 60 s: this Mac is often busy, and at the
 #   default 5 s sound tests timed out.
@@ -27,6 +27,18 @@ mkdir -p "$STATE"
 exec >>"$LOG" 2>&1
 say() { printf '%s %s\n' "$(date '+%Y-%m-%d %H:%M:%S')" "$*"; }
 
+# RELEASE_SOURCE_PATHS in extension/scripts/release.ts; release.test.ts compares the two.
+paths=(
+  'extension'
+  'crates/rzn_runner'
+  ':(glob)workflows/*/policies/*.json'
+  'workflows/linkedin/linkedin_open.json'
+  'workflows/linkedin/linkedin_posts.json'
+  'workflows/linkedin/linkedin_whoami.json'
+  'workflows/reddit/reddit-whoami.json'
+  'workflows/x/x_whoami.json'
+)
+
 # One run at a time.
 LOCK="$STATE/lock"
 if ! mkdir "$LOCK" 2>/dev/null; then
@@ -41,7 +53,7 @@ released="$(curl -fsS "$LATEST_URL?t=$(date +%s)" | python3 -c 'import json,sys;
 if [[ -z "$released" ]]; then say "cannot read the released commit from $LATEST_URL; trying again next run"; exit 0; fi
 if ! git -C "$TREE" cat-file -e "$released^{commit}" 2>/dev/null; then
   say "released commit $released unknown here; publishing $target"
-elif git -C "$TREE" diff --quiet "$released" "$target" -- extension crates/rzn_runner \
+elif git -C "$TREE" diff --quiet "$released" "$target" -- "${paths[@]}" \
   ':(exclude)extension/tests' ':(exclude,glob)extension/**/*.test.ts'; then
   exit 0
 fi

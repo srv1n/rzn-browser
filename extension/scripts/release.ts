@@ -1,8 +1,8 @@
 // `make release-extension`: publish the Chrome build for the join page and the updater
 // (open-pool spec sections 4.4 and 5.2).
 //
-//   bun scripts/release.ts check-clean  first: refuses a tree with changes under extension/ or
-//                                       crates/rzn_runner (what goes into the zip), so a release is
+//   bun scripts/release.ts check-clean  first: refuses a tree with changes under
+//                                       RELEASE_SOURCE_PATHS (what goes into the zip), so a release is
 //                                       always a commit; its id goes into latest.json as `commit`
 //   bun scripts/release.ts ensure-key   once before the build: the release key exists and matches
 //                                       the public key compiled into the extension
@@ -125,8 +125,16 @@ export function publicKeyB64(privateKeyPem: string): string {
 
 // ---------- clean tree ----------
 
-/** The paths whose content ends up in the release. */
-export const RELEASE_SOURCE_PATHS = ['extension', 'crates/rzn_runner'];
+/**
+ * The paths whose content ends up in the release (git pathspecs): with the extension and the runner, the
+ * workflow files whose scripts the build packs (`packagedScriptsBuild.ts`), the whoami workflows compiled
+ * into the runner and the work-tab policies. `scripts/auto_release_extension.sh` watches the same list.
+ */
+export const RELEASE_SOURCE_PATHS = [
+  'extension', 'crates/rzn_runner', ':(glob)workflows/*/policies/*.json',
+  'workflows/linkedin/linkedin_open.json', 'workflows/linkedin/linkedin_posts.json', 'workflows/linkedin/linkedin_whoami.json',
+  'workflows/reddit/reddit-whoami.json', 'workflows/x/x_whoami.json',
+];
 
 /** Changed or untracked (not ignored) files under the release source paths, from `git status --porcelain`. */
 export function dirtyPaths(cwd = REPO_DIR): string[] {
