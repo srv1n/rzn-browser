@@ -39,6 +39,7 @@ function isolatedEnvironment(dir: string): Record<string, string> {
     ...(process.platform === 'darwin' && { CFFIXED_USER_HOME: home }),
     XDG_CONFIG_HOME: path.join(home, '.config'), XDG_CACHE_HOME: path.join(home, '.cache'),
     XDG_DATA_HOME: path.join(home, '.local/share'), XDG_STATE_HOME: path.join(home, '.local/state'),
+    RZN_BUILTIN_WORKFLOWS_DIR: path.join(root, 'workflows'),
     RZN_APP_BASE_DIR: app, RZN_SUPERVISOR_APP_BASE: app,
     HTTP_PROXY: deniedProxy, HTTPS_PROXY: deniedProxy, ALL_PROXY: deniedProxy,
     http_proxy: deniedProxy, https_proxy: deniedProxy, all_proxy: deniedProxy,
@@ -258,11 +259,15 @@ export async function startNativeJobs({ normalBackgroundScheduling = false, loop
     const chromiumHome = process.platform === 'darwin'
       ? path.join(env.HOME!, 'Library/Application Support/Chromium')
       : path.join(env.XDG_CONFIG_HOME!, 'chromium');
+    // Chromium may not execute binaries directly from a checkout under Downloads on macOS.
+    const localHost = path.join(dir, 'rzn-native-host');
+    await fs.copyFile(host, localHost);
+    await fs.chmod(localHost, 0o700);
     await fs.writeFile(launcher, [
       '#!/bin/sh',
       `export HOME=${quote(env.HOME!)} RZN_APP_BASE_DIR=${quote(appBase)}`,
       `echo started >> ${quote(marker)}`,
-      `exec ${quote(host)} "$@" --socket ${quote(socketPath)} --token ${quote(tokenPath)}`,
+      `exec ${quote(localHost)} "$@" --socket ${quote(socketPath)} --token ${quote(tokenPath)}`,
     ].join('\n') + '\n', {mode: 0o700});
     for (const base of [profileDir, chromiumHome]) {
       const hosts = path.join(base, 'NativeMessagingHosts');

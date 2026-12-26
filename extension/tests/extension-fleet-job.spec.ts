@@ -341,7 +341,6 @@ test.describe('with the desktop helper connected and enrolled', () => {
     expect(reply.code, reply.stderr).toBe(0);
     return JSON.parse(reply.stdout);
   };
-  const helperPolls = () => server.seen.filter((r) => r === '/v1/fleet/poll fld_helper');
 
   test.beforeAll(async () => {
     test.setTimeout(90_000);
@@ -367,17 +366,11 @@ test.describe('with the desktop helper connected and enrolled', () => {
 
   test('signed out: the helper leaves the job in the queue', async () => {
     test.setTimeout(90_000);
-    let state = '';
-    await expect.poll(async () => {
-      state = (await call(['supervisor', 'call', 'fleet.status', '--app-base', fx.appBase])).state;
-      return state;
-    }, { timeout: 30_000 }).toMatch(/^(catalog_sync|extension_claims)$/);
-    if (state === 'catalog_sync') {
-      await expect.poll(() => server.seen, { timeout: 30_000 }).toContain('/v1/fleet/catalog fld_helper');
-    }
+    const state = await call(['supervisor', 'call', 'fleet.status', '--app-base', fx.appBase]);
+    expect(state.state).toBe('disabled');
     // Long enough for several polls of a helper that claims (it is told one per second).
     await new Promise((resolve) => setTimeout(resolve, 8_000));
-    expect(helperPolls()).toEqual([]);
+    expect(server.seen.some(entry => entry.endsWith(' fld_helper'))).toBe(false);
     expect(server.queue.map((job) => job.job_id)).toEqual(['job_h1']);
     // What makes a helper from before WAS-T-0052 step aside, signed in or not.
     const [target] = (await call(['browser', 'targets', '--app-base', fx.appBase])).targets;
@@ -401,7 +394,7 @@ test.describe('with the desktop helper connected and enrolled', () => {
     expect(result.body.status, JSON.stringify(result.body.run_result?.error)).toBe('succeeded');
     expect(result.body.run_result.output.items.map((i: any) => i.key)).toEqual(['reddit:thread:aaa111', 'reddit:thread:bbb222']);
     expect(server.seen).toContain('/v1/fleet/poll fld_test');
-    expect(helperPolls()).toEqual([]);
+    expect(server.seen.some(entry => entry.endsWith(' fld_helper'))).toBe(false);
   });
 
   test('Pause tasks in this browser holds the next job and the helper, Resume lets it run', async () => {

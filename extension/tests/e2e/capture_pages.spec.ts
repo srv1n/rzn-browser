@@ -7,9 +7,9 @@
 //   RZN_E2E_CAPTURE=1 bun x playwright test tests/e2e/capture_pages.spec.ts
 //
 // Fixture mode (default): a local server serves tests/fixtures/capture/article.html and plays the
-// push door and the account's token endpoint (the helper is signed in through account.json, the
+// push door and the extension sign-in endpoints (the
 // index and pushed source are Settings). Live mode: RZN_E2E_CAPTURE_LIVE_URL names a public page,
-// RZN_E2E_CAPTURE_ACCOUNT a signed-in account.json and RZN_E2E_CAPTURE_TARGET a JSON
+// RZN_E2E_CAPTURE_ACCOUNT a JSON file with fresh PKCE sign-in parameters and RZN_E2E_CAPTURE_TARGET a JSON
 // {index_id, source_key} naming a pushed source of a test index;
 // the batch goes to that server. RZN_E2E_CAPTURE_LIVE_REDDIT names a public Reddit thread to open
 // logged out in the readers test (one page). Never run against a browser profile of a person.
@@ -99,6 +99,13 @@ async function fixtureServer() {
       res.end(fs.readFileSync(fixture));
       return;
     }
+    if (req.url === '/v1/fleet/enrollment-codes' || req.url === '/v1/fleet/enroll') {
+      req.resume();
+      res.writeHead(200, {'content-type':'application/json'});
+      res.end(JSON.stringify(req.url.endsWith('/enroll')
+        ? {device_id:'fixture',device_token:'fixture-device',user_id:'owner'} : {code:'once'}));
+      return;
+    }
     if (req.method === 'POST' && req.url === '/oauth/token') {
       req.resume();
       res.writeHead(200, { 'content-type': 'application/json' });
@@ -124,11 +131,11 @@ async function fixtureServer() {
 
 
 /** A supervisor, the native host and a headless Chromium with the extension, reaching each other. */
-/** Where pushes go: the signed-in session (`account.json`) and the index and source in Settings. */
+/** Where pushes go: the signed-in extension and the index and source in Settings. */
 type Target = { account: string; index_id: string; source_key: string };
 
 function fixtureTarget(origin: string): Target {
-  return { account: JSON.stringify({ version: 'rzn.account.session', server_url: origin, refresh_token: 'test-refresh' }), index_id: 'capture-test', source_key: 'main' };
+  return { account: JSON.stringify({ server_url: origin, code: 'fixture', code_verifier: 'fixture', redirect_uri: origin }), index_id: 'capture-test', source_key: 'main' };
 }
 
 async function harness(target: Target) {
@@ -137,7 +144,6 @@ async function harness(target: Target) {
   const appBase = path.join(root, 'app-base');
   await fs.promises.mkdir(appBase, { recursive: true });
   const env = envFor(home, appBase);
-  fs.writeFileSync(path.join(appBase, 'account.json'), target.account, { mode: 0o600 });
   const first = await launch(path.join(root, 'profile-first'), env);
   const id = await extensionId(first);
   await first.close();
@@ -167,6 +173,14 @@ async function harness(target: Target) {
       if (Date.now() > deadline) throw new Error(`the extension never reached the supervisor: ${JSON.stringify(targets)}`);
       await sleep(500);
     }
+    const page = await context.newPage();
+    await page.goto(`chrome-extension://${id}/dashboard.html#account`);
+    const {server_url, code, code_verifier, redirect_uri} = JSON.parse(target.account);
+    const signed = await page.evaluate(async params => (await chrome.runtime.sendMessage({
+      cmd:'fleet_account', method:'account.sign_in', params,
+    })).success, {server_url, code, code_verifier, redirect_uri});
+    expect(signed).toBe(true);
+    await page.close();
   } catch (error) {
     await close();
     throw error;
@@ -231,7 +245,7 @@ test.describe('capture of opened pages', () => {
         expect(local.posts).toHaveLength(1);
         const post = local.posts[0];
         expect(post.path).toBe('/api/indexes/capture-test/sources/main/items');
-        expect(post.auth).toBe('Bearer test-token');
+        expect(post.auth === 'Bearer test-token').toBe(true);
         const [item] = post.body.items;
         expect(post.body.type).toBe('rzn.items/v2');
         expect(item.key).toBe(`web:page:${pageUrl}`);
