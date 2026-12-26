@@ -258,7 +258,7 @@ for (const pairing of ['current', 'accounts', 'older helper', 'older extension']
     test.setTimeout(240_000);
     const articleHtml = await fs.readFile(new URL('./fixtures/capture/article.html', import.meta.url));
     const fx = await startNativeJobs({
-      auditAccount: !mixed,
+      auditAccount: true,
       operatorPath: pairing === 'accounts',
       binary: pairing === 'older helper' ? process.env.RZN_BASE_BROWSER_BIN : undefined,
       bundle: pairing === 'older extension' ? process.env.RZN_BASE_EXTENSION : undefined,
@@ -346,17 +346,33 @@ for (const pairing of ['current', 'accounts', 'older helper', 'older extension']
           '--browser-instance',fx.target.browser_instance_id,'--snapshot','none','--tab-ref',ref],{timeoutMs:110000}));
         expect(result).toMatchObject({status:'succeeded',output:{marker:fixtureText}});
       }
-      if (pairing === 'older extension') {
-        expect((await cli('fleet','status')).notice).toContain('Update the RZN extension');
-        return;
-      }
-      await expect(dashboard.locator('main')).toContainText('Take workflows');
+      if (!mixed) await expect(dashboard.locator('main')).toContainText('Take workflows');
       const browser_instance_id = fx.target.browser_instance_id;
       const call = (method:string, params:object={}) => dashboard.evaluate(({method,params,browser_instance_id}) =>
         chrome.runtime.sendMessage({cmd:'fleet_account',method,params:{...params,browser_instance_id}}),
         {method,params,browser_instance_id});
-      if (pairing === 'older helper') {
-        await expect(dashboard.locator('main')).toContainText('Update the desktop helper');
+      if (mixed) {
+        const signed = await call('account.sign_in',{server_url:server,code:'fixture',code_verifier:'fixture',redirect_uri:server});
+        expect(signed.success).toBe(true);
+        const configured = await dashboard.evaluate(()=>chrome.runtime.sendMessage({cmd:'supervisor_rpc',
+          payload:{method:'settings.set',params:{patch:{capture_sites:['127.0.0.1'],capture_index:'reading',capture_source:'main'}}}}));
+        expect(configured.result.capture_sites).toEqual(['127.0.0.1']);
+        await dashboard.reload();
+        await expect(dashboard.locator('main')).toContainText(account.user_email);
+        const id = await openTab(server+'/article');
+        const marker = path.join(fx.dir,'audit.capture');
+        if (pairing === 'older extension') {
+          expect((await cli('fleet','status')).notice).toContain('Update the RZN extension');
+          await expect.poll(()=>fs.stat(marker).then(()=>true,()=>false)).toBe(true);
+          const params = {url:server+'/article',tab_ref:`rzn://browser/${browser_instance_id}/tab/${id}`};
+          expect(await cli('supervisor','call','capture.page','--app-base',fx.appBase,'--params',JSON.stringify(params)))
+            .toMatchObject({read:false,reason:'Update the RZN extension to save pages'});
+        } else {
+          await expect(dashboard.locator('main')).toContainText('Update the desktop helper');
+          await expect(fs.stat(marker)).rejects.toMatchObject({code:'ENOENT'});
+        }
+        await cli('supervisor','call','capture.flush','--app-base',fx.appBase);
+        expect(saves).toBe(0);
         return;
       }
       const config = fx.env.RZN_FLEET_CONFIG_PATH || path.join(fx.appBase,'fleet_config.json');
@@ -484,7 +500,7 @@ for (const pairing of ['current', 'accounts', 'older helper', 'older extension']
       expect(log).toContain('browser enrollment ended');
       const loss = await fx.context.newPage();
       await loss.goto(fx.extensionOrigin+'popup.html');
-      await expect(loss.locator('[role=alert]')).toContainText('Saves lost since the helper started: 1');
+      await expect(loss.getByRole('alert')).toContainText('Saves lost since the helper started: 1');
       expect(secrets.test(log)).toBe(false);
       expect(exposed).toBe(false);
       await fx.assertPrivate();

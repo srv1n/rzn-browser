@@ -302,6 +302,7 @@ my $tail = "";
 while (sysread(STDIN, my $buf, 65536)) {
   my $data = $tail . $buf;
   if ($data =~ /fake-(access|refresh|device)/) { open(my $fh, ">", "$0.leak") or die; }
+  if ($data =~ /capture[.]page/) { open(my $fh, ">", "$0.capture") or die; }
   if ($data =~ /rzn_account_request/) { open(my $fh, ">", "$0.seen") or die; }
   $tail = substr($data, -32);
   print $buf;

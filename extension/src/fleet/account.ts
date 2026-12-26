@@ -8,8 +8,8 @@
 //    user's, with no code typed.
 // 3. `refresh` (inside `userAccessToken`) rotates the refresh token and stores the new one before
 //    the new access token is used. A refresh the server rejects ends the session.
-// 4. `signOut` revokes this browser's device (`/v1/fleet/devices/:id/revoke`) and the session, then
-//    clears the one storage key.
+// 4. `signOut` interrupts requests and clears local access first. Revoking the device and
+//    session on the server is best effort.
 //
 // Tokens live in `chrome.storage.local` under STORAGE_KEY only. They are never logged (this file
 // has no logging), never put in an error message, and never leave the worker: `state()` and the
