@@ -254,6 +254,23 @@ describe('extension-owned helper access', () => {
     expect(calls).toHaveLength(count);
   });
 
+  it('signing out one profile leaves the other working', async () => {
+    const first = harness(happy()).account;
+    const second = harness(happy({'/v1/fleet/catalog': () => json(200, {workflows:[]})})).account;
+    await Promise.all([first.signIn(params), second.signIn(params)]);
+    await first.signOut();
+    expect(await first.helperRequest({...route,op:'catalog'})).toEqual({status:401});
+    expect(await second.helperRequest({...route,op:'catalog'})).toEqual({status:200,data:{workflows:[]}});
+  });
+
+  it('refuses enrollment metadata reflecting a credential', async () => {
+    const {account} = harness(happy({
+      '/v1/fleet/enroll': () => json(200,{device_id:'dev_1', device_token:'fld_secret', user_id:'ACC1'}),
+    }));
+    await expect(account.signIn(params)).rejects.toThrow('invalid enrollment identity');
+    expect((await account.state()).user_id).toBeNull();
+  });
+
   it('rejects other profiles, replaced devices, arbitrary routes and page requests', async () => {
     const {account,calls} = harness(happy());
     await account.signIn(params);

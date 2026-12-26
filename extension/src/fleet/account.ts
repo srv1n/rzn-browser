@@ -1,6 +1,5 @@
 // The extension's own RZN account and fleet enrollment (backend docs/plans/browser-fleet/
-// extension-runner.md section 3.3, BFL-T-0034). Service-worker module: it does what the helper's
-// `fleet_cli/signin.rs` does, with `fetch`, so a browser signs in and enrolls with no helper.
+// extension-runner.md section 3.3, BFL-T-0034). The service worker owns the session, with or without a helper.
 //
 // 1. `signIn` trades the code the Account page got from `/oauth/authorize` (public client
 //    `rzn-browser`, PKCE) at `/oauth/token` for the user's access token and rotating refresh token.
@@ -257,6 +256,10 @@ export function createFleetAccount(overrides: Partial<AccountDeps> = {}) {
     };
     const stored = await read();
     if (!stored?.refresh_token) throw new AccountError('signed out while enrolling');
+    const identity = JSON.stringify([device.device_id, enrolled.user_id, enrolled.user_email]);
+    if ([device.device_token, stored.refresh_token, token].some(secret => secret && identity.includes(secret))) {
+      throw new AccountError('invalid enrollment identity');
+    }
     await write({ ...stored, user_id: enrolled.user_id, user_email: enrolled.user_email ?? null, device });
     return device;
   }
@@ -327,7 +330,7 @@ export function createFleetAccount(overrides: Partial<AccountDeps> = {}) {
   }
 
   /**
-   * The `account.*` calls of the Account page when no helper answers, as `{success, result|error}`.
+   * The `account.*` calls of the Account page, as `{success, result|error}`.
    * Only the extension's own pages may ask: a content script or another extension gets nothing.
    */
   async function handleMessage(message: any, sender: RuntimeSenderIdentity, runtimeId = (globalThis as any).chrome?.runtime?.id, origin = (globalThis as any).chrome?.runtime?.getURL?.('')): Promise<{ success: boolean; result?: unknown; error?: string }> {
@@ -374,6 +377,11 @@ export function createFleetAccount(overrides: Partial<AccountDeps> = {}) {
         case 'self': path = '/v1/fleet/device/self'; break;
         case 'catalog': path = '/v1/fleet/catalog'; break;
         case 'manifest': path = '/v1/fleet/workflows/' + segment(input.workflow) + '/' + segment(input.hash); break;
+        case 'proposal':
+          path = '/v1/fleet/candidates';
+          body = JSON.stringify(input.candidate);
+          if (!body) return {status: 400};
+          break;
         case 'capture':
           if (!Array.isArray(input.items)) return {status: 400};
           path = '/api/indexes/' + segment(input.index) + '/sources/' + segment(input.source) + '/items';
@@ -391,7 +399,7 @@ export function createFleetAccount(overrides: Partial<AccountDeps> = {}) {
         headers: {authorization: 'Bearer ' + bearer, ...(body && {'content-type': 'application/json'})},
         body, signal: AbortSignal.timeout(30_000),
       });
-      if (!response.ok || body) return {status: response.status};
+      if (!response.ok || input.op === 'capture') return {status: response.status};
       const data = await response.json();
       const serialized = JSON.stringify(data);
       if ([bearer, stored.refresh_token, stored.access_token].some(secret => secret && serialized.includes(secret))) return {status: 502};
