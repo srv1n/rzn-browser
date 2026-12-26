@@ -68,11 +68,11 @@ async fn status(browser: &ConnectedBrowser) -> Option<Value> {
     let reply = request(&browser.id, json!({"op":"status"})).await.ok()?;
     let mut data = reply["data"].clone();
     if data["signed_in"] == true {
-        match crate::fleet_cli::signin::retire_legacy() {
+        match crate::fleet_cli::signin::retire_legacy(supervisor()?.app_base()) {
             Ok(true) => (),
             Ok(false) => {
                 data["notice"] =
-                    json!("RZN_FLEET_CONFIG_PATH is set. Retire the old helper files manually.")
+                    json!("Check RZN_FLEET_CONFIG_PATH or unrecognized helper files. Retire old credentials manually.")
             }
             Err(_) => data["notice"] = json!("Could not retire old helper credentials."),
         }

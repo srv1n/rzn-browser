@@ -11,8 +11,8 @@ pub(crate) fn browser_param(params: &Value) -> Option<&str> {
         .filter(|v| !v.is_empty())
 }
 
-pub(crate) fn retire_legacy() -> Result<bool> {
-    retire_at(&super::default_app_base_dir(), super::operator_configured())
+pub(crate) fn retire_legacy(base: &Path) -> Result<bool> {
+    retire_at(base, super::operator_configured())
 }
 
 fn retire_at(base: &Path, overridden: bool) -> Result<bool> {
@@ -20,14 +20,41 @@ fn retire_at(base: &Path, overridden: bool) -> Result<bool> {
         return Ok(false);
     }
     let config = base.join(super::FLEET_CONFIG_FILENAME);
+    let mut clean = true;
     for path in [config.with_file_name("account.json"), config.to_owned()] {
+        let meta = match std::fs::symlink_metadata(&path) {
+            Ok(meta) => meta,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(err) => return Err(err.into()),
+        };
+        if !meta.is_file() || meta.len() > 1024 * 1024 {
+            clean = false;
+            continue;
+        }
+        let bytes = std::fs::read(&path)?;
+        let old = if path == config {
+            serde_json::from_slice::<super::FleetDeviceConfig>(&bytes).is_ok_and(|c| {
+                c.version == super::FLEET_DEVICE_CONFIG_CONTRACT && !c.server_url.is_empty()
+                    && ((!c.device_id.is_empty() && !c.device_token.is_empty())
+                        || c.browsers.values().any(|d| !d.device_id.is_empty() && !d.device_token.is_empty()))
+            })
+        } else {
+            let data: Value = serde_json::from_slice(&bytes).unwrap_or_default();
+            data["version"] == "rzn.account.session"
+                && data["refresh_token"].as_str().is_some_and(|v| !v.is_empty())
+                && data["server_url"].as_str().is_some_and(|v| !v.is_empty())
+        };
+        if !old {
+            clean = false;
+            continue;
+        }
         match std::fs::remove_file(path) {
             Ok(()) => (),
             Err(err) if err.kind() == std::io::ErrorKind::NotFound => (),
             Err(err) => return Err(err.into()),
         }
     }
-    Ok(true)
+    Ok(clean)
 }
 
 pub(crate) async fn account_rpc(method: &str, params: &Value) -> Result<Value> {
@@ -47,7 +74,7 @@ pub(crate) async fn account_rpc(method: &str, params: &Value) -> Result<Value> {
 }
 
 #[test]
-fn retirement_discards_even_unreadable_sessions_and_preserves_workflows() {
+fn retirement_requires_legacy_content_in_selected_app_base() {
     let dir = std::env::temp_dir().join(uuid::Uuid::new_v4().to_string());
     std::fs::create_dir(&dir).unwrap();
     let config = dir.join("fleet_config.json");
@@ -57,7 +84,12 @@ fn retirement_discards_even_unreadable_sessions_and_preserves_workflows() {
         std::fs::write(file, b"invalid").unwrap();
     }
     assert!(!retire_at(&dir, true).unwrap());
+    assert!(!retire_at(&dir, false).unwrap());
     assert!(config.exists() && account.exists());
+    std::fs::write(&account, br#"{"version":"rzn.account.session","server_url":"https://x","refresh_token":"fake"}"#).unwrap();
+    assert!(!retire_at(&dir, false).unwrap());
+    assert!(!account.exists() && config.exists());
+    std::fs::write(&config, br#"{"version":"rzn.fleet.device_config","server_url":"https://x","device_id":"id","device_token":"fake"}"#).unwrap();
     assert!(retire_at(&dir, false).unwrap());
     assert!(retire_at(&dir, false).unwrap());
     assert!(!account.exists() && !config.exists() && workflow.exists());

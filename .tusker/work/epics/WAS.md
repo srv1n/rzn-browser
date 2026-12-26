@@ -14,8 +14,8 @@ next_task_number: 1
 next_gate_number: 1
 next_decision_number: 1
 created_at: "2026-12-12T11:21:57Z"
-updated_at: "2026-12-26T13:33:55Z"
-state_rev: "sha256:c284ed0cd6344ffaebf38564a99c35fc17941739196c51afca59ae5ab6d803b6"
+updated_at: "2026-12-26T13:45:27Z"
+state_rev: "sha256:264ad0d5a985dad340a13c42d6106dd60a822d9eca99a7375f0f5e386a1bfb94"
 capsule:
   skip_when: "Skip when you need a specific task contract, proof row, gate, or attempt."
   use_when: "Use to triage this workstream's scope, active tasks, and durable direction."
@@ -73,6 +73,7 @@ TBD.
 | [[WAS-T-0051]] | ready | agent | Implement the contract, commit, then run tusker done. |
 | [[WAS-T-0052]] | ready | agent | Implement the contract, commit, then run tusker done. |
 | [[WAS-T-0053]] | ready | agent | Implement the contract, commit, then run tusker done. |
+| [[WAS-T-0054]] | backlog | agent | Implement the contract, commit, then run tusker done. |
 
 ## Recently completed
 
@@ -97,4 +98,3 @@ TBD.
 | [[WAS-T-0047]] |  | 2026-12-15T07:20:47Z |
 | [[WAS-T-0048]] |  | 2026-12-15T06:09:55Z |
 | [[WAS-T-0049]] |  | 2026-12-15T06:06:45Z |
-| [[WAS-T-0054]] |  | 2026-12-26T13:33:55Z |

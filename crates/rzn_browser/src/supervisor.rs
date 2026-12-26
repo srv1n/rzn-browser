@@ -1520,6 +1520,10 @@ impl RecentNativeBridgeDisconnect {
 }
 
 impl SupervisorState {
+    pub(crate) fn app_base(&self) -> &std::path::Path {
+        &self.paths.app_base
+    }
+
     async fn mcp_request_cancelled(&self, params: &Value) -> bool {
         let Some(id) = params.get("mcp_request_id").and_then(Value::as_str) else {
             return false;
@@ -3701,7 +3705,7 @@ impl SupervisorState {
                 "rzn_account_request",
                 request,
                 None,
-                Some(35_000),
+                Some(75_000),
                 None,
                 false,
                 BridgeTarget::BrowserInstanceId(browser.to_owned()),

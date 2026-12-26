@@ -282,23 +282,8 @@ fn operator_configured() -> bool {
     std::env::var_os(FLEET_CONFIG_PATH_ENV).is_some()
 }
 
-/// Delete the config; returns whether a file was actually removed (idempotent).
-fn delete_fleet_config(path: &Path) -> Result<bool> {
-    if operator_configured() {
-        anyhow::bail!("RZN_FLEET_CONFIG_PATH is set. Retire the old helper files manually.");
-    }
-    match std::fs::remove_file(path) {
-        Ok(()) => Ok(true),
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(false),
-        Err(err) => Err(err).with_context(|| format!("remove fleet config {}", path.display())),
-    }
-}
-
 pub(crate) fn unenroll_from_rpc() -> Result<Value> {
-    // Stop the loop first so it never polls again with the discarded token.
-    crate::supervisor_fleet::stop_fleet_loop("fleet unenrolled");
-    let removed = delete_fleet_config(&fleet_config_path())?;
-    Ok(json!({"ok":true,"removed":removed}))
+    anyhow::bail!("Open Account in the RZN extension and choose Stop taking workflows or Sign out.")
 }
 
 // ---------------------------------------------------------------------------
@@ -665,42 +650,8 @@ fn render_jobs_human(jobs: &JobsReport) {
 // Disable
 // ---------------------------------------------------------------------------
 
-async fn run_disable(args: FleetDisableArgs) -> Result<()> {
-    let config_path = fleet_config_path();
-    if !config_path.exists() {
-        println!("not enrolled (nothing to disable)");
-        return Ok(());
-    }
-    if !args.yes && !confirm("Disable fleet enrollment on this device and delete its config?")? {
-        println!("aborted");
-        return Ok(());
-    }
-
-    // Best effort: tell a running supervisor to stop the catalog loop.
-    notify_supervisor_disable().await;
-
-    let removed = delete_fleet_config(&config_path)?;
-    if removed {
-        println!("fleet enrollment removed ({})", config_path.display());
-    } else {
-        println!("not enrolled (nothing to disable)");
-    }
-    println!(
-        "note: this opts out locally only; an operator must revoke this device server-side in the dashboard/API"
-    );
-    Ok(())
-}
-
-fn confirm(prompt: &str) -> Result<bool> {
-    use std::io::Write;
-    print!("{prompt} [y/N] ");
-    std::io::stdout().flush().ok();
-    let mut line = String::new();
-    std::io::stdin()
-        .read_line(&mut line)
-        .context("read confirmation from stdin")?;
-    let answer = line.trim().to_ascii_lowercase();
-    Ok(answer == "y" || answer == "yes")
+async fn run_disable(_args: FleetDisableArgs) -> Result<()> {
+    unenroll_from_rpc().map(|_| ())
 }
 
 // ---------------------------------------------------------------------------
@@ -715,12 +666,6 @@ async fn notify_supervisor_start() -> bool {
         tokio::time::timeout(SUPERVISOR_PROBE_TIMEOUT, future).await,
         Ok(Ok(value)) if value.get("loop_started").and_then(Value::as_bool) == Some(true)
     )
-}
-
-async fn notify_supervisor_disable() {
-    let config = crate::supervisor::SupervisorConfig { app_base: None };
-    let future = crate::supervisor::call(config, "fleet.disable", json!({}));
-    let _ = tokio::time::timeout(SUPERVISOR_PROBE_TIMEOUT, future).await;
 }
 
 /// Best-effort extension version the supervisor last saw; empty when unavailable.
@@ -1288,24 +1233,10 @@ mod tests {
         assert!(value.get("last_seen_at_ms").is_none());
     }
 
-    // A3: disable removes the config and is idempotent when not enrolled.
     #[test]
-    fn disable_deletes_config_and_is_idempotent() {
-        let dir = temp_dir("disable");
-        let path = dir.join(FLEET_CONFIG_FILENAME);
-        write_fleet_config(&path, &sample_config()).unwrap();
-
-        assert!(
-            delete_fleet_config(&path).unwrap(),
-            "first delete removes the file"
-        );
-        assert!(!path.exists());
-        assert!(
-            !delete_fleet_config(&path).unwrap(),
-            "second delete is a no-op (idempotent)"
-        );
-
-        let _ = std::fs::remove_dir_all(dir);
+    fn disable_directs_active_browsers_to_account() {
+        let message = unenroll_from_rpc().unwrap_err().to_string();
+        assert!(message.contains("Stop taking workflows") && message.contains("Sign out"));
     }
 
     // A1/A4: only loopback URLs can use HTTP.
