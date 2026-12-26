@@ -29,6 +29,10 @@ export interface QueueRequest {
 
 export interface DurableQueueRequest extends Omit<QueueRequest, 'payload'> {
   job: JobEnvelope;
+  /** The job only reads: it may run again when the server hands it out again after a failure. */
+  rerun?: boolean;
+  /** When the server's lease ends. A later one shows that the server handed the job out again. */
+  leaseMs?: number;
 }
 
 export interface QueueReply {
@@ -62,6 +66,8 @@ interface Entry {
   reply: QueueReply;
   forgetAt?: number;
   durable: boolean;
+  rerun?: boolean;
+  leaseMs?: number;
   admitted: boolean;
   job?: JobEnvelope;
   lease?: Reservation;
@@ -120,7 +126,7 @@ export function createSiteQueue(
       let reply = compactReply(entry.reply);
       if (entry.lease && reply.status === 'queued') reply = {...reply, status: 'running'};
       const row = {requester: entry.requester, site: entry.site, fingerprint: entry.fingerprint,
-        deadline: entry.deadline, waitUntil: entry.waitUntil, reply, forgetAt: entry.forgetAt};
+        deadline: entry.deadline, waitUntil: entry.waitUntil, reply, forgetAt: entry.forgetAt, rerun: entry.rerun, leaseMs: entry.leaseMs};
       if (reply.status === 'queued' && entry.job?.manifest) {
         const {manifest, ...job} = entry.job;
         journal.manifests[job.workflow_hash] = manifest;
@@ -343,7 +349,7 @@ export function createSiteQueue(
   function failure(job_id: string, error_code: string): QueueReply { return {job_id, status: 'failed', error_code}; }
 
   function admit(
-    request: Omit<QueueRequest, 'payload'>, signature: string, execution?: QueueExecution, job?: JobEnvelope,
+    request: Omit<QueueRequest, 'payload'> & {rerun?: boolean; leaseMs?: number}, signature: string, execution?: QueueExecution, job?: JobEnvelope,
   ): {reply: QueueReply; entry?: Entry} {
     pump();
     const {requester, jobId, account, deadlineMs = NO_DEADLINE} = request;
@@ -364,7 +370,7 @@ export function createSiteQueue(
     const entry: Entry = {
       requester, site, onTerminal: request.onTerminal ?? execution?.onTerminal,
       deadline: deadlineMs, waitUntil: at + MAX_QUEUE_WAIT_MS,
-      fingerprint: signature, execution, job, durable: !!job, admitted: !job, reply: {job_id: jobId, status: 'queued'},
+      fingerprint: signature, execution, job, durable: !!job, rerun: request.rerun, leaseMs: request.leaseMs, admitted: !job, reply: {job_id: jobId, status: 'queued'},
     };
     records.set(id, entry);
     wait(entry);
@@ -386,6 +392,13 @@ export function createSiteQueue(
     const result = admissions.then(() => admitDurably(request, execution));
     admissions = result.then(() => undefined, () => undefined);
     return result;
+  }
+
+  /** A server job that only reads, ended without a result and came back under a newer lease. */
+  function mayRerun(requester: string, jobId: string, leaseMs = 0): boolean {
+    const entry = records.get(key(requester, jobId));
+    return isFleet(requester) && entry?.rerun === true && entry.forgetAt !== undefined && !entry.lease
+      && leaseMs > (entry.leaseMs ?? Infinity) && ['failed', 'expired', 'backpressure'].includes(compactReply(entry.reply).status);
   }
 
   function waitingFleet(requester: string, jobId: string): JobEnvelope | undefined {
@@ -419,6 +432,7 @@ export function createSiteQueue(
         await writes;
         return restored.reply;
       }
+      if (execution && mayRerun(request.requester, jobId, request.leaseMs)) records.delete(key(request.requester, jobId));
       const {entry, reply} = admit(request, signature, execution, job);
       if (!entry) {
         await writes;

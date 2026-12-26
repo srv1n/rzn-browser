@@ -3,6 +3,7 @@ import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { describe, expect, it } from 'vitest';
 import {
+  onlyReads,
   ERROR_CODES,
   FLEET_PROTOCOL,
   MAX_JOB_FRAME_BYTES,
@@ -221,4 +222,12 @@ describe('whole-job contract', () => {
     const overLimit = { ...atLimit, params: { query: atLimit.params.query.slice(0, -1) + 'é' } };
     await expect(parseJobEnvelope(overLimit, 'local')).rejects.toMatchObject({ code: 'job_too_large' });
   });
+});
+
+it('knows a workflow that only reads by the same table as the helper', () => {
+  for (const { side_effects, only_reads } of readFixture('only_reads.json')) {
+    expect(onlyReads(side_effects), side_effects.join()).toBe(only_reads);
+    expect(onlyReads(side_effects.map((name: string) => ({ class: name }))), side_effects.join()).toBe(only_reads);
+  }
+  for (const missing of [undefined, null, 'read_only', [null, 'read_only'], [{}]]) expect(onlyReads(missing)).toBe(false);
 });

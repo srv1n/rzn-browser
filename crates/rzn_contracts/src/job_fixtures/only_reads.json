@@ -1,0 +1,18 @@
+[
+  {"side_effects": ["read_only"], "only_reads": true},
+  {"side_effects": ["external_read"], "only_reads": true},
+  {"side_effects": ["read_only", "external_read", "network_access", "browser_state", "auth"], "only_reads": true},
+  {"side_effects": ["auth", "read_only"], "only_reads": true},
+  {"side_effects": [], "only_reads": false},
+  {"side_effects": ["browser_state"], "only_reads": false},
+  {"side_effects": ["auth"], "only_reads": false},
+  {"side_effects": ["browser_state", "network_access", "auth"], "only_reads": false},
+  {"side_effects": ["read_only", "external_write"], "only_reads": false},
+  {"side_effects": ["read_only", "file_write"], "only_reads": false},
+  {"side_effects": ["read_only", "download"], "only_reads": false},
+  {"side_effects": ["read_only", "destructive"], "only_reads": false},
+  {"side_effects": ["external_write"], "only_reads": false},
+  {"side_effects": ["destructive"], "only_reads": false},
+  {"side_effects": ["read_only", "made_up"], "only_reads": false},
+  {"side_effects": ["Read_Only"], "only_reads": false}
+]

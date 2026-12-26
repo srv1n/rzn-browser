@@ -1,6 +1,6 @@
 import { z } from 'zod';
 import { isWorkflowId, type CatalogStorage, type ManifestFetcher } from '../fleet/catalog';
-import type { JobResult, JobRunResult, RunResultLike } from '../fleet/contract';
+import { onlyReads, type JobResult, type JobRunResult, type RunResultLike } from '../fleet/contract';
 import { loadJobManifest } from '../fleet/jobs';
 import { HeldBack } from '../fleet/queue';
 import { runWithStep, type AbortableStepFunction, type StepFunction } from './index';
@@ -75,7 +75,7 @@ export function createFleetConsumer(deps: FleetConsumerDeps) {
   return async (raw: unknown, deadlineMs: number, isCancelled: () => boolean, recipient: string): Promise<FleetWholeJobResult> => {
     const parsed = assignment.safeParse(raw);
     if (!parsed.success) throw new JobConsumerError('invalid_job');
-    const { job_id, workflow_id, workflow_hash, params, lease_expires_at_ms, lane } = parsed.data;
+    const { job_id, workflow_id, workflow_hash, params, lease_expires_at_ms, lane, single_delivery } = parsed.data;
     if (lane !== 'mine') throw new JobConsumerError('outside_grant');
     if (!recipient) throw new JobConsumerError('outside_grant');
     const saved = deps.queue.waitingFleet('fleet:' + recipient, job_id);
@@ -112,6 +112,7 @@ export function createFleetConsumer(deps: FleetConsumerDeps) {
       void queue.submitFleet({
         requester: 'fleet:' + recipient, jobId: job_id, site: resolved.site, account: resolved.account ?? 'profile',
         job: {...resolved.job, manifest: resolved.manifest}, deadlineMs: resolved.deadlineAt, onTerminal: finish,
+        rerun: !single_delivery && onlyReads(resolved.manifest.side_effects), leaseMs: lease_expires_at_ms,
       }, {
         run: (_remaining, cancelled) => execute(cancelled),
         abort: () => handler ? handler.abort?.() ?? false : true,

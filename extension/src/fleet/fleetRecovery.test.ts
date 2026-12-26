@@ -23,14 +23,16 @@ beforeEach(() => {
 });
 afterEach(() => { vi.clearAllTimers(); vi.useRealTimers(); });
 
-async function fixture() {
+async function fixture(sideEffects?: string[], single_delivery = true) {
   const session = new MemoryKeyValueStore();
   const kv = new MemoryKeyValueStore();
+  await kv.set('sources.cloud', true);
   const catalog = new MemoryCatalogStorage();
-  const hash = await manifestContentHash(manifest);
-  await catalog.putWorkflow({workflow_id: manifest.id, content_hash: hash, manifest});
+  const pinned = {...manifest, ...(sideEffects && {side_effects: sideEffects.map(name => ({class: name}))})};
+  const hash = await manifestContentHash(pinned);
+  await catalog.putWorkflow({workflow_id: manifest.id, content_hash: hash, manifest: pinned});
   const job = {job_id: 'cloud', workflow_id: manifest.id, workflow_hash: hash,
-    params: {query: 'needle'}, lane: 'mine', single_delivery: true,
+    params: {query: 'needle'}, lane: 'mine', single_delivery,
     execution_deadline_seconds: 45, lease_expires_at_ms: Date.now() + 90_000};
   const owner = 'fleet:' + await fixtureRecipientBinding(server, 'first');
   const posts: FleetResultPost[] = [];
@@ -195,4 +197,40 @@ it('a cloud job already running goes on after a pause', async () => {
   finish();
   await only.jobs!.idle();
   expect(posts).toMatchObject([{job_id: 'cloud', status: 'succeeded'}]);
+});
+
+/** The job ends with `first`, and the server hands it out again `after` ms later under a newer lease. */
+async function handedOutAgain(first: Partial<JobRunResult>, sideEffects?: string[], {single = false, restart = false, lease = 90_000} = {}) {
+  const state = await fixture(sideEffects, single);
+  runWithStep.mockResolvedValueOnce({...success, ...first});
+  let worker = state.boot();
+  await worker.jobs!.onAssignments([state.job]);
+  await worker.jobs!.idle();
+  if (restart) { worker = state.boot(); await worker.jobs!.recover(); }
+  await vi.advanceTimersByTimeAsync(30_000);
+  await worker.jobs!.onAssignments([{...state.job, lease_expires_at_ms: lease === 0 ? state.job.lease_expires_at_ms : Date.now() + lease}]);
+  await worker.jobs!.idle();
+  return state;
+}
+
+it('a read that failed runs again when the server hands it out again, also after a worker restart', async () => {
+  for (const status of ['failed', 'timed_out'] as const) for (const restart of [false, true]) {
+    runWithStep.mockReset().mockResolvedValue(success);
+    const {posts} = await handedOutAgain({status, output: undefined}, ['auth', 'browser_state', 'read_only'], {restart});
+    expect(runWithStep, status + restart).toHaveBeenCalledTimes(2);
+    expect(posts, status + restart).toMatchObject([{job_id: 'cloud', status}, {job_id: 'cloud', status: 'succeeded', run_result: success}]);
+  }
+});
+
+it('a write, a single delivery, a read that succeeded and the same lease do not run again', async () => {
+  const cases: Array<Parameters<typeof handedOutAgain>> = [
+    [{status: 'failed'}, ['read_only', 'external_write']], [{status: 'failed'}, ['browser_state']], [{status: 'failed'}, undefined],
+    [{status: 'failed'}, ['read_only'], {single: true}], [{status: 'succeeded'}, ['read_only']],
+    [{status: 'succeeded'}, ['read_only'], {restart: true}], [{status: 'failed'}, ['read_only'], {lease: 0}],
+  ];
+  for (const args of cases) {
+    runWithStep.mockReset().mockResolvedValue(success);
+    await handedOutAgain(...args);
+    expect(runWithStep, JSON.stringify(args)).toHaveBeenCalledOnce();
+  }
 });
