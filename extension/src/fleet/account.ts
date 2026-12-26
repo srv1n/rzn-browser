@@ -167,7 +167,7 @@ export function createFleetAccount(overrides: Partial<AccountDeps> = {}) {
     if (init.bearer) headers.authorization = `Bearer ${init.bearer}`;
     let response: Response;
     try {
-      response = await d.fetch(url, { method, headers, body, credentials: 'omit' });
+      response = await d.fetch(url, { method, headers, body, credentials: 'omit', redirect: 'error' });
     } catch {
       throw new AccountError(`could not reach ${new URL(url).host}; check the connection and try again`);
     }
@@ -354,7 +354,56 @@ export function createFleetAccount(overrides: Partial<AccountDeps> = {}) {
     }
   }
 
-  return { signIn, enroll, refresh: userAccessToken, signOut, getDeviceToken, forgetDevice, state: stateNow, userAccessToken, handleMessage };
+  // Only connectNative may request these operations. No caller-supplied URL,
+  // bearer or server error crosses the port. A new login invalidates old work.
+  async function helperRequest(input: any): Promise<any> {
+    try {
+      if (input?.browser !== await d.browserInstanceId()) return {status: 403};
+      if (input.op === 'status') return {status: 200, data: await stateNow()};
+      const stored = await read();
+      const device = stored?.device;
+      if (!stored?.refresh_token || !stored.server_url || !device || input.device !== device.device_id) return {status: 401};
+      const segment = (s: unknown) => {
+        if (typeof s !== 'string' || !s || s === '.' || s === '..') throw new Error();
+        return encodeURIComponent(s);
+      };
+      let path: string;
+      let bearer = device.device_token;
+      let body: string | undefined;
+      switch (input.op) {
+        case 'self': path = '/v1/fleet/device/self'; break;
+        case 'catalog': path = '/v1/fleet/catalog'; break;
+        case 'manifest': path = '/v1/fleet/workflows/' + segment(input.workflow) + '/' + segment(input.hash); break;
+        case 'capture':
+          if (!Array.isArray(input.items)) return {status: 400};
+          path = '/api/indexes/' + segment(input.index) + '/sources/' + segment(input.source) + '/items';
+          body = JSON.stringify({type: 'rzn.items/v2', items: input.items});
+          bearer = (await serial(async () => {
+            if ((await read())?.device?.device_id !== input.device) throw new Error();
+            return userAccessToken();
+          })).token;
+          break;
+        default: return {status: 400};
+      }
+      if ((await read())?.device?.device_id !== input.device) return {status: 401};
+      const response = await d.fetch(stored.server_url + path, {
+        method: body ? 'POST' : 'GET', credentials: 'omit', redirect: 'error',
+        headers: {authorization: 'Bearer ' + bearer, ...(body && {'content-type': 'application/json'})},
+        body, signal: AbortSignal.timeout(30_000),
+      });
+      if (!response.ok || body) return {status: response.status};
+      const data = await response.json();
+      const serialized = JSON.stringify(data);
+      if ([bearer, stored.refresh_token, stored.access_token].some(secret => secret && serialized.includes(secret))) return {status: 502};
+      if (input.op === 'self') {
+        const {device_id, name, status, user_id, user_email, tenant_ids, last_seen_at_ms} = data;
+        return {status: 200, data: {device_id, name, status, user_id, user_email, tenant_ids, last_seen_at_ms}};
+      }
+      return {status: 200, data};
+    } catch { return {status: 0}; }
+  }
+
+  return { helperRequest, signIn, enroll, refresh: userAccessToken, signOut, getDeviceToken, forgetDevice, state: stateNow, userAccessToken, handleMessage };
 }
 
 let instance: ReturnType<typeof createFleetAccount> | null = null;
@@ -368,3 +417,8 @@ export const getDeviceToken = () => shared().getDeviceToken();
 export const forgetDevice = () => shared().forgetDevice();
 export const state = () => shared().state();
 export const handleFleetAccountMessage = (message: any, sender: RuntimeSenderIdentity) => shared().handleMessage(message, sender);
+
+export const helperRequest = async (input: unknown) => {
+  await restrictFixtureStorage();
+  return shared().helperRequest(input);
+};

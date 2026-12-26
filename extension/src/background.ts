@@ -36,6 +36,7 @@ import { captureOwnedFetch, waitInOwnedDocument } from './runner/documentCapture
 const isolatedFixture = (typeof __RZN_OFFLINE_FIXTURE__ !== 'undefined' && __RZN_OFFLINE_FIXTURE__);
 import { installOwnedWorkflowTabs } from './runner/ownedTabBrowser';
 import { installRunnerSpike, loadRunner, type ManagedTabGuard } from './runner'; // BFL-T-0033 extension-runner spike
+import { helperRequest, getDeviceToken } from './fleet/account';
 import { openGrantedFiles } from './fleet/files';
 import { createPublicCatalog, idbCatalogStorage } from './fleet/catalog';
 import { installFleet, UPDATE_BADGE } from './fleet/boot';
@@ -4460,6 +4461,15 @@ function connectToNative(): void {
         if (maybeResolveNativeControlCallback(message)) {
           return;
         }
+        if (message.cmd === 'rzn_account_request') {
+          const answer = (result: object) => {
+            if (nativePort === port && nativePortEpoch === portEpoch) {
+              port.postMessage({req_id: message.req_id, success: true, result});
+            }
+          };
+          void helperRequest(message.payload).then(answer, () => answer({status: 0}));
+          return;
+        }
         if (message.cmd === 'check_for_update') {
           if (updater) void updater.check().catch(() => logWarn('Extension update check failed'));
           port.postMessage({req_id: message.req_id, success: !!updater});
@@ -4737,6 +4747,7 @@ async function handleBrokerMessage(
           // Server jobs belong to the extension, signed in or not: a helper before WAS-T-0052
           // stops claiming for this browser when it reads this.
           claims_fleet_jobs: true,
+          extension_account: true,
         },
         // Whether this browser takes them, for `rzn-browser fleet status`.
         fleet_jobs: fleet.jobsState(),
@@ -8935,6 +8946,11 @@ async function capturePageLoad(details: { tabId: number; frameId: number; url: s
     isWorkflowTab: isWorkflowSessionTab,
     browserInstanceId: ensureBrowserInstanceId,
     call: async (method, params) => {
+      const device = await getDeviceToken();
+      if (!device) return;
+      const status: any = await callNativeHostControl('supervisor_rpc', {method:'account.status', params:{browser_instance_id:await ensureBrowserInstanceId()}}, {timeoutMs:5000});
+      if (status?.result?.extension_account !== true) return;
+      params = {...params, device_id:device.device_id};
       const response: any = await callNativeHostControl('supervisor_rpc', { method, params }, { timeoutMs: 10_000 });
       if (response?.success === false) throw new Error(String(response?.error || `${method} failed`));
       return response?.result;

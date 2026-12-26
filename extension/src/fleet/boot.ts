@@ -654,7 +654,10 @@ export function createFleetBoot(deps: FleetBootDeps): FleetBoot {
       switch (message?.method) {
         case 'account.status': {
           const state = await client.getState();
+          const browser = message.params?.browser_instance_id;
+          const helper = browser ? await deps.helperAccountStatus?.(browser).catch(() => null) : null;
           reply.result = {
+            helper_access: !helper ? 'absent' : helper.extension_account === true ? 'ready' : 'update',
             ...reply.result,
             ...(sources && {sources: await sources.view()}),
             fleet: { state: state.status, reason: state.reason, last_check_in_ms: state.lastCheckInMs, login_walls: await loginWalls() },

@@ -231,3 +231,38 @@ describe('fleet account (BFL-T-0034)', () => {
     await expect(account.userAccessToken()).rejects.toThrow('not signed in');
   });
 });
+
+describe('extension-owned helper access', () => {
+  const route = {browser:'b1b1b1b1-0000-4000-8000-000000000001', device:'dev_1'};
+  const save = {...route, op:'capture', index:'reading', source:'main', items:[{key:'page'}]};
+  it('saves after one login, refreshes in the worker, and never relays a reflected body', async () => {
+    const {account, calls, advance} = harness(happy({
+      '/api/indexes/reading/sources/main/items': () => json(202,{job_id:'ACC2'}),
+      '/v1/fleet/catalog': () => json(403,{message:'fld_secret'}),
+    }));
+    await account.signIn(params);
+    advance(3600_000);
+    expect(await account.helperRequest(save)).toEqual({status:202});
+    expect(calls.at(-1)?.headers.authorization).toBe('Bearer ACC2');
+    expect(await account.helperRequest({...route,op:'catalog'})).toEqual({status:403});
+    expect(calls.at(-1)?.headers.authorization).toBe('Bearer fld_secret');
+    const state = await account.helperRequest({...route,op:'status'});
+    for (const secret of SECRETS) expect(JSON.stringify(state)).not.toContain(secret);
+    await account.signOut();
+    const count = calls.length;
+    expect(await account.helperRequest(save)).toEqual({status:401});
+    expect(calls).toHaveLength(count);
+  });
+
+  it('rejects other profiles, replaced devices, arbitrary routes and page requests', async () => {
+    const {account,calls} = harness(happy());
+    await account.signIn(params);
+    for (const change of [{browser:'other'}, {device:'old'}, {op:'fetch'}, {index:'..'}]) {
+      expect((await account.helperRequest({...save,...change})).status).not.toBe(200);
+    }
+    const reply = await account.handleMessage({method:'rzn_account_request',params:save},
+      {id:'ext',url:'https://page.invalid/'},'ext','chrome-extension://ext/');
+    expect(reply.success).toBe(false);
+    expect(calls).toHaveLength(3);
+  });
+});

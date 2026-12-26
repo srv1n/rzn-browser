@@ -32,16 +32,22 @@ function valueOf(input: HTMLInputElement): unknown {
 }
 
 export async function mountSettings(root: HTMLElement, call: RpcClient, _route: DashboardRoute, options: { own?: RpcClient } = {}): Promise<void> {
-  let current: any = await call('settings.get', {});
+  let current: any = await call('settings.get', {}).catch(() => null);
   // The extension's own "Notify me when RZN needs me" switch; absent when the extension does not answer.
   const own = options.own || standaloneCall;
   const notify: { on: boolean } | null = await own<any>('account.get_notify', {}).then(r => ({ on: r?.on !== false })).catch(() => null);
   const email = await readEmailAlerts(own);
   const { account, snapshot } = await facts(call, own);
+  const identity = '<p><a href="#account">' + (account.machine_signed_in || account.signed_in
+    ? 'Signed in as ' + esc(account.user_email || account.user_id || 'your account') : 'Sign in to RZN') + '</a></p>';
+  if (!current) {
+    root.innerHTML = '<h1>Settings</h1>' + identity + '<p>Connect the desktop helper to change save settings.</p>';
+    return;
+  }
   // Switched-off rows stay listed until the page reloads, so a slip can be undone.
   const sites: Site[] = (current.capture_sites || []).map((site: string) => ({ site, on: true }));
   const onSites = () => sites.filter(s => s.on).map(s => s.site);
-  root.innerHTML = `<section class="narrow"><header class="page-head"><h1>Settings</h1><p class="lede">Choose which sites RZN saves and where the pages go. Changes save as you make them.</p></header>
+  root.innerHTML = `<section class="narrow"><header class="page-head"><h1>Settings</h1>${identity}<p class="lede">Choose which sites RZN saves and where the pages go. Changes save as you make them.</p></header>
 <form data-settings>
 ${card('Sites', 'RZN reads the pages you open on these sites, exactly as you see them. Nothing from any other site leaves your browser.', `
 <ul class="site-list" data-site-list>${siteRows(sites)}</ul>
