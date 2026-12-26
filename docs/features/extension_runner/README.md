@@ -181,7 +181,13 @@ So the build runs the Rust runner over the `execute_step` dispatcher and does no
   the lease lasts, and a 409 is dropped. A worker that restarts with a job on record posts the
   helper's restart result (aborted, `browser_unavailable`), so the job is requeued unspent.
   Handed back to the same browser, it runs once more only when its manifest only reads
-  (`onlyReads` in `fleet/contract.ts`, the helper's rule too) and it is not single-delivery. A
+  (`onlyReads` in `fleet/contract.ts`, the helper's rule too) and it is not single-delivery. An ended
+  job is remembered for 48 hours, also across a full browser restart (`fleet.finishedJobs`).
+  When a job comes back under a later lease while its result is still held, the answer to that
+  result was lost. `mayRun` in `fleet/queue.ts` decides: if nothing of the job ran, or it only reads
+  and has no result, the held one goes and the job runs; else the held result is handed in under the
+  new lease. Known limit: a job that was running when the whole browser stopped leaves no record. A
+  read may then run again; for a write only the server's single delivery stops a second run. A
   `chrome.runtime.getPlatformInfo` call every 20 s keeps the worker awake during a job.
 - `extension/src/fleet/gate.ts`: one holder, `server:<job_id>` or `local:<session_id>`, each with a
   lease, mirrored to session storage. A local run's step (native `execute_step`) takes or renews a
@@ -201,6 +207,8 @@ So the build runs the Rust runner over the `execute_step` dispatcher and does no
   so it cannot lift a pause set since in another browser. The first claim of a new worker waits up
   to two seconds for the helper's answer. A server job that has not started when the pause comes
   (or when Take workflows is switched off), also one arriving just then, is given back as `browser_unavailable`; one already running goes on.
+  An arriving job is dealt with before a new catalog is fetched, and waits at most 20 seconds for its
+  own workflow; a catalog that does not come in a minute is left for the next check-in.
 - The helper never checks in, so after 14 days the server calls its device dormant and may refuse
   it the catalog (401 or 403). The helper keeps the workflows it has, says so in `fleet status` and
   asks again every ten minutes. Only an answer naming `device_revoked` stops it.
