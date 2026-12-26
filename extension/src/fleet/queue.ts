@@ -23,8 +23,11 @@ const RECONNECT_MS = 2 * 60_000;
  */
 const FINISHED_MS = 48 * 60 * 60_000;
 const FINISHED = 'fleet.finishedJobs';
-/** `again`: a read that ended without a result, so a later lease than `leaseMs` may run it once more. */
-interface Finished { until: number; leaseMs: number; again: boolean }
+/**
+ * `again`: a read that ended without a result, so a later lease than `leaseMs` may run it once more.
+ * `read`: a read that has a result; `forget` drops it when that result never reached the server.
+ */
+interface Finished { until: number; leaseMs: number; again: boolean; read?: boolean }
 
 export interface QueueRequest {
   requester: string;
@@ -139,7 +142,7 @@ export function createSiteQueue(
       let reply = compactReply(entry.reply);
       if (entry.lease && reply.status === 'queued') reply = {...reply, status: 'running'};
       const row = {requester: entry.requester, site: entry.site, fingerprint: entry.fingerprint,
-        deadline: entry.deadline, waitUntil: entry.waitUntil, reply, forgetAt: entry.forgetAt, rerun: entry.rerun, cut: entry.cut, leaseMs: entry.leaseMs};
+        deadline: entry.deadline, waitUntil: entry.waitUntil, reply, forgetAt: entry.forgetAt, rerun: entry.rerun, cut: entry.cut, leaseMs: entry.leaseMs, started: entry.started};
       if (reply.status === 'queued' && entry.job?.manifest) {
         const {manifest, ...job} = entry.job;
         journal.manifests[job.workflow_hash] = manifest;
@@ -190,7 +193,8 @@ export function createSiteQueue(
     if (error_code === HELD_BACK || (status === 'cancelled' && !entry.started) || cutOffRead(entry)) return;
     for (const [id, row] of Object.entries(finished)) if (row.until <= now()) delete finished[id];
     finished[key(entry.requester, entry.reply.job_id)] = {until: now() + FINISHED_MS, leaseMs: entry.leaseMs ?? Infinity,
-      again: entry.rerun === true && ['failed', 'expired', 'backpressure'].includes(status)};
+      again: entry.rerun === true && ['failed', 'expired', 'backpressure'].includes(status),
+      ...(entry.rerun === true && status === 'succeeded' && {read: true})};
     await kv.set(FINISHED, finished).catch(error => { failedStorage(); throw error; });
   }
 
@@ -364,7 +368,10 @@ export function createSiteQueue(
         const entry: Entry = {...row, site: normalizeSiteKey(row.site), durable: true, admitted: true,
           job: row.job && {...row.job, manifest: journal.manifests[row.job.workflow_hash]}};
         records.set(key(entry.requester, entry.reply.job_id), entry);
-        if (entry.reply.status === 'running') finish(entry, {status: 'interrupted'}, false);
+        if (entry.reply.status === 'running') {
+          entry.started = true;
+          finish(entry, {status: 'interrupted'}, false);
+        }
         if (entry.reply.status === 'queued') wait(entry);
       }
       // Save the queue identity and interruption records before routing or starting work.
@@ -437,6 +444,34 @@ export function createSiteQueue(
     if (done && done.until > now()) return done.again && leaseMs > done.leaseMs;
     // Ended and not in `finished`: given back, cancelled before it started, or a read cut off once.
     return !known || leaseMs > (known.leaseMs ?? Infinity);
+  }
+
+  /** Nothing of this server job ran here: not under this lease, and no write under an earlier one. */
+  function neverStarted(requester: string, jobId: string): boolean {
+    pump();
+    if (!initialized || unavailable) return false;
+    const id = key(requester, jobId);
+    const known = records.get(id);
+    if (known) return !known.started && !known.lease;
+    const done = finished[id];
+    return !done || done.until <= now() || done.again;
+  }
+
+  /**
+   * The server may hand this ended job out again and it runs: it is given back unstarted, or, with
+   * `lostResult`, its result never reached the server. The latter counts for a read only.
+   */
+  async function forget(requester: string, jobId: string, lostResult = false): Promise<void> {
+    await ready;
+    const id = key(requester, jobId);
+    if (lostResult && !finished[id]?.read) return;
+    const known = records.get(id);
+    if (known?.forgetAt !== undefined) known.forgetAt = now();
+    if (finished[id]) {
+      delete finished[id];
+      await kv.set(FINISHED, finished).catch(error => { failedStorage(); throw error; });
+    }
+    pump();
   }
 
   function waitingFleet(requester: string, jobId: string): JobEnvelope | undefined {
@@ -529,7 +564,7 @@ export function createSiteQueue(
   }
 
   return {
-    ready, submit, submitDurable, submitFleet, waitingFleet, mayRun, updatePauses, observe, status, cancel,
+    ready, submit, submitDurable, submitFleet, waitingFleet, mayRun, neverStarted, forget, updatePauses, observe, status, cancel,
     position(requester: string, jobId: string): number | undefined {
       pump();
       const entry = records.get(key(requester, jobId));

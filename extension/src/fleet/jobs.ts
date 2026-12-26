@@ -43,6 +43,8 @@ const MAX_RECEIPT_BYTES = 64 * 1024;
 type DeliveryOutcome = 'delivered' | 'delivery_pending' | 'delivery_expired' | 'delivery_revoked' | 'delivery_refused' | 'delivery_quota';
 interface HeldResult extends FleetResultPost {
   recipient?: string;
+  /** The revision it was made under. Kept here only: the server's contract has no such field. */
+  workflow_hash?: string;
   /** A compact failure report; delivery does not change the original Activity outcome. */
   failure_receipt?: true;
 }
@@ -81,6 +83,8 @@ export interface JobRunnerDeps {
   /** Clears the previous worker’s interrupted hold during recovery. */
   gate?: JobGate;
   queue?: SiteQueue;
+  /** This browser starts no job for this device now. */
+  paused?: (recipient: string) => Promise<boolean>;
   fetch?: typeof fetch;
   now?: () => number;
   log?: (message: string) => void;
@@ -122,10 +126,10 @@ export function createJobRunner(deps: JobRunnerDeps): JobRunner {
 
   const pending = async () => (await deps.session.get<Record<string, HeldResult>>(PENDING_RESULTS_KEY)) ?? {};
   let changes: Promise<unknown> = Promise.resolve();
-  const serialized = <T>(fn: (held: Record<string, HeldResult>) => T, write = true) => {
+  const serialized = <T>(fn: (held: Record<string, HeldResult>) => T | Promise<T>, write = true) => {
     const op = changes.then(async () => {
       const held = await pending();
-      const result = fn(held);
+      const result = await fn(held);
       if (write) await deps.session.set(PENDING_RESULTS_KEY, held);
       return result;
     });
@@ -156,10 +160,10 @@ export function createJobRunner(deps: JobRunnerDeps): JobRunner {
     if (signal.aborted) return;
     await delivery(result, 'delivery_quota');
     // Report the failure without echoing the unholdable output.
-    const {recipient, job_id, started_at_ms, finished_at_ms, lease_expires_at_ms} = result;
+    const {recipient, job_id, started_at_ms, finished_at_ms, lease_expires_at_ms, workflow_hash} = result;
     const message = 'The browser could not retain the workflow result.';
     const run_result = failedResult(result.run_result.run_id, result.run_result.workflow_id, 'delivery_quota', message);
-    const receipt: HeldResult = {recipient, job_id, started_at_ms, finished_at_ms, lease_expires_at_ms,
+    const receipt: HeldResult = {recipient, job_id, started_at_ms, finished_at_ms, lease_expires_at_ms, workflow_hash,
       status: 'failed', run_result, error: message, failure_receipt: true};
     if (await store(receipt, signal, true).catch(() => false)) return receipt;
     // Even a storage failure must not suppress the attempt to notify the server.
@@ -188,6 +192,7 @@ export function createJobRunner(deps: JobRunnerDeps): JobRunner {
     const body = {...result};
     delete body.recipient;
     delete body.failure_receipt;
+    delete body.workflow_hash;
     let response: Response;
     try {
       response = await doFetch(`${origin.replace(/\/+$/, '')}/v1/fleet/jobs/${encodeURIComponent(result.job_id)}/result`, {
@@ -215,14 +220,38 @@ export function createJobRunner(deps: JobRunnerDeps): JobRunner {
     now() >= Math.min(result.lease_expires_at_ms ?? (result.finished_at_ms ?? 0) + UNLEASED_RESULT_TTL_MS,
       (result.finished_at_ms ?? 0) + MAX_PENDING_RESULT_MS);
 
+  /** A read's result that never reached the server is no reason to refuse the job: a later lease reads again. */
+  async function thrownAway(result: HeldResult) {
+    if (result.recipient && (result.status === 'succeeded' || result.failure_receipt)) {
+      await deps.queue?.forget('fleet:' + result.recipient, result.job_id, true);
+    }
+  }
+
+  /** The job was paused, or cut short, and nothing of it ran here. */
+  const pausedUnstarted = async ({recipient, job_id}: JobRecord) =>
+    !!recipient && !!deps.queue?.neverStarted('fleet:' + recipient, job_id) && !!await deps.paused?.(recipient);
+  const pausedPost = (record: JobRecord) =>
+    interruptedPost(record, now(), 'tasks_paused', 'tasks were paused before this one started');
+
+  /** Instead of a held result this lease did not ask for, of a job that must not run again. */
+  async function conflictPost(record: JobRecord): Promise<HeldResult> {
+    const {recipient, job_id, workflow_id, workflow_hash, lease_expires_at_ms} = record;
+    const message = 'job_conflict';
+    return {recipient, job_id, workflow_hash, lease_expires_at_ms, status: 'failed', error: message,
+      run_result: {...failedResult(`fleet-${job_id}`, workflow_id, message, message),
+        failure_summary: await failureSummary(workflow_hash, null, message, message)},
+      started_at_ms: record.started_at_ms, finished_at_ms: now(), failure_receipt: true};
+  }
+
   async function offer(result: HeldResult, signal: AbortSignal, key = heldKey(result), stored = true) {
     if (signal.aborted) return;
     let outcome = expired(result) ? 'delivery_expired' : await post(result, signal);
     if (signal.aborted) return;
     if (outcome === 'delivery_pending' && expired(result)) outcome = 'delivery_expired';
-    const latest = await serialized(held => {
+    const latest = await serialized(async held => {
       // While this one was on its way the job may have come back under a later lease.
       if (signal.aborted || held[key]?.lease_expires_at_ms !== result.lease_expires_at_ms) return false;
+      if (outcome === 'delivery_expired' || outcome === 'delivery_refused') await thrownAway(result);
       if (outcome !== 'delivery_pending') delete held[key];
       return true;
     });
@@ -261,7 +290,6 @@ export function createJobRunner(deps: JobRunnerDeps): JobRunner {
       if (!record.recipient || record.recipient !== await recipient() || state.signal.aborted) {
         throw new Error('device changed before execution');
       }
-      if (now() >= deadlineAt) throw new Error('execution deadline exceeded');
       const terminal = await deps.wholeJob(job, deadlineAt - now(), cancelled, record.recipient);
       result = terminal.run_result;
     } catch (error) {
@@ -277,9 +305,7 @@ export function createJobRunner(deps: JobRunnerDeps): JobRunner {
       }
     }
     if (state.signal.aborted) return;
-    if (heldBack && !cancelled()) {
-      return deliver(await interruptedPost(record, now(), 'tasks_paused', 'tasks were paused before this one started'), state);
-    }
+    if (heldBack && !state.cancelled) return deliver(await pausedPost(record), state);
     if (state.cancelled && result.status !== 'cancelled') {
       result = {...failedResult(runId, job.workflow_id, 'cancelled', 'Workflow was cancelled'), status: 'cancelled'};
     }
@@ -303,6 +329,7 @@ export function createJobRunner(deps: JobRunnerDeps): JobRunner {
       started_at_ms: record.started_at_ms,
       finished_at_ms: now(),
       lease_expires_at_ms: record.lease_expires_at_ms,
+      workflow_hash: record.workflow_hash,
     }, state);
   }
 
@@ -353,17 +380,28 @@ export function createJobRunner(deps: JobRunnerDeps): JobRunner {
       record.recipient = live;
       // A held result owns this job until it is delivered, even across a restart. A later lease shows
       // that the server is done with the earlier one, whose answer was lost: the job runs again if it
-      // may, else its result is handed in under the new lease, the only one the server still takes.
+      // may, else its result is handed in under the new lease, the only one the server still takes. A
+      // result of another revision, or too old to hand in, is thrown away; one that names no revision
+      // (held before results did) may be of another.
       if (await hasResult(record)) {
-        const again = deps.queue?.mayRun('fleet:' + live, job.job_id, lease) ?? false;
-        const owned = await serialized(held => {
-          const post = held[heldKey(record)];
+        const key = heldKey(record);
+        let replaced: HeldResult | undefined;
+        const owned = await serialized(async held => {
+          const post = held[key];
           if (!post) return false;
-          const later = lease > (post.lease_expires_at_ms ?? Infinity);
-          if (later && again) delete held[heldKey(record)];
-          else if (later) held[heldKey(record)] = {...post, lease_expires_at_ms: lease};
-          return !(later && again);
+          if (lease <= (post.lease_expires_at_ms ?? Infinity)) return true;
+          const renewed = {...post, lease_expires_at_ms: lease};
+          const usable = post.workflow_hash === record.workflow_hash && !expired(renewed);
+          if (!usable) await thrownAway(post);
+          if (deps.queue?.mayRun('fleet:' + live, job.job_id, lease)) {
+            delete held[key];
+            return false;
+          }
+          if (!usable) replaced = post;
+          held[key] = usable ? renewed : await conflictPost(record);
+          return true;
         });
+        if (replaced && !replaced.failure_receipt) await delivery(replaced, 'delivery_refused');
         if (owned) return;
       }
       if (signal.aborted || current) return;
@@ -434,7 +472,10 @@ export function createJobRunner(deps: JobRunnerDeps): JobRunner {
           // stopped, while the result POST had not yet been put on disk.
           const status = owner && !waiting
             ? deps.queue?.status(owner, record.job_id)?.status : undefined;
-          if (status === 'cancelled' || status === 'expired') {
+          if (status !== 'cancelled' && owner && await pausedUnstarted(record)) {
+            if (!waiting) await deps.queue?.forget(owner, record.job_id);
+            await hold(await pausedPost(record), signal);
+          } else if (status === 'cancelled' || status === 'expired') {
             const cancelled = status === 'cancelled';
             const message = cancelled ? 'Workflow was cancelled' : 'Execution deadline exceeded';
             const run = failedResult(record.job_id, record.workflow_id,
@@ -442,7 +483,7 @@ export function createJobRunner(deps: JobRunnerDeps): JobRunner {
             const outcome = cancelled ? 'cancelled' : 'timed_out';
             await hold({recipient: record.recipient, job_id: record.job_id, status: outcome,
               run_result: {...run, status: outcome}, error: message, started_at_ms: record.started_at_ms,
-              finished_at_ms: now(), lease_expires_at_ms: record.lease_expires_at_ms}, signal);
+              finished_at_ms: now(), lease_expires_at_ms: record.lease_expires_at_ms, workflow_hash: record.workflow_hash}, signal);
           } else {
             await hold(await interruptedPost(record, now()), signal);
           }
@@ -453,11 +494,12 @@ export function createJobRunner(deps: JobRunnerDeps): JobRunner {
     },
     flushPending,
     async expirePending() {
-      const removed = await serialized(held => {
+      const removed = await serialized(async held => {
         const expiredPosts: HeldResult[] = [];
         for (const [key, post] of Object.entries(held)) {
           if (!expired(post)) continue;
           expiredPosts.push(post);
+          await thrownAway(post);
           delete held[key];
         }
         return expiredPosts;
@@ -471,7 +513,11 @@ export function createJobRunner(deps: JobRunnerDeps): JobRunner {
     async interrupt() {
       const slot = current;
       if (slot?.delivering) await slot.done;
-      else if (slot) {
+      else if (slot?.record.recipient && await pausedUnstarted(slot.record)) {
+        // Out of the queue first, so it cannot start any more; then it gives itself back as paused.
+        await deps.queue?.cancelFleet('fleet:' + slot.record.recipient, slot.record.job_id);
+        await slot.done;
+      } else if (slot) {
         const post = await interruptedPost(slot.record, now());
         await offer(post, slot.signal, heldKey(post), false);
       }
@@ -523,6 +569,7 @@ export async function interruptedPost(
     started_at_ms: at,
     finished_at_ms: at,
     lease_expires_at_ms: record.lease_expires_at_ms,
+    workflow_hash: record.workflow_hash,
   };
 }
 

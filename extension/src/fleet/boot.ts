@@ -301,6 +301,7 @@ export function createFleetBoot(deps: FleetBootDeps): FleetBoot {
         getCredentials,
         wholeJob,
         queue,
+        paused: async (recipient) => !await mayStart(recipient),
         keepalive: deps.keepalive,
         onResult: async (workflowId, status, done) => {
           await activity.record(activityEntry('job', done.job_id, workflowId, status, done.started_at_ms, done.finished_at_ms, done.result), done.recipient);

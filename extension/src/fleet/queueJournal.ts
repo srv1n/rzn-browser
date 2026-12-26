@@ -18,6 +18,8 @@ export interface QueueJournalEntry {
   rerun?: boolean;
   cut?: boolean;
   leaseMs?: number;
+  /** Its run began, so it may have done something. */
+  started?: boolean;
   /** Only waiting jobs have executable data. The hash keys the shared manifest. */
   job?: Omit<JobEnvelope, 'manifest'>;
 }

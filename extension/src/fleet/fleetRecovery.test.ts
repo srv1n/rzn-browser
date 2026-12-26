@@ -548,3 +548,135 @@ it('a job whose result the server accepted never runs again, however late the le
     expect(runWithStep, 'a failed read may run again').toHaveBeenCalledTimes(2);
   }
 });
+
+const newLease = (job: object, more: object = {}) => ({...job, lease_expires_at_ms: Date.now() + 90_000, ...more});
+
+it('a result thrown away undelivered: a read reads again under a later lease, what may have written stays a conflict', async () => {
+  for (const how of ['expiry alarm', 'expired at the check-in', 'refused'] as const) for (const restart of [false, true]) {
+    for (const [effect, runs, last] of [['read_only', 2, 'succeeded'], ['external_write', 1, 'failed']] as const) {
+      const name = [how, restart, effect].join();
+      runWithStep.mockReset().mockResolvedValue(success);
+      const {boot, job, respond, posts, session} = await fixture([effect], false);
+      let worker = boot();
+      respond(how === 'refused' ? 409 : 503);
+      await worker.jobs!.onAssignments([job]);
+      await worker.jobs!.idle();
+      if (how !== 'refused') {
+        // The server is out of reach until the lease has run out.
+        await vi.advanceTimersByTimeAsync(5 * 60_000);
+        if (how === 'expiry alarm') await worker.handleAlarm({name: 'rzn-whole-job-expiry'});
+        else await worker.jobs!.flushPending();
+      }
+      expect(await session.get(PENDING_RESULTS_KEY), name).toEqual({});
+      if (restart) { worker = boot(); await worker.jobs!.recover(); }
+      respond(200);
+      await worker.jobs!.onAssignments([newLease(job)]);
+      await worker.jobs!.idle();
+      expect(runWithStep, name).toHaveBeenCalledTimes(runs);
+      expect(posts.at(-1), name).toMatchObject({status: last, ...(last === 'failed' && {error: 'job_conflict'})});
+      // Delivered now, so the read is not repeated either.
+      if (last === 'succeeded') {
+        await worker.jobs!.onAssignments([newLease(job, {lease_expires_at_ms: Date.now() + 100_000})]);
+        await worker.jobs!.idle();
+        expect(runWithStep, name).toHaveBeenCalledTimes(2);
+      }
+    }
+  }
+});
+
+it('a held result of another workflow revision, or of none it names, is never handed in: a read runs again, a write is a conflict', async () => {
+  for (const held of ['other revision', 'no revision'] as const) for (const [effect, runs] of [['read_only', 2], ['external_write', 1]] as const) {
+    const name = held + effect;
+    runWithStep.mockReset().mockResolvedValueOnce({...success, output: {value: 'old'}}).mockResolvedValue({...success, output: {value: 'new'}});
+    const {boot, job, respond, posts, session, catalog, kv} = await fixture([effect], false);
+    const worker = boot();
+    respond(503);
+    await worker.jobs!.onAssignments([job]);
+    await worker.jobs!.idle();
+    let workflow_hash = job.workflow_hash;
+    if (held === 'other revision') {
+      const next = {...manifest, name: 'B', side_effects: [{class: effect}]};
+      workflow_hash = await manifestContentHash(next);
+      await catalog.putWorkflow({workflow_id: manifest.id, content_hash: workflow_hash, manifest: next});
+    } else {
+      const results = (await session.get<Record<string, {workflow_hash?: string}>>(PENDING_RESULTS_KEY))!;
+      for (const result of Object.values(results)) delete result.workflow_hash;
+      await session.set(PENDING_RESULTS_KEY, results);
+    }
+    respond(200);
+    const again = newLease(job, {workflow_hash, lease_expires_at_ms: job.lease_expires_at_ms + 60_000});
+    await worker.jobs!.onAssignments([again]);
+    await worker.jobs!.idle();
+    await worker.jobs!.flushPending();
+    expect(runWithStep, name).toHaveBeenCalledTimes(runs);
+    expect(posts, name).toHaveLength(2);
+    expect(posts[1], name).toMatchObject({lease_expires_at_ms: job.lease_expires_at_ms + 60_000,
+      ...(runs === 2 ? {status: 'succeeded', run_result: {output: {value: 'new'}}} : {status: 'failed', run_result: {error: {code: 'job_conflict'}}})});
+    for (const post of posts) expect(post, name).not.toHaveProperty('workflow_hash');
+    expect(JSON.stringify(posts[1]), name).not.toContain('old');
+    expect(await session.get(PENDING_RESULTS_KEY), name).toEqual({});
+    // Activity keeps what the write did.
+    if (runs === 1) expect(await kv.get('fleet.activity'), name).toMatchObject([{id: 'cloud', status: 'succeeded', delivery: 'delivery_refused'}]);
+  }
+});
+
+it('paused before anything ran: the answer is tasks_paused whatever clock ran out, and the job runs when it comes back', async () => {
+  const cases = ['its workflow never comes', 'its site stays busy', 'the worker stops while the site is busy',
+    'the worker stops before the queue has it', 'a reload while the site is busy'] as const;
+  for (const name of cases) {
+    runWithStep.mockReset().mockResolvedValue(success);
+    let done!: () => void;
+    const fetching = name === cases[0] || name === cases[3];
+    const state: Awaited<ReturnType<typeof fixture>> & {original?: ReturnType<typeof createFleetBoot>} =
+      fetching ? await fixture() : await waiting(new Promise<void>(resolve => { done = resolve; }));
+    const {job, posts, catalog, boot} = state;
+    let worker = state.original ?? boot();
+    const held = (await catalog.getWorkflow(manifest.id))!;
+    if (fetching) {
+      await catalog.deleteWorkflow(manifest.id);
+      await worker.jobs!.onAssignments([{...job, execution_deadline_seconds: 10}]);
+    }
+    await setPaused(worker, true);
+    if (name === cases[4]) await worker.jobs!.interrupt();
+    else if (name === cases[2] || name === cases[3]) {
+      // The old worker is gone: only the clock goes on.
+      vi.setSystemTime(Date.now() + 50_000);
+      worker = boot();
+      await worker.jobs!.recover();
+    } else await vi.advanceTimersByTimeAsync(50_000);
+    await worker.jobs!.idle();
+    expect(Date.now(), name).toBeLessThan(job.lease_expires_at_ms);
+    expect(posts, name).toMatchObject([{status: 'aborted', run_result: {error: {code: 'tasks_paused'}, failure_summary: {error_class: 'browser_unavailable'}}}]);
+    expect(runWithStep, name).not.toHaveBeenCalled();
+    if (name !== cases[2]) done?.();
+    await catalog.putWorkflow(held);
+    await setPaused(worker, false);
+    await worker.jobs!.onAssignments([newLease(job, {lease_expires_at_ms: Date.now() + 120_000})]);
+    await worker.jobs!.idle();
+    // A test cannot stop the old worker for good: it may answer once more, also as paused.
+    expect(posts.at(-1), name).toMatchObject({status: 'succeeded'});
+    expect(posts.slice(0, -1).every(post => (post.run_result.error as {code?: string}).code === 'tasks_paused'), name).toBe(true);
+    expect(runWithStep, name).toHaveBeenCalledOnce();
+  }
+});
+
+it('a write that already ran is never answered as paused, or the server would hand it to another browser', async () => {
+  const {boot, job, posts} = await fixture(['external_write'], false);
+  const worker = boot();
+  await worker.jobs!.onAssignments([job]);
+  await worker.jobs!.idle();
+  await setPaused(worker, true);
+  await worker.jobs!.onAssignments([newLease(job, {lease_expires_at_ms: Date.now() + 120_000})]);
+  await worker.jobs!.idle();
+  expect(posts).toMatchObject([{status: 'succeeded'}, {status: 'failed', error: 'job_conflict'}]);
+  // Cut off while it ran, then paused: it may have written.
+  runWithStep.mockReset().mockImplementation(() => new Promise(() => {}));
+  const cut = await fixture(['external_write'], false);
+  const first = cut.boot();
+  await first.jobs!.onAssignments([cut.job]);
+  await vi.waitFor(() => expect(runWithStep).toHaveBeenCalledOnce());
+  await setPaused(first, true);
+  await vi.advanceTimersByTimeAsync(50_000);
+  await cut.boot().jobs!.recover();
+  expect(cut.posts.every(post => (post.run_result.error as {code?: string})?.code !== 'tasks_paused')).toBe(true);
+});
