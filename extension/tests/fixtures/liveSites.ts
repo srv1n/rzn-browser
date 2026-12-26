@@ -57,7 +57,7 @@ export function answerLiveSite(req: IncomingMessage, res: ServerResponse): boole
   const { pathname } = new URL(req.url || '/', 'https://site');
   if (req.headers.host === 'www.linkedin.com') return html(linkedinPage(pathname !== '/feed/' && pathname !== '/company/microsoft/'), LINKEDIN_POLICY);
   if (req.headers.host === 'x.com') {
-    if (Object.hasOwn(xPages, pathname)) return html(xPage(xPages[pathname]), X_POLICY);
+    if (pathname in xPages) return html(xPage(xPages[pathname]), X_POLICY);
     res.writeHead(200, { 'Content-Type': 'application/json' }).end(JSON.stringify(xBodies.get('https://x.com' + req.url) ?? { data: {} }));
     return true;
   }
