@@ -4,6 +4,7 @@ import fs from 'node:fs/promises';
 import http, { type RequestListener } from 'node:http';
 import type { AddressInfo } from 'node:net';
 import path from 'node:path';
+import { canonical } from './fixtures/fake-reddit-fleet';
 import { startNativeJobs, type CliOutcome } from './fixtures/nativeJobs';
 
 test.skip(process.env.RZN_E2E_NATIVE_JOBS !== '1', 'set RZN_E2E_NATIVE_JOBS=1 after building the native CLI and host');
@@ -149,36 +150,54 @@ test('large_result_spills_to_artifact and the hard limit fails without hanging',
   }
 });
 
-for (const pairing of ['current', 'older helper', 'older extension']) {
+for (const pairing of ['current', 'accounts', 'older helper', 'older extension']) {
   test('one sign-in: ' + pairing, async () => {
     test.skip(pairing === 'older helper' && !process.env.RZN_BASE_BROWSER_BIN);
     test.skip(pairing === 'older extension' && !process.env.RZN_BASE_EXTENSION);
-    test.setTimeout(210_000);
+    const mixed = pairing.startsWith('older');
+    test.setTimeout(240_000);
     const articleHtml = await fs.readFile(new URL('./fixtures/capture/article.html', import.meta.url));
     const fx = await startNativeJobs({
+      auditAccount: pairing === 'accounts',
       binary: pairing === 'older helper' ? process.env.RZN_BASE_BROWSER_BIN : undefined,
       bundle: pairing === 'older extension' ? process.env.RZN_BASE_EXTENSION : undefined,
     });
     const account = {device_id:'dev-browser', user_id:'owner', user_email:'owner@example.org', name:'Browser'};
-    let trades = 0, saves = 0, catalogs = 0;
+    const other = {device_id:'dev-other',user_id:'other',user_email:'second@example.org',name:'Other'};
+    const revision = manifest('account-sync', 'return {marker:"installed-revision"};');
+    const content_hash = digest(JSON.stringify(canonical(revision)));
+    const entry = {workflow_id:revision.id,content_hash,status:'active',system:revision.system};
+    let trades = 0, saves = 0, catalogs = 0, enrollments = 0, rejected = 0;
+    let reject = false;
+    const secrets = /fake-(access|refresh|device)/;
+    let exposed = false;
+    fx.context.on('console', msg => { if (secrets.test(msg.text())) exposed = true; });
     const fixture = await serve((req,res) => {
       const answer = (value:unknown) => res.writeHead(200,{'content-type':'application/json'}).end(JSON.stringify(value));
       const device = req.headers.authorization === 'Bearer fake-device';
       if (req.url === '/fixture') return sendPage(res);
-      if (req.url === '/article') return res.writeHead(200,{'content-type':'text/html'}).end(articleHtml);
+      if (req.url?.startsWith('/article')) return res.writeHead(200,{'content-type':'text/html'}).end(articleHtml);
       if (req.url === '/oauth/token') {
         trades++;
         return answer({access_token:'fake-access',refresh_token:'fake-refresh',expires_in:3600});
       }
       if (req.url === '/v1/fleet/enrollment-codes') return answer({code:'single'});
-      if (req.url === '/v1/fleet/enroll') return answer({...account,device_token:'fake-device'});
+      if (req.url === '/v1/fleet/enroll') return answer(++enrollments === 1
+        ? {...account,device_token:'fake-device'} : {...other,device_token:'fake-device2'});
+      if (req.url === '/v1/fleet/device/self' && req.headers.authorization === 'Bearer fake-device2')
+        return answer({...other,status:'active'});
+      if (req.url === '/v1/fleet/catalog' && req.headers.authorization === 'Bearer fake-device2')
+        return res.writeHead(403).end('fake-device2');
+      if (req.url === '/v1/fleet/workflows/'+encodeURIComponent(revision.id)+'/'+content_hash && device)
+        return answer({...entry,manifest:revision});
       if (req.url === '/v1/fleet/device/self' && device) return answer({...account,status:'active'});
       if (req.url === '/v1/fleet/catalog' && device) {
         catalogs++;
-        return answer({catalog_hash:'test',workflows:[]});
+        return answer({catalog_hash:'test',workflows:[entry]});
       }
       if (req.url === '/v1/fleet/poll' && device) return answer({device_status:'active',jobs:[],catalog_changed:false});
       if (req.url === '/api/indexes/reading/sources/main/items' && req.headers.authorization === 'Bearer fake-access') {
+        if (reject) { rejected++; return res.writeHead(401).end('fake-access'); }
         let body = '';
         req.on('data',chunk=>body+=chunk).on('end',()=>{
           if (JSON.parse(body).items?.length === 1) saves++;
@@ -203,10 +222,10 @@ for (const pairing of ['current', 'older helper', 'older extension']) {
         await tab.goto(fx.extensionOrigin+'manifest.json');
         const id = await tab.evaluate(async () => (await chrome.tabs.getCurrent())?.id);
         await tab.goto(url,{timeout:12000});
-        if (pairing !== 'current') await dashboard.bringToFront();
+        if (mixed) await dashboard.bringToFront();
         return id;
       };
-      if (pairing !== 'current') {
+      if (mixed) {
         const tabId = await openTab(fixture.url);
         expect(tabId).toBeDefined();
         await cli('supervisor','call','runtime.ensure_ready','--app-base',fx.appBase,'--params','{"whole_jobs":1}');
@@ -235,28 +254,114 @@ for (const pairing of ['current', 'older helper', 'older extension']) {
         return;
       }
       const legacy = ['account.json','fleet_config.json'].map(name=>path.join(fx.appBase,name));
-      for (const file of legacy) await fs.writeFile(file,'{}');
-      const signed = await call('account.sign_in',{server_url:server,code:'fixture',code_verifier:'fixture',redirect_uri:server});
+      await fs.writeFile(legacy[0],JSON.stringify({version:'rzn.account.session',server_url:server,refresh_token:'fake-refresh-old'}));
+      await fs.writeFile(legacy[1],JSON.stringify({version:'rzn.fleet.device_config',server_url:server,
+        user_id:'previous',user_email:'previous@example.org',browsers:{[browser_instance_id]:{device_id:'old',device_token:'fake-device-old'}}}));
+      const surfaces = async (ctx: typeof fx.context, identity: string) => {
+        for (const route of ['popup.html','dashboard.html#settings','dashboard.html#account']) {
+          const view = await ctx.newPage();
+          await view.goto(fx.extensionOrigin+route);
+          await expect(view.locator('body')).toContainText(identity,{timeout:20000});
+          expect(secrets.test(await view.content())).toBe(false);
+          await expect(view.locator('body')).not.toContainText('previous@example.org');
+          await view.close();
+        }
+      };
+      if (pairing === 'accounts') await surfaces(fx.context,'Sign in');
+      const login = {server_url:server,code:'fixture',code_verifier:'fixture',redirect_uri:server};
+      const signed = await call('account.sign_in',login);
       expect(signed.success).toBe(true);
       expect((await call('account.status')).result).toMatchObject({signed_in:true,sources:{cloud:false},helper_access:'ready'});
       expect(await cli('fleet','status')).toMatchObject({user_email:account.user_email,server_reachable:true,device_status:'active'});
+      if (pairing === 'accounts') await surfaces(fx.context,account.user_email);
       await expect.poll(()=>catalogs,{timeout:20000}).toBeGreaterThan(0);
+      const installed = path.join(fx.appBase,'workflows/fleet/loopback/account-sync.json');
+      if (pairing === 'accounts') await expect.poll(async()=>fs.readFile(installed,'utf8').then(JSON.parse,()=>null),{timeout:15000}).toEqual(revision);
       for (const file of legacy) await expect(fs.stat(file)).rejects.toMatchObject({code:'ENOENT'});
+      if (pairing === 'accounts') {
+        const id = await openTab(fixture.url);
+        const replies = await dashboard.evaluate(async tabId => (await chrome.scripting.executeScript({
+          target:{tabId}, world:'ISOLATED', func: async () => {
+            const answers = [];
+            for (const msg of [{cmd:'fleet_account',method:'account.status'},
+              {cmd:'supervisor_rpc',payload:{method:'fleet.account'}},
+              {cmd:'rzn_account_request',payload:{op:'status'}}]) {
+              answers.push(await chrome.runtime.sendMessage(msg).catch(()=>null));
+            }
+            return answers;
+          },
+        }))[0].result,id!);
+        expect(replies?.length).toBe(3);
+        expect(replies?.[0]?.success).toBe(false);
+        expect(replies?.some(r=>r?.success || r?.result)).toBe(false);
+        expect(secrets.test(JSON.stringify(replies))).toBe(false);
+        console.log('page isolation checked');
+        await dashboard.bringToFront();
+        const run = await fx.command(cliArgs(fx,revision.id,fixture.url));
+        expect(resultFromCli(run)).toMatchObject({status:'succeeded',output:{marker:'installed-revision'}});
+        console.log('updated workflow ran');
+        const second = await fx.extraProfile(true);
+        try {
+          const page = await second.newPage();
+          await page.goto(fx.extensionOrigin+'dashboard.html#account');
+          const loginHere = () => page.evaluate(params=>chrome.runtime.sendMessage({cmd:'fleet_account',method:'account.sign_in',params}),login);
+          expect((await loginHere()).success).toBe(true);
+          const rows = async () => (await cli('fleet','status')).browsers;
+          await expect.poll(rows,{timeout:30000}).toEqual(expect.arrayContaining([
+            expect.objectContaining({browser_instance_id,user_email:account.user_email,loop_state:expect.objectContaining({state:'catalog_sync'})}),
+            expect.objectContaining({user_email:other.user_email,device_id:other.device_id,loop_state:expect.objectContaining({state:'catalog_refused'})}),
+          ]));
+          console.log('both profiles checked');
+          expect((await call('account.sign_out')).success).toBe(true);
+          expect(await rows()).toEqual(expect.arrayContaining([
+            expect.objectContaining({browser_instance_id,enrolled:false}),
+            expect.objectContaining({user_email:other.user_email,server_reachable:true}),
+          ]));
+        } finally { await second.close(); }
+
+        const standalone = await fx.extraProfile(false);
+        try {
+          const page = await standalone.newPage();
+          await page.goto(fx.extensionOrigin+'dashboard.html#account');
+          await page.evaluate(params=>chrome.runtime.sendMessage({cmd:'fleet_account',method:'account.sign_in',params}),login);
+          const state = await page.evaluate(async () => chrome.runtime.sendMessage({cmd:'fleet_account',method:'account.status',params:{browser_instance_id:'offline'}}));
+          expect(state.result.helper_access).toBe('absent');
+          await surfaces(standalone,other.user_email);
+        } finally { await standalone.close(); }
+        expect(exposed).toBe(false);
+        await fx.assertPrivate();
+        console.log('audit done');
+        return;
+      }
       const settings = await dashboard.evaluate(()=>chrome.runtime.sendMessage({cmd:'supervisor_rpc',
         payload:{method:'settings.set',params:{patch:{capture_sites:['127.0.0.1'],capture_index:'reading',capture_source:'main'}}}}));
       expect(settings.result?.capture_sites).toEqual(['127.0.0.1']);
       await dashboard.reload();
       await expect(dashboard.locator('main')).toContainText(account.user_email);
       await expect(dashboard.getByRole('button',{name:'Take workflows',exact:true})).toBeVisible();
+      console.log('capture enabled');
       const id = await openTab(server+'/article');
+      console.log('article open');
       expect(id).toBeDefined();
       await expect.poll(async()=>{
         await cli('supervisor','call','capture.flush','--app-base',fx.appBase);
         return saves;
       },{timeout:75000}).toBe(1);
       expect(trades).toBe(1);
+      console.log('article saved');
+      reject = true;
+      await openTab(server+'/article2');
+      const flush = () => cli('supervisor','call','capture.flush','--app-base',fx.appBase);
+      await expect.poll(async()=>{ await flush(); return rejected; },{timeout:45000}).toBeGreaterThanOrEqual(2);
       expect((await call('account.sign_out')).success).toBe(true);
       expect((await cli('fleet','status')).enrolled).toBe(false);
+      reject = false;
+      expect((await call('account.sign_in',login)).success).toBe(true);
+      await flush();
+      expect(saves).toBe(1);
+      const log = await fs.readFile(path.join(fx.appBase,'capture/activity.jsonl'),'utf8');
+      expect(log).toContain('batch_held');
+      expect(secrets.test(log)).toBe(false);
     } finally {
       await fixture.close();
       await fx.close();

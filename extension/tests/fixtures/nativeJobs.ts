@@ -87,11 +87,12 @@ type NativeJobsOptions = {
   bundle?: string;
   binary?: string;
   nativeHost?: string;
+  auditAccount?: boolean;
   loopbackHttps?: { host: string | readonly string[]; port: number };
 };
 
 // Keep sockets under /tmp: macOS Unix socket names have a short byte limit.
-export async function startNativeJobs({ normalBackgroundScheduling = false, loopbackHttps, bundle: browserBundle = defaultBundle, binary, nativeHost }: NativeJobsOptions = {}) {
+export async function startNativeJobs({ auditAccount = false, normalBackgroundScheduling = false, loopbackHttps, bundle: browserBundle = defaultBundle, binary, nativeHost }: NativeJobsOptions = {}) {
   const loopbackHosts = typeof loopbackHttps?.host === 'string' ? [loopbackHttps.host] : loopbackHttps?.host ?? [];
   if (loopbackHttps && (
     !Number.isInteger(loopbackHttps.port) || loopbackHttps.port < 1 || loopbackHttps.port > 65535 ||
@@ -108,6 +109,8 @@ export async function startNativeJobs({ normalBackgroundScheduling = false, loop
   const dir = await fs.mkdtemp('/tmp/rzn-job-');
   const env = isolatedEnvironment(dir);
   const appBase = env.RZN_APP_BASE_DIR!;
+  if (auditAccount) env.RZN_RUNTIME_DIR = appBase;
+  let leaked = false;
   const profileDir = path.join(dir, 'profile');
   const socketPath = path.join(appBase, 'run/rzn-supervisor.sock');
   const tokenPath = path.join(appBase, 'secure/rzn-supervisor-token');
@@ -123,6 +126,16 @@ export async function startNativeJobs({ normalBackgroundScheduling = false, loop
     });
     let stdout = '';
     let stderr = '';
+    if (auditAccount) {
+      for (const stream of [child.stdout, child.stderr]) {
+        let tail = '';
+        stream.on('data', chunk => {
+          tail += chunk;
+          if (/fake-(access|device|refresh)/.test(tail)) leaked = true;
+          tail = tail.slice(-32);
+        });
+      }
+    }
     child.stdout.setEncoding('utf8');
     child.stderr.setEncoding('utf8');
     child.stdout.on('data', value => { stdout = keepLogTail ? (stdout + value).slice(-8192) : stdout + value; });
@@ -203,8 +216,18 @@ export async function startNativeJobs({ normalBackgroundScheduling = false, loop
   async function startBrowser() {
     if (browser || !supervisor) throw Error('Browser launch requires one running fixture supervisor and no browser');
     await fs.rm(marker, {force: true});
-    const context = await chromium.launchPersistentContext(profileDir, {
-      channel: 'chromium', headless: true, env, deviceScaleFactor: 1,
+    const context = await launch(profileDir);
+    try {
+      return browser = await registerBrowser(context);
+    } catch (error) {
+      await context.close();
+      throw error;
+    }
+  }
+
+  function launch(profile: string, envForProfile = env) {
+    return chromium.launchPersistentContext(profile, {
+      channel: 'chromium', headless: true, env: envForProfile, deviceScaleFactor: 1,
       ignoreDefaultArgs: ['--disable-extensions', ...(normalBackgroundScheduling ? [
         '--disable-background-timer-throttling', '--disable-backgrounding-occluded-windows', '--disable-renderer-backgrounding',
       ] : [])],
@@ -216,12 +239,13 @@ export async function startNativeJobs({ normalBackgroundScheduling = false, loop
         '--disable-background-networking', '--disable-component-update', '--disable-sync',
       ],
     });
-    try {
-      return browser = await registerBrowser(context);
-    } catch (error) {
-      await context.close();
-      throw error;
-    }
+  }
+
+  async function extraProfile(connected: boolean) {
+    const profile = path.join(dir, connected ? 'second' : 'standalone');
+    if (connected) await fs.cp(path.join(profileDir,'NativeMessagingHosts'),path.join(profile,'NativeMessagingHosts'),{recursive:true});
+    const context = await launch(profile, connected ? env : isolatedEnvironment(profile));
+    return context;
   }
 
   async function refreshBrowser(afterBridge = browser?.target.bridge_id, reselect?: number) {
@@ -263,11 +287,26 @@ export async function startNativeJobs({ normalBackgroundScheduling = false, loop
     const localHost = path.join(dir, 'rzn-native-host');
     await fs.copyFile(host, localHost);
     await fs.chmod(localHost, 0o700);
+    // Forward native frames in both directions, recording only boolean markers.
+    const audit = path.join(dir, 'audit');
+    if (auditAccount) await fs.writeFile(audit, `#!/usr/bin/perl
+use strict;
+$|=1;
+my $tail = "";
+while (sysread(STDIN, my $buf, 65536)) {
+  my $data = $tail . $buf;
+  if ($data =~ /fake-(access|refresh|device)/) { open(my $fh, ">", "$0.leak") or die; }
+  if ($data =~ /rzn_account_request/) { open(my $fh, ">", "$0.seen") or die; }
+  $tail = substr($data, -32);
+  print $buf;
+}
+`, {mode:0o700});
+    const hostCommand = `${quote(localHost)} "$@" --socket ${quote(socketPath)} --token ${quote(tokenPath)}`;
     await fs.writeFile(launcher, [
       '#!/bin/sh',
       `export HOME=${quote(env.HOME!)} RZN_APP_BASE_DIR=${quote(appBase)}`,
       `echo started >> ${quote(marker)}`,
-      `exec ${quote(localHost)} "$@" --socket ${quote(socketPath)} --token ${quote(tokenPath)}`,
+      auditAccount ? `${quote(audit)} | ${hostCommand} | ${quote(audit)}` : `exec ${hostCommand}`,
     ].join('\n') + '\n', {mode: 0o700});
     for (const base of [profileDir, chromiumHome]) {
       const hosts = path.join(base, 'NativeMessagingHosts');
@@ -281,6 +320,13 @@ export async function startNativeJobs({ normalBackgroundScheduling = false, loop
     await startBrowser();
     const current = () => { if (!browser) throw Error('The fixture browser is stopped'); return browser; };
     return {dir, appBase, env, socketPath, tokenPath, profileDir, extensionOrigin, command, startCli,
+      extraProfile, async assertPrivate() {
+        expect(leaked).toBe(false);
+        const log = await fs.readFile(path.join(appBase,'logs/native-host.log'),'utf8');
+        expect(/fake-(access|refresh|device)/.test(log)).toBe(false);
+        expect(await fs.stat(audit + '.seen')).toBeTruthy();
+        await expect(fs.stat(audit + '.leak')).rejects.toMatchObject({code:'ENOENT'});
+      },
       writeManifest, startBrowser, refreshBrowser, stopBrowser, startSupervisor, stopSupervisor, close,
       get context() { return current().context; }, get worker() { return current().worker; }, get target() { return current().target; }};
   } catch (error) {
