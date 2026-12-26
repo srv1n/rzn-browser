@@ -241,7 +241,8 @@ impl FleetApi for ExtensionDevice {
 }
 
 fn start_browser_loop(browser: &str, device: &str) {
-    let base = default_app_base_dir();
+    let Some(state) = supervisor() else { return };
+    let base = state.app_base().to_owned();
     let dir = base
         .join(BROWSERS_DIRNAME)
         .join(result_filename(device).trim_end_matches(".json"));
@@ -293,16 +294,11 @@ fn start_browser_loop(browser: &str, device: &str) {
 pub(crate) async fn fleet_rpc(method: &str, params: &Value) -> Result<Value> {
     match method {
         "fleet.status" => Ok(fleet_status_rpc(params)),
-        "fleet.disable" => {
-            stop_fleet_loop("disabled via fleet.disable");
-            Ok(json!({ "ok": true }))
-        }
+        "fleet.disable" => crate::fleet_cli::unenroll_from_rpc(),
         "fleet.start" => Ok(json!({"ok": true, "loop_started": restart_fleet_loop().await})),
-        "fleet.send_queued" => {
-            let _guard = CATALOG_LOCK.lock().await;
-            Ok(json!(
-                crate::fleet_cli::repair::send_queued(&default_app_base_dir()).await
-            ))
+        "fleet.propose" => {
+            let state = supervisor().ok_or_else(|| anyhow!("helper unavailable"))?;
+            crate::fleet_cli::repair::submit(state.app_base(), params).await
         }
         "fleet.account" => Ok(extension_status(browser_param(params), true).await),
         "fleet.enroll" => Err(anyhow!("Sign in on the RZN extension Account page")),

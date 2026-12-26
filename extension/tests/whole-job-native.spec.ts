@@ -155,6 +155,7 @@ test('one sign-in: popup starts OAuth, offers workflows and forgets a removed br
   const fx = await startNativeJobs({});
   const email = 'casey@example.org';
   let removed = false;
+  const claims:number[] = [];
   const fixture = await serve((req,res) => {
     const url = new URL(req.url!, 'http://localhost');
     const answer = (data:unknown) => res.writeHead(200,{'content-type':'application/json'}).end(JSON.stringify(data));
@@ -169,7 +170,14 @@ test('one sign-in: popup starts OAuth, offers workflows and forgets a removed br
     if (req.url === '/v1/fleet/enroll') return answer({user_email:email,user_id:'casey',device_id:'dev-casey',device_token:'fake-device'});
     if (req.url === '/v1/fleet/device/email-alerts') return answer({enabled:false});
     if (req.url === '/v1/fleet/catalog') return answer({catalog_hash:'test',workflows:[]});
-    if (req.url === '/v1/fleet/poll') return answer({device_status:removed?'revoked':'active',jobs:[],catalog_changed:false});
+    if (req.url === '/v1/fleet/poll') {
+      let body = '';
+      req.on('data',chunk=>body+=chunk).on('end',()=>{
+        claims.push(JSON.parse(body).max_jobs);
+        answer({device_status:removed?'revoked':'active',jobs:[],catalog_changed:false});
+      });
+      return;
+    }
     res.writeHead(404).end();
   });
   try {
@@ -210,6 +218,7 @@ test('one sign-in: popup starts OAuth, offers workflows and forgets a removed br
     panel = await popup();
     await expect(panel.locator('.who')).toHaveText(email);
     await expect(panel.locator('#take-workflows')).toBeInViewport();
+    expect(claims[0]).toBe(0);
     await pictures('signed-in');
     await panel.locator('#take-workflows').click();
     await expect(panel.locator('#take-workflows')).toHaveCount(0);
@@ -261,6 +270,7 @@ for (const pairing of ['current', 'accounts', 'older helper', 'older extension']
     const entry = {workflow_id:revision.id,content_hash,status:'active',system:revision.system};
     let trades = 0, saves = 0, catalogs = 0, enrollments = 0, rejected = 0;
     let reject = false;
+    let proposals = 0;
     const secrets = /fake-(access|refresh|device)/;
     let exposed = false;
     fx.context.on('console', msg => { if (secrets.test(msg.text())) exposed = true; });
@@ -272,6 +282,10 @@ for (const pairing of ['current', 'accounts', 'older helper', 'older extension']
       if (req.url === '/oauth/token') {
         trades++;
         return answer({access_token:'fake-access',refresh_token:'fake-refresh',expires_in:3600});
+      }
+      if (req.url === '/v1/fleet/candidates') {
+        proposals++;
+        return answer({candidate_id:'ack1',content_hash, deduped:false});
       }
       if (req.url === '/v1/fleet/enrollment-codes') return answer({code:'single'});
       if (req.url === '/v1/fleet/enroll') return answer(++enrollments === 1
@@ -429,10 +443,20 @@ for (const pairing of ['current', 'accounts', 'older helper', 'older extension']
         await fx.assertPrivate();
         return;
       }
-      for (const file of legacy) await expect(fs.stat(file)).rejects.toMatchObject({code:'ENOENT'});
+      for (const file of legacy) {
+        await expect(fs.stat(file)).rejects.toMatchObject({code:'ENOENT'});
+        await fs.writeFile(file, 'unrelated operator data');
+      }
+      await cli('fleet','status');
+      for (const file of legacy) expect(await fs.readFile(file,'utf8')).toBe('unrelated operator data');
       const settings = await dashboard.evaluate(()=>chrome.runtime.sendMessage({cmd:'supervisor_rpc',
         payload:{method:'settings.set',params:{patch:{capture_sites:['127.0.0.1'],capture_index:'reading',capture_source:'main'}}}}));
       expect(settings.result?.capture_sites).toEqual(['127.0.0.1']);
+      const proposal = {owner:{server_url:server,browser_instance_id,device_id:account.device_id},
+        candidate:{workflow_id:revision.id,manifest:revision,reason:'fixture'}};
+      const propose = () => fx.command(['supervisor','call','fleet.propose','--app-base',fx.appBase,'--params',JSON.stringify(proposal),'--json']);
+      expect((await propose()).stdout).toContain('ack1');
+      expect(proposals).toBe(1);
       await dashboard.reload();
       await expect(dashboard.locator('main')).toContainText(account.user_email);
       await expect(dashboard.getByRole('button',{name:'Take workflows',exact:true})).toBeVisible();
@@ -453,6 +477,8 @@ for (const pairing of ['current', 'accounts', 'older helper', 'older extension']
       expect((await call('account.sign_in',login)).success).toBe(true);
       await flush();
       expect(saves).toBe(1);
+      expect((await propose()).code).not.toBe(0);
+      expect(proposals).toBe(1);
       const log = await fs.readFile(path.join(fx.appBase,'capture/activity.jsonl'),'utf8');
       expect(log).toContain('batch_held');
       expect(log).toContain('browser enrollment ended');

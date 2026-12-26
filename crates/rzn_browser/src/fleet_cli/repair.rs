@@ -233,8 +233,8 @@ where
 {
     let mut proposals = Proposals::load(path);
     let mut errors = Vec::new();
-    let mut changed = false;
-    for entry in proposals.entries.iter_mut() {
+    for index in 0..proposals.entries.len() {
+        let entry = &mut proposals.entries[index];
         let Some(candidate) = entry.pending.clone() else {
             continue;
         };
@@ -249,14 +249,12 @@ where
             Ok(ack) => {
                 entry.candidate_id = Some(ack.candidate_id);
                 entry.pending = None;
-                changed = true;
+                if let Err(err) = proposals.save(path) {
+                    errors.push(format!("save {}: {err}", path.display()));
+                    break;
+                }
             }
             Err(err) => errors.push(format!("{}: {err}", entry.workflow_id)),
-        }
-    }
-    if changed {
-        if let Err(err) = proposals.save(path) {
-            errors.push(format!("save {}: {err}", path.display()));
         }
     }
     errors
@@ -376,8 +374,6 @@ pub(crate) async fn run_propose(workflow_id: &str, reason: &str) -> Result<()> {
         eprintln!("warning: {workflow_id} has no local run; the candidate carries none");
     }
     let candidate = build_candidate(&fork, reason, run)?;
-    let path = rzn_core::runtime_paths::default_app_base_dir().join(PROPOSALS_FILENAME);
-    let mut proposals = Proposals::load(&path);
     let jobs = super::probe_jobs().await;
     let [browser] = jobs.browsers.as_slice() else {
         bail!("connect exactly one signed-in browser to propose a repair");
@@ -392,28 +388,73 @@ pub(crate) async fn run_propose(workflow_id: &str, reason: &str) -> Result<()> {
         bail!("sign in with the current extension to propose a repair");
     }
     let owner: Owner = serde_json::from_value(account).context("missing repair account")?;
-    proposals.queue(candidate, fork.hash.clone(), owner);
-    proposals
-        .save(&path)
-        .with_context(|| format!("save {}", path.display()))?;
-    let errors = crate::supervisor::call(
+    let reply = crate::supervisor::call(
         crate::supervisor::SupervisorConfig { app_base: None },
-        "fleet.send_queued",
-        serde_json::json!({}),
+        "fleet.propose",
+        serde_json::json!({"owner":owner,"candidate":candidate}),
     )
-    .await
-    .ok()
-    .and_then(|v| serde_json::from_value::<Vec<String>>(v).ok())
-    .unwrap_or_else(|| vec!["helper unavailable".into()]);
-    let proposals = Proposals::load(&path);
-    match proposals.status_of(&fork) {
-        Some(status) if errors.is_empty() => println!("{workflow_id}: {status}"),
-        _ => println!(
-            "{workflow_id}: queued ({}); the supervisor sends it with its next catalog read",
-            errors.join("; ")
-        ),
-    }
+    .await?;
+    println!(
+        "{workflow_id}: {}",
+        reply.as_str().context("missing proposal status")?
+    );
     Ok(())
+}
+
+// Only the supervisor enters this path, under the same lock as catalog delivery and tidy.
+pub(crate) async fn submit(app_base: &Path, params: &Value) -> Result<Value> {
+    let owner: Owner = serde_json::from_value(params["owner"].clone())?;
+    let candidate: FleetRepairCandidate = serde_json::from_value(params["candidate"].clone())?;
+    let current =
+        crate::supervisor_fleet::extension_status(Some(&owner.browser_instance_id), false).await;
+    if current["signed_in"] != true || serde_json::from_value::<Owner>(current)? != owner {
+        bail!("browser account changed; propose the repair again");
+    }
+    enqueue(app_base, owner, candidate, crate::supervisor_fleet::propose).await
+}
+
+async fn enqueue<F, Fut>(
+    app_base: &Path,
+    owner: Owner,
+    candidate: FleetRepairCandidate,
+    post: F,
+) -> Result<Value>
+where
+    F: FnOnce(Owner, FleetRepairCandidate) -> Fut,
+    Fut: Future<Output = Result<Value>>,
+{
+    let _guard = crate::supervisor_fleet::CATALOG_LOCK.lock().await;
+    let path = app_base.join(PROPOSALS_FILENAME);
+    let mut proposals = Proposals::load(&path);
+    // The server deduplicates this workflow by canonical manifest hash within the tenant.
+    let hash = manifest_content_hash(&candidate.manifest);
+    proposals.queue(candidate.clone(), hash, owner.clone());
+    if proposals
+        .entries
+        .iter()
+        .filter(|p| p.pending.is_some())
+        .count()
+        > 100
+    {
+        bail!("repair queue full; reconnect the original browser before proposing more repairs");
+    }
+    proposals.save(&path)?;
+    let result = post(owner, candidate)
+        .await
+        .and_then(|v| Ok(serde_json::from_value::<FleetRepairCandidateAck>(v)?));
+    let Ok(ack) = result else {
+        return Ok(Value::from(
+            "proposal queued; sent with the next catalog read",
+        ));
+    };
+    let entry = proposals.entries.last_mut().expect("just queued");
+    entry.pending = None;
+    entry.candidate_id = Some(ack.candidate_id.clone());
+    proposals.save(&path)?;
+    Ok(Value::from(format!(
+        "proposed as candidate {}",
+        ack.candidate_id
+    )))
 }
 
 // ---------------------------------------------------------------------------
@@ -520,16 +561,17 @@ pub(crate) fn tidy_after_pull(dirs: &Dirs, app_base: &Path) {
     }
 }
 
-/// `rzn-browser fleet forks`: tidy, then print each remaining shadowing fork with its diff.
+/// `rzn-browser fleet forks`: read only; print each remaining shadowing fork with its diff.
 pub(crate) fn run_forks(json: bool) -> Result<()> {
     let app_base = rzn_core::runtime_paths::default_app_base_dir();
     let proposals_path = app_base.join(PROPOSALS_FILENAME);
-    let report = tidy(
-        &Dirs::installed(),
-        &app_base.join(HELD_CATALOG_FILENAME),
-        &proposals_path,
-        now_ms(),
-    );
+    let report = Tidy {
+        kept: forks(&Dirs::installed())
+            .into_iter()
+            .filter(|f| f.base.is_some())
+            .collect(),
+        ..Tidy::default()
+    };
     let proposals = Proposals::load(&proposals_path);
     if json {
         let value = serde_json::json!({
@@ -694,6 +736,57 @@ mod tests {
         let kept: Vec<&str> = second.kept.iter().map(|f| f.workflow_id.as_str()).collect();
         assert_eq!(kept, ["s/other"]);
         assert!(d.user.join("s/mine.json").is_file());
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[tokio::test]
+    async fn enqueue_waits_for_delivery_and_each_ack_survives_interruption() {
+        let root = temp("overlap");
+        let path = root.join(PROPOSALS_FILENAME);
+        let owner = Owner {
+            server_url: "https://one.example".into(),
+            browser_instance_id: "a".into(),
+            device_id: "d".into(),
+        };
+        let candidate = |id: &str| FleetRepairCandidate {
+            workflow_id: id.into(),
+            manifest: smoke(id, "1"),
+            reason: "fix".into(),
+            base_hash: None,
+            last_run: None,
+        };
+        let mut queue = Proposals::default();
+        for id in ["s/a", "s/b"] {
+            queue.queue(candidate(id), id.into(), owner.clone());
+        }
+        queue.save(&path).unwrap();
+        let guard = crate::supervisor_fleet::CATALOG_LOCK.lock().await;
+        let pending = enqueue(&root, owner, candidate("s/c"), |_, _| async {
+            bail!("offline")
+        });
+        tokio::pin!(pending);
+        let delivery = send_pending(&path, |_, c| async move {
+            if c.workflow_id == "s/b" {
+                std::future::pending::<()>().await;
+            }
+            Ok(FleetRepairCandidateAck {
+                candidate_id: "ack".into(),
+                content_hash: "h".into(),
+                deduped: false,
+            })
+        });
+        tokio::select! {
+            biased;
+            _ = delivery => panic!("second delivery should be pending"),
+            _ = &mut pending => panic!("enqueue raced the catalog writer"),
+            _ = tokio::task::yield_now() => {}
+        }
+        drop(guard);
+        pending.await.unwrap();
+        let saved = Proposals::load(&path);
+        assert_eq!(saved.entries.len(), 3);
+        assert_eq!(saved.entries[0].candidate_id.as_deref(), Some("ack"));
+        assert!(saved.entries[1..].iter().all(|p| p.pending.is_some()));
         let _ = fs::remove_dir_all(root);
     }
 

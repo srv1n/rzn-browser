@@ -19,7 +19,7 @@ use rzn_contracts::fleet::{
     error_codes, FleetCatalog, FleetJobTerminalStatus, FleetResultAck, FleetResultPost,
 };
 use rzn_contracts::workflow::{RunError, RunResult, RunStatus, RUN_RESULT_CONTRACT};
-use rzn_core::runtime_paths::{default_app_base_dir, env_trimmed};
+use rzn_core::runtime_paths::env_trimmed;
 
 use crate::fleet_catalog::{self, HeldCatalog, HELD_CATALOG_FILENAME};
 use crate::supervisor::SupervisorState;
@@ -63,7 +63,7 @@ pub(crate) use browsers::{
 };
 
 /// One catalog per machine: the browsers' loops sync it one at a time.
-static CATALOG_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+pub(crate) static CATALOG_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
 /// Run the loop on its own task and watch it: a panic flips the published
 /// status to `crashed` instead of leaving it stale. The daily manifest-cache GC
