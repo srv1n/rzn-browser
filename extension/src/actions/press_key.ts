@@ -1,4 +1,5 @@
 import { getActiveBrowserTabId } from '../browserTabs';
+import { attachDebugger } from '../cdp/attach';
 import { actionSuccess } from './actionResult';
 
 /**
@@ -72,7 +73,7 @@ export class PressKeyAction {
     this.ownsDebuggerAttachment = false;
     
     try {
-      await chrome.debugger.attach(this.debugger, '1.3');
+      await attachDebugger(tabId);
       this.ownsDebuggerAttachment = true;
       console.log(`[PressKeyAction] Debugger attached to tab ${tabId}`);
     } catch (error: any) {

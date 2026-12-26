@@ -2,6 +2,7 @@
 // and endless lists stay empty. Emulated focus makes Chrome treat this one tab as shown, without
 // selecting it or moving the window. It lasts as long as the debugger stays attached.
 import { workTabPolicies } from 'virtual:rzn-work-tab-policies';
+import { attachDebugger } from '../cdp/attach';
 import { frameRouter } from '../cdp/frameRouter';
 
 const held = new Set<number>();
@@ -24,7 +25,7 @@ export async function keepRendered(tabId: number): Promise<void> {
   held.add(tabId);
   frameRouter.holdAttachment(tabId);
   try {
-    await chrome.debugger.attach({ tabId }, '1.3');
+    await attachDebugger(tabId);
     await chrome.debugger.sendCommand({ tabId }, 'Emulation.setFocusEmulationEnabled', { enabled: true });
   } catch (error) {
     // The job can still read what an undrawn tab loads.
