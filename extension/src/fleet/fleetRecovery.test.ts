@@ -1,6 +1,7 @@
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import type { RunOptions } from '../runner';
 import { createFleetBoot } from './boot';
+import { CHECK_IN_ALARM, STATE_KEY } from './client';
 import { MemoryCatalogStorage, MemoryKeyValueStore, manifestContentHash } from './catalog';
 import type { FleetResultPost, JobRunResult, JsonObject } from './contract';
 import { fixtureRecipientBinding, JOB_RECORD_KEY, PENDING_RESULTS_KEY } from './jobs';
@@ -37,11 +38,13 @@ async function fixture(sideEffects?: string[], single_delivery = true) {
   const owner = 'fleet:' + await fixtureRecipientBinding(server, 'first');
   const posts: FleetResultPost[] = [];
   let response = 200;
+  let device: string | undefined = 'd';
+  const forgetDevice = vi.fn(async (id: string) => { if (device !== id) return false; device = undefined; return true; });
   const boot = (token = 'first') => createFleetBoot({
     session, kv, catalog, extensionVersion: 'test', localJobs: true,
     account: {
-      getDeviceToken: async () => ({server_url: server, device_token: token, device_id: 'd', poll_interval_seconds: 30}),
-      forgetDevice: async () => undefined, handleMessage: async () => ({success: true}),
+      getDeviceToken: async () => device ? {server_url: server, device_token: token, device_id: device, poll_interval_seconds: 30} : null,
+      forgetDevice, handleMessage: async () => ({success: true}),
     },
     fetch: async (url, init) => {
       expect(String(url)).toBe(server + '/v1/fleet/jobs/cloud/result');
@@ -49,8 +52,9 @@ async function fixture(sideEffects?: string[], single_delivery = true) {
       return Response.json({}, {status: response});
     },
     jobDispatch: vi.fn(),
+    alarms: {get: async () => ({}), create: () => undefined, clear: () => undefined},
   });
-  return {session, catalog, job, owner, posts, boot, respond: (status: number) => {response = status;}};
+  return {session, kv, forgetDevice, endSession: () => { device = undefined; }, catalog, job, owner, posts, boot, respond: (status: number) => {response = status;}};
 }
 
 async function waiting(ahead: Promise<unknown> = new Promise(() => {})) {
@@ -232,5 +236,25 @@ it('a write, a single delivery, a read that succeeded and the same lease do not 
     runWithStep.mockReset().mockResolvedValue(success);
     await handedOutAgain(...args);
     expect(runWithStep, JSON.stringify(args)).toHaveBeenCalledOnce();
+  }
+});
+
+/** What the check-in saves when the server removed this browser (`client.ts`). */
+const removed = {status: 'stopped_revoked', reason: 'device revoked', failures: 0, nextAttemptMs: 0, revokedDevice: {id: 'd', origin: server}};
+
+it('a browser the server removed starts no waiting job when the worker died before the removal was processed', async () => {
+  for (const wake of ['start', 'alarm'] as const) {
+    const {kv, boot, posts, job, owner, forgetDevice} = await waiting();
+    await kv.set(STATE_KEY, removed);
+    const next = boot();
+    if (wake === 'start') await next.start();
+    else await next.handleAlarm({name: CHECK_IN_ALARM});
+    await next.jobs!.idle();
+    expect(runWithStep, wake).not.toHaveBeenCalled();
+    expect(forgetDevice, wake).toHaveBeenCalledWith('d', server);
+    expect(next.queue!.status(owner, job.job_id), wake).toMatchObject({status: 'cancelled'});
+    expect(await kv.get('sources.cloud'), wake).toBe(false);
+    expect(posts, wake).toEqual([]);
+    expect(next.jobsState().taking, wake).toBe(false);
   }
 });

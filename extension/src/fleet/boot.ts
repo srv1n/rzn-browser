@@ -383,7 +383,12 @@ export function createFleetBoot(deps: FleetBootDeps): FleetBoot {
   // An alarm that wakes the worker can arrive while start() is awaiting storage.
   // Complete orphan recovery before a new poll can replace the active record.
   let recovery: Promise<void> | undefined;
-  const recoverJobs = () => recovery ??= jobs?.recover() ?? Promise.resolve();
+  const recoverJobs = () => recovery ??= (async () => {
+    // The last worker may have died after the server removed this browser and before it dropped the jobs.
+    const state = await client.getState();
+    if (state.status === 'stopped_revoked') await settle(state).catch(() => console.warn('[fleet] removal not finished'));
+    await jobs?.recover();
+  })();
   const client: FleetClient = createFleetClient({
     serverUrl,
     getDeviceToken,
