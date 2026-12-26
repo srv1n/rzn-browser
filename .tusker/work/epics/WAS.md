@@ -14,8 +14,8 @@ next_task_number: 1
 next_gate_number: 1
 next_decision_number: 1
 created_at: "2026-12-12T11:21:57Z"
-updated_at: "2026-12-17T04:03:10Z"
-state_rev: "sha256:c8592077b034ba36733df6c45c97956b471a87b86a29eee1262dee3f4663a3ee"
+updated_at: "2026-12-26T12:51:55Z"
+state_rev: "sha256:1c78b7f07433eab8aeb430ca8f667fb5ea0173dffb979289a11bb325d15705c3"
 capsule:
   skip_when: "Skip when you need a specific task contract, proof row, gate, or attempt."
   use_when: "Use to triage this workstream's scope, active tasks, and durable direction."
@@ -69,6 +69,10 @@ TBD.
 | [[WAS-T-0043]] | ready | agent | Implement the contract, commit, then run tusker done. |
 | [[WAS-T-0044]] | ready | blocked_dependency | Wait for dependency WAS-T-0043 to reach done. |
 | [[WAS-T-0046]] | ready | human:sarav | Accept, waive, or return rework for WAS-G-0005. |
+| [[WAS-T-0050]] | ready | agent | Implement the contract, commit, then run tusker done. |
+| [[WAS-T-0051]] | ready | agent | Implement the contract, commit, then run tusker done. |
+| [[WAS-T-0052]] | ready | agent | Implement the contract, commit, then run tusker done. |
+| [[WAS-T-0053]] | ready | agent | Implement the contract, commit, then run tusker done. |
 
 ## Recently completed
 
@@ -93,3 +97,4 @@ TBD.
 | [[WAS-T-0047]] |  | 2026-12-15T07:20:47Z |
 | [[WAS-T-0048]] |  | 2026-12-15T06:09:55Z |
 | [[WAS-T-0049]] |  | 2026-12-15T06:06:45Z |
+| [[WAS-T-0054]] |  | 2026-12-26T12:51:55Z |

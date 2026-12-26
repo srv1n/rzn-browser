@@ -7,5 +7,9 @@
 | Task | Priority | Next action |
 |---|---|---|
 | [[WAS-T-0043]] | p0 | Implement the contract, commit, then run tusker done. |
+| [[WAS-T-0050]] | p1 | Implement the contract, commit, then run tusker done. |
+| [[WAS-T-0051]] | p1 | Implement the contract, commit, then run tusker done. |
+| [[WAS-T-0052]] | p0 | Implement the contract, commit, then run tusker done. |
+| [[WAS-T-0053]] | p1 | Implement the contract, commit, then run tusker done. |
 
 <!-- tusker:generated:end -->
