@@ -379,6 +379,11 @@ impl Capture {
         for item in items {
             let full = {
                 let mut queue = lock(&self.batch);
+                // Supersede even sealed retries, but never another enrollment's page.
+                for batch in queue.iter_mut().filter(|b| &b.owner == owner) {
+                    batch.items.retain(|old| old.get("key") != item.get("key"));
+                }
+                queue.retain(|b| !b.items.is_empty());
                 let index = queue
                     .iter()
                     .rposition(|b| &b.owner == owner && !b.sealed)
@@ -395,7 +400,6 @@ impl Capture {
                         queue.len() - 1
                     });
                 let batch = &mut queue[index];
-                batch.items.retain(|old| old.get("key") != item.get("key"));
                 batch.items.push(item);
                 let full = batch.items.len() == BATCH_MAX_ITEMS;
                 if full {
@@ -423,7 +427,7 @@ impl Capture {
             .map(|b| b.id)
             .collect();
         for id in due {
-            let batch = {
+            let mut batch = {
                 let mut queue = lock(&self.batch);
                 let Some(i) = queue.iter().position(|b| b.id == id) else {
                     continue;
@@ -449,6 +453,16 @@ impl Capture {
                 Err(_) => {
                     self.log(json!({"event":"batch_held","to":place,"items":n}));
                     let mut queue = lock(&self.batch);
+                    // A newer read may have arrived while this push was in flight.
+                    batch.items.retain(|old| {
+                        !queue.iter().any(|b| {
+                            b.owner == batch.owner
+                                && b.items.iter().any(|new| new.get("key") == old.get("key"))
+                        })
+                    });
+                    if batch.items.is_empty() {
+                        continue;
+                    }
                     let pos = queue.partition_point(|b| b.id < id);
                     queue.insert(
                         pos,

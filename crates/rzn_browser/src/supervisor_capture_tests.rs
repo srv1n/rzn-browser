@@ -139,7 +139,7 @@ async fn a_failed_push_is_never_merged_with_the_next_batch() {
     capture
         .offer(
             &Owner::default(),
-            vec![page_item(1), page_item(2)],
+            vec![page_item(3), page_item(2)],
             BATCH_MAX_AGE_MS + 1,
         )
         .await;
@@ -156,6 +156,24 @@ async fn a_failed_push_is_never_merged_with_the_next_batch() {
     assert_eq!(batches[1].len(), 2);
     assert!(activity(&dir).iter().any(|e| e["event"] == "batch_held"));
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn newer_page_supersedes_a_sealed_retry_before_the_next_flush() {
+    let dir = base();
+    let door = Arc::new(CountingDoor::default());
+    let capture = Capture::with_door(&dir, door.clone(), signed_in());
+    let owner = Owner::default();
+    door.fail.store(true, Ordering::SeqCst);
+    capture.offer(&owner, vec![page_item(0)], 0).await;
+    capture.tick(0, true).await;
+    let mut pages: Vec<_> = (0..25).map(page_item).collect();
+    pages[0]["revision"] = json!(2);
+    capture.offer(&owner, pages, 1).await;
+    assert_eq!(lock(&door.batches)[0][0]["revision"], 2);
+    assert_eq!(capture.tick(2, true).await, 0);
+    assert_eq!(capture.lost(), 0);
+    let _ = std::fs::remove_dir_all(dir);
 }
 
 #[tokio::test]
