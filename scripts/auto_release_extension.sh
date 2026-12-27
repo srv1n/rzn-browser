@@ -37,6 +37,9 @@ paths=(
   'workflows/linkedin/linkedin_whoami.json'
   'workflows/reddit/reddit-whoami.json'
   'workflows/x/x_whoami.json'
+  'workflows/web/web_page.json'
+  'workflows/x/x_open.json'
+  'workflows/reddit/reddit-thread.json'
 )
 
 # One run at a time.
