@@ -111,6 +111,11 @@ export function createQueue({ store, library, person, wakeAt, now = Date.now }: 
         const half = Math.ceil(pages.length / 2);
         return await sendBatch(who, pages.slice(0, half)) && sendBatch(who, pages.slice(half));
       }
+      case 'account': // no library: true for every page that waits
+        await edit(async () => {
+          for (const page of await pagesOf(who)) if (waiting(page)) await store.put({ ...page, why: 'account', changed_at: now(), next_try: now() + DAY });
+        });
+        return false;
       default:
         for (const page of pages) await later(page, answer.kind);
         return false;

@@ -150,6 +150,7 @@ it('the switch says when too many pages wait', async () => {
 it('a full list and a page that is not allowed: said on the page, and not counted among the pages with a fault', async () => {
   const url = 'https://a.example/1', aside = (why?: Page['why']) => page('1', { page_url: url, state: 'set_aside', why });
   expect(await state(world(url, [aside('limit')]).build())).toEqual({ page: { state: 'failed', why: 'limit' }, site: { site: 'a.example', on: true, limit: true } });
+  expect(await state(world(url, [page('1', { page_url: url, state: 'waiting', why: 'account' })]).build())).toEqual({ page: { state: 'failed', why: 'account' }, site: { site: 'a.example', on: true, account: true } });
   expect(await state(world(url, [aside('not_allowed')]).build())).toEqual({ page: { state: 'unsavable', why: 'not_allowed' }, site: { site: 'a.example', on: true } });
   expect(await state(world(url, [aside()]).build())).toMatchObject({ page: { state: 'failed', why: 'unknown' }, not_saved: 1 });
 });

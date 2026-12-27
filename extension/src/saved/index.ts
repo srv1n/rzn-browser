@@ -37,7 +37,7 @@ const stateOf = (page: Page | undefined): PageSave => {
   if (page?.state === 'saved') return { state: 'saved', ...(page.partial ? { partial: true } : {}) };
   if (page?.state === 'set_aside') return page.why === 'not_allowed' ? { state: 'unsavable', why: 'not_allowed' } : { state: 'failed', why: page.why === 'limit' ? 'limit' : 'unknown' };
   if (page?.state !== 'waiting' || !page.why) return { state: 'ready' };
-  return page.why === 'offline' ? { state: 'waiting' } : { state: 'failed', why: 'kept' };
+  return page.why === 'offline' ? { state: 'waiting' } : { state: 'failed', why: page.why === 'account' ? 'account' : 'kept' };
 };
 
 export function createSaver({ queue, library, person, isWorkTab, watch, now = Date.now, sleep = ms => new Promise(done => setTimeout(done, ms)) }: SaverDeps) {
@@ -79,7 +79,9 @@ export function createSaver({ queue, library, person, isWorkTab, watch, now = Da
     if (await asksForSecret(tabId)) return { site: covering, on: true, skipped: true };
     const room = who && (await rooms())[ownerOf(who)];
     if (room === 'no_space') return { site: covering, on: true, no_space: true };
-    if (who && (await queue.pages(who)).some(page => page.why === 'limit')) return { site: covering, on: true, limit: true };
+    const reasons = new Set(who ? (await queue.pages(who)).map(page => page.why) : []);
+    if (reasons.has('account')) return { site: covering, on: true, account: true };
+    if (reasons.has('limit')) return { site: covering, on: true, limit: true };
     return { site: covering, on: true, ...(who && (room === 'full' || await queue.isFull(who)) ? { full: true } : {}) };
   }
 

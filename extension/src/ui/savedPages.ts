@@ -2,7 +2,7 @@
 // the extension's own worker answers. No screen shows a library name, a key or a server word.
 
 /** Why a page was not saved; each has one plain sentence in the popup. */
-export type SaveFailure = 'unreadable' | 'server' | 'kept' | 'full' | 'limit' | 'unknown';
+export type SaveFailure = 'unreadable' | 'server' | 'kept' | 'full' | 'limit' | 'account' | 'unknown';
 /** Why a page can't be saved at all. */
 export type Unsavable = 'not_a_website' | 'private_window' | 'not_allowed';
 
@@ -19,8 +19,8 @@ export type PageSave =
 /** "Save everything here" for the open page's site. `site` is the listed site that covers the page
  *  (it may be a parent domain); `skipped` when this page has a password or card-number field;
  *  `full` when no more pages can wait to be sent; `limit` when the person's list is full; `no_space` when
- *  the browser could not write one down. */
-export type SiteSwitch = { site: string; on: boolean; skipped?: boolean; full?: boolean; limit?: boolean; no_space?: boolean };
+ *  the browser could not write one down; `account` when the server saves no pages for this person. */
+export type SiteSwitch = { site: string; on: boolean; skipped?: boolean; full?: boolean; limit?: boolean; account?: boolean; no_space?: boolean };
 
 /** The answer for the open page. No switch where nothing is saved by itself. `not_saved`: pages the server found a fault in. */
 export type OpenPage = { page: PageSave; site: SiteSwitch | null; not_saved?: number };
@@ -37,6 +37,7 @@ const failures:Record<SaveFailure,string>={
   kept:'This page is kept. We’ll save it as soon as we can.',
   full:'Too many pages are waiting, so this one isn’t saved.',
   limit:'Your list is full. Remove some pages to save new ones.',
+  account:'Your account can’t save pages right now.',
   unknown:'That didn’t work, so this page isn’t saved yet.',
 };
 const unsavable:Record<Unsavable,string>={

@@ -391,6 +391,24 @@ it('a full list: never saved, not tried again by itself, and tried once there is
   await vi.waitFor(async () => expect(await state(4)).toMatchObject({ state: 'set_aside', why: 'limit' }));
 });
 
+it('no library for this person: one try a day, said as such, and everything goes once there is one', async () => {
+  const { remote, queue, who, world } = setup();
+  let refuse = true, tries = 0;
+  remote.before = (path: string) => { if (path !== '/api/indexes' || !refuse) return undefined; tries++; return { status: 422, data: { code: 'preflight_failed' } }; };
+  await queue.add(who(), [item(2), item(3)], at);
+  expect(await queue.press(who(), item(1), at(item(1)))).toMatchObject({ state: 'waiting', why: 'account' });
+  expect((await queue.pages(who())).map(page => page.why)).toEqual(['account', 'account', 'account']);
+  expect(tries).toBe(1);
+  for (let minute = 0; minute < 23 * 60; minute += 10) { world.now += 10 * MINUTE; await queue.run(); }
+  expect(tries).toBe(1);
+  world.now += 60 * MINUTE; await queue.run();
+  expect(tries).toBe(2);
+  refuse = false;
+  expect(await queue.press(who(), item(1), at(item(1)))).toMatchObject({ state: 'saved' });
+  world.now += MINUTE; await queue.run();
+  expect(remote.saved(SAM)).toHaveLength(3);
+});
+
 it('not allowed, a fault, or a reason nobody knows yet: never saved', async () => {
   const { remote, queue, who } = setup();
   remote.notAllowed.add(item(1).key); remote.bad.add(item(2).key);

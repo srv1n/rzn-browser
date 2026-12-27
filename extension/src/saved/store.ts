@@ -12,7 +12,7 @@ export type Page = {
   /** `set_aside`: the server did not take it. `removed`: the person took it out, only the key is left. */
   state: 'waiting' | 'set_aside' | 'saved' | 'removed';
   /** Why it waits, or why it was set aside; nothing there means the server found a fault in it. */
-  why?: 'offline' | 'signed_out' | 'later' | 'limit' | 'not_allowed';
+  why?: 'offline' | 'signed_out' | 'later' | 'account' | 'limit' | 'not_allowed';
   /** The person pressed Save on it; the site switch did not. */
   pressed: boolean;
   /** The page showed only a part of what it holds. */

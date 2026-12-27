@@ -65,6 +65,7 @@ describe('popup states', () => {
     expect(popupHtml(at['switch-on-password-page'])).toContain('it asks for a password');
     expect(popupHtml(at['switch-on-full'])).toContain('Too many pages are waiting. New ones aren’t saved.');
     expect(popupHtml(at['switch-on-no-space'])).toContain('Your computer is out of space. New pages aren’t saved.');
+    for (const name of ['not-saved-account', 'switch-on-account']) expect(popupHtml(at[name])).toContain('Your account can’t save pages right now.');
     expect(popupHtml(at['switch-on-limit'])).toContain('Your list is full. New pages aren’t saved.');
   });
 

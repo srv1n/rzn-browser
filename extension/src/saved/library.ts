@@ -22,6 +22,8 @@ export type PushAnswer =
   | { kind: 'offline' } | { kind: 'signed_out' }
   /** The server can't take it now: try again later. */
   | { kind: 'later' }
+  /** It makes no library for this person, for example because of their plan: soon again is no use. */
+  | { kind: 'account' }
   /** The server can't read what was sent, so it took none of it: half an emoji in one text is enough. */
   | { kind: 'refused' };
 /** A page as the list and the search give it. `partial`: only a part of it is saved. */
@@ -78,6 +80,7 @@ export function createLibrary({ call, ids, sleep = ms => new Promise(done => set
         await ids.set(person, { index_id, surface_id });
         return { index_id, surface_id };
       }
+      if ([400, 402, 403, 409, 422].includes(made.status)) return { kind: 'account' };
       if (made.status !== 202 && made.status !== 200) return failure(made.status);
       if (turn >= BUILDING_TRIES) return { kind: 'later' };
       await sleep(2_000);
