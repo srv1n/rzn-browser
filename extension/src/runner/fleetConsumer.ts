@@ -2,7 +2,7 @@ import { z } from 'zod';
 import { isWorkflowId, type CatalogStorage, type ManifestFetcher } from '../fleet/catalog';
 import { onlyReads, type JobResult, type JobRunResult, type RunResultLike } from '../fleet/contract';
 import { loadJobManifest } from '../fleet/jobs';
-import { HeldBack } from '../fleet/queue';
+import { HeldBack, OUTCOME_UNKNOWN } from '../fleet/queue';
 import { runWithStep, type AbortableStepFunction, type StepFunction } from './index';
 import { JobConsumerError, resolveWholeJob, runWholeJob, type ResolvedWholeJob } from './jobConsumer';
 
@@ -145,12 +145,15 @@ export function createFleetConsumer(deps: FleetConsumerDeps) {
       }
       if (isCancelled()) throw new JobConsumerError('cancelled');
       let handler: AbortableStepFunction | undefined;
+      const rerun = !single_delivery && onlyReads(resolved.manifest.side_effects);
+      // Nothing of it ran. The queue keeps no mark of a write then, and says itself when time ran out.
+      const stopped = () => rerun ? new JobConsumerError('cancelled') : new HeldBack();
       const execute = async (cancelled: () => boolean) => {
         const current = {...resolved, isCancelled: () => cancelled() || isCancelled()};
-        if (current.isCancelled()) throw new JobConsumerError('cancelled');
+        if (current.isCancelled()) throw stopped();
         // An account removed meanwhile gives the job back too: if it comes again, the check above says why.
         if (await deps.paused?.(recipient) || await access.accountMissing()) throw new HeldBack();
-        if (current.isCancelled()) throw new JobConsumerError('cancelled');
+        if (current.isCancelled()) throw stopped();
         unstarted = false;
         handler = deps.stepFor(current);
         const result = await runWholeJob(current, {
@@ -166,12 +169,14 @@ export function createFleetConsumer(deps: FleetConsumerDeps) {
       return new Promise<FleetWholeJobResult>((resolve, reject) => {
         const finish = (reply: import('../fleet/queue').QueueReply) => {
           if (reply.result) resolve(reply.result as FleetWholeJobResult);
+          else if (reply.error_code === OUTCOME_UNKNOWN) reject(new JobConsumerError(OUTCOME_UNKNOWN,
+            'outcome_unknown: an earlier run was cut off and may have changed something; it is not run again'));
           else reject(new JobConsumerError(reply.error_code ?? reply.status));
         };
         void queue.submitFleet({
           requester, jobId: job_id, site: resolved.site, account: resolved.account ?? 'profile',
           job: {...resolved.job, manifest: resolved.manifest}, deadlineMs: resolved.deadlineAt, onTerminal: finish,
-          rerun: !single_delivery && onlyReads(resolved.manifest.side_effects), leaseMs: lease_expires_at_ms,
+          rerun, leaseMs: lease_expires_at_ms,
         }, {
           run: (_remaining, cancelled) => execute(cancelled),
           abort: () => handler ? handler.abort?.() ?? false : true,

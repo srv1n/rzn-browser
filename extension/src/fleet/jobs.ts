@@ -224,7 +224,8 @@ export function createJobRunner(deps: JobRunnerDeps): JobRunner {
   const pausedUnstarted = async ({recipient, job_id}: JobRecord) =>
     !!recipient && !!deps.queue?.neverStarted('fleet:' + recipient, job_id) && !!await deps.paused?.(recipient);
   const pausedPost = (record: JobRecord) =>
-    interruptedPost(record, now(), 'tasks_paused', 'tasks were paused before this one started');
+    interruptedPost(record, now(), 'tasks_paused', deps.queue?.storageFailing()
+      ? 'the browser could not save to its storage before this one started' : 'tasks were paused before this one started');
 
   /** Instead of a held result this lease did not ask for, of a job that must not run again. */
   async function conflictPost(record: JobRecord): Promise<HeldResult> {
