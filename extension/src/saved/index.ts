@@ -56,9 +56,10 @@ export function createSaver({ queue, library, person, isWorkTab, watch, now = Da
     await chrome.storage.session.set({ [FAILED]: page.state === 'failed' ? { ...held, [tabId]: { url, owner, page, at: now() } } : held });
   }
 
-  /** Whether the switch's last page found no room, by person. */
-  const noRoom = async (): Promise<Record<string, boolean>> => (await chrome.storage.session.get(NO_ROOM))[NO_ROOM] as Record<string, boolean> ?? {};
-  const setNoRoom = async (who: Person, full: boolean) => { await chrome.storage.session.set({ [NO_ROOM]: { ...await noRoom(), [ownerOf(who)]: full } }); };
+  /** How the switch's last page was kept, by person. */
+  type Room = Awaited<ReturnType<Queue['add']>>;
+  const rooms = async (): Promise<Record<string, Room>> => (await chrome.storage.session.get(NO_ROOM))[NO_ROOM] as Record<string, Room> ?? {};
+  const setRoom = async (who: Person, room: Room) => { await chrome.storage.session.set({ [NO_ROOM]: { ...await rooms(), [ownerOf(who)]: room } }); };
 
   type Open = { tab: chrome.tabs.Tab; url: string; site: string };
   /** Asked of the browser each time, never taken from a message. */
@@ -75,7 +76,9 @@ export function createSaver({ queue, library, person, isWorkTab, watch, now = Da
     const covering = (await savedSites()).filter(on => switchedOn([on], site)).sort((a, b) => a.length - b.length)[0];
     if (!covering) return { site, on: false };
     if (await asksForSecret(tabId)) return { site: covering, on: true, skipped: true };
-    return { site: covering, on: true, ...(who && (await queue.isFull(who) || (await noRoom())[ownerOf(who)]) ? { full: true } : {}) };
+    const room = who && (await rooms())[ownerOf(who)];
+    if (room === 'no_space') return { site: covering, on: true, no_space: true };
+    return { site: covering, on: true, ...(who && (room === 'full' || await queue.isFull(who)) ? { full: true } : {}) };
   }
 
   async function pageState(tabId: number): Promise<OpenPage> {
@@ -157,8 +160,8 @@ export function createSaver({ queue, library, person, isWorkTab, watch, now = Da
         if (read.secret || isWorkTab(tabId) || 'state' in after || !switchedOn(await savedSites(), after.site)) return;
         const items = wholeItems(read.items);
         const kept = await queue.add(who, items, item => ({ page_url: reader.rendered ? pageAddress(String(item.url)) : page.url, title: reader.rendered ? '' : read.title }))
-          .catch(error => { console.warn('[Saved] the browser could not keep a page:', error); return false; });
-        if (items.length) await setNoRoom(who, !kept);
+          .catch(error => { console.warn('[Saved] the browser could not keep a page:', error); return 'full' as const; });
+        if (items.length) await setRoom(who, kept);
         return;
       } catch (error) {
         lastRead.delete(readKey);

@@ -84,7 +84,7 @@ function world(url: string, pages: Page[] = [], full = false) {
   Object.assign(chrome, { tabs: { get: async () => ({ ...tab }) }, scripting: { executeScript: async ({ func }: any) => [{ result: func.name === 'pageText' ? looks.length > 1 ? looks.shift() : looks[0] ?? { moved: false, changed: true, mark: '' } : false }] } });
   for (const name of ['warn', 'debug'] as const) vi.spyOn(console, name).mockImplementation(() => {});
   const clock = { now: 1_000_000 }, order: string[] = [];
-  const queue = { pages: async () => pages, isFull: async () => full, press: vi.fn(), add: vi.fn(async (_who: any, items: any[]) => { order.push(`add ${items.length}`); return true; }) };
+  const queue = { pages: async () => pages, isFull: async () => full, press: vi.fn(), add: vi.fn(async (_who: any, items: any[]) => { order.push(`add ${items.length}`); return 'kept'; }) };
   const build = () => createSaver({ queue: queue as any, library: {} as any, person: async () => ({ ...who }), isWorkTab: () => false,
     now: () => clock.now, sleep: async ms => { clock.now += ms; }, watch: async () => { order.push('watch'); } });
   const good = { url, title: 'T', secret: false, items: [{ type: 'rzn.item/v2', key: 'k', url, blocks: [{ id: 'b0', kind: 'p', text: 'x' }] }] };
@@ -159,10 +159,10 @@ it('the switch says when too many pages wait', async () => {
 it('a page of the switch that the browser could not keep, or had no room for: no "are saved" until one fits again', async () => {
   const w = world('https://a.example/1');
   const site = async () => (await state(w.build())).site;
-  for (const fails of [() => Promise.reject(new DOMException('The quota has been exceeded.', 'QuotaExceededError')), async () => false]) {
-    w.queue.add.mockImplementationOnce(fails as any);
+  for (const [result, said] of [['no_space', { no_space: true }], ['full', { full: true }]] as const) {
+    w.queue.add.mockResolvedValueOnce(result);
     await w.build().opened(1);
-    expect(await site()).toEqual({ site: 'a.example', on: true, full: true });
+    expect(await site()).toEqual({ site: 'a.example', on: true, ...said });
     w.who.user_id = 'ana'; expect(await site()).toEqual({ site: 'a.example', on: true }); w.who.user_id = 'u';
     await w.build().opened(1);
     expect(await site()).toEqual({ site: 'a.example', on: true });

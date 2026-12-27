@@ -334,6 +334,16 @@ it('pages the server refused do not fill the waiting list; each is tried once mo
   expect(apart).toEqual(expect.arrayContaining([item('x').key, item('y').key]));
 });
 
+it('tells a page the browser could not write down from one too many', async () => {
+  const { queue, who, world, store } = setup();
+  world.online = false; vi.spyOn(console, 'warn').mockImplementation(() => {});
+  expect(await queue.add(who(), Array.from({ length: MAX_PAGES }, (_, n) => item(n)), at)).toBe('kept');
+  expect(await queue.add(who(), [item('more')], at)).toBe('full');
+  vi.spyOn(store, 'put').mockRejectedValue(new DOMException('The quota has been exceeded.', 'QuotaExceededError'));
+  expect(await queue.add(who(), [item(1, 'newer')], at)).toBe('no_space');
+  await expect(queue.press(who(), item(1, 'newer'), at(item(1)))).rejects.toThrow('quota');
+});
+
 it('says when no more pages can wait', async () => {
   const { queue, who, world } = setup();
   world.online = false;

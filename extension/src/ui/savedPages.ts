@@ -18,8 +18,8 @@ export type PageSave =
 
 /** "Save everything here" for the open page's site. `site` is the listed site that covers the page
  *  (it may be a parent domain); `skipped` when this page has a password or card-number field;
- *  `full` when no more pages can wait to be sent. */
-export type SiteSwitch = { site: string; on: boolean; skipped?: boolean; full?: boolean };
+ *  `full` when no more pages can wait to be sent; `no_space` when the browser could not write one down. */
+export type SiteSwitch = { site: string; on: boolean; skipped?: boolean; full?: boolean; no_space?: boolean };
 
 /** The answer for the open page. No switch where nothing is saved by itself. `not_saved`: pages the server refused. */
 export type OpenPage = { page: PageSave; site: SiteSwitch | null; not_saved?: number };

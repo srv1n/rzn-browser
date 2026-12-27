@@ -49,7 +49,7 @@ export function savedBody(view: SavedView, now = Date.now()): string {
   switch (view.state) {
     case 'signed_out': return message('Sign in to see your pages', '', '<div class="actions"><a class="button primary large" href="#account?signin=1">Sign in</a></div>');
     case 'loading': return `<p class="sr-only">Looking…</p><ul class="saved-list" aria-hidden="true">${'<li class="saved-row wait"><span class="avatar site"></span><div class="saved-text"><i></i><i></i></div></li>'.repeat(3)}</ul>`;
-    case 'empty': return message('No pages to show here yet', view.search ? 'To find a page you saved before, type a word above.' : 'Open a page you like, press this button at the top of your browser, then press “Save this page”. Pages you saved in another browser don’t show here yet.', '', view.search ? '' : '<img src="icons/brain-128.png" alt="The RZN button">');
+    case 'empty': return message('No pages to show here yet', view.search ? 'To find a page you saved before, type a word above.' : 'Open a page you like and press “Save this page”. Pages you saved in another browser don’t show here yet.', '', view.search ? '' : '<img src="icons/brain-128.png" alt="The RZN button">');
     case 'nothing_found': return view.soon ? message('Nothing found yet', 'A page you just saved can take a minute to show up here. Please try again soon.')
       : message('Nothing found', `We found nothing about “${esc(view.query)}”. Try another word.`);
     case 'error': return message('We couldn’t get your pages', 'Please try again in a moment.', '<div class="actions"><button class="primary large" data-retry>Try again</button></div>');

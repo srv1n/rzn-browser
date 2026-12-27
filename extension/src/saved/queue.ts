@@ -138,7 +138,7 @@ export function createQueue({ store, library, person, wakeAt, now = Date.now }: 
   const bare = (page: Page): Page => ({ ...page, state: 'removed', url: '', page_url: '', title: '', site: '', text: '', hash: '', bytes: 0, blocks: 0, partial: undefined, pressed: false, why: undefined, was_removed: undefined, saved_at: undefined });
 
   /** Writes a page down. `skipped`: the switch leaves an unchanged or removed page alone. */
-  const keep = (who: Person, item: Item, page: { page_url: string; title: string }, pressed: boolean) => edit(async (): Promise<Page | 'full' | 'skipped'> => {
+  const keep = (who: Person, item: Item, page: { page_url: string; title: string }, pressed: boolean) => edit(async (): Promise<Page | 'full' | 'no_space' | 'skipped'> => {
     const mine = await pagesOf(who);
     const id = `${ownerOf(who)} ${item.key}`;
     const held = mine.find(other => other.id === id);
@@ -156,7 +156,11 @@ export function createQueue({ store, library, person, wakeAt, now = Date.now }: 
       tries: 0, next_try: now() + BATCH_WAIT_MS, changed_at: now(), bytes, blocks: item.blocks.length, ...(item.truncated ? { partial: true } : {}),
       ...(held?.saved_at ? { saved_at: held.saved_at } : {}), ...(held?.state === 'removed' || held?.was_removed ? { was_removed: true } : {}),
     };
-    await store.put(record, item);
+    try { await store.put(record, item); } catch (error) {
+      if (pressed) throw error;
+      console.warn('[Saved] the browser could not write a page down:', error);
+      return 'no_space';
+    }
     return record;
   });
 
@@ -175,14 +179,18 @@ export function createQueue({ store, library, person, wakeAt, now = Date.now }: 
       await sendNow(who, other => other.id === kept.id);
       return (await pagesOf(who)).find(other => other.id === kept.id) ?? kept;
     },
-    /** The site switch: kept, and sent with others. False when there was no room for one; throws when the browser could not write it down. */
-    async add(who: Person, items: Item[], page: (item: Item) => { page_url: string; title: string }): Promise<boolean> {
-      let room = true;
-      for (const item of items) if (await keep(who, item, page(item), false) === 'full') room = false;
+    /** The site switch: kept, and sent with others. `full`: too many wait for one of them; `no_space`: the browser could not write one down. */
+    async add(who: Person, items: Item[], page: (item: Item) => { page_url: string; title: string }): Promise<'kept' | 'full' | 'no_space'> {
+      let result: 'kept' | 'full' | 'no_space' = 'kept';
+      for (const item of items) {
+        const kept = await keep(who, item, page(item), false);
+        if (kept === 'no_space' || (kept === 'full' && result === 'kept')) result = kept;
+      }
       await setWake();
+      if (result === 'no_space') return result; // a send writes too
       const fresh = (page: Page) => page.tries === 0;
       if ((await pagesOf(who)).filter(page => waiting(page) && fresh(page)).length >= BATCH) await sendNow(who, fresh);
-      return room;
+      return result;
     },
     /** Sends what is due; `all`: everything that waits (the browser started, or is back online). */
     run,

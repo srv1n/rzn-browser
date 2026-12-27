@@ -64,7 +64,7 @@ function siteIcon(site:string,url?:string|null):string{
 /** One line under the switch in every state; it names the site and says what is saved. */
 function siteRow(site:SiteSwitch,url?:string|null):string{
   const name=`<b>${esc(site.site)}</b>`;
-  const help=!site.on?`Saves each page you open on ${name}.`:site.skipped?'Not this page: it asks for a password or card number.':site.full?'Too many pages are waiting. New ones aren’t saved.':`Pages you open on ${name} are saved.`;
+  const help=!site.on?`Saves each page you open on ${name}.`:site.skipped?'Not this page: it asks for a password or card number.':site.no_space?'Your computer is out of space. New pages aren’t saved.':site.full?'Too many pages are waiting. New ones aren’t saved.':`Pages you open on ${name} are saved.`;
   return `<section class="site"><div class="row">${siteIcon(site.site,url)}<label class="row-text" for="site-switch"><b>Save everything here</b></label><input id="site-switch" class="switch" type="checkbox" role="switch" ${site.on?'checked':''} aria-describedby="site-help"></div><p id="site-help" class="help">${help}</p></section>`;
 }
 

@@ -58,6 +58,7 @@ describe('popup states', () => {
     expect(popupHtml(at['switch-on'])).toMatch(/id="site-switch"[^>]*checked/); expect(popupHtml(at['switch-on'])).toContain('Pages you open on <b>nytimes.com</b> are saved.');
     expect(popupHtml(at['switch-on-password-page'])).toContain('it asks for a password');
     expect(popupHtml(at['switch-on-full'])).toContain('Too many pages are waiting. New ones aren’t saved.');
+    expect(popupHtml(at['switch-on-no-space'])).toContain('Your computer is out of space. New pages aren’t saved.');
   });
 
   it('Save by topic is shown as coming soon and is not a control', () => {
