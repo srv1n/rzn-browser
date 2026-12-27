@@ -31,8 +31,12 @@ const isDate = (text: unknown) => typeof text === 'string' && /^\d{4}-\d\d-\d\d[
 const plainFields = (fields: any) => fields == null || Object.values(fields).every(value =>
   (Array.isArray(value) ? value : [value]).every(one => ['string', 'number', 'boolean'].includes(typeof one)));
 
+/** Half of a character, as a cut text can end in, makes the server refuse the whole push. */
+const wellFormed = (output: any) => JSON.parse(JSON.stringify(output ?? null), (_, value) => typeof value === 'string' ? value.replace(/\p{Surrogate}/gu, '\uFFFD') : value);
+
 /** One item, or the items of a page of them. The account that read them is not part of what is saved. */
-export function itemsOf(output: any): Item[] {
+export function itemsOf(read: any): Item[] {
+  const output = wellFormed(read);
   if (output?.type === 'rzn.items/v2') return Array.isArray(output.items) ? output.items : [];
   if (output?.type !== 'rzn.item/v2') throw new Error(`the read returned ${output?.type}, not rzn.item/v2`);
   const { account: _, ...item } = output;
