@@ -160,6 +160,20 @@ it('a search shows what the server sends, each page once, two pages of one title
   expect((await list({ query: 'tomatoes' })).result.items.map((i: any) => i.id)).not.toContain(item(3).key);
 });
 
+it('a page saved just now and removed in another browser: no search shows it, before and after the first publish', async () => {
+  const { remote, queue, who, list } = setup();
+  for (const n of [1, 2]) await queue.press(who(), item(n), at(item(n)));
+  const other = setup(remote);
+  await other.queue.remove(who(), item(1).key);
+  for (const published of [false, true]) {
+    remote.published = published;
+    expect((await list({ query: 'page' })).result.items.map((one: any) => one.title)).toEqual(['Page 2']);
+  }
+  // Not found by the search yet, and still on the list: shown.
+  remote.before = path => path === '/api/search' ? { status: 200, data: { results: [], next_cursor: null } } : undefined;
+  expect((await list({ query: 'page' })).result.items.map((one: any) => one.title)).toEqual(['Page 2']);
+});
+
 it('before the first publish a search shows the pages kept here, and says when new pages are not found yet', async () => {
   const { remote, queue, who, world, list } = setup();
   await queue.press(who(), item(1), at(item(1)));

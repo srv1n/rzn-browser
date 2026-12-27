@@ -210,7 +210,15 @@ export function createSaver({ queue, library, person, isWorkTab, watch, now = Da
     const items = new Map<string, SavedItem>();
     // A page can match more than once.
     for (const page of Array.isArray(found) ? found : []) if (page.key && !gone.has(page.key) && !items.has(page.key)) items.set(page.key, row(page));
-    for (const page of matching) if (!items.has(page.key) && (!Array.isArray(found) || page.state === 'waiting' || recent(page))) items.set(page.key, copy(page));
+    const own = matching.filter(page => !items.has(page.key) && (!Array.isArray(found) || page.state === 'waiting' || recent(page)));
+    // Not found yet, or removed in another browser? The list knows.
+    if (found && own.some(page => page.saved_at)) {
+      const newest = await library.list(who).catch(() => null);
+      await stillTheirs();
+      const listed = new Set(newest?.pages.map(page => page.key));
+      for (const page of own) if (newest && page.state === 'saved' && !listed.has(page.key) && (!newest.after || recent(page))) gone.add(page.key);
+    }
+    for (const page of own) if (!gone.has(page.key)) items.set(page.key, copy(page));
     const note = found === null ? 'here' as const : !items.size && (found === 'not_yet' || kept.some(recent)) ? 'soon' as const : undefined;
     return { items: [...items.values()], ...(note ? { note } : {}) };
   }
