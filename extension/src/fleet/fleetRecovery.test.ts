@@ -612,16 +612,18 @@ it('paused before anything ran: the answer is tasks_paused whatever clock ran ou
     } else await vi.advanceTimersByTimeAsync(50_000);
     await worker.jobs!.idle();
     expect(Date.now(), name).toBeLessThan(job.lease_expires_at_ms);
-    expect(posts, name).toMatchObject([{status: 'aborted', run_result: {error: {code: 'tasks_paused'}, failure_summary: {error_class: 'browser_unavailable'}}}]);
+    // A test cannot stop the old worker for good: it may answer once more, at any time, also as paused.
+    const paused = {status: 'aborted', run_result: {error: {code: 'tasks_paused'}, failure_summary: {error_class: 'browser_unavailable'}}};
+    expect(posts.length, name).toBeGreaterThan(0);
+    for (const post of posts) expect(post, name).toMatchObject(paused);
     expect(runWithStep, name).not.toHaveBeenCalled();
     if (name !== cases[2]) done?.();
     await catalog.putWorkflow(held);
     await setPaused(worker, false);
     await worker.jobs!.onAssignments([newLease(job, {lease_expires_at_ms: Date.now() + 120_000})]);
     await worker.jobs!.idle();
-    // A test cannot stop the old worker for good: it may answer once more, also as paused.
-    expect(posts[posts.length - 1], name).toMatchObject({status: 'succeeded'});
-    expect(posts.slice(0, -1).every(post => (post.run_result.error as {code?: string}).code === 'tasks_paused'), name).toBe(true);
+    expect(posts.filter(post => post.status === 'succeeded'), name).toHaveLength(1);
+    for (const post of posts) if (post.status !== 'succeeded') expect(post, name).toMatchObject(paused);
     expect(runWithStep, name).toHaveBeenCalledOnce();
   }
 });

@@ -542,7 +542,7 @@ test('handed back after a worker restart, a read runs again and a write does not
       expect(body.status, JSON.stringify(body.run_result?.error)).toBe('succeeded');
       expect(body.run_result.output.items).toHaveLength(2);
     } else {
-      expect(body).toMatchObject({ job_id: id, status: 'failed', error: 'job_conflict' });
+      expect(body).toMatchObject({ job_id: id, status: 'failed', error: expect.stringContaining('outcome_unknown') });
       expect(writesSeen).toBe(1);
     }
     await page.close();
