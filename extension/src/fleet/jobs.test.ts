@@ -322,3 +322,27 @@ describe('classifyError', () => {
     expect(classifyError('x', 'site_challenge seen')).toBe('site_challenge');
   });
 });
+
+it('a late answer to a give-back does not delete the result of the run after it', async () => {
+  let answer!: (response: Response) => void;
+  const answers = [Promise.reject(new Error('offline')), new Promise<Response>((resolve) => { answer = resolve; }), Promise.reject(new Error('offline'))];
+  answers.forEach((reply) => reply.catch(() => undefined));
+  let paused = true;
+  const { runner, session } = setup({
+    fetch: vi.fn(() => answers.shift()!) as unknown as typeof fetch,
+    // The queue's word that nothing of it ran.
+    queue: { ready: Promise.resolve(), mayRun: () => true, waitingFleet: () => undefined, storageFailing: () => false } as unknown as JobRunnerDeps['queue'],
+    wholeJob: async () => { if (paused) throw Object.assign(new Error('held_back'), { code: 'held_back' }); return { run_result: succeeded('second') }; },
+  });
+  await runner.onAssignments([job()]);
+  await runner.idle();
+  const flush = runner.flushPending();
+  await vi.waitFor(() => expect(answers).toHaveLength(1));
+  paused = false;
+  await runner.onAssignments([job({ lease_expires_at_ms: 2_500_000 })]);
+  await vi.waitFor(() => expect(answers).toHaveLength(0));
+  await vi.waitFor(() => expect(runner.isRunning()).toBe(false));
+  answer(new Response('{}', { status: 200 }));
+  await flush;
+  expect(Object.values((await session.get<any>(PENDING_RESULTS_KEY))!)).toMatchObject([{ status: 'succeeded', lease_expires_at_ms: 2_500_000 }]);
+});

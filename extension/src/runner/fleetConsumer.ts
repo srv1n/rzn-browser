@@ -2,7 +2,7 @@ import { z } from 'zod';
 import { isWorkflowId, type CatalogStorage, type ManifestFetcher } from '../fleet/catalog';
 import { onlyReads, type JobResult, type JobRunResult, type RunResultLike } from '../fleet/contract';
 import { loadJobManifest } from '../fleet/jobs';
-import { HeldBack } from '../fleet/queue';
+import { HeldBack, OUTCOME_UNKNOWN } from '../fleet/queue';
 import { runWithStep, type AbortableStepFunction, type StepFunction } from './index';
 import { JobConsumerError, resolveWholeJob, runWholeJob, type ResolvedWholeJob } from './jobConsumer';
 
@@ -116,52 +116,74 @@ export function createFleetConsumer(deps: FleetConsumerDeps) {
     const { job_id, workflow_id, workflow_hash, params, lease_expires_at_ms, lane, single_delivery } = parsed.data;
     if (lane !== 'mine') throw new JobConsumerError('outside_grant');
     if (!recipient) throw new JobConsumerError('outside_grant');
-    const saved = deps.queue.waitingFleet('fleet:' + recipient, job_id);
-    const deadlineAt = saved?.options.deadline_ms ?? now() + deadlineMs;
-    if (!Number.isSafeInteger(deadlineMs) || !Number.isSafeInteger(deadlineAt) || deadlineMs <= 0 || lease_expires_at_ms === undefined) {
-      throw new JobConsumerError('execution_deadline_exceeded');
-    }
-    const resolved = await resolveWholeJob({ job_id, workflow_id, workflow_hash, params, options: { deadline_ms: deadlineAt } },
-      { source: 'cloud', lane, leaseExpiresAtMs: lease_expires_at_ms, isCancelled }, { loadManifest: saved?.manifest ? async () => saved.manifest : lookup, now });
-    const access = siteAccess(resolved.manifest, resolved.site, deps.accountAdded);
-    if (await access.accountMissing()) {
-      throw new JobConsumerError('outside_grant', `outside_grant: no ${resolved.site} account is added in this browser; add it on the RZN extension's Account page`);
-    }
-    if (isCancelled()) throw new JobConsumerError('cancelled');
-    let handler: AbortableStepFunction | undefined;
-    const execute = async (cancelled: () => boolean) => {
-      const current = {...resolved, isCancelled: () => cancelled() || isCancelled()};
-      if (current.isCancelled()) throw new JobConsumerError('cancelled');
-      // An account removed meanwhile gives the job back too: if it comes again, the check above says why.
-      if (await deps.paused?.(recipient) || await access.accountMissing()) throw new HeldBack();
-      if (current.isCancelled()) throw new JobConsumerError('cancelled');
-      handler = deps.stepFor(current);
-      const result = await runWholeJob(current, {
-        step: access.bind(handler),
-        now,
-        // Keep the production fleet RunResult identity. Job IDs are still unchanged in the session.
-        run: (manifest, params, options, step, onEvent) =>
-          (deps.run ?? runWithStep)(manifest, params, { ...options, runId: `fleet-${job_id}` }, step, onEvent),
-      });
-      return { ...result, run_result: { ...result.run_result } };
-    };
     const queue = deps.queue;
-    // Derive the site only from the verified manifest. A workflow ID is not a site lock.
-    return new Promise<FleetWholeJobResult>((resolve, reject) => {
-      const finish = (reply: import('../fleet/queue').QueueReply) => {
-        if (reply.result) resolve(reply.result as FleetWholeJobResult);
-        else reject(new JobConsumerError(reply.error_code ?? reply.status));
+    const requester = 'fleet:' + recipient;
+    await queue.ready;
+    const saved = queue.waitingFleet(requester, job_id);
+    // Not so when an earlier lease ran it and it may have written: then it is refused, never given back as unstarted.
+    let unstarted = !!saved || queue.mayRun(requester, job_id, lease_expires_at_ms);
+    try {
+      return await consume();
+    } catch (error) {
+      // Paused before anything ran: that is the answer, whatever clock ran out or fetch failed meanwhile.
+      if (!unstarted || !await deps.paused?.(recipient)) throw error;
+      await queue.forget(requester, job_id);
+      throw new HeldBack();
+    }
+    async function consume(): Promise<FleetWholeJobResult> {
+      const deadlineAt = saved?.options.deadline_ms ?? now() + deadlineMs;
+      if (!Number.isSafeInteger(deadlineMs) || !Number.isSafeInteger(deadlineAt) || deadlineMs <= 0 || lease_expires_at_ms === undefined) {
+        throw new JobConsumerError('execution_deadline_exceeded');
+      }
+      // Before the workflow is fetched, which can take its time.
+      if (unstarted && await deps.paused?.(recipient)) throw new HeldBack();
+      const resolved = await resolveWholeJob({ job_id, workflow_id, workflow_hash, params, options: { deadline_ms: deadlineAt } },
+        { source: 'cloud', lane, leaseExpiresAtMs: lease_expires_at_ms, isCancelled }, { loadManifest: saved?.manifest ? async () => saved.manifest : lookup, now });
+      const access = siteAccess(resolved.manifest, resolved.site, deps.accountAdded);
+      if (await access.accountMissing()) {
+        throw new JobConsumerError('outside_grant', `outside_grant: no ${resolved.site} account is added in this browser; add it on the RZN extension's Account page`);
+      }
+      if (isCancelled()) throw new JobConsumerError('cancelled');
+      let handler: AbortableStepFunction | undefined;
+      const rerun = !single_delivery && onlyReads(resolved.manifest.side_effects);
+      // Nothing of it ran. The queue keeps no mark of a write then, and says itself when time ran out.
+      const stopped = () => rerun ? new JobConsumerError('cancelled') : new HeldBack();
+      const execute = async (cancelled: () => boolean) => {
+        const current = {...resolved, isCancelled: () => cancelled() || isCancelled()};
+        if (current.isCancelled()) throw stopped();
+        // An account removed meanwhile gives the job back too: if it comes again, the check above says why.
+        if (await deps.paused?.(recipient) || await access.accountMissing()) throw new HeldBack();
+        if (current.isCancelled()) throw stopped();
+        unstarted = false;
+        handler = deps.stepFor(current);
+        const result = await runWholeJob(current, {
+          step: access.bind(handler),
+          now,
+          // Keep the production fleet RunResult identity. Job IDs are still unchanged in the session.
+          run: (manifest, params, options, step, onEvent) =>
+            (deps.run ?? runWithStep)(manifest, params, { ...options, runId: `fleet-${job_id}` }, step, onEvent),
+        });
+        return { ...result, run_result: { ...result.run_result } };
       };
-      void queue.submitFleet({
-        requester: 'fleet:' + recipient, jobId: job_id, site: resolved.site, account: resolved.account ?? 'profile',
-        job: {...resolved.job, manifest: resolved.manifest}, deadlineMs: resolved.deadlineAt, onTerminal: finish,
-        rerun: !single_delivery && onlyReads(resolved.manifest.side_effects), leaseMs: lease_expires_at_ms,
-      }, {
-        run: (_remaining, cancelled) => execute(cancelled),
-        abort: () => handler ? handler.abort?.() ?? false : true,
-      }).then(reply => {
-        if (reply.status !== 'running' && reply.status !== 'queued') finish(reply);
-      }, reject);
-    });
+      // Derive the site only from the verified manifest. A workflow ID is not a site lock.
+      return new Promise<FleetWholeJobResult>((resolve, reject) => {
+        const finish = (reply: import('../fleet/queue').QueueReply) => {
+          if (reply.result) resolve(reply.result as FleetWholeJobResult);
+          else if (reply.error_code === OUTCOME_UNKNOWN) reject(new JobConsumerError(OUTCOME_UNKNOWN,
+            'outcome_unknown: an earlier run was cut off and may have changed something; it is not run again'));
+          else reject(new JobConsumerError(reply.error_code ?? reply.status));
+        };
+        void queue.submitFleet({
+          requester, jobId: job_id, site: resolved.site, account: resolved.account ?? 'profile',
+          job: {...resolved.job, manifest: resolved.manifest}, deadlineMs: resolved.deadlineAt, onTerminal: finish,
+          rerun, leaseMs: lease_expires_at_ms,
+        }, {
+          run: (_remaining, cancelled) => execute(cancelled),
+          abort: () => handler ? handler.abort?.() ?? false : true,
+        }).then(reply => {
+          if (reply.status !== 'running' && reply.status !== 'queued') finish(reply);
+        }, reject);
+      });
+    }
   };
 }

@@ -28,6 +28,9 @@ export const CHECK_IN_ALARM = 'rzn-fleet-check-in';
 /** 30 s, the shortest period Chrome allows for an alarm. */
 export const CHECK_IN_PERIOD_MINUTES = 0.5;
 export const CHECK_IN_PERIOD_MS = CHECK_IN_PERIOD_MINUTES * 60_000;
+/** A job waits this long for its workflow, well inside its lease; a new catalog holds up a check-in this long. */
+const MANIFEST_MS = 20_000;
+const CATALOG_MS = 60_000;
 /** Backoff ceiling after failed check-ins (same as the helper). */
 export const MAX_BACKOFF_MS = 5 * 60_000;
 export const STATE_KEY = 'fleet.clientState';
@@ -206,30 +209,32 @@ export function createFleetClient(deps: FleetClientDeps): FleetClient {
     return (await response.json()) as FleetPollResponse;
   }
 
-  async function fetchFrom({origin, token}: Device, workflowId: string, contentHash: string) {
+  async function fetchFrom({origin, token}: Device, workflowId: string, contentHash: string, signal: AbortSignal) {
     // A workflow id holds `/` (`x/profile_posts`); the route takes it as one segment.
     const url = `${origin}/v1/fleet/workflows/${workflowId.replace(/\//g, '%2F')}/${contentHash}`;
-    const response = await doFetch(url, { headers: { authorization: `Bearer ${token}` } });
+    const response = await doFetch(url, { headers: { authorization: `Bearer ${token}` }, signal });
     if (!response.ok) throw new Error(`manifest status ${response.status}`);
     return (await response.json()) as FleetWorkflowFetchResponse;
   }
   const fetchManifest: ManifestFetcher = async (workflowId, contentHash) => {
     const to = await credentials();
     if (!to) throw new Error('this browser is not enrolled');
-    return fetchFrom(to, workflowId, contentHash);
+    return within(MANIFEST_MS, (signal) => fetchFrom(to, workflowId, contentHash, signal));
   };
 
   /** Sync the catalog. A failure is swallowed: the held hash stays old and the next check-in retries. */
   async function syncCatalogNow(to: Device, current: () => Promise<boolean>) {
     try {
-      const response = await doFetch(`${to.origin}/v1/fleet/catalog`, {
-        headers: { authorization: `Bearer ${to.token}` },
-      });
-      if (!response.ok) return;
-      const catalog = (await response.json()) as FleetCatalog;
-      if (await current()) await syncCatalog(catalog, deps.catalog, async (id, hash) => {
-        if (!await current()) throw new Error('device changed');
-        return fetchFrom(to, id, hash);
+      await within(CATALOG_MS, async (signal) => {
+        const response = await doFetch(`${to.origin}/v1/fleet/catalog`, {
+          headers: { authorization: `Bearer ${to.token}` }, signal,
+        });
+        if (!response.ok) return;
+        const catalog = (await response.json()) as FleetCatalog;
+        if (await current()) await syncCatalog(catalog, deps.catalog, async (id, hash) => {
+          if (signal.aborted || !await current()) throw new Error('device changed');
+          return fetchFrom(to, id, hash, signal);
+        });
       });
     } catch {
       // network error: keep what is held
@@ -304,13 +309,15 @@ export function createFleetClient(deps: FleetClientDeps): FleetClient {
       const pending = (await deps.kv.get<string[]>(SITES_CLEARED_KEY)) ?? [];
       await deps.kv.set(SITES_CLEARED_KEY, pending.filter((s) => !cleared.includes(s)));
     }
-    if (response.catalog_changed) await syncCatalogNow(to, current);
-    if (!await current()) return getState();
     deps.onSitePauses?.(response.sites_paused ?? []);
     await saveSitePauses(deps.kv, response.sites_paused ?? []);
     if (!await current()) return getState();
     if (response.cancellations?.length) await deps.onCancellations?.(response.cancellations);
-    if (accepting && response.jobs?.length && (!deps.canClaim || await deps.canClaim())) await deps.onAssignments?.(response.jobs, recipient);
+    // A pause since the question is seen just before the job starts, which gives it back (jobs.ts).
+    if (accepting && response.jobs?.length) await deps.onAssignments?.(response.jobs, recipient);
+    if (!await current()) return getState();
+    // After the jobs: each names its workflow by hash and does not wait for the catalog.
+    if (response.catalog_changed) await syncCatalogNow(to, current);
     if (!await current()) return getState();
 
     const next = await patch({
@@ -390,6 +397,22 @@ class PollStatusError extends Error {
 class StopError extends Error {
   constructor(readonly code: string) {
     super(code);
+  }
+}
+
+/** `work` with a signal that ends its requests after `ms`; then it fails, also when it ignores the signal. */
+async function within<T>(ms: number, work: (signal: AbortSignal) => Promise<T>): Promise<T> {
+  const control = new AbortController();
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  try {
+    return await Promise.race([work(control.signal), new Promise<never>((_, reject) => {
+      timer = setTimeout(() => {
+        control.abort();
+        reject(new Error('the server did not answer in time'));
+      }, ms);
+    })]);
+  } finally {
+    clearTimeout(timer);
   }
 }
 

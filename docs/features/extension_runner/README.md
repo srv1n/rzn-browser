@@ -179,7 +179,25 @@ So the build runs the Rust runner over the `execute_step` dispatcher and does no
   the WASM runner over an in-worker broker dispatch. The result is the helper's `FleetResultPost`;
   it stays in session storage until the server takes it, is posted again after each check-in while
   the lease lasts, and a 409 is dropped. A worker that restarts with a job on record posts the
-  helper's restart result (aborted, `browser_unavailable`), so the job is requeued unspent. A
+  helper's restart result (aborted, `browser_unavailable`), so the job is requeued unspent.
+  Handed back to the same browser, it runs once more only when its manifest only reads
+  (`onlyReads` in `fleet/contract.ts`, the helper's rule too) and it is not single-delivery. An ended
+  job that may have changed something is remembered for 48 hours, also across a full browser restart
+  (`fleet.finishedJobs`), and never runs again. It is marked there before its first step, so an extension
+  reload in the middle of it does not lose it: handed out again, it answers `outcome_unknown`. The mark goes
+  only if the job ends before its first step. If the mark cannot be saved, the job does not start and is
+  given back, the Account page says why, and no job is taken until a save works again (tried at each
+  check-in). The 48 hours follow the computer's clock: set forward by two days, it ends them early. A read is not remembered: handed out again under a
+  later lease, it runs again. Only one that stopped the worker twice within two minutes is kept there too.
+  When a job comes back under a later lease while its result is still held, the answer to that
+  result was lost. It is handed in under the new lease, the only one the server still takes. A
+  held give-back or restart report is no result: the job runs again if `mayRun` in `fleet/queue.ts`
+  allows it. A held result carries the workflow hash it was made under. When the new lease names
+  another hash, or the result names none (held before this rule), it is never handed in: a read runs
+  again, anything else is reported as `job_conflict`. A job that is paused before
+  anything of it ran is always answered with `tasks_paused`, also when its deadline ran out or the
+  worker restarted meanwhile. Known limit: a job that was running when the whole browser stopped leaves no record. A
+  read may then run again; for a write only the server's single delivery stops a second run. A
   `chrome.runtime.getPlatformInfo` call every 20 s keeps the worker awake during a job.
 - `extension/src/fleet/gate.ts`: one holder, `server:<job_id>` or `local:<session_id>`, each with a
   lease, mirrored to session storage. A local run's step (native `execute_step`) takes or renews a
@@ -197,8 +215,10 @@ So the build runs the Rust runner over the `execute_step` dispatcher and does no
   helper it pauses this browser alone. A press the helper did not hear counts here at once and is
   passed on when it is back; the newest press wins, and a resume older than two minutes is dropped,
   so it cannot lift a pause set since in another browser. The first claim of a new worker waits up
-  to two seconds for the helper's answer. A server job still waiting for its site when the pause
-  comes is given back as `browser_unavailable`; one already running goes on.
+  to two seconds for the helper's answer. A server job that has not started when the pause comes
+  (or when Take workflows is switched off), also one arriving just then, is given back as `browser_unavailable`; one already running goes on.
+  An arriving job is dealt with before a new catalog is fetched, and waits at most 20 seconds for its
+  own workflow; a catalog that does not come in a minute is left for the next check-in.
 - The helper never checks in, so after 14 days the server calls its device dormant and may refuse
   it the catalog (401 or 403). The helper keeps the workflows it has, says so in `fleet status` and
   asks again every ten minutes. Only an answer naming `device_revoked` stops it.

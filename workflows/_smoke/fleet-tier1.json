@@ -2,7 +2,7 @@
   "schema_version": "rzn.workflow_manifest",
   "id": "_smoke/fleet-tier1",
   "name": "Fleet transport smoke",
-  "version": "1.0.0",
+  "version": "1.0.1",
   "system": "_smoke",
   "capability": "fleet.transport_smoke",
   "summary": "A single local wait used to exercise the fleet transport path.",
@@ -10,7 +10,14 @@
     "properties": {},
     "additional_params": false
   },
-  "side_effects": [],
+  "side_effects": [
+    {
+      "class": "read_only",
+      "idempotency": "safe_retry",
+      "confirmation_required": false,
+      "scopes": []
+    }
+  ],
   "runtime": {
     "actor": "supervisor",
     "requires_cdp": false,
@@ -42,8 +49,6 @@
     "returns": [
       "No output. In no-browser Tier 1 the required session-open fails before this step, producing the expected failed result."
     ],
-    "notes": [
-      "This fixture is only for scripts/fleet_smoke.sh."
-    ]
+    "notes": []
   }
 }

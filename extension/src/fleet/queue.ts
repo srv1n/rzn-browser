@@ -23,8 +23,11 @@ const RECONNECT_MS = 2 * 60_000;
  */
 const FINISHED_MS = 48 * 60 * 60_000;
 const FINISHED = 'fleet.finishedJobs';
-/** `again`: a read that ended without a result, so a later lease than `leaseMs` may run it once more. */
-interface Finished { until: number; leaseMs: number; again: boolean }
+/**
+ * A job that may have changed something and must not run again; or, `cut`, a read that stopped the worker twice.
+ * `begun`: saved before its first step, and no result seen since. How it ended is not known.
+ */
+interface Finished { until: number; cut?: true; begun?: true }
 
 export interface QueueRequest {
   requester: string;
@@ -39,7 +42,7 @@ export interface QueueRequest {
 
 export interface DurableQueueRequest extends Omit<QueueRequest, 'payload'> {
   job: JobEnvelope;
-  /** The job only reads: it may run again when the server hands it out again after a failure. */
+  /** The job only reads: it runs again whenever the server hands it out again; after a worker restart cut it off, once. */
   rerun?: boolean;
   /** When the server's lease ends. A later one shows that the server handed the job out again. */
   leaseMs?: number;
@@ -54,8 +57,10 @@ export interface QueueReply {
 }
 
 /** Thrown by a run that has done nothing yet and gives its job back: the job may be queued again at once. */
-export class HeldBack extends Error {}
+export class HeldBack extends Error { readonly code = HELD_BACK; }
 export const HELD_BACK = 'held_back';
+/** An earlier run of a job that may change something was cut off: it is not run again. */
+export const OUTCOME_UNKNOWN = 'outcome_unknown';
 
 type Run = (remainingMs: number, isCancelled: () => boolean, reservation: Reservation) => Promise<unknown>;
 export interface QueueExecution {
@@ -77,6 +82,8 @@ interface Entry {
   forgetAt?: number;
   durable: boolean;
   rerun?: boolean;
+  /** A worker restart cut an earlier run off. A second one ends it: the job itself may be what stops the worker. */
+  cut?: boolean;
   leaseMs?: number;
   admitted: boolean;
   job?: JobEnvelope;
@@ -120,6 +127,8 @@ export function createSiteQueue(
   let timer: ReturnType<typeof setTimeout> | undefined;
   let initialized = false;
   let unavailable = false;
+  /** The list of ended jobs could not be saved. No server job is taken until a save works again. */
+  let storageFailing = false;
   let finished: Record<string, Finished> = {};
   let pauses = new Map<string, number>();
   const cooldowns = new Map<string, number>();
@@ -137,7 +146,7 @@ export function createSiteQueue(
       let reply = compactReply(entry.reply);
       if (entry.lease && reply.status === 'queued') reply = {...reply, status: 'running'};
       const row = {requester: entry.requester, site: entry.site, fingerprint: entry.fingerprint,
-        deadline: entry.deadline, waitUntil: entry.waitUntil, reply, forgetAt: entry.forgetAt, rerun: entry.rerun, leaseMs: entry.leaseMs};
+        deadline: entry.deadline, waitUntil: entry.waitUntil, reply, forgetAt: entry.forgetAt, rerun: entry.rerun, cut: entry.cut, leaseMs: entry.leaseMs, started: entry.started};
       if (reply.status === 'queued' && entry.job?.manifest) {
         const {manifest, ...job} = entry.job;
         journal.manifests[job.workflow_hash] = manifest;
@@ -178,16 +187,56 @@ export function createSiteQueue(
     void kv.set(COOLDOWNS, Object.fromEntries(cooldowns)).catch(failedStorage);
   }
 
+  const cutOffRead = (entry: Entry) => entry.reply.status === 'interrupted' && entry.rerun === true && !entry.cut;
+
+  const marked = (entry: Entry) => isFleet(entry.requester) && entry.durable && !entry.rerun;
+
+  // One save at a time, each with all that is known at its turn: sites run side by side, and an older copy must not land last.
+  let listWrites: Promise<unknown> = Promise.resolve();
+  function saveList(undo?: () => void): Promise<void> {
+    const save = listWrites.then(async () => {
+      try { await kv.set(FINISHED, {...finished}); }
+      catch (error) { undo?.(); throw error; }
+    });
+    listWrites = save.catch(() => undefined);
+    return save;
+  }
+
+  function keep(id: string, how: Omit<Finished, 'until'>, undo?: () => void): Promise<void> {
+    for (const [other, row] of Object.entries(finished)) if (row.until <= now()) delete finished[other];
+    finished[id] = {until: now() + FINISHED_MS, ...how};
+    return saveList(undo);
+  }
+
+  /** Nothing of it ran. If this cannot be saved the job is refused after a restart, never the other way round. */
+  function dropMark(entry: Entry): Promise<void> | undefined {
+    const id = key(entry.requester, entry.reply.job_id);
+    if (!marked(entry) || !finished[id]) return;
+    delete finished[id];
+    return saveList().catch(() => { storageFailing = true; });
+  }
+
+  /** Before the first step: an extension reload or update clears the journal, and no code of ours runs then. */
+  async function markBegun(entry: Entry): Promise<void> {
+    const id = key(entry.requester, entry.reply.job_id);
+    try { await keep(id, {begun: true}, () => { delete finished[id]; }); }
+    catch {
+      storageFailing = true;
+      throw new HeldBack();
+    }
+  }
+
   /** Kept in local storage, so a restart of the worker or of the browser does not lose it. */
   async function remember(entry: Entry): Promise<void> {
     if (!isFleet(entry.requester) || !entry.durable) return;
     const {status, error_code} = compactReply(entry.reply);
-    // Nothing ran, or a read was cut off: the server's next hand-out decides.
-    if (error_code === HELD_BACK || (status === 'cancelled' && !entry.started) || (status === 'interrupted' && entry.rerun)) return;
-    for (const [id, row] of Object.entries(finished)) if (row.until <= now()) delete finished[id];
-    finished[key(entry.requester, entry.reply.job_id)] = {until: now() + FINISHED_MS, leaseMs: entry.leaseMs ?? Infinity,
-      again: entry.rerun === true && ['failed', 'expired', 'backpressure'].includes(status)};
-    await kv.set(FINISHED, finished).catch(error => { failedStorage(); throw error; });
+    const id = key(entry.requester, entry.reply.job_id);
+    if (error_code === HELD_BACK || (!entry.started && finished[id]?.begun)) return dropMark(entry);
+    // Nothing ran, or it only reads: the server's next hand-out decides, except after a second cut.
+    const cut = status === 'interrupted' && entry.cut;
+    if ((status === 'cancelled' && !entry.started) || (entry.rerun && !cut)) return;
+    const begun = status === 'interrupted' && marked(entry);
+    await keep(id, {...(cut && {cut}), ...(begun && {begun})}).catch(error => { failedStorage(); throw error; });
   }
 
   function finish(entry: Entry, outcome: Omit<QueueReply, 'job_id'>, persist = true) {
@@ -239,6 +288,11 @@ export function createSiteQueue(
         return;
       }
       entry.reply = {job_id: entry.reply.job_id, status: 'running'};
+      if (marked(entry)) {
+        await markBegun(entry);
+        // Cancelled, out of time or paused while that was saved: nothing ran. A person's cancel is already its answer.
+        if (cancelled()) throw new HeldBack();
+      }
       entry.started = true;
       const result = await entry.execution!.run(entry.deadline - now(), cancelled, lease);
       if (now() >= entry.deadline) finish(entry, {status: 'expired'});
@@ -251,7 +305,9 @@ export function createSiteQueue(
       const heldBack = error instanceof HeldBack;
       finish(entry, now() >= entry.deadline ? {status: 'expired'} : {status: 'failed', error_code: heldBack ? HELD_BACK : 'runner_failed'});
       // Nothing ran, so there is no reply to keep: the server may hand the same job out again.
-      if (heldBack) entry.forgetAt = now();
+      if (entry.reply.error_code === HELD_BACK) entry.forgetAt = now();
+      // It ended (cancelled, out of time) after the last look and before its first step.
+      else if (heldBack) await dropMark(entry);
     } finally {
       release(entry, lease);
     }
@@ -290,7 +346,9 @@ export function createSiteQueue(
       if (entry.deadline <= at) finish(entry, {status: 'expired'});
       else if (!held && entry.waitUntil <= at) finish(entry, {status: 'backpressure'});
       if (unavailable) finish(entry, {status: 'failed', error_code: 'queue_unavailable'});
-      else if (held && pausedUntil(entry.site) > at) finish(entry, {status: 'failed', error_code: 'reservation_lost'});
+      else if (held && pausedUntil(entry.site) > at) {
+        finish(entry, {status: 'failed', error_code: marked(entry) && !entry.started ? HELD_BACK : 'reservation_lost'});
+      }
       if (entry.forgetAt !== undefined && entry.forgetAt <= at && !held) {
         records.delete(id);
         removedDurable ||= entry.durable;
@@ -360,7 +418,10 @@ export function createSiteQueue(
         const entry: Entry = {...row, site: normalizeSiteKey(row.site), durable: true, admitted: true,
           job: row.job && {...row.job, manifest: journal.manifests[row.job.workflow_hash]}};
         records.set(key(entry.requester, entry.reply.job_id), entry);
-        if (entry.reply.status === 'running') finish(entry, {status: 'interrupted'}, false);
+        if (entry.reply.status === 'running') {
+          entry.started = true;
+          finish(entry, {status: 'interrupted'}, false);
+        }
         if (entry.reply.status === 'queued') wait(entry);
       }
       // Save the queue identity and interruption records before routing or starting work.
@@ -418,6 +479,45 @@ export function createSiteQueue(
     return result;
   }
 
+  /**
+   * Whether a server job that was here before may run under this lease. Yes when nothing of it ran, or
+   * when it only reads and did not stop the worker twice; for a job still on record only under a later
+   * lease than before. The check-in asks this too, before it drops a held result.
+   */
+  function mayRun(requester: string, jobId: string, leaseMs = 0): boolean {
+    pump();
+    if (!initialized || unavailable) return false;
+    const id = key(requester, jobId);
+    const known = records.get(id);
+    if (known && (known.forgetAt === undefined || known.lease)) return false;
+    if (finished[id]?.until > now()) return false;
+    // Ended and not in `finished`: given back, cancelled before it started, or a read.
+    return !known || leaseMs > (known.leaseMs ?? Infinity);
+  }
+
+  /** Nothing of this server job ran here: not under this lease, and no write under an earlier one. */
+  function neverStarted(requester: string, jobId: string): boolean {
+    pump();
+    if (!initialized || unavailable) return false;
+    const id = key(requester, jobId);
+    const known = records.get(id);
+    if (known) return !known.started && !known.lease;
+    return !(finished[id]?.until > now());
+  }
+
+  /** The job is given back unstarted: it runs when the server hands it out again. */
+  async function forget(requester: string, jobId: string): Promise<void> {
+    await ready;
+    const id = key(requester, jobId);
+    const known = records.get(id);
+    if (known?.forgetAt !== undefined) known.forgetAt = now();
+    if (finished[id]) {
+      delete finished[id];
+      await saveList().catch(error => { failedStorage(); throw error; });
+    }
+    pump();
+  }
+
   function waitingFleet(requester: string, jobId: string): JobEnvelope | undefined {
     const entry = records.get(key(requester, jobId));
     if (!isFleet(requester) || entry?.reply.status !== 'queued' || entry.execution || entry.lease) return;
@@ -450,13 +550,16 @@ export function createSiteQueue(
         return restored.reply;
       }
       const id = key(request.requester, jobId);
-      const done = finished[id];
       const known = records.get(id);
-      if (done && done.until > now() && !known?.lease && (!known || known.forgetAt !== undefined)) {
-        if (done.again && (request.leaseMs ?? 0) > done.leaseMs) records.delete(id);
-        else return failure(jobId, 'job_conflict');
+      const cut = !!known && cutOffRead(known);
+      if (isFleet(request.requester) && !known?.lease && (!known || known.forgetAt !== undefined)) {
+        // Before 27 Dec 2026 finished reads were kept here too.
+        if (request.rerun && !finished[id]?.cut) delete finished[id];
+        if (mayRun(request.requester, jobId, request.leaseMs)) records.delete(id);
+        else if ((finished[id]?.until ?? 0) > now()) return failure(jobId, finished[id].begun ? OUTCOME_UNKNOWN : 'job_conflict');
       }
       const {entry, reply} = admit(request, signature, execution, job);
+      if (entry && cut) entry.cut = true;
       if (!entry) {
         await writes;
         return reply;
@@ -507,7 +610,7 @@ export function createSiteQueue(
   }
 
   return {
-    ready, submit, submitDurable, submitFleet, waitingFleet, updatePauses, observe, status, cancel,
+    ready, submit, submitDurable, submitFleet, waitingFleet, mayRun, neverStarted, forget, updatePauses, observe, status, cancel,
     position(requester: string, jobId: string): number | undefined {
       pump();
       const entry = records.get(key(requester, jobId));
@@ -541,12 +644,17 @@ export function createSiteQueue(
     setDurableExecutor(execute: DurableExecutor): void { executor = execute; pump(); },
     statusDurable: (requester: string, jobId: string) => durableReply(status, requester, jobId),
     cancelDurable: (requester: string, jobId: string) => durableReply(cancel, requester, jobId),
+    storageFailing: () => storageFailing || unavailable,
+    /** Before each check-in: tries the save again, so jobs go on by themselves once it works. */
+    async retryStorage(): Promise<void> {
+      if (storageFailing) await saveList().then(() => { storageFailing = false; }, () => undefined);
+    },
     paused: (site: string) => unavailable || pausedUntil(normalizeSiteKey(site)) > now(),
     canPoll(): boolean {
       pump();
       // The destination is unknown until assignment. The fleet owns a separate
       // single flight, but still has to reserve the actual site before starting.
-      return initialized && !unavailable && !gate.hasExclusiveHold() && records.size < HISTORY_LIMIT
+      return initialized && !unavailable && !storageFailing && !gate.hasExclusiveHold() && records.size < HISTORY_LIMIT
         && [...records.values()].filter(e => e.forgetAt === undefined).length < QUEUE_LIMIT;
     },
     available(site?: string): boolean {

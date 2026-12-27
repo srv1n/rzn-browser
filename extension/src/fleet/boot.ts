@@ -74,6 +74,7 @@ export const JOBS_STATES = {
   update_needed: { taking: false, message: `${TAKES_NONE} its RZN extension is too old. Update the extension, then press Reload on the Extensions page.` },
   switched_off: { taking: false, message: `${TAKES_NONE} Take workflows is off. Press Take workflows on the RZN extension's Account page.` },
   paused: { taking: false, message: `${TAKES_NONE} tasks are paused in this browser. Press Resume on the RZN extension's Account page.` },
+  storage_failing: { taking: false, message: `${TAKES_NONE} it can't save anything on this computer. Free up some disk space; it tries again by itself.` },
   offline: { taking: false, message: `${TAKES_NONE} it can't reach RZN. Check the internet connection; it tries again by itself.` },
   refused: { taking: false, message: `${TAKES_NONE} RZN did not accept its sign-in. Sign out on the RZN extension's Account page, then sign in again.` },
   server_error: { taking: false, message: `${TAKES_NONE} RZN answered with an error. The problem is at RZN, not in this browser; it tries again by itself.` },
@@ -301,6 +302,7 @@ export function createFleetBoot(deps: FleetBootDeps): FleetBoot {
         getCredentials,
         wholeJob,
         queue,
+        paused: async (recipient) => !await mayStart(recipient),
         keepalive: deps.keepalive,
         onResult: async (workflowId, status, done) => {
           await activity.record(activityEntry('job', done.job_id, workflowId, status, done.started_at_ms, done.finished_at_ms, done.result), done.recipient);
@@ -411,12 +413,13 @@ export function createFleetBoot(deps: FleetBootDeps): FleetBoot {
     getDeviceToken,
     getCredentials,
     claimJobs: jobs !== null,
-    canClaim: async () => (await enabled("cloud")) && !(await heldByPause()),
+    canClaim: async () => (await enabled('cloud')) && !(await heldByPause()),
     accounts,
     // A scoped local job does not monopolize unrelated sites.
     isBusy: async () => {
       await gate.ready;
       if (queue) await queue.ready;
+      await queue?.retryStorage();
       return (jobs?.isRunning() ?? false) || (queue ? !queue.canPoll() : gate.hasExclusiveHold());
     },
     onSitePauses: queue?.updatePauses,
@@ -453,6 +456,7 @@ export function createFleetBoot(deps: FleetBootDeps): FleetBoot {
     if (updateNoticeFor({ min_extension_version: held?.minVersion }, deps.extensionVersion).updateNeeded) return JOBS_STATES.update_needed;
     if (await isPaused()) return JOBS_STATES.paused;
     if (!(await enabled('cloud'))) return JOBS_STATES.switched_off;
+    if (queue?.storageFailing()) return JOBS_STATES.storage_failing;
     if (status !== 'backoff') return JOBS_STATES.taking;
     if (httpStatus === null) return JOBS_STATES.offline;
     return httpStatus === 401 ? JOBS_STATES.refused : JOBS_STATES.server_error;

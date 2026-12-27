@@ -90,6 +90,12 @@ The catalog on the server is published from the backend repo, apart from the ext
    release job (`scripts/auto_release_extension.sh`) runs from an installed copy: a changed script
    takes effect only after `make install-auto-release`.
 
+Every release holds `v/<version>/packaged-scripts.json`, named with its hash in `latest.json`: for each
+packed script the sha256 of its text, and for each use the workflow id, the step id, the fixed arguments
+(`null` for a parameter) and the parameter names. The server reads it, so keep the shape. It is public:
+`publish` in `extension/scripts/release.ts` refuses a release in which any value is not from a workflow
+committed at HEAD, or where there is no git to ask. A plain build does not check.
+
 ## Proof
 
 Report these gates separately:
