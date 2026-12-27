@@ -17,11 +17,13 @@
 // so a reader never sees a list whose files are missing. A version already present is refused.
 //
 // The signed form of latest.json is documented in src/fleet/release_verify.ts.
+import { spawnSync } from 'node:child_process';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { packedUses } from '../packagedScriptsBuild';
 import { canonicalReleaseJson, type ReleaseFile, type ReleaseList } from '../src/fleet/release_verify';
 
 const EXT_DIR = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
@@ -149,6 +151,29 @@ export function headCommit(cwd = REPO_DIR): string {
   return r.stdout.toString().trim();
 }
 
+/**
+ * `packaged-scripts.json` is public, so every value in it must come from a workflow committed at HEAD.
+ * An untracked or locally changed one, or no git at all, refuses the release. A plain build does not ask.
+ */
+export function assertPackedFromCommit(file: string, cwd = REPO_DIR): void {
+  const git = (...args: string[]) => {
+    const r = spawnSync('git', args, { cwd, encoding: 'utf8', maxBuffer: 64 * 1024 * 1024 });
+    if (r.status !== 0) throw new Error(`packaged-scripts.json cannot be checked, git ${args[0]} failed: ${(r.stderr || String(r.error)).trim()}`);
+    return r.stdout;
+  };
+  const live: string[] = JSON.parse(git('show', 'HEAD:extension/live-workflows.json'));
+  const committed = git('ls-tree', '-r', '--name-only', 'HEAD', '--', 'workflows').split('\n')
+    .filter((name) => /^workflows\/[^/]+\/[^/]+\.json$/.test(name) && live.some((id) => name.split('/')[1] === id.split('/')[0]))
+    .map((name) => JSON.parse(git('show', `HEAD:${name}`)));
+  const expected = Object.fromEntries(packedUses(live.flatMap((id) => committed.filter((manifest) => manifest.id === id))));
+  const built = JSON.parse(fs.readFileSync(file, 'utf8'));
+  for (const hash of new Set([...Object.keys(built), ...Object.keys(expected)])) {
+    if (JSON.stringify(built[hash]) === JSON.stringify(expected[hash])) continue;
+    const uses = (built[hash] ?? expected[hash]) as { workflow?: string; step?: string }[];
+    throw new Error(`packaged-scripts.json: script ${hash.slice(0, 12)} (${uses.map((use) => `${use.workflow} ${use.step}`).join(', ')}) is not as in the workflows committed at HEAD`);
+  }
+}
+
 function checkClean(): void {
   const dirty = dirtyPaths();
   if (dirty.length === 0) return;
@@ -222,6 +247,7 @@ async function publish(): Promise<void> {
   if (publicKeyB64(pem) !== compiledPublicKey()) throw new Error('release key does not match src/fleet/release_key.ts');
   checkClean(); // again after the build: a build that rewrites a tracked file is not the commit
   const commit = headCommit();
+  assertPackedFromCommit(path.join(BUILD_DIR, 'packaged-scripts.json'));
 
   if (!dryRun) {
     const probe = await fetch(`${PUBLIC_BASE}/files/v/${version}/manifest.json?probe=${Date.now()}`, { method: 'HEAD' });

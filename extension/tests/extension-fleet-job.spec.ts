@@ -11,10 +11,11 @@ import { attachWorker, startNativeJobs } from './fixtures/nativeJobs';
 // extension-runner-spike.spec.ts. The browser is signed in by seeding the account record the
 // extension keeps after a real sign-in (fleet/account.ts), so no OAuth runs here.
 import { chromium, test, expect, type BrowserContext, type Page, type Worker } from '@playwright/test';
-import { CHECK_IN_ALARM, FakeFleet, CUT_HASH, SEARCH_HASH, LISTING_HASH, LISTING_HTML, ARTICLE, DEBUGGER_STEPS, LIVE, REFUSED } from './fixtures/fake-reddit-fleet';
+import { CHECK_IN_ALARM, FakeFleet, CUT_HASH, SEARCH_HASH, LISTING_HASH, LISTING_HTML, WRITE_HASH, ARTICLE, DEBUGGER_STEPS, LIVE, REFUSED } from './fixtures/fake-reddit-fleet';
 import { answerLiveSite, LIVE_HOSTS, LIVE_JOBS } from './fixtures/liveSites';
 import { execFileSync } from 'child_process';
 import fs from 'fs';
+import type http from 'http';
 import https from 'https';
 import os from 'os';
 import path from 'path';
@@ -30,6 +31,9 @@ let fleet: FakeFleet;
 let serverUrl: string;
 let fixture: https.Server;
 let hangSeen = false;
+let onceSeen = 0;
+let writesSeen = 0;
+const unanswered: http.ServerResponse[] = [];
 let flakySeen = false;
 /** Every page and file the sites were asked for. */
 const sitesSeen: string[] = [];
@@ -39,6 +43,9 @@ async function startRedditFixture(dir: string): Promise<number> {
   const cert = path.join(dir, 'cert.pem');
   execFileSync('openssl', ['req', '-x509', '-newkey', 'rsa:2048', '-nodes', '-keyout', key, '-out', cert, '-days', '1', '-subj', '/CN=old.reddit.com'], { stdio: 'ignore' });
   fixture = https.createServer({ key: fs.readFileSync(key), cert: fs.readFileSync(cert) }, (req, res) => {
+    // arxiv.org/write never answers, nor does /r/Once/ the first time.
+    if (req.url === '/write') return void (writesSeen++, unanswered.push(res));
+    if (req.url?.startsWith('/r/Once/') && ++onceSeen === 1) return void unanswered.push(res);
     sitesSeen.push(req.headers.host + (req.url ?? ''));
     if (answerLiveSite(req, res)) return;
     if (req.headers.host === 'arxiv.org' && req.url === '/article') {
@@ -261,7 +268,25 @@ async function stopWorkers(page: Page) {
   for (const versionId of new Set(versions)) await cdp.send('ServiceWorker.stopWorker', { versionId });
 }
 
-test('a read that failed runs again when the server hands it out again; one that succeeded does not', async () => {
+/** Stops the worker as Chrome does to an idle or crashed one, and starts the next; gives an extension page. */
+async function restartWorker(): Promise<Page> {
+  // The ServiceWorker domain sees the workers of its page's origin: open an extension page.
+  const page = await context.newPage();
+  await page.goto(`chrome-extension://${extensionId}/popup.html`);
+  await worker.evaluate(() => { (globalThis as any).__stopped = false; });
+  await stopWorkers(page);
+  // Chrome may start the next one at once, and a session attached to the old one then answers for it.
+  await expect.poll(() => worker.evaluate(() => (globalThis as any).__stopped ?? 'stopped').catch(() => 'stopped'), { timeout: 10_000 }).toBe('stopped');
+  // A message from an extension page starts a new worker; its start reports the orphaned job.
+  await page.reload();
+  await page.evaluate(() => chrome.runtime.sendMessage({ cmd: 'fleet_account', method: 'account.status' }));
+  // Later tests drive the worker this restart started; Playwright keeps listing only the stopped one.
+  worker = await attachWorker(context, `chrome-extension://${extensionId}/background.js`);
+  await expect.poll(() => worker.evaluate(() => typeof (globalThis as any).__rznFleet?.handleAlarm).catch(() => null)).toBe('function');
+  return page;
+}
+
+test('a read runs again whenever the server hands it out again, after a failure and after a success', async () => {
   const visits = () => sitesSeen.filter((url) => url.startsWith('old.reddit.com/r/Flaky/')).length;
   const again = () => postedFor('job_again', { subreddit: 'Flaky', limit: 25 });
   // The first page redirects to a sign-in: the job follows it and says so.
@@ -272,8 +297,8 @@ test('a read that failed runs again when the server hands it out again; one that
   expect(await again()).toMatchObject({ status: 'succeeded' });
   const second = visits();
   expect(second).toBeGreaterThan(first);
-  await again();
-  expect(visits()).toBe(second);
+  expect(await again()).toMatchObject({ status: 'succeeded' });
+  expect(visits()).toBeGreaterThan(second);
 });
 
 // WAS-T-0055: the real manifests of the live catalog, from the check-in to the site's page and back.
@@ -476,17 +501,7 @@ test('A3: stopping the service worker mid-job posts an interrupted result on res
   const before = await tabs(worker);
   const left = before.filter((tab) => tab.url.includes('/r/Hang/'));
   expect(left).toHaveLength(1);
-  // Stop every service worker, as Chrome does to an idle or crashed one.
-  // The ServiceWorker domain sees the workers of its page's origin: open an extension page.
-  const page = await context.newPage();
-  await page.goto(`chrome-extension://${extensionId}/popup.html`);
-  await stopWorkers(page);
-  await expect.poll(() => worker.evaluate(() => 1).catch(() => 'stopped'), { timeout: 10_000 }).toBe('stopped');
-
-  // A message from an extension page starts a new worker; its start reports the orphaned job.
-  // (Playwright does not hand out the restarted worker, so the page reads the session record.)
-  await page.reload();
-  await page.evaluate(() => chrome.runtime.sendMessage({ cmd: 'fleet_account', method: 'account.status' }));
+  const page = await restartWorker();
   await expect.poll(() => fleet.results.length, { timeout: 15_000 }).toBe(1);
   const body = fleet.results[0].body;
   expect(body).toMatchObject({ job_id: 'job_a3', status: 'aborted', error: 'extension restarted mid-run', lease_expires_at_ms: expect.any(Number) });
@@ -498,9 +513,65 @@ test('A3: stopping the service worker mid-job posts an interrupted result on res
   const open = (await tabs(page)).map((tab) => tab.id);
   expect(before.filter((tab) => !open.includes(tab.id))).toEqual([]);
   await page.evaluate((id) => chrome.tabs.remove(id), left[0].id);
-  // Later tests drive the worker this restart started; Playwright keeps listing only the stopped one.
-  worker = await attachWorker(context, `chrome-extension://${extensionId}/background.js`);
-  await expect.poll(() => worker.evaluate(() => typeof (globalThis as any).__rznFleet?.handleAlarm).catch(() => null)).toBe('function');
+  await page.close();
+});
+
+test('handed back after a worker restart, a read runs again and a write does not', async () => {
+  test.setTimeout(120_000);
+  for (const [id, workflow, params, started] of [
+    ['job_once', { workflow_id: 'reddit/listing', workflow_hash: LISTING_HASH }, { subreddit: 'Once', limit: 25 }, () => onceSeen],
+    ['job_write', { workflow_id: 'arxiv/write', workflow_hash: WRITE_HASH }, {}, () => writesSeen],
+  ] as const) {
+    fleet.results = [];
+    const handOut = () => fleet.queue.push({
+      job_id: id, ...workflow, params, lane: 'mine',
+      lease_expires_at_ms: Date.now() + 10 * 60_000, execution_deadline_seconds: 120,
+    });
+    handOut();
+    // The job before this one may still be closing, and then the check-in asks for none.
+    await expect.poll(async () => { await checkIn(worker); return started(); }, { timeout: 15_000 }).toBe(1);
+    const page = await restartWorker();
+    // Chrome holds a second request for a URL for 20 s while the first is open.
+    unanswered.splice(0).forEach((res) => res.end());
+    await expect.poll(() => fleet.results.length, { timeout: 15_000 }).toBe(1);
+    expect(fleet.results[0].body).toMatchObject({ job_id: id, status: 'aborted' });
+    handOut();
+    await expect.poll(async () => { await checkIn(worker); return fleet.results.length; }, { timeout: 45_000 }).toBe(2);
+    const { body } = fleet.results[1];
+    if (id === 'job_once') {
+      expect(body.status, JSON.stringify(body.run_result?.error)).toBe('succeeded');
+      expect(body.run_result.output.items).toHaveLength(2);
+    } else {
+      expect(body).toMatchObject({ job_id: id, status: 'failed', error: 'job_conflict' });
+      expect(writesSeen).toBe(1);
+    }
+    await page.close();
+  }
+});
+
+test('a pause during the check-in gives the arriving job back, and it runs after Resume', async () => {
+  test.setTimeout(60_000);
+  fleet.results = [];
+  const page = await context.newPage();
+  await page.goto(`chrome-extension://${extensionId}/popup.html`);
+  const setPaused = (paused: boolean) => page.evaluate((paused) => chrome.runtime.sendMessage({
+    cmd: 'fleet_account', method: 'account.set_paused', params: { paused },
+  }), paused);
+  const handOut = () => fleet.queue.push({
+    job_id: 'job_paused', workflow_id: 'reddit/listing', workflow_hash: LISTING_HASH, lane: 'mine', single_delivery: true,
+    params: { subreddit: 'NewParents', limit: 25 }, lease_expires_at_ms: Date.now() + 10 * 60_000, execution_deadline_seconds: 120,
+  });
+  handOut();
+  fleet.duringPoll = () => setPaused(true);
+  await checkIn(worker);
+  await expect.poll(() => fleet.results.length, { timeout: 15_000 }).toBe(1);
+  expect(fleet.polls.at(-1).max_jobs).toBe(1);
+  expect(fleet.results[0].body).toMatchObject({ job_id: 'job_paused', status: 'aborted',
+    run_result: { error: { code: 'tasks_paused' }, failure_summary: { error_class: 'browser_unavailable' } } });
+  await setPaused(false);
+  handOut();
+  await expect.poll(async () => { await checkIn(worker); return fleet.results.length; }, { timeout: 45_000 }).toBe(2);
+  expect(fleet.results[1].body.status).toBe('succeeded');
   await page.close();
 });
 

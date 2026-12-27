@@ -147,22 +147,7 @@ fn new_job_id() -> String {
 }
 
 fn is_read_only(manifest: &WorkflowManifest) -> bool {
-    // Reading an external site can require navigation and temporary local browser state.
-    let effects = &manifest.side_effects;
-    effects.iter().any(|effect| {
-        matches!(
-            effect.class,
-            SideEffectClass::ReadOnly | SideEffectClass::ExternalRead
-        )
-    }) && effects.iter().all(|effect| {
-        matches!(
-            effect.class,
-            SideEffectClass::ReadOnly
-                | SideEffectClass::ExternalRead
-                | SideEffectClass::NetworkAccess
-                | SideEffectClass::BrowserState
-        )
-    })
+    rzn_contracts::workflow::only_reads(manifest.side_effects.iter().map(|e| e.class.as_str()))
 }
 
 pub(crate) async fn ensure_job_ready<F, Fut>(mut call: F, target: Option<&Value>) -> Result<Value>

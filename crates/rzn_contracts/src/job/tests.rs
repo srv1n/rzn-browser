@@ -105,6 +105,22 @@ fn canonical_hash_matches_across_languages() {
     );
 }
 
+/// The extension reads the same table (`extension/src/fleet/contract.test.ts`).
+#[test]
+fn only_reads_by_side_effects() {
+    let cases: Vec<Value> =
+        serde_json::from_str(include_str!("../job_fixtures/only_reads.json")).unwrap();
+    for case in cases {
+        let classes = case["side_effects"].as_array().unwrap();
+        let classes = classes.iter().map(|class| class.as_str().unwrap());
+        assert_eq!(
+            json!(crate::workflow::only_reads(classes)),
+            case["only_reads"],
+            "{case}"
+        );
+    }
+}
+
 #[test]
 fn manifest_binding_by_source() {
     let local = local_envelope();

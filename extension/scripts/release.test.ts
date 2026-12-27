@@ -4,8 +4,8 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { afterAll, describe, expect, it } from 'vitest';
-import { liveWorkflowIds, readWorkflows } from '../packagedScriptsBuild';
-import { contentTypeFor, fileList, layoutRelease, publicKeyB64, RELEASE_SOURCE_PATHS, signReleaseList } from './release';
+import { liveWorkflowIds, packedUses, readWorkflows } from '../packagedScriptsBuild';
+import { assertPackedFromCommit, contentTypeFor, fileList, layoutRelease, publicKeyB64, RELEASE_SOURCE_PATHS, signReleaseList } from './release';
 import { sha256Hex, verifyReleaseList, type ReleaseList } from '../src/fleet/release_verify';
 
 const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'rzn-release-test-'));
@@ -136,5 +136,57 @@ describe('what starts a release', () => {
     git('commit', '-qm', 'first');
     for (const file of files) expect(changes(file), file).toBe(true);
     expect(changes('workflows/reddit/reddit-listing.json')).toBe(false);
+  });
+});
+
+describe('packaged-scripts.json', () => {
+  const repo = path.join(tmp, 'repo');
+  const git = (...args: string[]) => {
+    const r = spawnSync('git', ['-c', 'user.name=t', '-c', 'user.email=t@t.test', ...args], { cwd: repo, encoding: 'utf8' });
+    if (r.status !== 0) throw new Error(r.stderr);
+  };
+  const here = (rel: string) => fs.readFileSync(new URL('../../' + rel, import.meta.url), 'utf8');
+  const live = readWorkflows(liveWorkflowIds).map(({ path: file }) => file.slice(file.lastIndexOf('/workflows/') + 1));
+  const list = () => JSON.parse(JSON.stringify(Object.fromEntries(packedUses(readWorkflows(liveWorkflowIds).map(({ manifest }) => manifest)))));
+  const check = (built: unknown, cwd = repo) => {
+    write(tmp, 'packaged-scripts.json', JSON.stringify(built));
+    assertPackedFromCommit(path.join(tmp, 'packaged-scripts.json'), cwd);
+  };
+  const files = ['extension/live-workflows.json', ...live];
+  for (const file of files) write(repo, file, here(file));
+
+  it('is refused by a release where there is no git', () => {
+    expect(() => check(list())).toThrow(/git/);
+  });
+
+  it('is accepted when every value comes from a committed workflow, whatever is edited since', () => {
+    const untracked = 'workflows/linkedin/linkedin_posts.json';
+    git('init', '-q');
+    git('add', ...files.filter((file) => file !== untracked));
+    git('commit', '-qm', 'without one');
+    expect(() => check(list()), 'an untracked manifest').toThrow(/linkedin\/posts/);
+    git('add', untracked);
+    expect(() => check(list()), 'staged is not committed').toThrow(/linkedin\/posts/);
+    git('commit', '-qm', 'with it');
+    check(list());
+    write(repo, untracked, '{}');
+    check(list());
+  });
+
+  it('is refused when a value is in no committed workflow', () => {
+    const [hash] = Object.keys(list());
+    for (const edit of [
+      (all: any) => { all[hash][0].args = ['private']; },
+      (all: any) => { all[hash][0].params = ['private']; },
+      (all: any) => { all[hash][0].step = 'private'; },
+      (all: any) => { all[hash][0].workflow = 'linkedin/private'; },
+      (all: any) => { all[hash][0].note = 'private'; },
+      (all: any) => { all['0'.repeat(64)] = all[hash]; },
+      (all: any) => { delete all[hash]; },
+    ]) {
+      const all = list();
+      edit(all);
+      expect(() => check(all), String(edit)).toThrow(/packaged-scripts\.json/);
+    }
   });
 });

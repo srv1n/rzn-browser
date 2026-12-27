@@ -7,6 +7,7 @@
 // which it lays out the release way.
 // Always Playwright's bundled Chromium in a throwaway profile, never an installed Chrome.
 import { chromium, test, expect, type BrowserContext, type Worker } from '@playwright/test';
+import { createHash } from 'crypto';
 import { execFileSync } from 'child_process';
 import fs from 'fs';
 import http from 'http';
@@ -61,7 +62,10 @@ test('unzipped release loads; worker, pages, content script and dashboard run fr
   tmps.push(tmp);
   const folder = path.join(tmp, 'rzn-extension');
   execFileSync('unzip', ['-q', zipPath, '-d', folder]);
-  const { version } = JSON.parse(fs.readFileSync(path.join(releaseDir, 'latest.json'), 'utf8'));
+  const { version, files } = JSON.parse(fs.readFileSync(path.join(releaseDir, 'latest.json'), 'utf8'));
+  // The server finds the list of packed scripts through latest.json.
+  const packed = fs.readFileSync(path.join(folder, 'v', version, 'packaged-scripts.json'));
+  expect(files).toContainEqual({ path: `v/${version}/packaged-scripts.json`, sha256: createHash('sha256').update(packed).digest('hex'), bytes: packed.length });
   expect(fs.readdirSync(folder).sort()).toEqual(['manifest.json', 'v']);
 
   const { worker, id } = await launch(folder);
