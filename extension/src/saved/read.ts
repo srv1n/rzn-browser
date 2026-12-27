@@ -5,7 +5,7 @@
 // So a save can't attach the debugger, navigate, scroll or click: there is no code here that would.
 import { saveReaders } from 'virtual:rzn-packaged-scripts';
 import { siteOf } from '../capture';
-import { itemProblem, itemsOf, wholeItems, type Item } from './item';
+import { itemProblem, itemsOf, type Item } from './item';
 import { runWithStep, type StepFunction } from '../runner';
 
 const DEADLINE_MS = 60_000;
@@ -112,8 +112,8 @@ function stepsIn(tabId: number, documentId: string, scripts: Readonly<Record<str
   };
 }
 
-export type PageRead = { url: string; title: string; items: Item[]; /** A password or card-number field, or no way to tell. */ secret: boolean };
-/** The page could not be read, or shows only a part of what it holds. */
+export type PageRead = { url: string; title: string; /** With `truncated` when the page shows only a part. */ items: Item[]; /** A password or card-number field, or no way to tell. */ secret: boolean };
+/** The page could not be read. */
 export class Unreadable extends Error {}
 
 /** Reads the tab. Throws `Unreadable`, or another error when the tab moved to another page meanwhile. */
@@ -130,6 +130,6 @@ export async function readPage(tabId: number, using: Reader): Promise<PageRead> 
   const after = await chrome.tabs.get(tabId);
   if (await documentOf(tabId) !== documentId || withoutHash(after.url ?? '') !== withoutHash(url)) throw new Error('the tab moved to another page');
   if (result?.status !== 'succeeded') throw new Unreadable(result?.failure_summary?.message || result?.error?.message || 'the page could not be read');
-  const items = wholeItems(itemsOf(result.output)).filter(item => itemProblem(item) === null);
+  const items = itemsOf(result.output).filter(item => itemProblem(item) === null);
   return { url, title: after.title ?? '', items, secret };
 }

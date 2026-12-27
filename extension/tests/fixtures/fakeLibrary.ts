@@ -18,6 +18,8 @@ export class FakeLibrary {
   before: ((path: string, body: any) => Answer | undefined | Promise<Answer | undefined>) | undefined;
   /** Keys refused by the server alone, for a reason the extension can't check. */
   refuse = new Set<string>();
+  /** Not live yet: today's server refuses a push with an item marked `truncated`. */
+  takesPartial = false;
   /** Not live yet (IDX-T-0127): the flag that lets a removed page in, the removed keys in the push answer, the key in a result. */
   saveAgain: string | undefined;
   namesRemoved = false;
@@ -65,7 +67,7 @@ export class FakeLibrary {
     }
     const again = this.saveAgain !== undefined && body?.[this.saveAgain] === true;
     if (!only(body, ['type', 'items', ...(this.saveAgain ? [this.saveAgain] : [])]) || body.type !== 'rzn.items/v2' || !body.items?.length || body.items.length > 500) return { status: 400 };
-    if (body.items.some((item: any) => itemProblem(item) || this.refuse.has(item.key)) || new Set(body.items.map((item: any) => item.key)).size !== body.items.length) return { status: 400 };
+    if (body.items.some((item: any) => itemProblem(item) || (item.truncated && !this.takesPartial) || this.refuse.has(item.key)) || new Set(body.items.map((item: any) => item.key)).size !== body.items.length) return { status: 400 };
     const removed: string[] = [];
     for (const item of body.items) {
       if (again) library!.removed.delete(item.key);

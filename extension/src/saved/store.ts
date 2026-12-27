@@ -16,6 +16,10 @@ export type Page = {
   pressed: boolean;
   /** It was removed before this save. */
   was_removed?: boolean;
+  /** The page showed only a part of what it holds. */
+  partial?: true;
+  /** How many blocks were read. */
+  blocks: number;
   tries: number; next_try: number; changed_at: number; bytes: number;
   /** When the server first took it. */
   saved_at?: number;

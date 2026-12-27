@@ -181,3 +181,29 @@ it('a page the server does not take out stays', async () => {
   expect(await queue.remove(who(), item(1).key)).toBe(false);
   expect((await queue.pages(who()))[0].state).toBe('saved');
 });
+
+it('a part of a thread is saved with its mark; more of it takes its place, less does not', async () => {
+  const { remote, queue, build, who, world } = setup();
+  remote.takesPartial = true;
+  const read = (blocks: number, whole = false): Item => ({ ...item(1), blocks: Array.from({ length: blocks }, (_, n) => ({ id: `b${n}`, kind: 'comment', text: `Comment ${n}` })),
+    ...(whole ? {} : { truncated: { reason: 'more_comments_not_fetched', returned_blocks: blocks } }) });
+  const press = (page: Item) => queue.press(who(), page, at(page));
+  world.online = false;
+  expect(await press(read(2))).toMatchObject({ state: 'waiting', partial: true });
+  world.online = true; await build().run(true);
+  expect((await queue.pages(who()))[0]).toMatchObject({ state: 'saved', partial: true });
+  expect(remote.saved(SAM)).toEqual([read(2)]);
+  expect(await press(read(3))).toMatchObject({ state: 'saved', partial: true });
+  expect(await press(read(1))).toMatchObject({ state: 'saved', partial: true });
+  expect(remote.saved(SAM)).toEqual([read(3)]);
+  await queue.add(who(), [read(4, true)], at); await queue.run(true);
+  expect(await press(read(3))).toMatchObject({ state: 'saved', blocks: 4 });
+  expect((await queue.pages(who()))[0]).not.toHaveProperty('partial');
+  expect(remote.saved(SAM)).toEqual([read(4, true)]);
+});
+
+it('a server that takes no part of a page: set aside, never saved', async () => {
+  const { queue, who } = setup();
+  const part = { ...item(1), truncated: { reason: 'text_collapsed', returned_blocks: 1 } };
+  expect(await queue.press(who(), part, at(part))).toMatchObject({ state: 'set_aside' });
+});

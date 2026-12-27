@@ -4,6 +4,7 @@ import { siteOf, switchedOn } from '../capture';
 import type { OpenPage, PageSave, SavedCalls, SavedItem, SavedList, SiteSwitch } from '../ui/savedPages';
 import type { Library, Person } from './library';
 import type { Queue } from './queue';
+import { isReadable, wholeItems } from './item';
 import { asksForSecret, pressReader, readerFor, readPage, Unreadable, withoutHash } from './read';
 import { isBank, savedSites, setSite } from './sites';
 import type { Page } from './store';
@@ -25,7 +26,7 @@ export type SaverDeps = {
 };
 
 const stateOf = (page: Page | undefined): PageSave => {
-  if (page?.state === 'saved') return { state: 'saved' };
+  if (page?.state === 'saved') return { state: 'saved', ...(page.partial ? { partial: true } : {}) };
   if (page?.state === 'set_aside') return { state: 'failed', why: 'unknown' };
   if (page?.state !== 'waiting' || !page.why) return { state: 'ready' };
   return page.why === 'offline' ? { state: 'waiting' } : { state: 'failed', why: 'server' };
@@ -78,8 +79,9 @@ export function createSaver({ queue, library, person, isWorkTab, watch, now = Da
         const who = await person();
         if (!who) return { state: 'failed', why: 'server' };
         const read = await readPage(tabId, pressReader(page.url));
-        if (!read.items.length) throw new Unreadable('nothing whole to save');
-        const kept = await queue.press(who, read.items[0], { page_url: page.url, title: read.title });
+        const item = read.items.find(isReadable);
+        if (!item) throw new Unreadable('nothing to save');
+        const kept = await queue.press(who, item, { page_url: page.url, title: read.title });
         if (kept === 'full') return { state: 'failed', why: 'full' };
         const state = stateOf(kept);
         return state.state === 'ready' ? { state: 'failed', why: 'server' } : state;
@@ -113,7 +115,7 @@ export function createSaver({ queue, library, person, isWorkTab, watch, now = Da
     // Asked again at the send: the switch, the window and the tab may have changed during the read.
     const after = await open(tabId);
     if (read.secret || isWorkTab(tabId) || 'state' in after || !switchedOn(await savedSites(), after.site)) return;
-    await queue.add(who, read.items, item => ({ page_url: reader.rendered ? withoutHash(String(item.url)) : page.url, title: reader.rendered ? '' : read.title }));
+    await queue.add(who, wholeItems(read.items), item => ({ page_url: reader.rendered ? withoutHash(String(item.url)) : page.url, title: reader.rendered ? '' : read.title }));
   }
 
   async function list({ query = '', next }: { query?: string; next?: string }): Promise<SavedList> {

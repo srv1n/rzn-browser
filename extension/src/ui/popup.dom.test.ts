@@ -35,6 +35,13 @@ describe('popup states', () => {
     expect(pageStatus(at['not-saved'].open.page)).toContain('isn’t saved yet');
   });
 
+  it('a part of a page: "Saved", with one line under it that a screen reader hears too', () => {
+    const html = popupHtml(at['saved-part']);
+    expect(html).toMatch(/aria-describedby="save-partial"[^>]*>.*?<span>Saved<\/span><\/button><p class="help" id="save-partial">Only the part on this page was saved\.<\/p>/);
+    expect(pageStatus(at['saved-part'].open.page)).toBe('Saved. Only the part on this page was saved.');
+    expect(popupHtml(at.saved)).not.toContain('Only the part');
+  });
+
   it('a page that can\'t be saved has no button and no switch', () => {
     for (const name of ['cant-be-saved', 'private-window']) {
       const html = popupHtml(at[name]);
@@ -89,8 +96,8 @@ describe('popup problems', () => {
 });
 
 describe('popup actions', () => {
-  it('pressing the big button saves; a saved, waiting or saving page does nothing', () => {
-    for (const [name, times] of [['ready', 1], ['not-saved', 1], ['saved', 0], ['saving', 0], ['offline', 0]] as const) {
+  it('pressing the big button saves; a saved, waiting or saving page does nothing, a page saved in part can be saved again', () => {
+    for (const [name, times] of [['ready', 1], ['not-saved', 1], ['saved', 0], ['saved-part', 1], ['saving', 0], ['offline', 0]] as const) {
       const button = new ElementStub(); const h = hooks();
       bindPopupActions(rootWith({ '#save-page': button }), at[name], h);
       button.listeners.click?.({});

@@ -240,6 +240,40 @@ test('refused by the server, unreadable, or not a web page: never "Saved"', asyn
   await says(await w.popup(ownTab), 'This page can’t be saved.');
 });
 
+test('a thread shown only in part: that part is saved and says so, more of it takes its place, the switch leaves it', async () => {
+  w.library.takesPartial = true;
+  const url = 'https://www.reddit.com/r/rust/comments/1y9abcd/offline_notes_that_survive_the_train/';
+  const { page, tabId } = await w.visit(url);
+  await page.evaluate(() => { document.querySelector('shreddit-comment-tree')!.setAttribute('total-comments', '5'); });
+  const popup = await w.popup(tabId);
+  const line = popup.locator('#save-partial');
+  await press(popup); await says(popup, 'Saved'); await expect(line).toHaveText('Only the part on this page was saved.');
+  const [first] = w.library.saved();
+  expect(first.truncated).toMatchObject({ reason: 'more_comments_not_fetched', returned_blocks: first.blocks.length });
+  await popup.waitForTimeout(2_500); await expect(line).toBeVisible();
+  await popup.close();
+  const again = await w.popup(tabId); await says(again, 'Saved'); await expect(again.locator('#save-partial')).toBeVisible();
+  // The switch holds a page back that shows only a part.
+  await again.locator('#site-switch').check(); await expect(again.locator('#site-help')).toContainText('are saved');
+  const calls = w.library.pushes().length;
+  await page.evaluate(() => { history.replaceState({}, '', '?sort=new'); }); await again.waitForTimeout(1_500); await w.sendNow(); await again.waitForTimeout(500);
+  expect(w.library.pushes()).toHaveLength(calls); expect((await w.stored()).filter(held => held.state)).toHaveLength(1);
+  await again.locator('#site-switch').uncheck(); await expect(again.locator('#site-help')).toContainText('Saves each page');
+  await page.evaluate(url => { history.replaceState({}, '', url); }, url);
+  // The rest of the thread loads, and a press saves it.
+  await page.evaluate(() => {
+    const tree = document.querySelector('shreddit-comment-tree')!, last = tree.querySelector(':scope > shreddit-comment:last-of-type')!;
+    for (const n of [4, 5]) {
+      const more = last.cloneNode(true) as HTMLElement; more.setAttribute('thingid', `t1_19aaaa${n}`);
+      more.querySelector('p')!.textContent = `Loaded later ${n}`; tree.append(more);
+    }
+  });
+  await again.locator('#save-page').click(); await expect(again.locator('#save-partial')).toHaveCount(0, { timeout: 15_000 }); await says(again, 'Saved');
+  const saved = w.library.saved();
+  expect(saved).toHaveLength(1); expect(saved[0]).not.toHaveProperty('truncated');
+  expect(saved[0].blocks).toHaveLength(first.blocks.length + 2);
+});
+
 test('offline: kept through a browser restart, then sent once', async () => {
   const { tabId } = await w.visit('https://garden.example.com/tomatoes');
   await w.offline();

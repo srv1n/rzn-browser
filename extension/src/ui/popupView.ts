@@ -1,7 +1,7 @@
 import { avatar, mark, markSvg } from './brand';
 import { friendly } from './errors';
 import { rpc } from './rpc';
-import { pageStatus, savedCall, WAITING, type OpenPage, type PageSave, type SiteSwitch } from './savedPages';
+import { PARTIAL, pageStatus, savedCall, WAITING, type OpenPage, type PageSave, type SiteSwitch } from './savedPages';
 import { standaloneCall } from '../dashboard/account/standalone';
 import { loginWallsBanner } from '../dashboard/account/accounts';
 
@@ -48,7 +48,8 @@ function pageHtml(page:PageSave):string{
   switch(page.state){
     case 'ready':return button('primary',icons.save,'Save this page');
     case 'saving':return button('primary busy',icons.spinner,'Saving…','aria-disabled="true"');
-    case 'saved':return button('done',icons.tick,'Saved','aria-disabled="true"');
+    // Not switched off: with more of the thread on the page, a press saves that too.
+    case 'saved':return page.partial?`<div>${button('done',icons.tick,'Saved','aria-describedby="save-partial"')}<p class="help" id="save-partial">${PARTIAL}</p></div>`:button('done',icons.tick,'Saved','aria-disabled="true"');
     case 'waiting':return button('later',icons.clock,WAITING,'aria-disabled="true"');
     case 'failed':return `<p class="failed" id="save-failed">${pageStatus(page)}</p>${button('primary',icons.retry,'Try again','aria-describedby="save-failed"')}`;
     case 'unsavable':return `<p class="cant">${pageStatus(page)}</p>`;
@@ -96,8 +97,8 @@ export function popupHtml(state:PopupState):string{
 export type PopupHooks={savePage:()=>void|Promise<void>;refresh:()=>void|Promise<void>;call?:typeof rpc;own?:typeof standaloneCall;saved?:typeof savedCall};
 
 export function bindPopupActions(root:ParentNode,state:PopupState,{savePage,refresh,call=rpc,own=standaloneCall,saved=savedCall}:PopupHooks):void{
-  const page=state.open.page.state;
-  if(page==='ready'||page==='failed')root.querySelector('#save-page')?.addEventListener('click',()=>{void savePage();});
+  const page=state.open.page;
+  if(page.state==='ready'||page.state==='failed'||(page.state==='saved'&&page.partial))root.querySelector('#save-page')?.addEventListener('click',()=>{void savePage();});
   root.querySelector('#take-workflows')?.addEventListener('click',async event=>{
     const button=event.currentTarget as HTMLButtonElement;
     button.disabled=true;

@@ -3,7 +3,7 @@ import { expect, it } from 'vitest';
 import { saveReaders as packed } from 'virtual:rzn-packaged-scripts';
 import { readWorkflows, saveReaders } from '../../packagedScriptsBuild';
 import { inPlace } from './inPlace';
-import { itemProblem, itemsOf, wholeItems } from './item';
+import { isReadable, itemProblem, itemsOf, wholeItems } from './item';
 import { pressReader, readerFor } from './read';
 
 const step = (id: string, kind: string, side_effects: string[] | undefined = ['read_only'], inputs?: object) => ({ id, action: { kind, side_effects, inputs } });
@@ -66,7 +66,7 @@ it('a read gives one item or a page of them, without the account that read it', 
   expect(() => itemsOf(null)).toThrow();
 });
 
-it('an item the server would refuse, and one read only in part, are held back', () => {
+it('an item the server would refuse is held back; one read in part is for a press only, and only with text', () => {
   const page = sample('web/samples/web_page.sample.json');
   expect(itemProblem(page)).toBeNull();
   for (const [change, problem] of [
@@ -74,5 +74,8 @@ it('an item the server would refuse, and one read only in part, are held back', 
     [{ published_at: 'yesterday' }, 'published_at'], [{ blocks: [] }, 'blocks'], [{ blocks: [page.blocks[0], page.blocks[0]] }, 'block id'],
     [{ blocks: [{ ...page.blocks[0], parent: 'later' }] }, 'block parent'], [{ fields: { a: { b: 1 } } }, 'fields'],
   ] as const) expect(itemProblem({ ...page, ...change }), problem).toBe(problem);
-  expect(wholeItems([page, { ...page, truncated: { reason: 'text_collapsed', returned_blocks: 1 } }])).toEqual([page]);
+  const part = { ...page, truncated: { reason: 'text_collapsed', returned_blocks: 1 } };
+  expect(itemProblem(part)).toBeNull();
+  expect(wholeItems([page, part])).toEqual([page]);
+  expect([page, part, { ...part, blocks: [{ id: 'b0', kind: 'paragraph', text: ' ' }] }].map(isReadable)).toEqual([true, true, false]);
 });

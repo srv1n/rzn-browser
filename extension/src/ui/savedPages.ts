@@ -10,7 +10,8 @@ export type Unsavable = 'not_a_website' | 'private_window';
 export type PageSave =
   | { state: 'ready' }
   | { state: 'saving' }
-  | { state: 'saved' }
+  /** `partial`: the page showed only a part of the post or thread, and that part is saved. */
+  | { state: 'saved'; partial?: true }
   | { state: 'waiting' }
   | { state: 'failed'; why: SaveFailure }
   | { state: 'unsavable'; why: Unsavable };
@@ -37,6 +38,7 @@ const unsavable:Record<Unsavable,string>={
   not_a_website:'This page can’t be saved.',
   private_window:'Pages in a private window are never saved.',
 };
+export const PARTIAL='Only the part on this page was saved.';
 export const WAITING='Will be saved when you’re back online';
 
 /** The page's state in words: for a screen reader, and for the button at the top of the browser after the shortcut. */
@@ -44,7 +46,7 @@ export function pageStatus(page:PageSave):string{
   switch(page.state){
     case 'ready':return '';
     case 'saving':return 'Saving…';
-    case 'saved':return 'Saved';
+    case 'saved':return page.partial?`Saved. ${PARTIAL}`:'Saved';
     case 'waiting':return WAITING;
     case 'failed':return failures[page.why]??failures.unknown;
     case 'unsavable':return unsavable[page.why];

@@ -2,8 +2,11 @@
 
 export type Item = Record<string, any> & { key: string };
 
-/** A page the reader saw only in part is not saved. */
+/** The site switch holds back a page the reader saw only in part. */
 export const wholeItems = (items: Item[]): Item[] => items.filter(item => item.truncated == null);
+
+/** For a press: the part the page shows is saved, if it holds any text. */
+export const isReadable = (item: Item): boolean => item.truncated == null || item.blocks.some((block: any) => block.text.trim());
 
 /** Why the server would refuse this item, and with it the whole push; null when it is well-formed (the
  *  rules of crates/rzn_core/src/item_contract.rs that need no schema). */
@@ -14,7 +17,6 @@ export function itemProblem(item: any): string | null {
   for (const name of ['kind', 'url']) if (typeof item[name] !== 'string' || !item[name].trim()) return name;
   for (const name of ['author', 'published_in']) if (typeof item[name]?.name !== 'string' || !item[name].name.trim()) return name;
   if (item.published_at != null && !isDate(item.published_at)) return 'published_at';
-  if (item.truncated != null) return 'truncated';
   const { blocks } = item;
   if (!Array.isArray(blocks) || !blocks.length || item.document != null) return 'blocks';
   const seen = new Set<string>();

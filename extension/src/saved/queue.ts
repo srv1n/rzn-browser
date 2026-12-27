@@ -95,7 +95,7 @@ export function createQueue({ store, library, person, wakeAt, now = Date.now }: 
   });
 
   /** All that is left of a removed page. */
-  const bare = (page: Page): Page => ({ ...page, state: 'removed', url: '', page_url: '', title: '', site: '', text: '', hash: '', bytes: 0, pressed: false, why: undefined, was_removed: undefined, saved_at: undefined });
+  const bare = (page: Page): Page => ({ ...page, state: 'removed', url: '', page_url: '', title: '', site: '', text: '', hash: '', bytes: 0, blocks: 0, partial: undefined, pressed: false, why: undefined, was_removed: undefined, saved_at: undefined });
 
   /** Writes a page down. `skipped`: the switch leaves an unchanged or removed page alone. */
   const keep = (who: Person, item: Item, page: { page_url: string; title: string }, pressed: boolean) => edit(async (): Promise<Page | 'full' | 'skipped'> => {
@@ -104,6 +104,8 @@ export function createQueue({ store, library, person, wakeAt, now = Date.now }: 
     const held = mine.find(other => other.id === id);
     const hash = await hashOf(item);
     if (!pressed && held && (held.state === 'removed' || held.was_removed || held.hash === hash)) return 'skipped';
+    // A part never takes the place of a copy that holds more.
+    if (item.truncated && held && (held.state === 'saved' || held.state === 'waiting') && !held.was_removed && held.blocks > item.blocks.length) return held;
     const bytes = new TextEncoder().encode(JSON.stringify(item)).length;
     const unsent = mine.filter(other => other.bytes && other.id !== id);
     if (unsent.length >= MAX_PAGES || unsent.reduce((sum, other) => sum + other.bytes, bytes) > MAX_BYTES) return 'full';
@@ -111,7 +113,7 @@ export function createQueue({ store, library, person, wakeAt, now = Date.now }: 
     const record: Page = {
       id, owner: ownerOf(who), key: item.key, page_url: page.page_url, url, title: String(item.title || page.title || ''),
       site: siteOf(url) ?? '', text: lineOf(item), hash, state: 'waiting', pressed: pressed || (held?.state === 'waiting' && held.pressed),
-      tries: 0, next_try: now() + BATCH_WAIT_MS, changed_at: now(), bytes,
+      tries: 0, next_try: now() + BATCH_WAIT_MS, changed_at: now(), bytes, blocks: item.blocks.length, ...(item.truncated ? { partial: true } : {}),
       ...(held?.saved_at ? { saved_at: held.saved_at } : {}), ...(held?.state === 'removed' || held?.was_removed ? { was_removed: true } : {}),
     };
     await store.put(record, item);
