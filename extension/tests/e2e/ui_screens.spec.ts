@@ -1,6 +1,6 @@
 // The end-user screens (popup, Account, Settings) in each state, in a headless Chromium with the
 // extension loaded unpacked. Helper and Account worker calls get fixed answers inside the page.
-// The capture_pages spec covers the real integration.
+// The save-pages spec covers the real integration.
 // Checks plain words, keyboard use and the collapsed Advanced section. With RZN_UI_SHOTS=<dir> it
 // also writes one screenshot per state there.
 //
@@ -21,7 +21,7 @@ type Answers = Record<string, unknown> & { unreachable?: boolean; tabUrl?: strin
   /** The worker's answers about saved pages: a value, 'never' (no answer yet) or 'fails'. */
   saved?: Record<string, unknown> };
 const snapshot = { supervisor_version: '0.1.6', native_host_connected: true, extension_connected: true, paused: false, now_running: null, fleet: null, recent_runs: [], flagged_workflows: 0 };
-const settings = { run_retention_count: 500, run_retention_days: 30, notifications_enabled: true, notify_on: 'failures_only', fleet_keep_window_on_failure: false, capture_sites: ['lambda.ai'], server_url: '' };
+const settings = { run_retention_count: 500, run_retention_days: 30, notifications_enabled: true, notify_on: 'failures_only', fleet_keep_window_on_failure: false, server_url: '' };
 const sources = { cloud: false, local: true };
 const signedIn = { signed_in: true, enrolled: true, user_email: 'sam@example.com', user_id: 'u1', device_id: 'b7f1c2e4-1d2a-4c55-9e0e-6f1f0c9a77d3', device_name: 'Sam’s MacBook Air', server_url: 'https://app.rzn.ai', fleet: { state: 'online', last_check_in_ms: Date.now() - 42_000 }, sources };
 const signedOut = { signed_in: false, enrolled: false, sources };
@@ -64,6 +64,8 @@ function mock(page: Page, a: Answers) {
 }
 
 let context: BrowserContext; let id = '';
+/** The extension's own list of switched-on sites. */
+let keepSites: (sites: string[]) => Promise<void>;
 test.beforeAll(async () => {
   expect(fs.existsSync(path.join(browserBundle, 'manifest.json')), `extension bundle at ${browserBundle}`).toBe(true);
   context = await chromium.launchPersistentContext('', {
@@ -75,6 +77,11 @@ test.beforeAll(async () => {
   const isBackground = (worker: Worker) => worker.url().endsWith('/background.js');
   const worker = context.serviceWorkers().find(isBackground) ?? await context.waitForEvent('serviceworker', { predicate: isBackground, timeout: 10_000 });
   id = new URL(worker.url()).host;
+  keepSites = async sites => {
+    const own = await context.newPage(); await own.goto(`chrome-extension://${id}/manifest.json`);
+    await own.evaluate(sites => chrome.storage.local.set({ saved_sites: { sites, off: [], copied: true } }), sites); await own.close();
+  };
+  await keepSites(['lambda.ai']);
   if (shots) fs.mkdirSync(shots, { recursive: true });
 });
 test.afterAll(async () => { await context?.close(); });
@@ -269,24 +276,25 @@ test.describe('end-user screens', () => {
   });
 
   test('Settings: Add a site, switch one off, each change saves itself and says so', async () => {
-    const page = await dashboard('settings', answers({ 'settings.get': { ...settings, capture_sites: ['lambda.ai', 'x.com'] } }));
-    const sets = () => page.evaluate(() => (window as any).__rznCalls.filter((c: any) => c.method === 'settings.set').map((c: any) => c.params.patch));
+    await keepSites(['lambda.ai', 'x.com']);
+    const page = await dashboard('settings', answers());
+    const sites = () => page.evaluate(async () => (await chrome.storage.local.get('saved_sites')).saved_sites.sites);
     await expect(page.getByRole('button', { name: 'Save changes' })).toHaveCount(0);
     await page.getByLabel('Add a site').fill('https://Example.com/news');
     await page.keyboard.press('Enter');
     await expect(page.locator('.site-label')).toHaveText(['lambda.ai', 'x.com', 'example.com']);
     await expect(page.getByLabel('Add a site')).toHaveValue('');
-    await expect.poll(sets).toEqual([{ capture_sites: ['lambda.ai', 'x.com', 'example.com'] }]);
+    await expect.poll(sites).toEqual(['lambda.ai', 'x.com', 'example.com']);
     await page.locator('[data-site="x.com"]').uncheck();
-    await expect.poll(async () => (await sets()).at(-1)).toEqual({ capture_sites: ['lambda.ai', 'example.com'] });
+    await expect.poll(sites).toEqual(['lambda.ai', 'example.com']);
     await expect(page.locator('.site-label')).toHaveText(['lambda.ai', 'x.com', 'example.com']);
     await expect(page.locator('.card').first().locator('[data-save-note]')).toHaveText('Saved');
     await shot(page, 'settings-saved');
     // A typed site that was never added is added when the box loses focus.
     await page.getByLabel('Add a site').fill('lambda.com');
     await page.getByLabel('Add a site').blur();
-    await expect.poll(async () => (await sets()).at(-1)).toEqual({ capture_sites: ['lambda.ai', 'example.com', 'lambda.com'] });
-    await page.close();
+    await expect.poll(sites).toEqual(['lambda.ai', 'example.com', 'lambda.com']);
+    await page.close(); await keepSites(['lambda.ai']);
   });
 
   test('Activity: what ran in this browser and a test run, with no helper', async () => {
