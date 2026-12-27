@@ -143,7 +143,7 @@ function stepsIn(tabId: number, documentId: string, scripts: Readonly<Record<str
       const [found] = await chrome.scripting.executeScript({ target, func: waitFor, args: [step.selector, Math.min(step.timeout_ms ?? 10_000, timeoutMs)] });
       return found?.result === true ? { success: true, result: true } : { success: false, error_code: 'ELEMENT_NOT_FOUND', error_msg: 'the page did not show what this reader waits for' };
     }
-    const run = method === 'browser.execute_step' && step?.type === 'execute_javascript' && Object.hasOwn(scripts, step.script) ? scripts[step.script] : undefined;
+    const run = method === 'browser.execute_step' && step?.type === 'execute_javascript' && Object.prototype.hasOwnProperty.call(scripts, step.script) ? scripts[step.script] : undefined;
     if (!run) return { success: false, error_code: 'NOT_IN_A_SAVE', error_msg: `a save does not run ${step?.type ?? method}` };
     const [answer] = await chrome.scripting.executeScript({ target, world: 'MAIN', func: run, args: [step.args ?? [], step.params ?? {}, true, EVAL_ERROR] } as any);
     const failed = (answer?.result as any)?.[EVAL_ERROR];
