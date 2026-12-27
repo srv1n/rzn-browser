@@ -38,7 +38,7 @@ import { installOwnedWorkflowTabs } from './runner/ownedTabBrowser';
 import type { PackagedScript } from 'virtual:rzn-packaged-scripts';
 import { serverScript } from './serverScript';
 import { installRunnerSpike, loadRunner, type ManagedTabGuard } from './runner'; // BFL-T-0033 extension-runner spike
-import { helperRequest, getDeviceToken } from './fleet/account';
+import { helperRequest, getDeviceToken, personRequest, state as accountState, STORAGE_KEY as ACCOUNT_KEY } from './fleet/account';
 import { openGrantedFiles } from './fleet/files';
 import { createPublicCatalog, idbCatalogStorage } from './fleet/catalog';
 import { installFleet, UPDATE_BADGE } from './fleet/boot';
@@ -50,7 +50,13 @@ import { BROKER_MISSING_RETRY_MS } from './fleet/gate'; // BFL-T-0034/0035/0040 
 import {handleFleetRunNotice,installFleetNotificationClickHandler} from './ui/notifications';
 import { FleetWindowRegistry } from './ui/fleetWindow';
 import { badgeForState } from './ui/badge';
-import { captureSiteCache, captureSitesOf, onPageLoaded, RENDERED_MESSAGE, watchScroll } from './capture';
+import { RENDERED_MESSAGE, watchScroll } from './capture';
+import { createSaver } from './saved';
+import { createLibrary } from './saved/library';
+import { createQueue } from './saved/queue';
+import { copyOldSites } from './saved/sites';
+import { idbPageStore } from './saved/store';
+import { pageStatus, SAVED_PAGES_CMD } from './ui/savedPages';
 import {
   activeLeaseExpirationsAfterStartup,
   cdpTargetTabIdsToDetachOnStartup,
@@ -795,6 +801,7 @@ async function runNativeHeartbeat(timeoutMs = HEARTBEAT_TIMEOUT_MS): Promise<voi
     reconnectAttempts = 0;
     nativeReconnectSlowMode = false;
     void fleet.brokerFound();
+    if (savesPages) copySitesFromApp();
   } catch (error) {
     // disconnectNativePort rejects outstanding callbacks. Ignore those stale failures
     // after a replacement port has been installed.
@@ -4379,6 +4386,15 @@ function handleNativePortDisconnect(
   }
   // Attempt reconnection with backoff
   scheduleReconnect();
+}
+
+/** The site list of an older version, kept by the RZN app: copied once, at the first connection that answers. */
+function copySitesFromApp(): void {
+  void copyOldSites(async () => {
+    const settings: any = await callNativeHostControl('supervisor_rpc', { method: 'settings.get', params: {} }, { timeoutMs: 5_000 });
+    if (settings?.success !== true || !settings.result) throw new Error('the RZN app did not answer');
+    return settings.result;
+  }).catch(error => console.debug('[Saved] the old site list is not copied yet:', error));
 }
 
 /** The helper's status; its pause holds this browser's server jobs too. */
@@ -8927,69 +8943,87 @@ function requireContentSender(
 
 async function updateAutomationBadge(snapshot:any|null){const b=fleet.updateNotice().updateNeeded?UPDATE_BADGE:badgeForState(snapshot?{reachable:true,paused:snapshot.paused,runningCount:snapshot.now_running?1:0,lastRunFailed:snapshot.recent_runs?.[0]?.status==='failed',flaggedWorkflows:snapshot.flagged_workflows}:{reachable:false});await chrome.action.setBadgeText({text:b.text});await chrome.action.setBadgeBackgroundColor({color:b.color});}
 
-// Capture of opened pages (BFL-T-0025, capture.ts): the owner's switched-on sites, read from the
-// supervisor at most once a minute and again after every settings change.
-const captureSites = captureSiteCache(async () => {
-  const response: any = await callNativeHostControl('supervisor_rpc', { method: 'settings.get', params: {} }, { timeoutMs: 5_000 });
-  return response?.success === false ? [] : captureSitesOf(response?.result);
-});
 function isWorkflowSessionTab(tabId: number): boolean {
   if (lentTabs.has(tabId) || sharedTabs?.owns(tabId) || productionTabs?.owns(tabId)) return true;
   for (const state of workflowSessions.values()) if (state.workflowTabId === tabId) return true;
   return false;
 }
-// Where each tab's current navigation started, so a redirect to another site is seen.
-const captureNavigationStart = new Map<number, string>();
-async function capturePageLoad(details: { tabId: number; frameId: number; url: string }, from?: string, rendered?: boolean): Promise<void> {
-  if (__RZN_DOCUMENT_CAPTURE__) return;
-  if (details.frameId !== 0 || !/^https?:/.test(details.url)) return;
-  // Asked now: a short run can end, and give its tab up, while the site list is read.
-  if (isWorkflowSessionTab(details.tabId)) return;
-  await captureSites.refresh();
-  await onPageLoaded({ tabId: details.tabId, frameId: 0, url: details.url, from, rendered }, {
-    sites: captureSites.sites,
-    isWorkflowTab: isWorkflowSessionTab,
-    browserInstanceId: ensureBrowserInstanceId,
-    call: async (method, params) => {
-      const device = await getDeviceToken();
-      if (!device) return;
-      const status: any = await callNativeHostControl('supervisor_rpc', {method:'account.status', params:{browser_instance_id:await ensureBrowserInstanceId()}}, {timeoutMs:5000});
-      if (status?.result?.extension_account !== true) {
-        console.debug('[Capture] Skipped: desktop helper lacks extension account support');
-        return;
+// Saved pages (WAS-T-0060, saved/): read in the tab with scripts of the extension, kept in this browser
+// until the server has them.
+const SAVE_ALARM = 'rzn-saved-pages';
+const signedInPerson = async () => {
+  const { machine_signed_in, server_url, user_id } = await accountState();
+  return machine_signed_in && server_url && user_id ? { server_url, user_id } : null;
+};
+const libraryKey = (person: { server_url: string; user_id: string }) => `saved_library ${person.server_url} ${person.user_id}`;
+const savedLibrary = createLibrary({
+  call: personRequest,
+  ids: {
+    get: async person => (await chrome.storage.local.get(libraryKey(person)))[libraryKey(person)],
+    set: (person, ids) => ids ? chrome.storage.local.set({ [libraryKey(person)]: ids }) : chrome.storage.local.remove(libraryKey(person)),
+  },
+});
+const savedQueue = createQueue({
+  store: idbPageStore(), library: savedLibrary, person: signedInPerson,
+  wakeAt: async at => { if (at === null) await chrome.alarms.clear(SAVE_ALARM); else await chrome.alarms.create(SAVE_ALARM, { when: Math.max(at, Date.now() + 1_000) }); },
+});
+const saver = createSaver({
+  queue: savedQueue, library: savedLibrary, person: signedInPerson, isWorkTab: isWorkflowSessionTab,
+  watch: async tabId => { await chrome.scripting.executeScript({ target: { tabId }, func: watchScroll, args: [1_500, 4_000] }); },
+});
+const warnSaved = (error: unknown) => console.warn('[Saved]', error);
+const savesPages = !RZN_STANDALONE_FIXTURE && !__RZN_DOCUMENT_CAPTURE__;
+const pageOpened = (tabId: number, scrolled = false) => { void saver.opened(tabId, scrolled).catch(warnSaved); };
+
+/** The keyboard shortcut: the popup is closed, so the button at the top of the browser shows the result. */
+async function saveByKeyboard(tabId: number): Promise<void> {
+  const show = async (text: string, title: string, color: string) => {
+    await chrome.action.setBadgeBackgroundColor({ tabId, color });
+    await chrome.action.setBadgeText({ tabId, text });
+    await chrome.action.setTitle({ tabId, title });
+  };
+  await show('…', 'Saving…', '#6b7280');
+  const page = await saver.press(tabId);
+  await show(page.state === 'saved' ? '✓' : page.state === 'waiting' ? '…' : '!', pageStatus(page), page.state === 'saved' ? '#15803d' : page.state === 'waiting' ? '#6b7280' : '#b91c1c');
+  setTimeout(() => {
+    void chrome.action.setBadgeText({ tabId, text: null as any }).catch(() => {});
+    void chrome.action.setTitle({ tabId, title: '' }).catch(() => {});
+  }, 4_000);
+}
+
+if (savesPages) {
+  if (guardListener(chrome.commands?.onCommand, 'chrome.commands.onCommand')) {
+    chrome.commands.onCommand.addListener((command, tab) => { if (command === 'save-page' && tab?.id !== undefined) void saveByKeyboard(tab.id).catch(warnSaved); });
+  }
+  if (guardListener(chrome.webNavigation?.onCompleted, 'chrome.webNavigation.onCompleted')) {
+    chrome.webNavigation.onCompleted.addListener(({ tabId, frameId }) => { if (frameId === 0) pageOpened(tabId); });
+  }
+  if (guardListener(chrome.webNavigation?.onHistoryStateUpdated, 'chrome.webNavigation.onHistoryStateUpdated')) {
+    chrome.webNavigation.onHistoryStateUpdated.addListener(({ tabId, frameId }) => { if (frameId === 0) pageOpened(tabId); });
+  }
+  if (guardListener(chrome.runtime?.onMessage, 'chrome.runtime.onMessage')) {
+    chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
+      // The person stopped scrolling a page of posts (watchScroll): read what it shows now.
+      if (message?.cmd === RENDERED_MESSAGE) {
+        if (isContentScriptSender(sender) && sender.frameId === 0) pageOpened(sender.tab!.id!, true);
+        return false;
       }
-      params = {...params, device_id:device.device_id};
-      const response: any = await callNativeHostControl('supervisor_rpc', { method, params }, { timeoutMs: 10_000 });
-      if (response?.success === false) throw new Error(String(response?.error || `${method} failed`));
-      return response?.result;
-    },
-    watch: async (tabId) => { await chrome.scripting.executeScript({ target: { tabId }, func: watchScroll, args: [1_500, 4_000] }); },
+      if (message?.cmd !== SAVED_PAGES_CMD) return false;
+      if (!requirePopupSender(message.cmd, sender, sendResponse)) return false;
+      void saver.answer(message).then(sendResponse);
+      return true;
+    });
+  }
+  chrome.alarms?.onAlarm?.addListener(alarm => { if (alarm?.name === SAVE_ALARM) void savedQueue.run().catch(warnSaved); });
+  chrome.runtime.onStartup?.addListener(() => { void savedQueue.run(true).catch(warnSaved); });
+  self.addEventListener('online', () => { void savedQueue.run(true).catch(warnSaved); });
+  // Signing in sends what waited for it; signing out (the whole record goes) drops the copies kept here.
+  chrome.storage.onChanged?.addListener((changes, area) => {
+    const account = area === 'local' ? changes[ACCOUNT_KEY] : undefined;
+    if (!account || (account.oldValue?.user_id === account.newValue?.user_id && !!account.oldValue?.refresh_token === !!account.newValue?.refresh_token)) return;
+    void savedQueue.tidy(!account.newValue).then(() => savedQueue.run(true)).catch(warnSaved);
   });
-}
-// The owner stopped scrolling a page of posts (watchScroll): read it again from what is rendered.
-if (!RZN_STANDALONE_FIXTURE && guardListener(chrome.runtime?.onMessage, 'chrome.runtime.onMessage')) {
-  chrome.runtime.onMessage.addListener((message, sender) => {
-    if (message?.cmd !== RENDERED_MESSAGE) return false;
-    const tabId = sender.tab?.id;
-    if (sender.id === chrome.runtime.id && tabId != null && sender.frameId === 0 && sender.url) void capturePageLoad({ tabId, frameId: 0, url: sender.url }, undefined, true);
-    return false;
-  });
-}
-if (!RZN_STANDALONE_FIXTURE && guardListener(chrome.webNavigation?.onBeforeNavigate, 'chrome.webNavigation.onBeforeNavigate')) {
-  chrome.webNavigation.onBeforeNavigate.addListener((details) => {
-    if (details.frameId === 0) captureNavigationStart.set(details.tabId, details.url);
-  });
-}
-if (!RZN_STANDALONE_FIXTURE && guardListener(chrome.webNavigation?.onCompleted, 'chrome.webNavigation.onCompleted')) {
-  chrome.webNavigation.onCompleted.addListener((details) => {
-    if (details.frameId !== 0) return;
-    const from = captureNavigationStart.get(details.tabId);
-    captureNavigationStart.delete(details.tabId);
-    void capturePageLoad(details, from !== details.url ? from : undefined);
-  });
-}
-if (!RZN_STANDALONE_FIXTURE && guardListener(chrome.webNavigation?.onHistoryStateUpdated, 'chrome.webNavigation.onHistoryStateUpdated')) {
-  chrome.webNavigation.onHistoryStateUpdated.addListener((details) => { void capturePageLoad(details); });
+  void savedQueue.tidy().then(() => savedQueue.run()).catch(warnSaved);
 }
 
 // Handle native input messages from content script
@@ -9042,10 +9076,6 @@ if (guardListener(chrome.runtime?.onMessage, 'chrome.runtime.onMessage')) {
             response.result.now_running ??= sessions[0] ?? null;
             void updateAutomationBadge(response.result);
           }
-        }
-        if (method === 'settings.set' && response?.success !== false) {
-          captureSites.changed();
-          void captureSites.refresh();
         }
         sendResponse(response);
       } catch (error:any) {

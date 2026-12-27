@@ -19,12 +19,37 @@ export type PageSave =
  *  (it may be a parent domain); `skipped` when this page has a password or card-number field. */
 export type SiteSwitch = { site: string; on: boolean; skipped?: boolean };
 
-/** The answer for the open page. No switch where nothing is ever saved. */
-export type OpenPage = { page: PageSave; site: SiteSwitch | null };
+/** The answer for the open page. No switch where nothing is saved by itself. `not_saved`: pages the server refused. */
+export type OpenPage = { page: PageSave; site: SiteSwitch | null; not_saved?: number };
 
 /** `url` is the page's own address; `saved_at` is missing when the server does not know the day. */
-export type SavedItem = { id: string; title: string; url: string; site: string; saved_at?: number | null; text: string };
+export type SavedItem = { id: string; title: string; url: string; site: string; saved_at?: number | null; text: string;
+  /** The server gave no key for it yet, so it can't be removed from here. */ fixed?: boolean };
 export type SavedList = { items: SavedItem[]; next?: string | null };
+
+const failures:Record<SaveFailure,string>={
+  unreadable:'We couldn’t read this page, so it isn’t saved.',
+  server:'Something went wrong, so this page isn’t saved yet.',
+  full:'Too many pages are waiting, so this one isn’t saved.',
+  unknown:'That didn’t work, so this page isn’t saved yet.',
+};
+const unsavable:Record<Unsavable,string>={
+  not_a_website:'This page can’t be saved.',
+  private_window:'Pages in a private window are never saved.',
+};
+export const WAITING='Will be saved when you’re back online';
+
+/** The page's state in words: for a screen reader, and for the button at the top of the browser after the shortcut. */
+export function pageStatus(page:PageSave):string{
+  switch(page.state){
+    case 'ready':return '';
+    case 'saving':return 'Saving…';
+    case 'saved':return 'Saved';
+    case 'waiting':return WAITING;
+    case 'failed':return failures[page.why]??failures.unknown;
+    case 'unsavable':return unsavable[page.why];
+  }
+}
 
 /** The worker's calls. */
 export type SavedCalls = {
@@ -32,7 +57,7 @@ export type SavedCalls = {
   'page.save': { params: { tab_id: number }; result: PageSave };
   'site.set': { params: { tab_id: number; on: boolean }; result: SiteSwitch };
   /** Newest first; with `query`, best match first. The server has no newest-first list yet
-   *  (IDX-T-0127): the worker's answer to this call without `query` is the one place that stands in. */
+   *  (IDX-T-0127): the worker answers from the copies it keeps. */
   'items.list': { params: { query?: string; next?: string }; result: SavedList };
   /** Takes the page out of the list and out of search. It does not promise that the server's copy is erased. */
   'items.remove': { params: { id: string }; result: { removed: true } };

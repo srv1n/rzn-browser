@@ -1,5 +1,6 @@
 import { describe, expect, it, vi } from 'vitest';
-import { bindPopupActions, pageStatus, popupHtml, problemHtml } from './popupView';
+import { bindPopupActions, popupHtml, problemHtml } from './popupView';
+import { pageStatus } from './savedPages';
 import { popupFixtures as at, snapshot } from './popupFixtures';
 import { SupervisorApplicationError, SupervisorUnreachable } from './rpc';
 
@@ -59,7 +60,7 @@ describe('popup states', () => {
   });
 
   it('shows one notice, the most urgent first', () => {
-    const all = { ...at.ready, snapshot: { ...at['notice-stop'].snapshot!, lost_saves: 2 }, account: { ...at.ready.account, sources: { cloud: false }, fleet: { state: 'online', login_walls: ['linkedin'] } } };
+    const all = { ...at.ready, open: { ...at.ready.open, not_saved: 2 }, snapshot: at['notice-stop'].snapshot, account: { ...at.ready.account, sources: { cloud: false }, fleet: { state: 'online', login_walls: ['linkedin'] } } };
     expect(popupHtml(all)).toContain('id="stop"'); expect(popupHtml(all)).not.toMatch(/take-workflows|LinkedIn/);
     const wall = popupHtml({ ...all, snapshot: null });
     expect(wall).toContain('Sign in to LinkedIn'); expect(wall).not.toContain('take-workflows');

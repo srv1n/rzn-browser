@@ -26,6 +26,6 @@ export const popupFixtures: Record<string, PopupState> = {
   'long-site-name': state({ open: { page: { state: 'ready' }, site: { site: 'the-very-long-name-of-a-local-newspaper.example.com', on: true } } }),
   'notice-stop': state({ snapshot: { ...snapshot, now_running: { run_id: 'r', workflow_id: 'x/open' } } }),
   'notice-sign-in-again': state({ account: { ...account, fleet: { state: 'online', login_walls: ['linkedin', 'x'] } } }),
-  'notice-lost': state({ snapshot: { ...snapshot, lost_saves: 3 } }),
+  'notice-lost': state({ open: { ...open({ state: 'ready' }), not_saved: 3 } }),
   'notice-allow-tasks': state({ account: { ...account, sources: { cloud: false } } }),
 };

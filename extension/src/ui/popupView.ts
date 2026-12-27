@@ -1,12 +1,12 @@
 import { avatar, mark, markSvg } from './brand';
 import { friendly } from './errors';
 import { rpc } from './rpc';
-import { savedCall, type OpenPage, type PageSave, type SaveFailure, type SiteSwitch, type Unsavable } from './savedPages';
+import { pageStatus, savedCall, WAITING, type OpenPage, type PageSave, type SiteSwitch } from './savedPages';
 import { standaloneCall } from '../dashboard/account/standalone';
 import { loginWallsBanner } from '../dashboard/account/accounts';
 
 export type Snapshot = {
-  lost_saves?:number; supervisor_version:string; native_host_connected:boolean; extension_connected:boolean; paused:boolean;
+  supervisor_version:string; native_host_connected:boolean; extension_connected:boolean; paused:boolean;
   now_running:(Record<string, unknown> & { run_id?:string; workflow_id?:string })|null;
   fleet:Record<string, unknown>|null;
   recent_runs:unknown[]; flagged_workflows:number;
@@ -41,30 +41,6 @@ export function problemHtml(error:unknown):string{
   return `${header}<main class="hero"><span class="hero-icon" aria-hidden="true">!</span><h1>${outdated?'RZN needs an update':'That didn’t work'}</h1><p>${outdated?'Update RZN on this computer, then try again.':'Please try again in a moment.'}</p><button id="retry" class="primary wide">Try again</button></main>`;
 }
 
-const failures:Record<SaveFailure,string>={
-  unreadable:'We couldn’t read this page, so it isn’t saved.',
-  server:'Something went wrong, so this page isn’t saved yet.',
-  full:'Too many pages are waiting, so this one isn’t saved.',
-  unknown:'That didn’t work, so this page isn’t saved yet.',
-};
-const unsavable:Record<Unsavable,string>={
-  not_a_website:'This page can’t be saved.',
-  private_window:'Pages in a private window are never saved.',
-};
-const WAITING='Will be saved when you’re back online';
-
-/** What a screen reader hears when the page's state changes. */
-export function pageStatus(page:PageSave):string{
-  switch(page.state){
-    case 'ready':return '';
-    case 'saving':return 'Saving…';
-    case 'saved':return 'Saved';
-    case 'waiting':return WAITING;
-    case 'failed':return failures[page.why]??failures.unknown;
-    case 'unsavable':return unsavable[page.why];
-  }
-}
-
 /** The one big control: a button to press, or what happened to the page. It keeps its id in every
  *  state with a button, so keyboard focus stays on it. */
 function pageHtml(page:PageSave):string{
@@ -96,12 +72,12 @@ const topicRow=`<div class="row soon"><span class="row-text">Save by topic</span
 
 /** At most one quiet notice, the most urgent first. */
 function notice(state:PopupState):string{
-  const {account,snapshot}=state;
+  const {account,snapshot,open}=state;
   const note=(text:string,button='')=>`<section class="notice"><p>${text}</p>${button}</section>`;
   if(snapshot?.now_running)return note(snapshot.now_running.origin==='agent'?'Your AI assistant is using this browser.':'RZN is working in the background.','<button id="stop">Stop</button>');
   const wall=account.fleet?.login_walls?.[0];
   if(wall)return loginWallsBanner([wall],'notice');
-  const lost=Number(snapshot?.lost_saves)||0;
+  const lost=open.not_saved??0;
   if(lost)return note(lost===1?'1 page could not be saved.':`${lost} pages could not be saved.`);
   if(account.sources?.cloud===false)return note('Let RZN open sites and do tasks in this browser.<span id="workflow-error" role="alert" hidden></span>','<button id="take-workflows">Allow</button>');
   return '';

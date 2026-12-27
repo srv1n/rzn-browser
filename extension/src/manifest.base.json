@@ -13,6 +13,12 @@
   "background": {
     "service_worker": "background.js"
   },
+  "commands": {
+    "save-page": {
+      "suggested_key": { "default": "Alt+Shift+S" },
+      "description": "Save this page"
+    }
+  },
   "content_scripts": [
     {
       "matches": [

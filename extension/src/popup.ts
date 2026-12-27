@@ -1,9 +1,9 @@
 import './popup.css';
 import { RZN_STANDALONE_FIXTURE } from './buildInfo';
 import { rpc } from './ui/rpc';
-import { savedCall, type OpenPage, type PageSave } from './ui/savedPages';
+import { pageStatus, savedCall, type OpenPage, type PageSave } from './ui/savedPages';
 import { standaloneCall } from './dashboard/account/standalone';
-import { bindPopupActions, pageStatus, popupHtml, problemHtml, type Account, type PopupState, type Snapshot } from './ui/popupView';
+import { bindPopupActions, popupHtml, problemHtml, type Account, type PopupState, type Snapshot } from './ui/popupView';
 
 const app=document.querySelector<HTMLElement>('#app')!;
 // Outside #app, so a redraw does not replace it and a screen reader hears each change.

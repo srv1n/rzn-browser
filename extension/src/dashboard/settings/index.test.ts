@@ -1,13 +1,15 @@
-import { afterEach, describe, expect, it, vi } from 'vitest';
-import { mountSettings, siteEntry } from '.';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { mountSettings } from '.';
+import { stubSites } from '../../saved/testSites';
 import { TestElement, TestRoot, route } from '../testDom';
 
-const stored = { run_retention_count: 500, run_retention_days: 30, notifications_enabled: true, notify_on: 'all', fleet_keep_window_on_failure: true, capture_sites: ['example.com'], capture_index: 'my-index' };
+const stored = { run_retention_count: 500, run_retention_days: 30, notifications_enabled: true, notify_on: 'all', fleet_keep_window_on_failure: true };
+let sites: () => string[];
+beforeEach(() => { sites = stubSites(['example.com']); });
+afterEach(() => vi.unstubAllGlobals());
 const helper = (settings: any) => vi.fn(async (method: string): Promise<any> => method === 'account.status' ? { device_id: 'dev-1', server_url: 'https://app.rzn.ai' } : method === 'status.snapshot' ? { supervisor_version: '1.2.3', paused: false } : settings());
 
 describe('Settings tab DOM', () => {
-  afterEach(() => vi.unstubAllGlobals());
-
   it('leads with saving pages and keeps every other control under one collapsed Advanced', async () => {
     const root = new TestRoot(); root.children.set('[data-settings]', new TestElement());
     const both = helper(() => stored);
@@ -40,7 +42,7 @@ describe('Settings tab DOM', () => {
     const page = await mounted(() => stored);
     expect(page.root.innerHTML).not.toContain('Save changes');
     page.addInput.value = 'https://Lambda.com/pricing'; await page.addButton.fire('click'); await page.settled();
-    expect(page.sets()).toEqual([{ capture_sites: ['example.com', 'lambda.com'] }]);
+    expect(sites()).toEqual(['example.com', 'lambda.com']); expect(page.sets()).toEqual([]);
     expect(page.addInput.value).toBe('');
     expect(page.list.innerHTML).toContain('data-site="lambda.com" checked');
     expect(page.note.textContent).toBe('Saved');
@@ -49,9 +51,9 @@ describe('Settings tab DOM', () => {
   it('adds a typed but unadded site when the box loses focus', async () => {
     const page = await mounted(() => stored);
     page.addInput.value = 'lambda.com'; await page.addInput.fire('blur'); await page.settled();
-    expect(page.sets()).toEqual([{ capture_sites: ['example.com', 'lambda.com'] }]);
+    expect(sites()).toEqual(['example.com', 'lambda.com']); expect(page.sets()).toEqual([]);
     await page.addInput.fire('blur'); await page.settled();
-    expect(page.sets()).toHaveLength(1);
+    expect(sites()).toEqual(['example.com', 'lambda.com']);
   });
 
   it('saves a site switch as soon as it is toggled, keeping the row listed', async () => {
@@ -59,7 +61,7 @@ describe('Settings tab DOM', () => {
     const toggle = new TestElement(); toggle.dataset.site = 'example.com'; page.list.all.set('[data-site]', [toggle]);
     page.addInput.value = 'lambda.ai'; await page.addButton.fire('click'); await page.settled();
     toggle.checked = false; await toggle.fire('change'); await page.settled();
-    expect(page.sets().slice(-1)[0]).toEqual({ capture_sites: ['lambda.ai'] });
+    expect(sites()).toEqual(['lambda.ai']);
     expect(page.list.innerHTML).toContain('data-site="example.com" ');
   });
 
@@ -80,10 +82,20 @@ describe('Settings tab DOM', () => {
     expect(notify.checked).toBe(true); // rolled back to what the helper holds
   });
 
-  it('turns a typed address into the bare site', () => {
-    expect(siteEntry(' https://News.Example.com:8443/a?b ')).toBe('news.example.com');
-    expect(siteEntry('lambda.ai/')).toBe('lambda.ai');
-    expect(siteEntry('  ')).toBe('');
+  it('a bank, or something that is not a site, is not added', async () => {
+    const page = await mounted(() => stored);
+    page.addInput.value = 'www.chase.com'; await page.addButton.fire('click'); await page.settled();
+    expect(page.note.textContent).toBe('Pages on this site are saved only when you press “Save this page”.');
+    page.addInput.value = 'my dog'; await page.addButton.fire('click'); await page.settled();
+    expect(page.note.textContent).toContain('That is not a site');
+    expect(sites()).toEqual(['example.com']);
+  });
+
+  it('works without the RZN app: the sites are there, what only the app does is not', async () => {
+    const page = await mounted(() => { throw new Error('no app'); });
+    expect(page.root.innerHTML).toContain('data-pause'); expect(page.root.innerHTML).not.toMatch(/Open the RZN app|name="|Tools/);
+    page.addInput.value = 'lambda.com'; await page.addButton.fire('click'); await page.settled();
+    expect(sites()).toEqual(['example.com', 'lambda.com']);
   });
 });
 

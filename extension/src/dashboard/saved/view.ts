@@ -38,7 +38,7 @@ function row(item: SavedItem, view: { asking?: string; failed?: string }, now: n
   const url = webAddress(item.url);
   const name = url ? `<a class="saved-title" href="${esc(url)}" target="_blank" rel="noopener noreferrer">${esc(title)}</a>` : `<b class="saved-title">${esc(title)}</b>`;
   const failed = view.failed === item.id ? '<p class="bad small" role="alert">That didn’t work. It is still here. Please try again.</p>' : '';
-  return `<li class="saved-row" data-item="${esc(item.id)}">${icon}<div class="saved-text">${name}<span class="saved-where">${esc(item.site)}${item.saved_at ? ` · ${esc(dayOf(item.saved_at, now))}` : ''}</span>${item.text ? `<p class="saved-line">${esc(item.text)}</p>` : ''}${failed}</div><button class="quiet" data-remove aria-label="Remove ${esc(title)}">Remove</button></li>`;
+  return `<li class="saved-row" data-item="${esc(item.id)}">${icon}<div class="saved-text">${name}<span class="saved-where">${esc(item.site)}${item.saved_at ? ` · ${esc(dayOf(item.saved_at, now))}` : ''}</span>${item.text ? `<p class="saved-line">${esc(item.text)}</p>` : ''}${failed}</div>${item.fixed ? '' : `<button class="quiet" data-remove aria-label="Remove ${esc(title)}">Remove</button>`}</li>`;
 }
 
 const message = (title: string, line: string, extra = '', top = '') => `<div class="saved-message">${top}<h2>${title}</h2>${line ? `<p>${line}</p>` : ''}${extra}</div>`;
