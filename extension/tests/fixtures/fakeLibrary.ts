@@ -24,6 +24,8 @@ export class FakeLibrary {
   saveAgain: string | undefined;
   namesRemoved = false;
   resultKeys = false;
+  /** Pushed pages can be searched. Off: as before the index's first publish. */
+  published = true;
 
   pushes = () => this.calls.filter(call => call.path.endsWith('/items'));
   creates = () => this.calls.filter(call => call.path === '/api/indexes');
@@ -52,10 +54,11 @@ export class FakeLibrary {
     if (path === '/api/search') {
       if (!only(body, ['schema', 'kind', 'surface_id', 'query', 'page']) || body.schema !== 'rzn.search_intent/v1' || body.kind !== 'first_page'
         || !only(body.query, ['text', 'mode']) || !['auto', 'keyword', 'semantic', 'hybrid'].includes(body.query.mode) || !only(body.page, ['limit'])) return { status: 400 };
-      if (library?.surface_id !== body.surface_id) return { status: 404 };
+      if (library?.surface_id !== body.surface_id) return { status: 401 };
+      if (!this.published) return { status: 404, data: { type: 'urn:rzn:error:no_active_search_version', title: 'No active search version', status: 404, detail: 'no active SearchVersion is available for the requested scope', code: 'no_active_search_version' } };
       const words = body.query.text.toLowerCase().split(/\s+/);
       const results = [...library!.items.values()].filter(item => words.every((word: string) => JSON.stringify(item).toLowerCase().includes(word)))
-        .map((item, i) => ({ result_id: `r${i}`, unit_kind: 'passage', snippet: item.blocks[0].text, display_fields: { title: item.title, url: item.url }, ...(this.resultKeys ? { item_key: item.key } : {}) }));
+        .map((item, i) => ({ result_id: `r${i}`, unit_kind: 'passage', title: item.title, snippet: item.blocks[0].text, display_fields: { link: item.url }, ...(this.resultKeys ? { item_key: item.key } : {}) }));
       return { status: 200, data: { results, next_cursor: null } };
     }
     const [, index, action] = /^\/api\/indexes\/([^/]+)\/sources\/main\/(items|takedown)$/.exec(path) ?? [];

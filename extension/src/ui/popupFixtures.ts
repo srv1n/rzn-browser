@@ -17,6 +17,7 @@ export const popupFixtures: Record<string, PopupState> = {
   saved: state({ open: open({ state: 'saved' }) }),
   'saved-part': state({ open: open({ state: 'saved', partial: true }) }),
   'not-saved': state({ open: open({ state: 'failed', why: 'server' }) }),
+  'not-saved-kept': state({ open: open({ state: 'failed', why: 'kept' }) }),
   'not-saved-unreadable': state({ open: open({ state: 'failed', why: 'unreadable' }) }),
   'not-saved-full': state({ open: open({ state: 'failed', why: 'full' }) }),
   offline: state({ open: open({ state: 'waiting' }) }),

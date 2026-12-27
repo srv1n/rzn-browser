@@ -20,6 +20,10 @@ const MINUTE = 60_000, DAY = 24 * 60 * MINUTE;
 const BATCH_WAIT_MS = MINUTE;
 /** The last one repeats. */
 const RETRY_MS = [1, 5, 15, 60].map(minutes => minutes * MINUTE);
+/** After a failed try the server is left alone this long, whatever waits. */
+const REST_MS = MINUTE / 2;
+/** A page the person pressed: sooner for the first three minutes. */
+const PRESSED_RETRY_MS = [...Array(6).fill(REST_MS), ...RETRY_MS];
 /** Copies of pages the server has. */
 export const MAX_COPIES = 1_000;
 const KEEP_MS = 30 * DAY;
@@ -57,9 +61,23 @@ export function createQueue({ store, library, person, wakeAt, now = Date.now }: 
     const held = (await store.pages()).find(page => page.id === sent.id);
     if (held && (waiting(held) || setAside(held)) && held.hash === sent.hash && held.pressed === sent.pressed) await store.put({ ...held, changed_at: now(), ...change }, item);
   });
-  const later = (page: Page, why: Page['why']) => setAside(page)
-    ? settle(page, { changed_at: page.changed_at, next_try: now() + 60 * MINUTE })
-    : settle(page, { why, tries: page.tries + 1, next_try: now() + RETRY_MS[Math.min(page.tries, RETRY_MS.length - 1)] });
+  const later = (page: Page, why: Page['why']) => {
+    if (setAside(page)) return settle(page, { changed_at: page.changed_at, next_try: now() + 60 * MINUTE });
+    const waits = page.pressed ? PRESSED_RETRY_MS : RETRY_MS;
+    return settle(page, { why, tries: page.tries + 1, next_try: now() + waits[Math.min(page.tries, waits.length - 1)] });
+  };
+  /** A try failed: nothing else goes for a while either. */
+  const rest = (who: Person) => edit(async () => {
+    const from = now() + REST_MS;
+    for (const page of await pagesOf(who)) if ((waiting(page) || setAside(page)) && page.next_try < from) await store.put({ ...page, next_try: from });
+  });
+  /** The server works again: pages that failed go now, or once the rest after their last try is over. */
+  const release = (who: Person) => edit(async () => {
+    for (const page of await pagesOf(who)) {
+      const next_try = Math.max(now(), page.changed_at + REST_MS);
+      if (waiting(page) && page.why && next_try < page.next_try && (!page.was_removed || library.canSaveAgain())) await store.put({ ...page, next_try });
+    }
+  });
 
   /** The server does not take it: kept apart, and tried again tomorrow. Its first day counts for how long it is kept. */
   const aside = (page: Page, change: Partial<Page> = {}) =>
@@ -90,16 +108,23 @@ export function createQueue({ store, library, person, wakeAt, now = Date.now }: 
     }
   }
 
-  const sendNow = (who: Person, choose: (page: Page) => boolean) => send(async () => {
+  /** Sends the waiting pages chosen. How many went, or false when the server did not take them. */
+  async function sendChosen(who: Person, choose: (page: Page) => boolean): Promise<number | false> {
     const chosen = (await pagesOf(who)).filter(page => waiting(page) && choose(page)).sort((a, b) => a.changed_at - b.changed_at);
     // Not sendable before the server can let a removed page in again: sent then, never shown as saved before.
     const stuck = library.canSaveAgain() ? [] : chosen.filter(page => page.was_removed);
     for (const page of stuck) await later(page, 'later');
     for (const pressed of [true, false]) {
       const pages = chosen.filter(page => page.pressed === pressed && !stuck.includes(page));
-      for (let i = 0; i < pages.length; i += BATCH) if (!await sendBatch(who, pages.slice(i, i + BATCH))) return;
+      for (let i = 0; i < pages.length; i += BATCH) if (!await sendBatch(who, pages.slice(i, i + BATCH))) return false;
     }
-    for (const page of (await pagesOf(who)).filter(page => setAside(page) && page.next_try <= now())) if (!await sendBatch(who, [page])) return;
+    return chosen.length - stuck.length;
+  }
+  const sendNow = (who: Person, choose: (page: Page) => boolean) => send(async () => {
+    const sent = await sendChosen(who, choose);
+    if (sent) await release(who);
+    if (sent === false || (sent && await sendChosen(who, page => !!page.why && page.next_try <= now()) === false)) return rest(who);
+    for (const page of (await pagesOf(who)).filter(page => setAside(page) && page.next_try <= now())) if (!await sendBatch(who, [page])) return rest(who);
   }).finally(async () => {
     const copies = (await pagesOf(who)).filter(page => page.state === 'saved').sort((a, b) => b.saved_at! - a.saved_at!);
     const drop = copies.slice(MAX_COPIES);
@@ -135,6 +160,12 @@ export function createQueue({ store, library, person, wakeAt, now = Date.now }: 
     return record;
   });
 
+  const run = async (all = false): Promise<void> => {
+    const who = await person();
+    if (who) await sendNow(who, page => all || page.next_try <= now());
+  };
+  library.whenItWorks(who => { void release(who).then(() => run()).catch(error => console.warn('[Saved]', error)); });
+
   return {
     /** A press: kept first, then sent at once. The page as it is afterwards; `full` when there is no room. */
     async press(who: Person, item: Item, page: { page_url: string; title: string }): Promise<Page | 'full'> {
@@ -144,18 +175,17 @@ export function createQueue({ store, library, person, wakeAt, now = Date.now }: 
       await sendNow(who, other => other.id === kept.id);
       return (await pagesOf(who)).find(other => other.id === kept.id) ?? kept;
     },
-    /** The site switch: kept, and sent with others. */
-    async add(who: Person, items: Item[], page: (item: Item) => { page_url: string; title: string }): Promise<void> {
-      for (const item of items) if (await keep(who, item, page(item), false) === 'full') console.warn('[Saved] too many pages wait: this one is not saved');
+    /** The site switch: kept, and sent with others. False when there was no room for one; throws when the browser could not write it down. */
+    async add(who: Person, items: Item[], page: (item: Item) => { page_url: string; title: string }): Promise<boolean> {
+      let room = true;
+      for (const item of items) if (await keep(who, item, page(item), false) === 'full') room = false;
       await setWake();
       const fresh = (page: Page) => page.tries === 0;
       if ((await pagesOf(who)).filter(page => waiting(page) && fresh(page)).length >= BATCH) await sendNow(who, fresh);
+      return room;
     },
     /** Sends what is due; `all`: everything that waits (the browser started, or is back online). */
-    async run(all = false): Promise<void> {
-      const who = await person();
-      if (who) await sendNow(who, page => all || page.next_try <= now());
-    },
+    run,
     /** No room for another page of a common size. */
     async isFull(who: Person): Promise<boolean> {
       const unsent = (await pagesOf(who)).filter(waiting);

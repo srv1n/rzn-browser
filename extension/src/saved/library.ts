@@ -13,6 +13,8 @@ export type Call = (person: Person, method: 'GET' | 'POST', path: string, body?:
  * - `saveAgain` is the name of the push's flag that lets a removed page in again. Undefined: such a page is not sent.
  * - `notTaken` is where the push answer names the removed keys it did not take.
  * - `itemKey` and `savedAt` are where a search result carries the page's key and day; the copy kept here gives them now.
+ * - `find` in `createLibrary` is where a plain read of the person's library goes in, for a browser that never
+ *   saved (IDX-T-0127, name not fixed). Until then such a browser has nothing to search.
  * - the list of all pages, newest first, is the copy kept here (`saved/index.ts`).
  */
 export const WAITING_FOR_SERVER: { saveAgain?: string; notTaken: string; itemKey: string; savedAt: string } =
@@ -46,6 +48,9 @@ export function createLibrary({ call, ids, server = WAITING_FOR_SERVER, sleep = 
   call: Call; ids: IdStore; server?: typeof WAITING_FOR_SERVER; sleep?: (ms: number) => Promise<unknown>;
 }) {
   const making = new Map<string, Promise<Ids | PushAnswer>>();
+  let heard: (person: Person) => void = () => {};
+  /** The library, when this browser knows it. Never makes one. */
+  const find = (person: Person): Promise<Ids | undefined> => ids.get(person);
   const items = (index: string, action: 'items' | 'takedown') => `/api/indexes/${encodeURIComponent(index)}/sources/main/${action}`;
 
   async function make(person: Person): Promise<Ids | PushAnswer> {
@@ -77,6 +82,10 @@ export function createLibrary({ call, ids, server = WAITING_FOR_SERVER, sleep = 
   }
 
   return {
+    /** `then` runs after each search or removal the server did: it works, so waiting pages can go. */
+    whenItWorks(then: (person: Person) => void) { heard = then; },
+    /** Whether there is a library to search from here. */
+    canSearch: async (person: Person) => !!await find(person),
     /** Whether a page the person removed can be let in again. */
     canSaveAgain: () => server.saveAgain !== undefined,
 
@@ -96,27 +105,32 @@ export function createLibrary({ call, ids, server = WAITING_FOR_SERVER, sleep = 
       }
     },
 
-    /** Pages whose words match, best first. None before the first save; throws when the server does not answer. */
-    async search(person: Person, query: string): Promise<Found[]> {
-      const to = await ids.get(person);
+    /** Pages whose words match, best first; `not_yet` before the server has made the first pages searchable.
+     *  None without a library; throws when the server does not answer. */
+    async search(person: Person, query: string): Promise<Found[] | 'not_yet'> {
+      const to = await find(person);
       if (!to) return [];
       const found = await call(person, 'POST', '/api/search', {
         schema: 'rzn.search_intent/v1', kind: 'first_page', surface_id: to.surface_id,
         query: { text: query, mode: 'keyword' }, page: { limit: 50 },
       });
+      if (found.status === 404 && found.data?.code === 'no_active_search_version') return 'not_yet';
       if (found.status !== 200 || !Array.isArray(found.data?.results)) throw new Error(`search answered ${found.status}`);
+      heard(person);
       return found.data.results.map((result: any): Found => {
         const shown = result.display_fields ?? {};
         const day = result[server.savedAt];
         const at = typeof day === 'string' ? Date.parse(day) : day;
-        return { key: text(result[server.itemKey]) || undefined, title: text(shown.title) || text(result.title), url: text(shown.url), text: text(result.snippet), ...(Number.isFinite(at) ? { saved_at: at } : {}) };
+        return { key: text(result[server.itemKey]) || undefined, title: text(shown.title) || text(result.title), url: text(shown.link) || text(shown.url), text: text(result.snippet), ...(Number.isFinite(at) ? { saved_at: at } : {}) };
       });
     },
 
     /** Takes a page out. True only when the server accepted it. */
     async remove(person: Person, key: string): Promise<boolean> {
-      const to = await ids.get(person);
-      return !!to && (await call(person, 'POST', items(to.index_id, 'takedown'), { keys: [key] })).status === 202;
+      const to = await find(person);
+      if (!to || (await call(person, 'POST', items(to.index_id, 'takedown'), { keys: [key] })).status !== 202) return false;
+      heard(person);
+      return true;
     },
   };
 }

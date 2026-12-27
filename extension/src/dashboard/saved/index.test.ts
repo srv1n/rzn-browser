@@ -44,9 +44,22 @@ describe('Saved page', () => {
     expect(call).not.toHaveBeenCalled(); expect(page.body.innerHTML).toContain('Sign in'); expect(page.box.hidden).toBe(true);
   });
 
-  it('nothing saved yet: how to save the first page, and no search box', async () => {
+  it('no page kept here: how to save one, no claim that nothing is saved, and a search box only when a search can work', async () => {
     const page = await mounted(async () => ({ items: [] }));
-    expect(page.body.innerHTML).toContain('Nothing saved yet'); expect(page.box.hidden).toBe(true);
+    expect(page.body.innerHTML).toContain('No pages to show here yet'); expect(page.body.innerHTML).toContain('Save this page');
+    expect(page.body.innerHTML).not.toMatch(/nothing saved/i); expect(page.box.hidden).toBe(true);
+    const again = await mounted(async () => ({ items: [], note: 'search' }));
+    expect(again.body.innerHTML).toContain('type a word above'); expect(again.box.hidden).toBe(false);
+  });
+
+  it('nothing found: says that new pages take a minute only when that may be why', async () => {
+    let answer: any = { items: [], note: 'soon' };
+    const page = await mounted(async (_: string, { query }: any) => query ? answer : { items });
+    page.input.value = 'apple'; await page.box.fire('submit');
+    await vi.waitFor(() => expect(page.body.innerHTML).toContain('A page you just saved can take a minute'));
+    answer = { items: [] }; await page.box.fire('submit');
+    await vi.waitFor(() => expect(page.body.innerHTML).toContain('We found nothing about “apple”'));
+    expect(page.body.innerHTML).not.toContain('minute');
   });
 
   it('another person signs in while the page is open: the first one\'s pages leave the screen', async () => {

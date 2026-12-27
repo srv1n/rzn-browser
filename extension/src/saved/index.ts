@@ -18,7 +18,9 @@ const SCROLLED_REREAD_MS = 3_000;
 /** A page the switch could not read is tried again after these times, then left. */
 const AGAIN_MS = [2_000, 4_000, 8_000];
 const PER_PAGE = 50;
-const FAILED = 'saved_failed', DAY = 24 * 60 * 60_000;
+const FAILED = 'saved_failed', NO_ROOM = 'saved_no_room', DAY = 24 * 60 * 60_000;
+/** A page the server took is found by a search within this time. */
+const SEARCHABLE_MS = 2 * 60_000;
 
 export type SaverDeps = {
   queue: Queue; library: Library;
@@ -34,7 +36,7 @@ const stateOf = (page: Page | undefined): PageSave => {
   if (page?.state === 'saved') return { state: 'saved', ...(page.partial ? { partial: true } : {}) };
   if (page?.state === 'set_aside') return { state: 'failed', why: 'unknown' };
   if (page?.state !== 'waiting' || !page.why) return { state: 'ready' };
-  return page.why === 'offline' ? { state: 'waiting' } : { state: 'failed', why: 'server' };
+  return page.why === 'offline' ? { state: 'waiting' } : { state: 'failed', why: 'kept' };
 };
 
 export function createSaver({ queue, library, person, isWorkTab, watch, now = Date.now, sleep = ms => new Promise(done => setTimeout(done, ms)) }: SaverDeps) {
@@ -54,6 +56,10 @@ export function createSaver({ queue, library, person, isWorkTab, watch, now = Da
     await chrome.storage.session.set({ [FAILED]: page.state === 'failed' ? { ...held, [tabId]: { url, owner, page, at: now() } } : held });
   }
 
+  /** Whether the switch's last page found no room, by person. */
+  const noRoom = async (): Promise<Record<string, boolean>> => (await chrome.storage.session.get(NO_ROOM))[NO_ROOM] as Record<string, boolean> ?? {};
+  const setNoRoom = async (who: Person, full: boolean) => { await chrome.storage.session.set({ [NO_ROOM]: { ...await noRoom(), [ownerOf(who)]: full } }); };
+
   type Open = { tab: chrome.tabs.Tab; url: string; site: string };
   /** Asked of the browser each time, never taken from a message. */
   async function open(tabId: number): Promise<Open | PageSave> {
@@ -69,7 +75,7 @@ export function createSaver({ queue, library, person, isWorkTab, watch, now = Da
     const covering = (await savedSites()).filter(on => switchedOn([on], site)).sort((a, b) => a.length - b.length)[0];
     if (!covering) return { site, on: false };
     if (await asksForSecret(tabId)) return { site: covering, on: true, skipped: true };
-    return { site: covering, on: true, ...(who && await queue.isFull(who) ? { full: true } : {}) };
+    return { site: covering, on: true, ...(who && (await queue.isFull(who) || (await noRoom())[ownerOf(who)]) ? { full: true } : {}) };
   }
 
   async function pageState(tabId: number): Promise<OpenPage> {
@@ -149,7 +155,10 @@ export function createSaver({ queue, library, person, isWorkTab, watch, now = Da
         // Asked again at the send: the switch, the window and the tab may have changed during the read.
         const after = await open(tabId);
         if (read.secret || isWorkTab(tabId) || 'state' in after || !switchedOn(await savedSites(), after.site)) return;
-        await queue.add(who, wholeItems(read.items), item => ({ page_url: reader.rendered ? pageAddress(String(item.url)) : page.url, title: reader.rendered ? '' : read.title }));
+        const items = wholeItems(read.items);
+        const kept = await queue.add(who, items, item => ({ page_url: reader.rendered ? pageAddress(String(item.url)) : page.url, title: reader.rendered ? '' : read.title }))
+          .catch(error => { console.warn('[Saved] the browser could not keep a page:', error); return false; });
+        if (items.length) await setNoRoom(who, !kept);
         return;
       } catch (error) {
         lastRead.delete(readKey);
@@ -169,6 +178,7 @@ export function createSaver({ queue, library, person, isWorkTab, watch, now = Da
     const copies = mine.filter(page => page.saved_at && !gone.has(page.key)).sort((a, b) => b.saved_at! - a.saved_at!);
     const shown = (page: Page): SavedItem => ({ id: page.key, title: page.title, url: page.url, site: page.site, saved_at: page.saved_at, text: page.text });
     if (!query) {
+      if (!copies.length) return { items: [], ...(await library.canSearch(who) ? { note: 'search' as const } : {}) };
       const from = Number(next) || 0;
       return { items: copies.slice(from, from + PER_PAGE).map(shown), next: copies.length > from + PER_PAGE ? String(from + PER_PAGE) : null };
     }
@@ -176,7 +186,7 @@ export function createSaver({ queue, library, person, isWorkTab, watch, now = Da
     const here = copies.filter(page => words.every(word => `${page.title} ${page.text} ${page.site}`.toLowerCase().includes(word)));
     const found = await library.search(who, query).catch(error => { if (here.length) return []; throw error; });
     const items = new Map<string, SavedItem>();
-    for (const result of found) {
+    for (const result of found === 'not_yet' ? [] : found) {
       const copy = copies.find(page => result.key ? page.key === result.key : page.url === result.url);
       const key = copy?.key ?? result.key;
       if (key ? gone.has(key) : goneAddresses.has(await addressHash(result.url))) continue;
@@ -186,7 +196,8 @@ export function createSaver({ queue, library, person, isWorkTab, watch, now = Da
         : { id, title: result.title, url: result.url, site: siteOf(result.url) ?? '', saved_at: result.saved_at, text: result.text, ...(key ? {} : { fixed: true }) });
     }
     for (const page of here) if (!items.has(page.key)) items.set(page.key, shown(page));
-    return { items: [...items.values()] };
+    const soon = !items.size && copies.length > 0 && (found === 'not_yet' || copies.some(page => now() - page.changed_at < SEARCHABLE_MS));
+    return { items: [...items.values()], ...(soon ? { note: 'soon' as const } : {}) };
   }
 
   const answers: { [M in keyof SavedCalls]: (params: SavedCalls[M]['params']) => Promise<SavedCalls[M]['result']> } = {

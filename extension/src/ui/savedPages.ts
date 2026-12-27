@@ -2,7 +2,7 @@
 // the extension's own worker answers. No screen shows a library name, a key or a server word.
 
 /** Why a page was not saved; each has one plain sentence in the popup. */
-export type SaveFailure = 'unreadable' | 'server' | 'full' | 'unknown';
+export type SaveFailure = 'unreadable' | 'server' | 'kept' | 'full' | 'unknown';
 /** Why a page can't be saved at all. */
 export type Unsavable = 'not_a_website' | 'private_window';
 
@@ -27,11 +27,14 @@ export type OpenPage = { page: PageSave; site: SiteSwitch | null; not_saved?: nu
 /** `url` is the page's own address; `saved_at` is missing when the server does not know the day. */
 export type SavedItem = { id: string; title: string; url: string; site: string; saved_at?: number | null; text: string;
   /** The server gave no key for it yet, so it can't be removed from here. */ fixed?: boolean };
-export type SavedList = { items: SavedItem[]; next?: string | null };
+export type SavedList = { items: SavedItem[]; next?: string | null;
+  /** With no items. `soon`: pages saved just now are not found by a search yet. `search`: none are kept in this
+   *  browser, but a search can find older ones. */ note?: 'soon' | 'search' };
 
 const failures:Record<SaveFailure,string>={
   unreadable:'We couldn’t read this page, so it isn’t saved.',
   server:'Something went wrong, so this page isn’t saved yet.',
+  kept:'This page is kept. We’ll save it as soon as we can.',
   full:'Too many pages are waiting, so this one isn’t saved.',
   unknown:'That didn’t work, so this page isn’t saved yet.',
 };

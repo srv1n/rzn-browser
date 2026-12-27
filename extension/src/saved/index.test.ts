@@ -84,7 +84,7 @@ function world(url: string, pages: Page[] = [], full = false) {
   Object.assign(chrome, { tabs: { get: async () => ({ ...tab }) }, scripting: { executeScript: async ({ func }: any) => [{ result: func.name === 'pageText' ? looks.length > 1 ? looks.shift() : looks[0] ?? { moved: false, changed: true, mark: '' } : false }] } });
   for (const name of ['warn', 'debug'] as const) vi.spyOn(console, name).mockImplementation(() => {});
   const clock = { now: 1_000_000 }, order: string[] = [];
-  const queue = { pages: async () => pages, isFull: async () => full, press: vi.fn(), add: vi.fn(async (_who: any, items: any[]) => { order.push(`add ${items.length}`); }) };
+  const queue = { pages: async () => pages, isFull: async () => full, press: vi.fn(), add: vi.fn(async (_who: any, items: any[]) => { order.push(`add ${items.length}`); return true; }) };
   const build = () => createSaver({ queue: queue as any, library: {} as any, person: async () => ({ ...who }), isWorkTab: () => false,
     now: () => clock.now, sleep: async ms => { clock.now += ms; }, watch: async () => { order.push('watch'); } });
   const good = { url, title: 'T', secret: false, items: [{ type: 'rzn.item/v2', key: 'k', url, blocks: [{ id: 'b0', kind: 'p', text: 'x' }] }] };
@@ -154,6 +154,25 @@ it('a `#/` address is a page of its own, for what is saved and for what is read'
 
 it('the switch says when too many pages wait', async () => {
   expect((await state(world('https://a.example/1', [], true).build())).site).toEqual({ site: 'a.example', on: true, full: true });
+});
+
+it('a page of the switch that the browser could not keep, or had no room for: no "are saved" until one fits again', async () => {
+  const w = world('https://a.example/1');
+  const site = async () => (await state(w.build())).site;
+  for (const fails of [() => Promise.reject(new DOMException('The quota has been exceeded.', 'QuotaExceededError')), async () => false]) {
+    w.queue.add.mockImplementationOnce(fails as any);
+    await w.build().opened(1);
+    expect(await site()).toEqual({ site: 'a.example', on: true, full: true });
+    w.who.user_id = 'ana'; expect(await site()).toEqual({ site: 'a.example', on: true }); w.who.user_id = 'u';
+    await w.build().opened(1);
+    expect(await site()).toEqual({ site: 'a.example', on: true });
+  }
+});
+
+it('a page the server could not take yet is shown as kept, not as lost', async () => {
+  const w = world('https://a.example/1');
+  w.queue.press.mockResolvedValue(page('1', { state: 'waiting', why: 'later' }));
+  expect(await w.build().press(1)).toEqual({ state: 'failed', why: 'kept' });
 });
 
 it('after an address change without a load the switch waits for another, quiet text; without one it saves nothing', async () => {

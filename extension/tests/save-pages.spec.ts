@@ -237,7 +237,7 @@ test('refused by the server, unreadable, or not a web page: never "Saved"', asyn
   const popup = await w.popup(tabId);
   await says(popup, 'Save this page');
   w.library.before = path => path.endsWith('/items') ? { status: 500 } : undefined;
-  await press(popup); await expect(popup.locator('#save-failed')).toHaveText('Something went wrong, so this page isn’t saved yet.');
+  await press(popup); await expect(popup.locator('#save-failed')).toHaveText('This page is kept. We’ll save it as soon as we can.');
   await popup.waitForTimeout(2_500); await says(popup, 'Try again');
   w.library.before = undefined; await press(popup); await says(popup, 'Saved');
   const empty = await w.popup((await w.visit('https://garden.example.com/empty')).tabId);
@@ -429,7 +429,7 @@ test('two people on one computer: each sees and sends only their own', async () 
   w.library.before = undefined;
   await w.signIn('access-2', other);
   await popup.reload(); await expect(popup.locator('#site-switch')).not.toBeChecked(); await says(popup, 'Save this page');
-  await expect((await w.savedPage()).locator('[data-saved]')).toContainText('Nothing saved yet');
+  await expect((await w.savedPage()).locator('[data-saved]')).toContainText('No pages to show here yet');
   await press(popup); await says(popup, 'Saved');
   expect(w.library.libraries.size).toBe(2);
   expect(w.library.saved(USER)).toHaveLength(1); expect(w.library.saved(other)).toHaveLength(1);

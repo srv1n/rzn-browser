@@ -48,7 +48,7 @@ function mock(page: Page, a: Answers) {
         if (answer === 'fails' || answer === undefined) return { success: false, error: 'no answer' };
         if (method === 'site.set') state.saved['page.state'].site.on = params.on;
         if (method === 'page.save') state.saved['page.state'].page = answer;
-        if (method === 'items.list' && params.query) return { success: true, result: { items: (answer as any).items.filter((item: any) => `${item.title} ${item.text}`.toLowerCase().includes(params.query)) } };
+        if (method === 'items.list' && params.query) return { success: true, result: { note: (answer as any).note, items: (answer as any).items.filter((item: any) => `${item.title} ${item.text}`.toLowerCase().includes(params.query)) } };
         return { success: true, result: answer };
       }
       if (message?.cmd !== 'supervisor_rpc') return { success: true };
@@ -199,7 +199,9 @@ test.describe('end-user screens', () => {
     saved('newest', list, {}, page => expect(page.locator('[data-item]')).toHaveCount(4));
     saved('results', list, {}, async page => { await expect(page.locator('[data-item]')).toHaveCount(4); await find(page, 'apple'); await expect(page.locator('[data-item]')).toHaveCount(1); });
     saved('nothing-found', list, {}, async page => { await expect(page.locator('[data-item]')).toHaveCount(4); await find(page, 'bicycle'); await expect(page.locator('main')).toContainText('Nothing found'); });
-    saved('empty', { items: [] }, {}, page => expect(page.locator('main')).toContainText('Nothing saved yet'));
+    saved('nothing-found-yet', { ...list, note: 'soon' }, {}, async page => { await expect(page.locator('[data-item]')).toHaveCount(4); await find(page, 'bicycle'); await expect(page.locator('main')).toContainText('can take a minute'); });
+    saved('empty', { items: [] }, {}, page => expect(page.locator('main')).toContainText('No pages to show here yet'));
+    saved('empty-search', { items: [], note: 'search' }, {}, page => expect(page.locator('[data-find]')).toBeVisible());
     saved('loading', 'never', {}, page => expect(page.locator('.wait')).toHaveCount(3));
     saved('error', 'fails', {}, page => expect(page.getByRole('button', { name: 'Try again' })).toBeVisible());
     saved('signed-out', list, { 'account.status': signedOut }, page => expect(page.getByRole('link', { name: 'Sign in' })).toBeVisible());

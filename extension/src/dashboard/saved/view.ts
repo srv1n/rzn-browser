@@ -8,9 +8,10 @@ import { esc } from '../shared';
 export type SavedView =
   | { state: 'signed_out' }
   | { state: 'loading'; query: string }
-  /** Nothing was ever saved. */
-  | { state: 'empty' }
-  | { state: 'nothing_found'; query: string }
+  /** No page is kept in this browser; the person may have saved some elsewhere. `search`: those can be searched. */
+  | { state: 'empty'; search?: boolean }
+  /** `soon`: pages saved just now are not found yet. */
+  | { state: 'nothing_found'; query: string; soon?: boolean }
   | { state: 'error'; query: string }
   | { state: 'list'; query: string; items: SavedItem[]; more: boolean; asking?: string; failed?: string };
 
@@ -48,8 +49,9 @@ export function savedBody(view: SavedView, now = Date.now()): string {
   switch (view.state) {
     case 'signed_out': return message('Sign in to see your pages', '', '<div class="actions"><a class="button primary large" href="#account?signin=1">Sign in</a></div>');
     case 'loading': return `<p class="sr-only">Looking…</p><ul class="saved-list" aria-hidden="true">${'<li class="saved-row wait"><span class="avatar site"></span><div class="saved-text"><i></i><i></i></div></li>'.repeat(3)}</ul>`;
-    case 'empty': return message('Nothing saved yet', 'Open a page you like, press this button at the top of your browser, then press “Save this page”.', '', '<img src="icons/brain-128.png" alt="The RZN button">');
-    case 'nothing_found': return message('Nothing found', `There is nothing saved about “${esc(view.query)}”. Try another word.`);
+    case 'empty': return message('No pages to show here yet', view.search ? 'To find a page you saved before, type a word above.' : 'Open a page you like, press this button at the top of your browser, then press “Save this page”. Pages you saved in another browser don’t show here yet.', '', view.search ? '' : '<img src="icons/brain-128.png" alt="The RZN button">');
+    case 'nothing_found': return view.soon ? message('Nothing found yet', 'A page you just saved can take a minute to show up here. Please try again soon.')
+      : message('Nothing found', `We found nothing about “${esc(view.query)}”. Try another word.`);
     case 'error': return message('We couldn’t get your pages', 'Please try again in a moment.', '<div class="actions"><button class="primary large" data-retry>Try again</button></div>');
     case 'list': return `<ul class="saved-list" aria-label="${view.query ? 'Pages found' : 'Saved pages, newest first'}">${view.items.map(item => row(item, view, now)).join('')}</ul>${view.more ? '<div class="actions"><button data-more>Show more</button></div>' : ''}`;
   }
@@ -59,7 +61,7 @@ export function savedBody(view: SavedView, now = Date.now()): string {
 export function savedStatus(view: SavedView): string {
   switch (view.state) {
     case 'loading': return 'Looking…';
-    case 'nothing_found': return 'Nothing found';
+    case 'nothing_found': return view.soon ? 'Nothing found yet' : 'Nothing found';
     case 'error': return 'We couldn’t get your pages';
     case 'list': return view.query ? `${view.items.length}${view.more ? ' or more' : ''} ${view.items.length === 1 ? 'page' : 'pages'} found` : '';
     default: return '';

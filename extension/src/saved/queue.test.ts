@@ -1,8 +1,9 @@
-import { expect, it } from 'vitest';
+import { expect, it, vi } from 'vitest';
 import { FakeLibrary } from '../../tests/fixtures/fakeLibrary';
 import { createLibrary, WAITING_FOR_SERVER, type Person } from './library';
 import { BATCH, createQueue, MAX_BYTES, MAX_PAGES } from './queue';
 import type { Item } from './item';
+import { createSaver } from '.';
 import { MemoryPageStore } from './store';
 
 const SAM = '1b7c0f1e-0000-4000-8000-000000000001', ANA = '1b7c0f1e-0000-4000-8000-000000000002';
@@ -17,13 +18,17 @@ function setup(server = WAITING_FOR_SERVER) {
   const world = { user: SAM as string | null, online: true, now: Date.UTC(2026, 11, 27), wake: undefined as number | null | undefined };
   const store = new MemoryPageStore(), ids = new Map<string, any>();
   const who = (): Person => ({ server_url: 'https://rzn.test', user_id: world.user! });
+  let library!: ReturnType<typeof createLibrary>;
   const build = () => createQueue({
     store, now: () => world.now, person: async () => world.user ? who() : null, wakeAt: at => { world.wake = at; },
-    library: createLibrary({ server, sleep: async () => {}, ids: { get: async p => ids.get(p.user_id), set: async (p, v) => { v ? ids.set(p.user_id, v) : ids.delete(p.user_id); } },
+    library: library = createLibrary({ server, sleep: async () => {}, ids: { get: async p => ids.get(p.user_id), set: async (p, v) => { v ? ids.set(p.user_id, v) : ids.delete(p.user_id); } },
       call: async (person, method, path, body) => !world.online ? { status: 0 } : person.user_id !== world.user ? { status: 401 }
         : remote.handle(method, path, `Bearer ${person.user_id === SAM ? 'sam' : 'ana'}`, body) }),
   });
-  return { remote, world, store, who, build, queue: build() };
+  const queue = build();
+  const list = async (params = {}) => (await createSaver({ queue, library, person: async () => who(), isWorkTab: () => false, watch: async () => {}, now: () => world.now })
+    .answer({ method: 'items.list', params })) as { success: boolean; result?: any };
+  return { remote, world, store, who, build, queue, library, list, ids };
 }
 
 it('a press makes the library and is saved only once the server took it', async () => {
@@ -64,7 +69,7 @@ it('a library still being made is not "saved"', async () => {
 it('offline: kept, and sent once by a new worker life when the connection is back', async () => {
   const { remote, queue, build, who, world } = setup();
   world.online = false;
-  expect(await queue.press(who(), item(1), at(item(1)))).toMatchObject({ state: 'waiting', why: 'offline', next_try: world.now + MINUTE });
+  expect(await queue.press(who(), item(1), at(item(1)))).toMatchObject({ state: 'waiting', why: 'offline', next_try: world.now + MINUTE / 2 });
   world.online = true;
   const next = build();
   await next.run();
@@ -74,18 +79,112 @@ it('offline: kept, and sent once by a new worker life when the connection is bac
   expect((await next.pages(who()))[0].state).toBe('saved');
 });
 
-it('a server in trouble: tried after 1, 5, 15, 60 minutes, then every hour, with no end', async () => {
+it('a server in trouble: a pressed page is tried each 30 s for three minutes, then after 1, 5, 15, 60 minutes, then every hour', async () => {
   const { remote, queue, who, world } = setup();
   for (const status of [500, 408, 429, 403]) {
     remote.before = () => ({ status });
     expect(await queue.press(who(), item(status), at(item(status)))).toMatchObject({ state: 'waiting', why: 'later' });
   }
   const waits: number[] = [];
-  for (let i = 0; i < 6; i++) { const [page] = await queue.pages(who()); waits.push((page.next_try - world.now) / MINUTE); world.now = page.next_try; await queue.run(); }
-  expect(waits).toEqual([1, 5, 15, 60, 60, 60]);
+  for (let i = 0; i < 12; i++) { const [page] = await queue.pages(who()); waits.push((page.next_try - world.now) / MINUTE); world.now = page.next_try; await queue.run(); }
+  expect(waits).toEqual([.5, .5, .5, .5, .5, .5, 1, 5, 15, 60, 60, 60]);
   remote.before = undefined; await queue.run(true);
   expect((await queue.pages(who())).every(page => page.state === 'saved')).toBe(true);
   expect(world.wake).toBeNull();
+});
+
+it('a server in trouble: pages of the switch after 1, 5, 15, 60 minutes; never two tries within 30 s, however many pages wait', async () => {
+  const { remote, queue, who, world } = setup();
+  world.online = false;
+  await queue.add(who(), Array.from({ length: 60 }, (_, n) => item(n)), at);
+  await queue.press(who(), item('pressed'), at(item('pressed')));
+  world.online = true; remote.before = () => ({ status: 502 });
+  const tries: number[] = [], until = world.now + 10 * MINUTE;
+  while (world.wake! < until) {
+    world.now = Math.max(world.now, world.wake!);
+    const before = remote.calls.length; await queue.run();
+    if (remote.calls.length > before) tries.push(world.now);
+    expect(remote.calls.length - before).toBeLessThanOrEqual(1);
+  }
+  expect(tries.length).toBeGreaterThan(5);
+  expect(tries.slice(1).every((at, i) => at - tries[i] >= MINUTE / 2)).toBe(true);
+  const one = setup(); one.remote.before = () => ({ status: 502 });
+  await one.queue.add(one.who(), [item(1)], at);
+  const waits: number[] = [];
+  for (let i = 0; i < 5; i++) { one.world.now = one.world.wake!; await one.queue.run(); waits.push((one.world.wake! - one.world.now) / MINUTE); }
+  expect(waits).toEqual([1, 5, 15, 60, 60]);
+});
+
+it('the server works again: a save, a search or a removal lets the waiting pages go at once', async () => {
+  for (const act of ['save', 'search', 'remove'] as const) {
+    const { remote, queue, library, who, world } = setup();
+    await queue.press(who(), item('old'), at(item('old')));
+    remote.before = () => ({ status: 502 });
+    await queue.press(who(), item(1), at(item(1)));
+    for (let i = 0; i < 8; i++) { world.now = world.wake!; await queue.run(); }
+    expect(world.wake! - world.now).toBe(15 * MINUTE);
+    world.now += MINUTE; remote.before = undefined;
+    if (act === 'save') await queue.press(who(), item(2), at(item(2)));
+    else if (act === 'search') await library.search(who(), 'text');
+    else await queue.remove(who(), item('old').key);
+    await vi.waitFor(async () => expect((await queue.pages(who())).find(page => page.key === item(1).key), act).toMatchObject({ state: 'saved' }));
+  }
+});
+
+it('searches that work do not hurry a push that fails: 30 s between tries', async () => {
+  const { remote, queue, library, who, world } = setup();
+  await queue.press(who(), item('old'), at(item('old')));
+  remote.before = path => path.endsWith('/items') ? { status: 502 } : undefined;
+  await queue.press(who(), item(1), at(item(1)));
+  const before = remote.pushes().length;
+  for (let i = 0; i < 5; i++) { await library.search(who(), 'text'); world.now += 1_000; }
+  await new Promise(done => setTimeout(done, 20));
+  expect(remote.pushes()).toHaveLength(before);
+});
+
+it('a search shows the address the server sends, each page once, two pages of one title apart, and no removed page', async () => {
+  const { remote, queue, who, list } = setup();
+  const same = (n: number): Item => ({ ...item(n), title: 'Tomatoes' });
+  for (const n of [1, 2]) await queue.press(who(), same(n), at(same(n)));
+  for (const n of [3, 4]) remote.libraries.get(SAM)!.items.set(item(n).key, same(n)); // saved in another browser
+  expect((await list({ query: 'tomatoes' })).result.items.map((i: any) => [i.url, i.site, i.fixed ?? false]))
+    .toEqual([1, 2, 3, 4].map(n => [`https://a.example/${n}`, 'a.example', n > 2]));
+  await queue.remove(who(), same(1).key);
+  remote.libraries.get(SAM)!.items.set(same(1).key, same(1)); // still found until the next publish
+  expect((await list({ query: 'tomatoes' })).result.items.map((i: any) => i.url)).toEqual([2, 3, 4].map(n => `https://a.example/${n}`));
+});
+
+it('before the first publish a search shows the pages kept here, and says when new pages are not found yet', async () => {
+  const { remote, queue, who, world, list } = setup();
+  await queue.press(who(), item(1), at(item(1)));
+  remote.published = false;
+  expect(await list({ query: 'page' })).toMatchObject({ success: true, result: { items: [{ title: 'Page 1' }] } });
+  expect(await list({ query: 'bicycle' })).toEqual({ success: true, result: { items: [], note: 'soon' } });
+  remote.published = true;
+  expect((await list({ query: 'bicycle' })).result).toEqual({ items: [], note: 'soon' });
+  world.now += 5 * MINUTE;
+  expect((await list({ query: 'bicycle' })).result).toEqual({ items: [] });
+  await queue.remove(who(), item(1).key); remote.published = false;
+  expect((await list({ query: 'bicycle' })).result).toEqual({ items: [] });
+});
+
+it('looking never makes a library; without copies a known library can still be searched', async () => {
+  const { remote, queue, who, store, list } = setup();
+  expect((await list()).result).toEqual({ items: [] });
+  await list({ query: 'page' });
+  expect(remote.calls).toEqual([]);
+  await queue.press(who(), item(1), at(item(1)));
+  await store.delete((await store.pages()).map(page => page.id));
+  expect((await list()).result).toEqual({ items: [], note: 'search' });
+  expect((await list({ query: 'page' })).result.items).toMatchObject([{ title: 'Page 1' }]);
+});
+
+it('a search the server answers with 401 is asked once, and makes nothing', async () => {
+  const { remote, ids, list } = setup();
+  ids.set(SAM, { index_id: 'ix_other', surface_id: 'lib_other' });
+  vi.spyOn(console, 'warn').mockImplementation(() => {});
+  expect((await list({ query: 'page' })).success).toBe(false);
+  expect(remote.calls.map(call => [call.path, call.status])).toEqual([['/api/search', 401]]);
 });
 
 it('a library that is gone is made again, once', async () => {
