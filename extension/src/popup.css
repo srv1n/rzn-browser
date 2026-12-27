@@ -1,39 +1,58 @@
 @import './ui/tokens.css';
 
 body { width: 360px; min-height: 0; }
-#app { padding: 0 16px 16px; }
+#app { padding: 0 16px 12px; }
 
-.top { display: flex; align-items: center; justify-content: space-between; height: 56px; margin: 0 -16px; padding: 0 16px; border-bottom: 1px solid var(--line); background: var(--card); }
-.top-link { padding: 6px 10px; border-radius: var(--radius-sm); color: var(--ink-2); font-size: 14px; font-weight: 500; }
-.top-link:hover { background: var(--hover); color: var(--ink); text-decoration: none; }
+.top { display: flex; align-items: center; height: 44px; margin: 0 -16px; padding: 0 16px; }
+.top .mark { gap: 8px; font-size: 15px; }
 
-main { display: grid; gap: 12px; padding-top: 16px; }
-.row { display: flex; align-items: center; gap: 12px; }
+main { display: grid; grid-template-columns: minmax(0, 1fr); gap: 16px; padding-top: 4px; }
+.icon { flex: none; width: 22px; height: 22px; }
 
-/* Who is signed in: avatar, email, status. */
-.account { display: flex; align-items: center; gap: 12px; padding: 4px 4px 4px 2px; }
-.account-text { display: grid; flex: 1; min-width: 0; }
-.account .label { font-size: 13px; }
-.who { overflow: hidden; font-size: 15px; font-weight: 500; text-overflow: ellipsis; white-space: nowrap; }
+/* The one big control: press it, or read what happened to the page. */
+.save { width: 100%; min-height: 64px; padding: 0 12px; gap: 10px; font-size: 19px; font-weight: 600; letter-spacing: -.01em; }
+.save .icon { width: 24px; height: 24px; }
+.save[aria-disabled="true"] { cursor: default; }
+.save.primary.busy:hover:not(:disabled) { background: var(--blush); }
+.save.done, .save.done:hover:not(:disabled) { border-color: var(--ok-line); background: var(--ok-soft); color: var(--ok); }
+.save.later, .save.later:hover:not(:disabled) { border-color: var(--line-strong); background: var(--card); color: var(--ink); font-size: 15px; font-weight: 500; line-height: 1.3; white-space: normal; }
+.spin { animation: spin 1s linear infinite; }
+@keyframes spin { to { transform: rotate(360deg); } }
+@media (prefers-reduced-motion: reduce) { .spin { animation-duration: 4s; } }
+.failed { color: var(--danger); font-size: 15px; line-height: 1.45; }
+.cant { display: grid; place-items: center; min-height: 64px; padding: 12px 16px; border: 1px solid var(--line); background: var(--sunken); color: var(--ink-2); font-size: 15px; text-align: center; }
 
-.card { padding: 16px; border: 1px solid var(--line); border-radius: var(--radius); background: var(--card); box-shadow: var(--shadow); }
-.card .label { margin-bottom: 12px; }
-.card .row { margin-bottom: 10px; }
-.site-name { display: grid; flex: 1; min-width: 0; cursor: pointer; }
-.site-host { overflow: hidden; font-size: 17px; font-weight: 600; letter-spacing: -.02em; line-height: 1.3; text-overflow: ellipsis; white-space: nowrap; }
-.via { color: var(--ink-3); font-size: 13px; }
-.quiet { color: var(--ink-3); font-size: 14px; line-height: 1.5; }
-.quiet b { color: var(--ink); }
+/* The two ways pages are saved without pressing: this site, and (later) a topic. */
+.rows { border: 1px solid var(--line); background: var(--card); }
+.row { display: flex; align-items: center; gap: 12px; min-height: 48px; }
+.rows > * { padding: 10px 14px; }
+.rows > * + * { border-top: 1px solid var(--line); }
+.row-text { display: grid; flex: 1; min-width: 0; font-size: 15px; line-height: 1.35; }
+.row-text b { font-weight: 500; }
+label.row-text { cursor: pointer; }
+.site-host { overflow: hidden; color: var(--ink-3); font-size: 14px; text-overflow: ellipsis; white-space: nowrap; }
+.help, .failed { text-wrap: balance; }
+.help { margin-top: 6px; color: var(--ink-2); font-size: 14px; line-height: 1.45; }
+.soon { color: var(--ink-3); font-size: 14px; }
 
-.notice { display: flex; align-items: center; justify-content: space-between; gap: 12px; padding: 12px 12px 12px 16px; border: 1px solid var(--warn-line); border-radius: var(--radius); background: var(--warn-soft); }
-.notice p { color: var(--ink); font-size: 14px; }
+.find { width: 100%; min-height: 48px; font-size: 15px; background: var(--card); }
+.find .icon { width: 20px; height: 20px; }
+
+.notice { display: flex; align-items: center; justify-content: space-between; gap: 12px; padding: 10px 12px 10px 14px; border: 1px solid var(--line); background: var(--sunken); }
+.notice p { color: var(--ink-2); font-size: 14px; line-height: 1.4; }
+.notice button { flex: none; min-height: 34px; padding: 0 12px; }
+
+footer { display: flex; align-items: center; justify-content: space-between; gap: 16px; font-size: 13px; }
+footer a { padding: 6px 0; color: var(--ink-3); font-weight: 400; text-decoration: none; }
+footer a:hover { color: var(--ink); text-decoration: underline; }
+.who { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 
 /* Signed out and problems: centred, one action. */
-.hero { justify-items: center; gap: 8px; padding: 32px 8px 8px; text-align: center; }
+.hero { justify-items: center; gap: 8px; padding: 24px 8px 12px; text-align: center; }
 .hero-mark { display: inline-flex; margin-bottom: 8px; color: var(--ink); }
 .hero-icon { display: grid; place-items: center; width: 40px; height: 40px; margin-bottom: 8px; border-radius: 50%; background: var(--warn-soft); color: var(--warn); font-size: 20px; font-weight: 600; }
 .hero h1 { font-size: 26px; }
-.hero p { margin-bottom: 16px; font-size: 15px; }
+.hero p { margin-bottom: 16px; font-size: 16px; }
 
-.wide { width: 100%; min-height: 42px; font-size: 15px; }
+.wide { width: 100%; min-height: 52px; font-size: 17px; }
 .skeleton { padding: 120px 0; text-align: center; }

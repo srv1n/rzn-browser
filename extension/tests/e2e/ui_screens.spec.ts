@@ -9,13 +9,19 @@ import { chromium, test, expect, type BrowserContext, type Page, type Worker } f
 import fs from 'node:fs';
 import path from 'node:path';
 import { browserBundle } from '../fixtures/browserBundle';
+import { popupFixtures } from '../../src/ui/popupFixtures';
+import { items as savedItems, NOW } from '../../src/dashboard/saved/fixtures';
 
 const shots = process.env.RZN_UI_SHOTS ? path.resolve(process.cwd(), process.env.RZN_UI_SHOTS) : '';
+/** Words the save screens never show. */
+const hard = /\b(index|source|helper|capture|sync|device|workflows?|fleet|automation|supervisor|jobs?|worker|tenant)\b/i;
 const banned = /fleet|automation|supervisor|workflow|\bjobs?\b|worker|tenant|enrol/i;
 
-type Answers = Record<string, unknown> & { unreachable?: boolean; tabUrl?: string; tabIcon?: string; errors?: Record<string, string> };
+type Answers = Record<string, unknown> & { unreachable?: boolean; tabUrl?: string; tabIcon?: string; errors?: Record<string, string>;
+  /** The worker's answers about saved pages: a value, 'never' (no answer yet) or 'fails'. */
+  saved?: Record<string, unknown> };
 const snapshot = { supervisor_version: '0.1.6', native_host_connected: true, extension_connected: true, paused: false, now_running: null, fleet: null, recent_runs: [], flagged_workflows: 0 };
-const settings = { run_retention_count: 500, run_retention_days: 30, notifications_enabled: true, notify_on: 'failures_only', fleet_keep_window_on_failure: false, capture_sites: ['lambda.ai'], capture_index: 'reading', capture_source: 'capture', server_url: '' };
+const settings = { run_retention_count: 500, run_retention_days: 30, notifications_enabled: true, notify_on: 'failures_only', fleet_keep_window_on_failure: false, capture_sites: ['lambda.ai'], server_url: '' };
 const sources = { cloud: false, local: true };
 const signedIn = { signed_in: true, enrolled: true, user_email: 'sam@example.com', user_id: 'u1', device_id: 'b7f1c2e4-1d2a-4c55-9e0e-6f1f0c9a77d3', device_name: 'Sam’s MacBook Air', server_url: 'https://app.rzn.ai', fleet: { state: 'online', last_check_in_ms: Date.now() - 42_000 }, sources };
 const signedOut = { signed_in: false, enrolled: false, sources };
@@ -34,6 +40,17 @@ function mock(page: Page, a: Answers) {
         (window as any).__rznCalls.push({ method, params });
         return method in state ? { success: true, result: state[method] } : { success: false, error: `Unexpected Account method: ${method}` };
       }
+      if (message?.cmd === 'saved_pages') {
+        const { method, params } = message;
+        (window as any).__rznCalls.push({ method, params });
+        const answer = state.saved?.[method];
+        if (answer === 'never') return new Promise(() => {});
+        if (answer === 'fails' || answer === undefined) return { success: false, error: 'no answer' };
+        if (method === 'site.set') state.saved['page.state'].site.on = params.on;
+        if (method === 'page.save') state.saved['page.state'].page = answer;
+        if (method === 'items.list' && params.query) return { success: true, result: { items: (answer as any).items.filter((item: any) => `${item.title} ${item.text}`.toLowerCase().includes(params.query)) } };
+        return { success: true, result: answer };
+      }
       if (message?.cmd !== 'supervisor_rpc') return { success: true };
       const { method, params } = message.payload; (window as any).__rznCalls.push({ method, params });
       if (state.unreachable) return { success: false, transport_error: true, error: 'native host disconnected' };
@@ -51,6 +68,7 @@ test.beforeAll(async () => {
   expect(fs.existsSync(path.join(browserBundle, 'manifest.json')), `extension bundle at ${browserBundle}`).toBe(true);
   context = await chromium.launchPersistentContext('', {
     headless: process.env.RZN_PW_HEADFUL !== '1', channel: process.env.RZN_PW_CHANNEL || 'chromium', ignoreDefaultArgs: ['--disable-extensions'],
+    deviceScaleFactor: 2,
     args: [`--disable-extensions-except=${browserBundle}`, `--load-extension=${browserBundle}`,
       '--host-resolver-rules=MAP * ~NOTFOUND', '--no-proxy-server', '--disable-background-networking', '--disable-component-update'],
   });
@@ -61,15 +79,25 @@ test.beforeAll(async () => {
 });
 test.afterAll(async () => { await context?.close(); });
 
-async function open(file: string, a: Answers, size: { width: number; height: number }): Promise<Page> {
-  const page = await context.newPage(); await page.setViewportSize(size); await mock(page, a);
+type Scheme = 'light' | 'dark';
+async function open(file: string, a: Answers, size: { width: number; height: number }, colorScheme: Scheme = 'light'): Promise<Page> {
+  const page = await context.newPage(); await page.setViewportSize(size); await page.emulateMedia({ colorScheme }); await mock(page, a);
+  await page.clock.setFixedTime(NOW);
   await page.goto(`chrome-extension://${id}/${file}`);
   return page;
 }
-const popup = (a: Answers) => open('popup.html', a, { width: 360, height: 560 });
-const dashboard = (hash: string, a: Answers) => open(`dashboard.html#${hash}`, a, { width: 1280, height: 800 });
+const popup = (a: Answers, scheme?: Scheme) => open('popup.html', a, { width: 360, height: 560 }, scheme);
+const dashboard = (hash: string, a: Answers, scheme?: Scheme) => open(`dashboard.html#${hash}`, a, { width: 1280, height: 800 }, scheme);
+/** Nothing is cut off at the side; the popup is at most as tall as Chrome allows. */
+async function fits(page: Page, height?: number) {
+  const size = await page.evaluate(() => ({ wide: document.documentElement.scrollWidth - document.documentElement.clientWidth, tall: document.body.getBoundingClientRect().height }));
+  expect(size.wide).toBe(0);
+  if (height) expect(size.tall).toBeLessThanOrEqual(height);
+}
 async function shot(page: Page, name: string, element = false) {
-  await page.evaluate(() => document.fonts.ready);
+  await page.evaluate(async () => { await document.fonts.load('400 16px Geist'); await document.fonts.ready;
+    // A frame taken while the page is still painting can come out tiled.
+    await new Promise(done => requestAnimationFrame(() => requestAnimationFrame(done))); });
   // Geist, plus Geist Mono for the small section labels; upright only, no serif or italics.
   const fonts = await page.evaluate(() => [...new Set([...document.fonts].map(f => `${f.family.replace(/"/g, '')} ${f.style}`))]);
   expect(fonts.sort()).toEqual(['Geist Mono normal', 'Geist normal']);
@@ -101,65 +129,99 @@ async function checkAccountCopy(page: Page, signedIn: boolean) {
 }
 
 test.describe('end-user screens', () => {
-  test('popup, signed out: one sign-in action', async () => {
-    const page = await popup(answers({ 'account.status': signedOut }));
-    await expect(page.locator('#sign-in')).toHaveText('Sign in to RZN');
-    await expect(page.locator('#capture-switch')).toHaveCount(0);
-    expect(await text(page)).not.toMatch(banned);
-    await shot(page, 'popup-signed-out', true); await page.close();
-  });
+  for (const scheme of ['light', 'dark'] as const) {
+    for (const [name, state] of Object.entries(popupFixtures)) {
+      test(`popup, ${name}, ${scheme}`, async () => {
+        const page = await popup(answers({ 'account.status': state.account, 'status.snapshot': state.snapshot, saved: { 'page.state': state.open } }), scheme);
+        await expect(page.locator('main')).toBeVisible();
+        expect((await text(page)).replace('Take workflows', '')).not.toMatch(hard);
+        await fits(page, 600);
+        await shot(page, `popup-${name}-${scheme}`, true); await page.close();
+      });
+    }
 
-  test('popup, signed in: the site switch works from the keyboard and says where pages go', async () => {
-    const page = await popup(answers());
-    await expect(page.locator('.who')).toHaveText('sam@example.com');
-    await expect(page.locator('.site-name')).toHaveText('nytimes.com');
-    await expect(page.locator('.site .avatar img')).toBeVisible();
-    const toggle = page.getByRole('switch');
-    await expect(toggle).not.toBeChecked();
-    expect(await text(page)).not.toMatch(banned);
-    await shot(page, 'popup-signed-in-capture-off', true);
+    test(`popup, no answer, ${scheme}`, async () => {
+      const page = await popup(answers(), scheme); // the worker does not answer about the page
+      await expect(page.locator('#retry')).toHaveText('Try again');
+      expect(await text(page)).not.toMatch(hard);
+      await fits(page, 600);
+      await shot(page, `popup-no-answer-${scheme}`, true); await page.close();
+    });
+  }
 
-    await page.keyboard.press('Tab'); await page.keyboard.press('Tab');
-    await expect(toggle).toBeFocused();
-    const ring = await toggle.evaluate(el => getComputedStyle(el).outlineStyle);
-    expect(ring).toBe('solid');
+  test('popup, by keyboard: save, then the switch; focus stays put and each change is spoken', async () => {
+    const page = await popup(answers({ saved: { 'page.state': popupFixtures.ready.open, 'page.save': { state: 'saved' }, 'site.set': {} } }));
+    const save = page.locator('#save-page'); await expect(save).toBeVisible();
+    await page.keyboard.press('Tab'); await expect(save).toBeFocused();
+    expect(await save.evaluate(el => getComputedStyle(el).outlineStyle)).toBe('solid');
     await shot(page, 'popup-keyboard-focus', true);
+    await page.keyboard.press('Enter');
+    await expect(save).toHaveText('Saved'); await expect(save).toBeFocused();
+    await expect(page.getByRole('status')).toHaveText('Saved');
+    await page.keyboard.press('Tab');
+    const toggle = page.getByRole('switch', { name: 'Save everything here' }); await expect(toggle).toBeFocused();
     await page.keyboard.press('Space');
-    await expect(toggle).toBeChecked();
-    await expect(toggle).toBeFocused();
-    await expect(page.locator('#capture-help')).toContainText('saved to reading');
-    const calls = await page.evaluate(() => (window as any).__rznCalls.filter((c: any) => c.method === 'settings.set'));
-    expect(calls.at(-1).params.patch.capture_sites).toEqual(['lambda.ai', 'nytimes.com']);
-    await toggle.blur();
-    await shot(page, 'popup-signed-in-capture-on', true); await page.close();
+    await expect(toggle).toBeChecked(); await expect(toggle).toBeFocused();
+    await expect(page.locator('#site-help')).toHaveText('Pages you open here are saved.');
+    await page.close();
   });
 
-  test('popup, helper not answering: short and friendly, with a retry', async () => {
-    const page = await popup(answers({ unreachable: true }));
-    await expect(page.locator('#retry')).toHaveText('Try again');
-    expect(await text(page)).not.toMatch(banned);
-    await shot(page, 'popup-unreachable', true); await page.close();
+  test('popup, "Saving…" stays until the answer, also across a refresh, and one press saves once', async () => {
+    const page = await popup(answers({ saved: { 'page.state': popupFixtures.ready.open, 'page.save': 'never' } }));
+    await page.locator('#save-page').click(); await page.locator('#save-page').click({ force: true });
+    await expect.poll(() => page.evaluate(() => (window as any).__rznCalls.filter((c: any) => c.method === 'page.state').length), { timeout: 6_000 }).toBeGreaterThan(1);
+    await expect(page.locator('#save-page')).toHaveText('Saving…');
+    expect(await page.evaluate(() => (window as any).__rznCalls.filter((c: any) => c.method === 'page.save').length)).toBe(1);
+    await page.close();
   });
 
-  test('popup, helper too old for a method: an update notice, never raw RPC', async () => {
-    const raw = 'Supervisor native_host.rpc failed: {"code":-32000,"message":"native-host RPC method not allowed: account.status"}';
-    const page = await popup(answers({ errors: { 'account.status': raw } }));
-    await expect(page.locator('h1')).toHaveText('RZN needs an update');
-    const shown = await text(page);
-    expect(shown).not.toMatch(/rpc|json|\{|-32000|account\.status|supervisor/i);
-    await shot(page, 'popup-needs-update', true); await page.close();
-  });
+  for (const scheme of ['light', 'dark'] as const) {
+    const saved = (name: string, list: unknown, over: Answers = {}, then?: (page: Page) => Promise<void>) => test(`Saved, ${name}, ${scheme}`, async () => {
+      const page = await dashboard('saved', answers({ saved: { 'items.list': list, 'items.remove': 'fails' }, ...over }), scheme);
+      await expect(page.locator('h1')).toHaveText('Saved');
+      await then?.(page);
+      expect(await page.locator('main').innerText()).not.toMatch(hard);
+      await fits(page);
+      await shot(page, `saved-${name}-${scheme}`); await page.close();
+    });
+    const list = { items: savedItems, next: 'n' };
+    const find = async (page: Page, what: string) => { await page.getByRole('searchbox').fill(what); await page.keyboard.press('Enter'); };
+    saved('newest', list, {}, page => expect(page.locator('[data-item]')).toHaveCount(4));
+    saved('results', list, {}, async page => { await expect(page.locator('[data-item]')).toHaveCount(4); await find(page, 'apple'); await expect(page.locator('[data-item]')).toHaveCount(1); });
+    saved('nothing-found', list, {}, async page => { await expect(page.locator('[data-item]')).toHaveCount(4); await find(page, 'bicycle'); await expect(page.locator('main')).toContainText('Nothing found'); });
+    saved('empty', { items: [] }, {}, page => expect(page.locator('main')).toContainText('Nothing saved yet'));
+    saved('loading', 'never', {}, page => expect(page.locator('.wait')).toHaveCount(3));
+    saved('error', 'fails', {}, page => expect(page.getByRole('button', { name: 'Try again' })).toBeVisible());
+    saved('signed-out', list, { 'account.status': signedOut }, page => expect(page.getByRole('link', { name: 'Sign in' })).toBeVisible());
+    saved('remove-asked', list, {}, page => page.getByRole('button', { name: 'Remove Easy apple cake' }).click());
+    saved('remove-failed', list, {}, async page => { await page.getByRole('button', { name: 'Remove Easy apple cake' }).click(); await page.getByRole('button', { name: 'Yes, remove' }).click(); await expect(page.getByRole('alert')).toContainText('still here'); });
 
-  test('popup, a page that is not a website', async () => {
-    const page = await popup(answers({ tabUrl: 'chrome://newtab/' }));
-    await expect(page.locator('.site')).toContainText("can't be saved");
-    await shot(page, 'popup-not-a-website', true); await page.close();
+    test(`Settings, ${scheme}`, async () => {
+      const page = await dashboard('settings', answers(), scheme);
+      await expect(page.locator('main')).toContainText('Sites I always save');
+      expect(await page.locator('main').innerText()).not.toMatch(hard);
+      await page.setViewportSize({ width: 1280, height: 1100 });
+      await shot(page, `settings-${scheme}`); await page.close();
+    });
+  }
+
+  test('Saved, by keyboard: remove a page, and focus moves to the next one', async () => {
+    const page = await dashboard('saved', answers({ saved: { 'items.list': { items: savedItems }, 'items.remove': { removed: true } } }));
+    const remove = page.getByRole('button', { name: 'Remove Easy apple cake' });
+    await remove.focus(); await page.keyboard.press('Enter');
+    await expect(page.getByRole('button', { name: 'Keep it' })).toBeFocused();
+    await page.keyboard.press('Enter'); await expect(remove).toBeFocused();
+    await page.keyboard.press('Enter'); await page.keyboard.press('Shift+Tab'); await page.keyboard.press('Enter');
+    await expect(page.locator('[data-item]')).toHaveCount(3);
+    await expect(page.getByRole('button', { name: /^Remove The night train/ })).toBeFocused();
+    expect(await page.evaluate(() => (window as any).__rznCalls.filter((c: any) => c.method === 'items.remove').map((c: any) => c.params))).toEqual([{ id: 'b' }]);
+    await page.close();
   });
 
   test('Account, signed out', async () => {
     const page = await dashboard('account', answers({ 'account.status': signedOut }));
     await expect(page.locator('[data-sign-in]')).toHaveText('Sign in to RZN');
-    await expect(page.locator('.sidebar nav a')).toHaveText(['Account', 'Activity', 'Settings']);
+    await expect(page.locator('.sidebar nav a')).toHaveText(['Saved', 'Account', 'Activity', 'Settings']);
     await expect(page.locator('.sidebar .mark svg')).toBeVisible();
     await expect(page.locator('.sidebar')).toHaveCount(1);
     await checkAccountCopy(page, false);
@@ -222,12 +284,8 @@ test.describe('end-user screens', () => {
     await shot(page, 'settings-saved');
     // A typed site that was never added is added when the box loses focus.
     await page.getByLabel('Add a site').fill('lambda.com');
-    await page.getByLabel('Index name').focus();
+    await page.getByLabel('Add a site').blur();
     await expect.poll(async () => (await sets()).at(-1)).toEqual({ capture_sites: ['lambda.ai', 'example.com', 'lambda.com'] });
-    // The index name saves on Enter.
-    await page.getByLabel('Index name').fill('my-reading');
-    await page.keyboard.press('Enter');
-    await expect.poll(async () => (await sets()).at(-1)).toEqual({ capture_index: 'my-reading' });
     await page.close();
   });
 

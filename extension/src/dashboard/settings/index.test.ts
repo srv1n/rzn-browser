@@ -15,10 +15,10 @@ describe('Settings tab DOM', () => {
     const html = root.innerHTML; const advancedAt = html.indexOf('<details class="advanced" data-advanced>');
     expect(advancedAt).toBeGreaterThan(0);
     const [main, advanced] = [html.slice(0, advancedAt), html.slice(advancedAt)];
-    expect(main).toContain('data-site-list'); expect(main).toContain('name="capture_index"');
+    expect(main).toContain('data-site-list'); expect(main).toContain('Sites I always save');
+    expect(html).not.toMatch(/capture_index|capture_source|\bindex\b|\bsource\b|helper|\bdevice\b/i);
     expect(main).not.toMatch(/fleet|automation|workflow|server|job|token|log/i);
-    expect(advanced).toContain('name="capture_source" placeholder="main" value="main"');
-    for (const text of ['name="server_url"', 'name="capture_source"', 'Retention days', 'Poll interval', 'dev-1', '1.2.3', 'href="#runs"', 'href="#workflows"', 'href="#logs"', 'data-pause']) expect(advanced).toContain(text);
+    for (const text of ['name="server_url"', 'Retention days', 'Poll interval', 'dev-1', '1.2.3', 'href="#runs"', 'href="#workflows"', 'href="#logs"', 'data-pause']) expect(advanced).toContain(text);
   });
 
   // A mounted page with the add box, its button, the site list and a card note wired up.
@@ -80,19 +80,6 @@ describe('Settings tab DOM', () => {
     expect(notify.checked).toBe(true); // rolled back to what the helper holds
   });
 
-  it('saves the index name half a second after typing stops, or at once on Enter', async () => {
-    vi.useFakeTimers();
-    try {
-      const index = input({ name: 'capture_index', type: 'text', value: 'my-index' });
-      const page = await mounted(() => stored, [index]);
-      index.value = 'read'; await index.fire('input'); index.value = 'reading'; await index.fire('input');
-      await vi.advanceTimersByTimeAsync(400); expect(page.sets()).toEqual([]);
-      await vi.advanceTimersByTimeAsync(200); expect(page.sets()).toEqual([{ capture_index: 'reading' }]);
-      expect(page.note.className).toBe('save-note saved');
-      await vi.advanceTimersByTimeAsync(1600); expect(page.note.className).toBe('save-note saved fade');
-    } finally { vi.useRealTimers(); }
-  });
-
   it('turns a typed address into the bare site', () => {
     expect(siteEntry(' https://News.Example.com:8443/a?b ')).toBe('news.example.com');
     expect(siteEntry('lambda.ai/')).toBe('lambda.ai');
@@ -113,7 +100,7 @@ describe('Settings: Pause tasks', () => {
   it('saves in the extension, which holds the claim, and shows what it holds', async () => {
     const { root, box, note, own } = await mountWith(() => ({ helper: true }), { paused: true, fleet: { last_check_in_ms: Date.now() - 5_000 } });
     expect(root.innerHTML).toContain('data-pause type="checkbox" checked');
-    expect(root.innerHTML).toContain('> Pause tasks in this browser and in every other one on this computer that uses the desktop helper</label>');
+    expect(root.innerHTML).toContain('> Pause tasks in this browser and in every other one on this computer that uses the RZN app</label>');
     expect(root.innerHTML).toMatch(/Last check-in<\/dt><dd>\ds ago/);
     expect(root.innerHTML).not.toMatch(/Notify on|Show notifications for remote tasks/);
     box.checked = true; await box.fire('change');

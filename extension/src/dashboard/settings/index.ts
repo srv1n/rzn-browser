@@ -22,7 +22,7 @@ async function facts(call: RpcClient, own: RpcClient): Promise<{ account: any; s
 type Site = { site: string; on: boolean };
 
 const siteRow = ({ site, on }: Site, i: number) => `<li class="site-row">${avatar(site, 'site')}<label class="site-label" for="site-${i}">${esc(site)}</label><input id="site-${i}" class="switch" type="checkbox" role="switch" data-site="${esc(site)}" ${on ? 'checked' : ''} aria-label="Save pages from ${esc(site)}"></li>`;
-const siteRows = (sites: Site[]) => sites.length ? sites.map(siteRow).join('') : '<li class="site-empty">No sites yet. Add one below, or switch a site on from the RZN button in the toolbar.</li>';
+const siteRows = (sites: Site[]) => sites.length ? sites.map(siteRow).join('') : '<li class="site-empty">No sites yet. Add one below, or open a site, press the RZN button and turn on “Save everything here”.</li>';
 
 /** How a field's control maps to its settings value; null when the typed value cannot be saved. */
 function valueOf(input: HTMLInputElement): unknown {
@@ -61,30 +61,26 @@ export async function mountSettings(root: HTMLElement, call: RpcClient, _route: 
     return () => changes?.removeListener(update);
   }
   if (!current) {
-    root.innerHTML = '<h1>Settings</h1>' + identity + '<p>Connect the desktop helper to change save settings.</p>';
+    root.innerHTML = '<h1>Settings</h1>' + identity + '<p>Open the RZN app on this computer to change these settings.</p>';
     return watchIdentity();
   }
   // Switched-off rows stay listed until the page reloads, so a slip can be undone.
   const sites: Site[] = (current.capture_sites || []).map((site: string) => ({ site, on: true }));
   const onSites = () => sites.filter(s => s.on).map(s => s.site);
-  root.innerHTML = `<section class="narrow"><header class="page-head"><h1>Settings</h1>${identity}<p class="lede">Choose which sites RZN saves and where the pages go. Changes save as you make them.</p></header>
+  root.innerHTML = `<section class="narrow"><header class="page-head"><h1>Settings</h1>${identity}<p class="lede">Changes are saved as you make them.</p></header>
 <form data-settings>
-${card('Sites', 'RZN reads the pages you open on these sites, exactly as you see them. Nothing from any other site leaves your browser.', `
+${card('Sites I always save', 'Pages you open on these sites are saved for you. Other pages are saved only when you press “Save this page”.', `
 <ul class="site-list" data-site-list>${siteRows(sites)}</ul>
 <div class="add-site"><input data-add-site type="text" placeholder="example.com" aria-label="Add a site" autocomplete="off" spellcheck="false"><button type="button" data-add>Add site</button></div>
-<small class="field-help">Subdomains are included: adding example.com also covers news.example.com.</small>`)}
+<small class="field-help">Adding example.com also covers news.example.com.</small>`)}
 ${notify ? card('Notifications', 'A browser notification when a site needs you to sign in again or RZN needs your attention. At most one a day for each thing, and a single failed task never notifies.', `<label class="check"><input type="checkbox" data-notify ${notify.on ? 'checked' : ''}> Notify me when RZN needs me</label>`) : ''}
 ${card('Email', 'RZN can email you when your browser stops working for it.', emailAlertsControl(email))}
-${card('Save to index', 'Pages from the sites above go to this RZN index.', field('Index name', `<input name="capture_index" placeholder="my-index" value="${esc(current.capture_index || '')}" spellcheck="false">`, 'Use the name of an index you can write to, such as <b>reading</b>.'))}
 <details class="advanced" data-advanced><summary><span class="summary-text"><b>Advanced</b><span>Server, this browser's details, history and tools</span></span></summary>
 <div class="advanced-body">
-${card('This browser', '', `<dl class="facts"><dt>Device ID</dt><dd><code data-account-field="device_id">${esc(account.device_id || '—')}</code></dd><dt>Server</dt><dd><code data-account-field="server_url">${esc(account.server_url || '—')}</code></dd><dt>Last check-in</dt><dd>${relativeTime(account.fleet?.last_check_in_ms)}</dd><dt>Helper version</dt><dd><code>${esc(snapshot.supervisor_version || '—')}</code></dd></dl>`)}
-${card('Server and source', '', `<div class="stack">
-${field('RZN server', `<input name="server_url" placeholder="https://app.rzn.ai" value="${esc(current.server_url || '')}">`, 'Empty uses https://app.rzn.ai. After changing it, sign in again on the Account page.')}
-${field('Source', `<input name="capture_source" placeholder="main" value="${esc(current.capture_source || 'main')}">`, 'The pushed source inside the index; <b>main</b> is the index&#39;s first source. Every page read and batch sent is listed in <code>capture/activity.jsonl</code>.')}
-</div>`)}
+${card('This browser', '', `<dl class="facts"><dt>Browser ID</dt><dd><code data-account-field="device_id">${esc(account.device_id || '—')}</code></dd><dt>Server</dt><dd><code data-account-field="server_url">${esc(account.server_url || '—')}</code></dd><dt>Last check-in</dt><dd>${relativeTime(account.fleet?.last_check_in_ms)}</dd><dt>RZN app version</dt><dd><code>${esc(snapshot.supervisor_version || '—')}</code></dd></dl>`)}
+${card('Server', '', `${field('RZN server', `<input name="server_url" placeholder="https://app.rzn.ai" value="${esc(current.server_url || '')}">`, 'Empty uses https://app.rzn.ai. After changing it, sign in again on the Account page.')}`)}
 ${card('Remote tasks', '', `<div class="stack tight">
-<label class="check"><input data-pause type="checkbox" ${account.paused ?? snapshot.paused ? 'checked' : ''}> Pause tasks in this browser and in every other one on this computer that uses the desktop helper</label>
+<label class="check"><input data-pause type="checkbox" ${account.paused ?? snapshot.paused ? 'checked' : ''}> Pause tasks in this browser and in every other one on this computer that uses the RZN app</label>
 ${check('fleet_keep_window_on_failure', current.fleet_keep_window_on_failure, 'Keep the window open when a remote task fails')}
 </div>`)}
 ${card('History', '', `<div class="pair">
@@ -147,13 +143,9 @@ ${card('Tools', '', `<p class="tools"><a href="#runs">Runs</a><a href="#workflow
       if (value === (current[name] ?? '')) return;
       void save(input, () => ({ [name]: value }), () => { if (input.type === 'checkbox') input.checked = Boolean(current[name]); });
     };
-    let timer: ReturnType<typeof setTimeout> | undefined;
-    const flush = () => { clearTimeout(timer); timer = undefined; commit(); };
-    input.addEventListener('change', flush);
+    input.addEventListener('change', commit);
     if (input.type === 'checkbox' || input.type === 'radio') return;
-    input.addEventListener('keydown', event => { if ((event as KeyboardEvent).key === 'Enter') { event.preventDefault(); flush(); } });
-    // The index name also saves while typing, half a second after the last key.
-    if (name === 'capture_index') input.addEventListener('input', () => { clearTimeout(timer); timer = setTimeout(flush, 500); });
+    input.addEventListener('keydown', event => { if ((event as KeyboardEvent).key === 'Enter') { event.preventDefault(); commit(); } });
   });
   form.addEventListener('submit', event => event.preventDefault());
   const notifyBox = root.querySelector<HTMLInputElement>('[data-notify]');
@@ -168,7 +160,7 @@ ${card('Tools', '', `<p class="tools"><a href="#runs">Runs</a><a href="#workflow
     try {
       const { helper } = await own<any>('account.set_paused', { paused: input.checked });
       if (helper) show(input, 'Saved', false);
-      else show(input, `Saved for tasks from RZN. The desktop helper did not answer, so tasks started on this computer ${input.checked ? 'still run until it does' : 'may stay paused'}.`, true);
+      else show(input, `Saved for tasks from RZN. The RZN app did not answer, so tasks started on this computer ${input.checked ? 'still run until it does' : 'may stay paused'}.`, true);
     } catch (cause) { input.checked = !input.checked; show(input, `Couldn't save. ${friendly(cause, 'RZN settings').line}`, true); }
   });
   return watchIdentity();
