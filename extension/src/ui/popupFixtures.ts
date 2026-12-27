@@ -27,5 +27,5 @@ export const popupFixtures: Record<string, PopupState> = {
   'notice-stop': state({ snapshot: { ...snapshot, now_running: { run_id: 'r', workflow_id: 'x/open' } } }),
   'notice-sign-in-again': state({ account: { ...account, fleet: { state: 'online', login_walls: ['linkedin', 'x'] } } }),
   'notice-lost': state({ snapshot: { ...snapshot, lost_saves: 3 } }),
-  'notice-take-workflows': state({ account: { ...account, sources: { cloud: false } } }),
+  'notice-allow-tasks': state({ account: { ...account, sources: { cloud: false } } }),
 };

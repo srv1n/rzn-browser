@@ -24,15 +24,16 @@ main { display: grid; grid-template-columns: minmax(0, 1fr); gap: 16px; padding-
 
 /* The two ways pages are saved without pressing: this site, and (later) a topic. */
 .rows { border: 1px solid var(--line); background: var(--card); }
-.row { display: flex; align-items: center; gap: 12px; min-height: 48px; }
+.row { display: flex; align-items: center; gap: 12px; }
+.soon { min-height: 48px; }
 .rows > * { padding: 10px 14px; }
 .rows > * + * { border-top: 1px solid var(--line); }
 .row-text { display: grid; flex: 1; min-width: 0; font-size: 15px; line-height: 1.35; }
 .row-text b { font-weight: 500; }
 label.row-text { cursor: pointer; }
-.site-host { overflow: hidden; color: var(--ink-3); font-size: 14px; text-overflow: ellipsis; white-space: nowrap; }
 .help, .failed { text-wrap: balance; }
-.help { margin-top: 6px; color: var(--ink-2); font-size: 14px; line-height: 1.45; }
+.help { margin-top: 8px; color: var(--ink-2); font-size: 14px; line-height: 1.45; overflow-wrap: anywhere; }
+.help b { font-weight: 500; }
 .soon { color: var(--ink-3); font-size: 14px; }
 
 .find { width: 100%; min-height: 48px; font-size: 15px; background: var(--card); }

@@ -111,10 +111,9 @@ async function checkAccountCopy(page: Page, signedIn: boolean) {
   const sources = page.locator('[data-source-settings]');
   await expect(sources.getByRole('heading')).toHaveText('Workflow sources');
   await expect(sources.getByRole('checkbox', { name: 'Allow local workflows' })).toBeChecked();
-  // The switch for tasks from RZN is its own card, above the workflow sources.
-  const take = page.getByRole('button', { name: 'Take workflows', exact: true });
+  const take = page.getByRole('button', { name: 'Allow', exact: true });
   if (signedIn) {
-    await expect(page.locator('[data-cloud-state]')).toHaveText('Cloud workflows are off');
+    await expect(page.locator('[data-cloud-state]')).toHaveText('RZN may not do tasks in this browser');
     await expect(take).toBeVisible();
   } else {
     await expect(take).toHaveCount(0);
@@ -124,8 +123,8 @@ async function checkAccountCopy(page: Page, signedIn: boolean) {
   if (signedIn) {
     const warning = 'Jobs run in your browser as that account';
     await expect(page.locator('[data-accounts] [data-disclaimer]')).toContainText(warning);
-    intentional.push('Cloud workflows are off', 'Take workflows', 'Accept workflows from RZN in this browser.', warning);
-  } else intentional.push('to turn on Take workflows if you want cloud jobs');
+    intentional.push(warning);
+  }
   expect(intentional.reduce((copy, phrase) => copy.replace(phrase, ''), await text(page))).not.toMatch(banned);
 }
 
@@ -135,7 +134,7 @@ test.describe('end-user screens', () => {
       test(`popup, ${name}, ${scheme}`, async () => {
         const page = await popup(answers({ 'account.status': state.account, 'status.snapshot': state.snapshot, saved: { 'page.state': state.open } }), scheme);
         await expect(page.locator('main')).toBeVisible();
-        expect((await text(page)).replace('Take workflows', '')).not.toMatch(hard);
+        expect(await text(page)).not.toMatch(hard);
         await fits(page, 600);
         await shot(page, `popup-${name}-${scheme}`, true); await page.close();
       });
@@ -163,7 +162,7 @@ test.describe('end-user screens', () => {
     const toggle = page.getByRole('switch', { name: 'Save everything here' }); await expect(toggle).toBeFocused();
     await page.keyboard.press('Space');
     await expect(toggle).toBeChecked(); await expect(toggle).toBeFocused();
-    await expect(page.locator('#site-help')).toHaveText('Pages you open here are saved.');
+    await expect(page.locator('#site-help')).toHaveText('Pages you open on nytimes.com are saved.');
     await page.close();
   });
 

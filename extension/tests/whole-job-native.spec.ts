@@ -212,7 +212,7 @@ test('one sign-in: popup starts OAuth, offers workflows and forgets a removed br
     await panel.close();
     const auth = await authorization;
     await auth.getByText('Continue as Casey').click({noWaitAfter:true});
-    const take = account.getByRole('button',{name:'Take workflows',exact:true});
+    const take = account.getByRole('button',{name:'Allow',exact:true});
     await expect(take).toBeInViewport({timeout:20000});
     await expect(account.locator('[data-source-settings] [data-cloud-source]')).toHaveCount(0);
     panel = await popup();
@@ -223,7 +223,7 @@ test('one sign-in: popup starts OAuth, offers workflows and forgets a removed br
     await panel.locator('#take-workflows').click();
     await expect(panel.locator('#take-workflows')).toHaveCount(0);
     await account.bringToFront();
-    const stop = account.getByRole('button',{name:'Stop taking workflows'});
+    const stop = account.getByRole('button',{name:'Stop allowing'});
     await expect(stop).toBeVisible({timeout:12000});
     await stop.click();
     await expect(take).toBeVisible();
@@ -349,7 +349,7 @@ for (const pairing of ['current', 'accounts', 'older helper', 'older extension']
           '--browser-instance',fx.target.browser_instance_id,'--snapshot','none','--tab-ref',ref],{timeoutMs:110000}));
         expect(result).toMatchObject({status:'succeeded',output:{marker:fixtureText}});
       }
-      if (!mixed) await expect(dashboard.locator('main')).toContainText('Take workflows');
+      if (!mixed) await expect(dashboard.locator('main')).toContainText('RZN may not do tasks in this browser');
       const browser_instance_id = fx.target.browser_instance_id;
       const call = (method:string, params:object={}) => dashboard.evaluate(({method,params,browser_instance_id}) =>
         chrome.runtime.sendMessage({cmd:'fleet_account',method,params:{...params,browser_instance_id}}),
@@ -489,7 +489,7 @@ for (const pairing of ['current', 'accounts', 'older helper', 'older extension']
       expect(proposals).toBe(1);
       await dashboard.reload();
       await expect(dashboard.locator('main')).toContainText(account.user_email);
-      await expect(dashboard.getByRole('button',{name:'Take workflows',exact:true})).toBeVisible();
+      await expect(dashboard.getByRole('button',{name:'Allow',exact:true})).toBeVisible();
       const id = await openTab(server+'/article');
       expect(id).toBeDefined();
       await expect.poll(async()=>{

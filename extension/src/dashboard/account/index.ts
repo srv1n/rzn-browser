@@ -17,10 +17,10 @@ import { accountsCard, loginWallsBanner, newAccountsView, wireAccounts, type Fle
 
 type SignIn = (server: string, call: RpcClient) => Promise<unknown>;
 
-/** `jobs`: whether this browser takes workflows and why not (fleet/boot.ts `JOBS_STATES`). */
+/** `jobs`: whether RZN may do tasks in this browser and why not (fleet/boot.ts `JOBS_STATES`). */
 function sourcesCard(sources: SourceSettingsView, signedIn: boolean, jobs?: FleetJobsState, paused = false): string {
   const cloud = sources.cloud;
-  const cloudControl = signedIn ? `<div class="card device-row"><div class="device-text"><b data-cloud-state>${cloud ? 'Taking cloud workflows' : 'Cloud workflows are off'}</b><p class="muted small">Accept workflows from RZN in this browser. When off, the browser still checks in.</p></div><button class="${cloud ? 'secondary' : 'primary'}" data-cloud-source>${cloud ? 'Stop taking workflows' : 'Take workflows'}</button></div>` : '';
+  const cloudControl = signedIn ? `<div class="card device-row"><div class="device-text"><b data-cloud-state>${cloud ? 'RZN may do tasks in this browser' : 'RZN may not do tasks in this browser'}</b><p class="muted small">When allowed, RZN opens sites in this browser and does the tasks your RZN account sends. A task can read a site, and it can also post or change things there.</p></div><button class="${cloud ? 'secondary' : 'primary'}" data-cloud-source>${cloud ? 'Stop allowing' : 'Allow'}</button></div>` : '';
   return `${cloudControl}<div class="card" data-source-settings><div class="card-head"><h2>Workflow sources</h2></div>${jobs && !jobs.taking ? `<p data-jobs-state role="status">${esc(jobs.message)}</p>` : ''}${paused ? '<button class="primary" data-resume>Resume</button>' : ''}<label class="check"><input type="checkbox" data-local-source ${sources.local ? 'checked' : ''}> <b>Allow local workflows</b></label><p class="muted small">Accept workflows started from the command line on this computer.</p></div>`;
 }
 
@@ -70,7 +70,7 @@ export async function mountAccount(root: HTMLElement, call: RpcClient, route: Da
       html = `<section class="narrow"><div class="card welcome"><span class="welcome-mark">${markSvg(44)}</span><h1>Reconnect this browser</h1><p class="lede">You're signed in to RZN as ${esc(who || 'your account')}, but this browser was disconnected. Reconnect it to keep working here.</p>${error}<div class="actions"><button class="primary large" data-add-browser>Reconnect this browser</button></div></div>${sources}</section>`;
     } else if (!account.signed_in) {
       const custom = server !== DEFAULT_SERVER ? `<p class="muted small">Using the server ${esc(server.replace(/^https?:\/\//, ''))}. Change it in Settings, under Advanced.</p>` : '';
-      html = `<section class="narrow"><div class="card welcome"><span class="welcome-mark">${markSvg(44)}</span><h1>Sign in to RZN</h1><p class="lede">Connect this browser to your RZN account to save the pages you choose and keep them searchable.</p>${error}<div class="actions"><button class="primary large" data-sign-in>Sign in to RZN</button></div><p class="muted small">A sign-in page opens in a new tab. After signing in, come back here to turn on <b>Take workflows</b> if you want cloud jobs.</p>${custom}</div>${sources}</section>`;
+      html = `<section class="narrow"><div class="card welcome"><span class="welcome-mark">${markSvg(44)}</span><h1>Sign in to RZN</h1><p class="lede">Connect this browser to your RZN account to save the pages you choose and keep them searchable.</p>${error}<div class="actions"><button class="primary large" data-sign-in>Sign in to RZN</button></div><p class="muted small">A sign-in page opens in a new tab. After signing in, come back here to choose if RZN may do tasks in this browser.</p>${custom}</div>${sources}</section>`;
     } else {
       const status = stopped ? `<span class="chip ${revoked ? 'bad' : 'warn'}">${revoked ? 'Signed out from the app' : 'Inactive'}</span>` : '<span class="chip ok">Connected</span>';
       const fa: FleetAccounts | undefined = account.fleet_accounts;

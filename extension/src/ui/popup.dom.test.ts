@@ -3,9 +3,9 @@ import { bindPopupActions, pageStatus, popupHtml, problemHtml } from './popupVie
 import { popupFixtures as at, snapshot } from './popupFixtures';
 import { SupervisorApplicationError, SupervisorUnreachable } from './rpc';
 
-/** Words nobody should need to know. "Take workflows" keeps its name for now. */
+/** Words nobody should need to know. */
 export const HARD_WORDS = /\b(index|source|helper|capture|sync|device|workflows?|fleet|automation|supervisor|jobs?|worker|tenant)\b/i;
-const words = (html: string) => html.replace(/<[^>]*>/g, ' ').replace('Take workflows', '').replace(/\s+/g, ' ');
+const words = (html: string) => html.replace(/<[^>]*>/g, ' ').replace(/\s+/g, ' ');
 
 class ElementStub {
   listeners: Record<string, (event: any) => unknown> = {}; checked = false; disabled = false; hidden = false; textContent = ''; dataset: Record<string, string> = {};
@@ -42,8 +42,8 @@ describe('popup states', () => {
   });
 
   it('the switch is off unless turned on, and says what on means', () => {
-    expect(popupHtml(at.ready)).not.toMatch(/id="site-switch"[^>]*checked/); expect(popupHtml(at.ready)).not.toContain('Pages you open here are saved.');
-    expect(popupHtml(at['switch-on'])).toMatch(/id="site-switch"[^>]*checked/); expect(popupHtml(at['switch-on'])).toContain('Pages you open here are saved.');
+    expect(popupHtml(at.ready)).not.toMatch(/id="site-switch"[^>]*checked/); expect(popupHtml(at.ready)).toContain('Saves each page you open on <b>nytimes.com</b>.');
+    expect(popupHtml(at['switch-on'])).toMatch(/id="site-switch"[^>]*checked/); expect(popupHtml(at['switch-on'])).toContain('Pages you open on <b>nytimes.com</b> are saved.');
     expect(popupHtml(at['switch-on-password-page'])).toContain('it asks for a password');
   });
 
@@ -60,9 +60,9 @@ describe('popup states', () => {
 
   it('shows one notice, the most urgent first', () => {
     const all = { ...at.ready, snapshot: { ...at['notice-stop'].snapshot!, lost_saves: 2 }, account: { ...at.ready.account, sources: { cloud: false }, fleet: { state: 'online', login_walls: ['linkedin'] } } };
-    expect(popupHtml(all)).toContain('id="stop"'); expect(popupHtml(all)).not.toMatch(/Take workflows|LinkedIn/);
+    expect(popupHtml(all)).toContain('id="stop"'); expect(popupHtml(all)).not.toMatch(/take-workflows|LinkedIn/);
     const wall = popupHtml({ ...all, snapshot: null });
-    expect(wall).toContain('Sign in to LinkedIn'); expect(wall).not.toContain('Take workflows');
+    expect(wall).toContain('Sign in to LinkedIn'); expect(wall).not.toContain('take-workflows');
   });
 
   it('works without the app on this computer', () => {
@@ -104,14 +104,14 @@ describe('popup actions', () => {
     expect(h.saved).toHaveBeenCalledWith('site.set', { tab_id: 1, on: true }); expect(h.refresh).toHaveBeenCalled();
 
     vi.spyOn(console, 'warn').mockImplementation(() => {});
-    const help = new ElementStub(); help.hidden = true; const failing = hooks({ saved: vi.fn().mockRejectedValue(new Error('disk full')) });
+    const help = new ElementStub(); const failing = hooks({ saved: vi.fn().mockRejectedValue(new Error('disk full')) });
     input.checked = true;
     bindPopupActions(rootWith({ '#site-switch': input, '#site-help': help }), at.ready, failing);
     await input.listeners.change({ target: input });
-    expect(input.checked).toBe(false); expect(help.hidden).toBe(false); expect(help.textContent).toBe('That didn’t work. Please try again.'); expect(failing.refresh).not.toHaveBeenCalled();
+    expect(input.checked).toBe(false); expect(help.textContent).toBe('That didn’t work. Please try again.'); expect(failing.refresh).not.toHaveBeenCalled();
   });
 
-  it('Stop, "I\'ve signed in" and Take workflows reach their owners', async () => {
+  it('Stop, "I\'ve signed in" and Allow reach their owners', async () => {
     const stop = new ElementStub(); const take = new ElementStub(); const wall = Object.assign(new ElementStub(), { dataset: { siteCleared: 'linkedin' } }); const h = hooks();
     bindPopupActions(rootWith({ '#stop': stop, '#take-workflows': take }, [wall]), { ...at.ready, snapshot: { ...snapshot, now_running: { run_id: 'active' } } }, h);
     stop.listeners.click({}); wall.listeners.click({}); await take.listeners.click({ currentTarget: take });

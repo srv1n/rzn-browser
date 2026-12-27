@@ -85,9 +85,11 @@ function siteIcon(site:string,url?:string|null):string{
   return url&&/^(https:|data:image\/)/.test(url)?letter.replace('</span>',`<img src="${esc(url)}" alt=""></span>`):letter;
 }
 
+/** One line under the switch in every state; it names the site and says what is saved. */
 function siteRow(site:SiteSwitch,url?:string|null):string{
-  const help=!site.on?'':site.skipped?'Not this page: it asks for a password or card number.':'Pages you open here are saved.';
-  return `<section class="site"><div class="row">${siteIcon(site.site,url)}<label class="row-text" for="site-switch"><b>Save everything here</b><span class="site-host">${esc(site.site)}</span></label><input id="site-switch" class="switch" type="checkbox" role="switch" ${site.on?'checked':''} aria-describedby="site-help"></div><p id="site-help" class="help" ${help?'':'hidden'}>${help}</p></section>`;
+  const name=`<b>${esc(site.site)}</b>`;
+  const help=!site.on?`Saves each page you open on ${name}.`:site.skipped?'Not this page: it asks for a password or card number.':`Pages you open on ${name} are saved.`;
+  return `<section class="site"><div class="row">${siteIcon(site.site,url)}<label class="row-text" for="site-switch"><b>Save everything here</b></label><input id="site-switch" class="switch" type="checkbox" role="switch" ${site.on?'checked':''} aria-describedby="site-help"></div><p id="site-help" class="help">${help}</p></section>`;
 }
 
 const topicRow=`<div class="row soon"><span class="row-text">Save by topic</span><span>Coming soon</span></div>`;
@@ -101,7 +103,7 @@ function notice(state:PopupState):string{
   if(wall)return loginWallsBanner([wall],'notice');
   const lost=Number(snapshot?.lost_saves)||0;
   if(lost)return note(lost===1?'1 page could not be saved.':`${lost} pages could not be saved.`);
-  if(account.sources?.cloud===false)return note('RZN can do tasks for you here.<span id="workflow-error" role="alert" hidden></span>','<button id="take-workflows">Take workflows</button>');
+  if(account.sources?.cloud===false)return note('Let RZN open sites and do tasks in this browser.<span id="workflow-error" role="alert" hidden></span>','<button id="take-workflows">Allow</button>');
   return '';
 }
 
@@ -142,7 +144,7 @@ export function bindPopupActions(root:ParentNode,state:PopupState,{savePage,refr
     catch(error){
       console.warn('[RZN popup]',error);
       input.checked=!input.checked;input.removeAttribute?.('aria-busy');
-      const help=root.querySelector<HTMLElement>('#site-help');if(help){help.hidden=false;help.textContent='That didn’t work. Please try again.';}
+      const help=root.querySelector<HTMLElement>('#site-help');if(help)help.textContent='That didn’t work. Please try again.';
       return;
     }
     await refresh();

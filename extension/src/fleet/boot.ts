@@ -63,16 +63,16 @@ export interface FleetJobsState {
   taking: boolean;
   message: string;
 }
-const TAKES_NONE = 'This browser takes no workflows from RZN because';
+const TAKES_NONE = 'RZN does no tasks in this browser because';
 /** Shown on the Account page and by `rzn-browser fleet status`. */
 export const JOBS_STATES = {
-  taking: { taking: true, message: 'This browser takes workflows from RZN.' },
+  taking: { taking: true, message: 'RZN may do tasks in this browser.' },
   starting: { taking: false, message: 'The RZN extension is still starting. Look again in a few seconds.' },
-  signed_out: { taking: false, message: `${TAKES_NONE} it is not signed in. Sign in on the RZN extension's Account page, then press Take workflows.` },
-  removed: { taking: false, message: `${TAKES_NONE} it was removed from your RZN account. Reconnect it on the RZN extension's Account page, then press Take workflows.` },
-  inactive: { taking: false, message: `${TAKES_NONE} it was inactive for too long. Sign in again on the RZN extension's Account page, then press Take workflows.` },
+  signed_out: { taking: false, message: `${TAKES_NONE} it is not signed in. Sign in on the RZN extension's Account page, then press Allow.` },
+  removed: { taking: false, message: `${TAKES_NONE} it was removed from your RZN account. Reconnect it on the RZN extension's Account page, then press Allow.` },
+  inactive: { taking: false, message: `${TAKES_NONE} it was inactive for too long. Sign in again on the RZN extension's Account page, then press Allow.` },
   update_needed: { taking: false, message: `${TAKES_NONE} its RZN extension is too old. Update the extension, then press Reload on the Extensions page.` },
-  switched_off: { taking: false, message: `${TAKES_NONE} Take workflows is off. Press Take workflows on the RZN extension's Account page.` },
+  switched_off: { taking: false, message: `${TAKES_NONE} it is not allowed to. Press Allow on the RZN extension's Account page.` },
   paused: { taking: false, message: `${TAKES_NONE} tasks are paused in this browser. Press Resume on the RZN extension's Account page.` },
   offline: { taking: false, message: `${TAKES_NONE} it can't reach RZN. Check the internet connection; it tries again by itself.` },
   refused: { taking: false, message: `${TAKES_NONE} RZN did not accept its sign-in. Sign out on the RZN extension's Account page, then sign in again.` },
@@ -83,7 +83,7 @@ export const JOBS_STATES = {
  * The pause the person set on the Settings page. With a desktop helper there is one pause for the
  * computer: a press goes to the helper, and what the helper says holds here and in every other
  * browser that uses it. A press the helper has not heard yet is `owed`, wins here at once, and is
- * passed on when the helper is back. `at` is when it was pressed. Kept apart from Take workflows,
+ * passed on when the helper is back. `at` is when it was pressed. Kept apart from Allow (`sources.cloud`),
  * so resuming brings back what the person had.
  */
 const PAUSE_KEY = 'sources.paused';
@@ -579,7 +579,7 @@ export function createFleetBoot(deps: FleetBootDeps): FleetBoot {
         if (!allowed.success) return allowed;
         await deps.storageReady;
         if (message.params?.source === 'cloud' && message.params.enabled === true && !await deps.account.getDeviceToken()) {
-          return {success: false, error: 'Sign in before taking workflows.'};
+          return {success: false, error: 'Sign in first.'};
         }
         const response = await sources.handleMessage(message, sender);
         if (response.success) await refreshJobsState();

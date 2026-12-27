@@ -54,7 +54,7 @@ flowchart LR
 
 On `was/whole-job`, CLI and desktop requests cross the supervisor and native host
 as complete jobs. The extension can also claim personal jobs directly with
-**Take workflows** enabled. This route does not require the desktop helper.
+**Allow** pressed for tasks on the Account page. This route does not require the desktop helper.
 Local access and personal polling are independent. The extension runs the pinned
 workflow in WASM and delivers the result to the originating requester.
 
