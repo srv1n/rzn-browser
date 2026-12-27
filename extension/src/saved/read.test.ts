@@ -3,7 +3,8 @@ import { expect, it } from 'vitest';
 import { saveReaders as packed } from 'virtual:rzn-packaged-scripts';
 import { readWorkflows, saveReaders } from '../../packagedScriptsBuild';
 import { inPlace } from './inPlace';
-import { itemProblem, itemsOf, pressReader, readerFor, wholeItems } from './read';
+import { itemProblem, itemsOf, wholeItems } from './item';
+import { pressReader, readerFor } from './read';
 
 const step = (id: string, kind: string, side_effects: string[] | undefined = ['read_only'], inputs?: object) => ({ id, action: { kind, side_effects, inputs } });
 

@@ -1,6 +1,6 @@
 // Pages kept in this browser: those waiting to be sent, with what was read, and a small copy of those
 // the server has. IndexedDB, so they are still here after the browser closes.
-import type { Item } from './read';
+import type { Item } from './item';
 
 export type Page = {
   /** Owner and key: one record per person and page. */

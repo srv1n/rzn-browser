@@ -2,7 +2,7 @@ import { expect, it } from 'vitest';
 import { FakeLibrary } from '../../tests/fixtures/fakeLibrary';
 import { createLibrary, WAITING_FOR_SERVER, type Person } from './library';
 import { BATCH, createQueue, MAX_BYTES, MAX_PAGES } from './queue';
-import type { Item } from './read';
+import type { Item } from './item';
 import { MemoryPageStore } from './store';
 
 const SAM = '1b7c0f1e-0000-4000-8000-000000000001', ANA = '1b7c0f1e-0000-4000-8000-000000000002';

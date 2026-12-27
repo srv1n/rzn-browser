@@ -6,7 +6,7 @@
 import { siteOf } from '../capture';
 import { sha256Hex } from '../fleet/release_verify';
 import type { Library, Person } from './library';
-import type { Item } from './read';
+import type { Item } from './item';
 import type { Page, PageStore } from './store';
 
 export const MAX_PAGES = 200;

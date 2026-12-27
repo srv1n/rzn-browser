@@ -1,7 +1,7 @@
 // The person's private library on the server: the ONE place for its create body, its paths, and what
 // stands in for server features that are not there yet (`WAITING_FOR_SERVER`). The token stays in
 // fleet/account.ts, which sends these calls.
-import type { Item } from './read';
+import type { Item } from './item';
 
 /** Whose pages: both parts, so no call is ever made with another person's sign-in. */
 export type Person = { server_url: string; user_id: string };

@@ -1,6 +1,6 @@
 // The server's side of saved pages, strict: it refuses unknown fields, a second create with another
 // body, and a whole push for one bad item. Behaviour as read in the backend's route cards (27 Dec 2026).
-import { itemProblem } from '../../src/saved/read';
+import { itemProblem } from '../../src/saved/item';
 
 type Library = { index_id: string; surface_id: string; body: string; items: Map<string, any>; removed: Set<string> };
 export type Answer = { status: number; data?: unknown };
