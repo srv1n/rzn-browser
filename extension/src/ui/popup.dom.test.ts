@@ -37,8 +37,8 @@ describe('popup states', () => {
 
   it('a part of a page: "Saved", with one line under it that a screen reader hears too', () => {
     const html = popupHtml(at['saved-part']);
-    expect(html).toMatch(/aria-describedby="save-partial"[^>]*>.*?<span>Saved<\/span><\/button><p class="help" id="save-partial">Only the part on this page was saved\.<\/p><button id="save-again">/);
-    expect(pageStatus(at['saved-part'].open.page)).toBe('Saved. Only the part on this page was saved.');
+    expect(html).toMatch(/aria-describedby="save-partial"[^>]*>.*?<span>Saved<\/span><\/button><p class="help" id="save-partial">Only part of this page was saved\.<\/p><button id="save-again">/);
+    expect(pageStatus(at['saved-part'].open.page)).toBe('Saved. Only part of this page was saved.');
     expect(popupHtml(at.saved)).not.toContain('Only the part');
   });
 

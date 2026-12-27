@@ -255,7 +255,7 @@ test('a thread shown only in part: that part is saved and says so, more of it ta
   await page.evaluate(() => { document.querySelector('shreddit-comment-tree')!.setAttribute('total-comments', '5'); });
   const popup = await w.popup(tabId);
   const line = popup.locator('#save-partial');
-  await press(popup); await says(popup, 'Saved'); await expect(line).toHaveText('Only the part on this page was saved.');
+  await press(popup); await says(popup, 'Saved'); await expect(line).toHaveText('Only part of this page was saved.');
   const [first] = w.library.saved();
   expect(first.truncated).toMatchObject({ reason: 'more_comments_not_fetched', returned_blocks: first.blocks.length });
   await popup.waitForTimeout(2_500); await expect(line).toBeVisible();

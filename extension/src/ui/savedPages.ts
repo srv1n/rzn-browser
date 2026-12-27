@@ -39,7 +39,7 @@ const unsavable:Record<Unsavable,string>={
   not_a_website:'This page can’t be saved.',
   private_window:'Pages in a private window are never saved.',
 };
-export const PARTIAL='Only the part on this page was saved.';
+export const PARTIAL='Only part of this page was saved.';
 export const WAITING='Will be saved when you’re back online';
 
 /** The page's state in words: for a screen reader, and for the button at the top of the browser after the shortcut. */
