@@ -431,9 +431,13 @@ test('a second browser: shows, finds, opens and removes a page of the first, and
     const [opened] = await Promise.all([second.context.waitForEvent('page'), saved.locator('.saved-title').click()]);
     await expect(opened.locator('h1')).toHaveText('Growing tomatoes');
     await saved.locator('[data-find]').fill('tomatoes'); await expect(saved.locator('.saved-line')).toHaveText('Growing tomatoes');
+    // The box is emptied just before the removal is answered: the page follows the box, not the old search.
+    let answer = () => {}; const held = new Promise<undefined>(done => { answer = () => done(undefined); });
+    w.library.before = path => path.endsWith('/takedown') ? held : undefined;
     await saved.locator('[data-remove]').click(); await saved.locator('[data-remove-yes]').click();
+    await saved.locator('[data-find]').fill(''); answer();
     await expect.poll(() => w.library.saved()).toEqual([]);
-    await saved.locator('[data-find]').fill(''); await expect(saved.locator('[data-saved]')).toContainText('Nothing saved yet');
+    await expect(saved.locator('[data-saved]')).toContainText('Nothing saved yet');
     expect(w.library.creates()).toHaveLength(1);
   } finally { await second.stop(); }
   // The first browser still has its copy, and does not show it as saved.

@@ -88,7 +88,7 @@ export async function mountSaved(root: HTMLElement, options: { call?: SavedCall;
     if (failed) { draw({ ...view, asking: undefined, failed: id }); row(id)?.querySelector<HTMLElement>('[data-remove]')?.focus(); return; }
     const at = view.items.findIndex(item => item.id === id);
     const items = view.items.filter(item => item.id !== id);
-    if (!items.length) { await look(view.query); return; }
+    if (!items.length) { await look(input.value); return; } // the box may have changed meanwhile
     draw({ ...view, items, asking: undefined, failed: undefined });
     said.textContent = 'Removed';
     body.querySelectorAll<HTMLElement>('[data-remove]')[Math.min(at, items.length - 1)]?.focus();
