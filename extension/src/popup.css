@@ -17,6 +17,9 @@ main { display: grid; grid-template-columns: minmax(0, 1fr); gap: 16px; padding-
 .save.done, .save.done:hover:not(:disabled) { border-color: var(--ok-line); background: var(--ok-soft); color: var(--ok); }
 .save.later, .save.later:hover:not(:disabled) { border-color: var(--line-strong); background: var(--card); color: var(--ink); font-size: 15px; font-weight: 500; line-height: 1.3; white-space: normal; }
 .spin { animation: spin 1s linear infinite; }
+/* What happened, and under it a small way to do it again. */
+.saved { display: grid; justify-items: center; gap: 8px; }
+.saved .help { margin: 0; }
 @keyframes spin { to { transform: rotate(360deg); } }
 @media (prefers-reduced-motion: reduce) { .spin { animation-duration: 4s; } }
 .failed { color: var(--danger); font-size: 15px; line-height: 1.45; }

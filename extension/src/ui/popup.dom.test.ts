@@ -37,7 +37,7 @@ describe('popup states', () => {
 
   it('a part of a page: "Saved", with one line under it that a screen reader hears too', () => {
     const html = popupHtml(at['saved-part']);
-    expect(html).toMatch(/aria-describedby="save-partial"[^>]*>.*?<span>Saved<\/span><\/button><p class="help" id="save-partial">Only the part on this page was saved\.<\/p>/);
+    expect(html).toMatch(/aria-describedby="save-partial"[^>]*>.*?<span>Saved<\/span><\/button><p class="help" id="save-partial">Only the part on this page was saved\.<\/p><button id="save-again">/);
     expect(pageStatus(at['saved-part'].open.page)).toBe('Saved. Only the part on this page was saved.');
     expect(popupHtml(at.saved)).not.toContain('Only the part');
   });
@@ -53,6 +53,7 @@ describe('popup states', () => {
     expect(popupHtml(at.ready)).not.toMatch(/id="site-switch"[^>]*checked/); expect(popupHtml(at.ready)).toContain('Saves each page you open on <b>nytimes.com</b>.');
     expect(popupHtml(at['switch-on'])).toMatch(/id="site-switch"[^>]*checked/); expect(popupHtml(at['switch-on'])).toContain('Pages you open on <b>nytimes.com</b> are saved.');
     expect(popupHtml(at['switch-on-password-page'])).toContain('it asks for a password');
+    expect(popupHtml(at['switch-on-full'])).toContain('Too many pages are waiting. New ones aren’t saved.');
   });
 
   it('Save by topic is shown as coming soon and is not a control', () => {
@@ -96,13 +97,20 @@ describe('popup problems', () => {
 });
 
 describe('popup actions', () => {
-  it('pressing the big button saves; a saved, waiting or saving page does nothing, a page saved in part can be saved again', () => {
-    for (const [name, times] of [['ready', 1], ['not-saved', 1], ['saved', 0], ['saved-part', 1], ['saving', 0], ['offline', 0]] as const) {
+  it('pressing the big button saves; a saved, waiting or saving page does nothing', () => {
+    for (const [name, times] of [['ready', 1], ['not-saved', 1], ['saved', 0], ['saved-part', 0], ['saving', 0], ['offline', 0]] as const) {
       const button = new ElementStub(); const h = hooks();
       bindPopupActions(rootWith({ '#save-page': button }), at[name], h);
       button.listeners.click?.({});
       expect(h.savePage, name).toHaveBeenCalledTimes(times);
     }
+  });
+
+  it('a saved page has a small "Save again" that saves it; no other state has', () => {
+    for (const name of Object.keys(at)) expect(popupHtml(at[name]).includes('<button id="save-again">Save again</button>'), name).toBe(['saved', 'saved-part', 'switch-on'].includes(name));
+    const again = new ElementStub(); const h = hooks();
+    bindPopupActions(rootWith({ '#save-again': again }), at.saved, h);
+    again.listeners.click({}); expect(h.savePage).toHaveBeenCalledTimes(1);
   });
 
   it('the switch tells the worker, and flips back with a sentence when that fails', async () => {

@@ -17,7 +17,7 @@ let pressed:PageSave|null=null;
 let revision=0;
 
 // Re-render only when something changed, so the 2 s refresh never steals keyboard focus.
-function show(html:string,bind:()=>void){if(html===shown)return;const focused=(document.activeElement as HTMLElement|null)?.id;shown=html;app.innerHTML=html;bind();if(focused)app.querySelector<HTMLElement>(`#${focused}`)?.focus();}
+function show(html:string,bind:()=>void){if(html===shown)return;const focused=(document.activeElement as HTMLElement|null)?.id;shown=html;app.innerHTML=html;bind();if(focused)(app.querySelector<HTMLElement>(`#${focused}`)??(focused==='save-again'?app.querySelector<HTMLElement>('#save-page'):null))?.focus();}
 
 function draw(state:PopupState){
   current=pressed?{...state,open:{...state.open,page:pressed}}:state;

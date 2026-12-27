@@ -1,10 +1,11 @@
 import { readFileSync } from 'node:fs';
-import { expect, it } from 'vitest';
+import { expect, it, vi } from 'vitest';
 import { saveReaders as packed } from 'virtual:rzn-packaged-scripts';
 import { readWorkflows, saveReaders } from '../../packagedScriptsBuild';
 import { inPlace } from './inPlace';
 import { isReadable, itemProblem, itemsOf, wholeItems } from './item';
-import { pressReader, readerFor } from './read';
+import { pageAddress } from './address';
+import { pressReader, readerFor, readPage } from './read';
 
 const step = (id: string, kind: string, side_effects: string[] | undefined = ['read_only'], inputs?: object) => ({ id, action: { kind, side_effects, inputs } });
 
@@ -78,4 +79,17 @@ it('an item the server would refuse is held back; one read in part is for a pres
   expect(itemProblem(part)).toBeNull();
   expect(wholeItems([page, part])).toEqual([page]);
   expect([page, part, { ...part, blocks: [{ id: 'b0', kind: 'paragraph', text: ' ' }] }].map(isReadable)).toEqual([true, true, false]);
+});
+
+it('`#/` and `#!` are part of an address, a place on the page is not', () => {
+  expect(['https://a.example/#/one', 'https://a.example/#!two', 'https://a.example/x#part', 'https://a.example/#/one#part', 'https://a.example/x'].map(pageAddress))
+    .toEqual(['https://a.example/#/one', 'https://a.example/#!two', 'https://a.example/x', 'https://a.example/#/one', 'https://a.example/x']);
+});
+
+it('a tab that is at another address than the one asked for is not read', async () => {
+  const executeScript = vi.fn();
+  vi.stubGlobal('chrome', { tabs: { get: async () => ({ url: 'https://a.example/#/two' }) }, webNavigation: { getFrame: async () => ({ documentId: 'd' }) }, scripting: { executeScript } });
+  await expect(readPage(1, pressReader('https://a.example/'), 'https://a.example/#/one')).rejects.toThrow('moved');
+  expect(executeScript).not.toHaveBeenCalled();
+  vi.unstubAllGlobals();
 });

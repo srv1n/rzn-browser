@@ -5,6 +5,7 @@
 // So a save can't attach the debugger, navigate, scroll or click: there is no code here that would.
 import { saveReaders } from 'virtual:rzn-packaged-scripts';
 import { siteOf } from '../capture';
+import { pageAddress } from './address';
 import { itemProblem, itemsOf, type Item } from './item';
 import { runWithStep, type StepFunction } from '../runner';
 
@@ -13,7 +14,7 @@ const EVAL_ERROR = '__rzn_save_error';
 
 export type Reader = { workflow: string; param: 'url' | 'post'; /** The page lists posts: read what it shows, again after a scroll. */ rendered: boolean };
 const reader = (workflow: string, rendered = false): Reader => ({ workflow, param: workflow === 'reddit/thread' ? 'post' : 'url', rendered });
-const WEB_PAGE = reader('web/page');
+export const WEB_PAGE = reader('web/page');
 
 /** X pages under these first path segments do not list posts to save. */
 const X_NOT_LISTS = ['messages', 'settings', 'notifications', 'compose', 'login', 'logout', 'signup', 'account', 'i', 'explore', 'jobs', 'tos', 'privacy', 'intent'];
@@ -92,7 +93,6 @@ async function waitFor(selector: string, timeoutMs: number): Promise<boolean> {
 }
 
 const documentOf = async (tabId: number) => (await chrome.webNavigation.getFrame({ tabId, frameId: 0 }) as { documentId?: string } | null)?.documentId;
-export const withoutHash = (url: string) => url.replace(/#.*$/, '');
 
 function stepsIn(tabId: number, documentId: string, scripts: Readonly<Record<string, any>>): StepFunction {
   const target = { tabId, documentIds: [documentId] } as chrome.scripting.InjectionTarget;
@@ -116,10 +116,11 @@ export type PageRead = { url: string; title: string; /** With `truncated` when t
 /** The page could not be read. */
 export class Unreadable extends Error {}
 
-/** Reads the tab. Throws `Unreadable`, or another error when the tab moved to another page meanwhile. */
-export async function readPage(tabId: number, using: Reader): Promise<PageRead> {
+/** Reads the tab at `address`. Throws `Unreadable`, or another error when the tab is at or moved to another page. */
+export async function readPage(tabId: number, using: Reader, address: string): Promise<PageRead> {
   const before = await chrome.tabs.get(tabId);
   const url = before.url ?? '';
+  if (pageAddress(url) !== address) throw new Error('the tab moved to another page');
   const documentId = await documentOf(tabId);
   if (!documentId) throw new Unreadable('the tab has no page');
   const { manifest, scripts } = saveReaders[using.workflow];
@@ -128,7 +129,7 @@ export async function readPage(tabId: number, using: Reader): Promise<PageRead> 
     stepsIn(tabId, documentId, scripts));
   const secret = await asksForSecret(tabId);
   const after = await chrome.tabs.get(tabId);
-  if (await documentOf(tabId) !== documentId || withoutHash(after.url ?? '') !== withoutHash(url)) throw new Error('the tab moved to another page');
+  if (await documentOf(tabId) !== documentId || pageAddress(after.url ?? '') !== address) throw new Error('the tab moved to another page');
   if (result?.status !== 'succeeded') throw new Unreadable(result?.failure_summary?.message || result?.error?.message || 'the page could not be read');
   const items = itemsOf(result.output).filter(item => itemProblem(item) === null);
   return { url, title: after.title ?? '', items, secret };

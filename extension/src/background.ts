@@ -8973,7 +8973,7 @@ const saver = createSaver({
 });
 const warnSaved = (error: unknown) => console.warn('[Saved]', error);
 const savesPages = !RZN_STANDALONE_FIXTURE && !__RZN_DOCUMENT_CAPTURE__;
-const pageOpened = (tabId: number, scrolled = false) => { void saver.opened(tabId, scrolled).catch(warnSaved); };
+const pageOpened = (tabId: number, event: 'load' | 'move' | 'scroll' = 'load') => { void saver.opened(tabId, event).catch(warnSaved); };
 
 /** The keyboard shortcut: the popup is closed, so the button at the top of the browser shows the result. */
 async function saveByKeyboard(tabId: number): Promise<void> {
@@ -8998,14 +8998,15 @@ if (savesPages) {
   if (guardListener(chrome.webNavigation?.onCompleted, 'chrome.webNavigation.onCompleted')) {
     chrome.webNavigation.onCompleted.addListener(({ tabId, frameId }) => { if (frameId === 0) pageOpened(tabId); });
   }
-  if (guardListener(chrome.webNavigation?.onHistoryStateUpdated, 'chrome.webNavigation.onHistoryStateUpdated')) {
-    chrome.webNavigation.onHistoryStateUpdated.addListener(({ tabId, frameId }) => { if (frameId === 0) pageOpened(tabId); });
-  }
+  // The address changed without a load; `#/…` addresses report themselves as the second one.
+  const moved = ({ tabId, frameId }: { tabId: number; frameId: number }) => { if (frameId === 0) pageOpened(tabId, 'move'); };
+  if (guardListener(chrome.webNavigation?.onHistoryStateUpdated, 'chrome.webNavigation.onHistoryStateUpdated')) chrome.webNavigation.onHistoryStateUpdated.addListener(moved);
+  if (guardListener(chrome.webNavigation?.onReferenceFragmentUpdated, 'chrome.webNavigation.onReferenceFragmentUpdated')) chrome.webNavigation.onReferenceFragmentUpdated.addListener(moved);
   if (guardListener(chrome.runtime?.onMessage, 'chrome.runtime.onMessage')) {
     chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
       // The person stopped scrolling a page of posts (watchScroll): read what it shows now.
       if (message?.cmd === RENDERED_MESSAGE) {
-        if (isContentScriptSender(sender) && sender.frameId === 0) pageOpened(sender.tab!.id!, true);
+        if (isContentScriptSender(sender) && sender.frameId === 0) pageOpened(sender.tab!.id!, 'scroll');
         return false;
       }
       if (message?.cmd !== SAVED_PAGES_CMD) return false;

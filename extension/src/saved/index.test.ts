@@ -1,6 +1,7 @@
 import { afterEach, expect, it, vi } from 'vitest';
 import { createSaver } from '.';
-import { readPage } from './read';
+import { addressHash } from './address';
+import { readPage, Unreadable } from './read';
 import { copyOldSites, isBank, setSite, siteName } from './sites';
 import type { Page } from './store';
 import { stubSites } from './testSites';
@@ -26,9 +27,9 @@ it('a typed address becomes the bare site', () => {
   expect(isBank('secure.chase.com')).toBe(true); expect(isBank('purchase.com')).toBe(false);
 });
 
-const page = (key: string, over: Partial<Page> = {}) => ({ key, url: `https://a.example/${key}`, page_url: `https://a.example/${key}`, title: `Title ${key}`, site: 'a.example', text: `line ${key}`, state: 'saved', saved_at: 1, ...over }) as Page;
+const page = (key: string, over: Partial<Page> = {}) => ({ key, url: `https://a.example/${key}`, page_url: `https://a.example/${key}`, title: `Title ${key}`, changed_at: 0, site: 'a.example', text: `line ${key}`, state: 'saved', saved_at: 1, ...over }) as Page;
 const saver = (pages: Page[], search: () => Promise<any[]> = async () => []) => createSaver({
-  queue: { pages: async () => pages } as any, library: { search } as any, person: async () => ({ server_url: 's', user_id: 'u' }), isWorkTab: () => false, watch: async () => {} });
+  queue: { pages: async () => pages, isFull: async () => false } as any, library: { search } as any, person: async () => ({ server_url: 's', user_id: 'u' }), isWorkTab: () => false, watch: async () => {} });
 
 it('the list is newest first; a search joins what the server found with pages it does not find yet', async () => {
   const pages = [page('a', { saved_at: 1 }), page('b', { saved_at: 3 }), page('gone', { state: 'removed', saved_at: undefined }), page('w', { state: 'waiting', saved_at: undefined })];
@@ -54,7 +55,7 @@ it('a press saves the part a page shows and says so, also when asked again later
   Object.assign(chrome, { tabs: { get: async () => ({ url }) }, scripting: { executeScript: async () => [{ result: false }] } });
   vi.spyOn(console, 'warn').mockImplementation(() => {});
   const kept: Page[] = [];
-  const queue = { pages: async () => kept, press: vi.fn(async () => { kept[0] = page('1', { page_url: url, partial: true }); return kept[0]; }), add: vi.fn(async () => {}) };
+  const queue = { pages: async () => kept, press: vi.fn(async () => { kept[0] = page('1', { page_url: url, partial: true }); return kept[0]; }), add: vi.fn(async () => {}), isFull: async () => false };
   const build = () => createSaver({ queue: queue as any, library: {} as any, person: async () => ({ server_url: 's', user_id: 'u' }), isWorkTab: () => false, watch: async () => {} });
   vi.mocked(readPage).mockResolvedValue(part(' '));
   expect(await build().press(1)).toEqual({ state: 'failed', why: 'unreadable' });
@@ -64,4 +65,85 @@ it('a press saves the part a page shows and says so, also when asked again later
   expect((await build().answer({ method: 'page.state', params: { tab_id: 1 } })).result).toMatchObject({ page: { state: 'saved', partial: true } });
   await build().opened(1);
   expect(queue.add).toHaveBeenCalledWith(expect.anything(), [], expect.anything());
+});
+
+it('a removed post is not found again: by its key, or by a hash of its address when the result has none', async () => {
+  const url = 'https://x.com/ada/status/20';
+  const pages = [page('x:post:20', { state: 'removed', url: '', page_url: '', url_hash: await addressHash(url) })];
+  const { answer } = saver(pages, async () => [{ title: 'Ada', url, text: 'still in the index' }, { title: 'Other', url: 'https://x.com/ada/status/21', text: '' }]);
+  const found: any = await answer({ method: 'items.list', params: { query: 'ada' } });
+  expect(found.result.items.map((i: any) => i.title)).toEqual(['Other']);
+});
+
+/** One tab, and a browser whose page answers what `text` gives (`pageText`). */
+function world(url: string, pages: Page[] = [], full = false) {
+  const tab = { url };
+  let looks: { moved: boolean; changed: boolean; mark: string }[] = [];
+  stubSites([new URL(url).hostname.replace('www.', '')]);
+  Object.assign(chrome, { tabs: { get: async () => ({ ...tab }) }, scripting: { executeScript: async ({ func }: any) => [{ result: func.name === 'pageText' ? looks.length > 1 ? looks.shift() : looks[0] ?? { moved: false, changed: true, mark: '' } : false }] } });
+  for (const name of ['warn', 'debug'] as const) vi.spyOn(console, name).mockImplementation(() => {});
+  const clock = { now: 1_000_000 }, order: string[] = [];
+  const queue = { pages: async () => pages, isFull: async () => full, press: vi.fn(), add: vi.fn(async (_who: any, items: any[]) => { order.push(`add ${items.length}`); }) };
+  const build = () => createSaver({ queue: queue as any, library: {} as any, person: async () => ({ server_url: 's', user_id: 'u' }), isWorkTab: () => false,
+    now: () => clock.now, sleep: async ms => { clock.now += ms; }, watch: async () => { order.push('watch'); } });
+  const good = { url, title: 'T', secret: false, items: [{ type: 'rzn.item/v2', key: 'k', url, blocks: [{ id: 'b0', kind: 'p', text: 'x' }] }] };
+  vi.mocked(readPage).mockReset().mockImplementation(async () => { order.push('read'); return good; });
+  return { tab, queue, build, clock, order, good, look: (...next: typeof looks) => { looks = next; } };
+}
+const state = async (saver: ReturnType<typeof createSaver>) => (await saver.answer({ method: 'page.state', params: { tab_id: 1 } })).result as any;
+
+it('saving a saved page again: a failure is shown, not "Saved", also by a new worker life; a later save clears it', async () => {
+  const url = 'https://a.example/1';
+  const kept = page('1', { page_url: url });
+  const w = world(url, [kept]);
+  expect(await state(w.build())).toMatchObject({ page: { state: 'saved' } });
+  vi.mocked(readPage).mockRejectedValueOnce(new Unreadable('x'));
+  expect(await w.build().press(1)).toEqual({ state: 'failed', why: 'unreadable' });
+  expect((await state(w.build())).page).toEqual({ state: 'failed', why: 'unreadable' });
+  kept.changed_at = w.clock.now + 1; // sent by itself since
+  expect((await state(w.build())).page).toEqual({ state: 'saved' });
+});
+
+it('a `#/` address is a page of its own, for what is saved and for what is read', async () => {
+  const w = world('https://a.example/#/one', [page('1', { page_url: 'https://a.example/#/one' })]);
+  expect((await state(w.build())).page.state).toBe('saved');
+  w.tab.url = 'https://a.example/#/two';
+  expect((await state(w.build())).page.state).toBe('ready');
+  w.queue.press.mockResolvedValue(page('2'));
+  await w.build().press(1);
+  expect(readPage).toHaveBeenCalledWith(1, expect.anything(), 'https://a.example/#/two');
+});
+
+it('the switch says when too many pages wait', async () => {
+  expect((await state(world('https://a.example/1', [], true).build())).site).toEqual({ site: 'a.example', on: true, full: true });
+});
+
+it('after an address change without a load the switch waits for another, quiet text; without one it saves nothing', async () => {
+  const old = { moved: true, changed: false, mark: 'old' }, now = { moved: true, changed: true, mark: 'new' };
+  const w = world('https://a.example/1'); const saver = w.build();
+  w.look(old, old, { ...now, mark: 'half' }, now, now);
+  await saver.opened(1, 'move');
+  expect(w.clock.now).toBe(1_004_000); expect(w.order).toEqual(['read', 'add 1']);
+  w.tab.url = 'https://a.example/2'; w.look(old);
+  await saver.opened(1, 'move');
+  expect(w.order).toHaveLength(2); expect(w.clock.now).toBeLessThanOrEqual(1_020_000);
+  await saver.opened(1, 'move'); // `#section` on the same page
+  expect(w.clock.now).toBeLessThanOrEqual(1_020_000);
+});
+
+it('a page the switch can not read is tried again a few times, then left', async () => {
+  const w = world('https://a.example/1');
+  vi.mocked(readPage).mockRejectedValueOnce(new Unreadable('not yet')).mockRejectedValueOnce(new Unreadable('not yet'));
+  await w.build().opened(1);
+  expect(w.queue.add).toHaveBeenCalledTimes(1);
+  vi.mocked(readPage).mockReset().mockRejectedValue(new Unreadable('never'));
+  const saver = w.build(); await saver.opened(1);
+  expect(readPage).toHaveBeenCalledTimes(4);
+  expect((await state(saver)).page).toEqual({ state: 'ready' });
+});
+
+it('a page of posts opened again within 30 seconds is still watched for scrolling', async () => {
+  const w = world('https://x.com/home'); const saver = w.build();
+  await saver.opened(1); await saver.opened(1);
+  expect(w.order).toEqual(['watch', 'read', 'add 1', 'watch']);
 });

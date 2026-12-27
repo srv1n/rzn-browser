@@ -9,6 +9,8 @@ export type Page = {
   page_url: string;
   url: string; title: string; site: string; text: string;
   hash: string;
+  /** Of its address: what a removed page is known by when a search result has no key. */
+  url_hash: string;
   /** `set_aside`: the server refuses it. `removed`: the person took it out, only the key is left. */
   state: 'waiting' | 'set_aside' | 'saved' | 'removed';
   why?: 'offline' | 'signed_out' | 'later';

@@ -165,7 +165,10 @@ test.describe('end-user screens', () => {
     await page.keyboard.press('Enter');
     await expect(save).toHaveText('Saved'); await expect(save).toBeFocused();
     await expect(page.getByRole('status')).toHaveText('Saved');
-    await page.keyboard.press('Tab');
+    await page.keyboard.press('Tab'); await expect(page.getByRole('button', { name: 'Save again' })).toBeFocused();
+    await page.keyboard.press('Enter'); await expect(page.getByRole('button', { name: 'Save again' })).toBeVisible(); await expect(save).toBeFocused();
+    expect(await page.evaluate(() => (window as any).__rznCalls.filter((c: any) => c.method === 'page.save').length)).toBe(2);
+    await page.keyboard.press('Tab'); await page.keyboard.press('Tab');
     const toggle = page.getByRole('switch', { name: 'Save everything here' }); await expect(toggle).toBeFocused();
     await page.keyboard.press('Space');
     await expect(toggle).toBeChecked(); await expect(toggle).toBeFocused();

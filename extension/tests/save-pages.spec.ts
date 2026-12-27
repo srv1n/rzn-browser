@@ -21,12 +21,15 @@ const ACCESS = 'access-1', REFRESH = 'refresh-1';
 const article = (title: string, body = '') => `<!doctype html><title>${title}</title><main><h1>${title}</h1><p>All about ${title.toLowerCase()} in one line.</p>${body}</main>`;
 const typing = `<form><p>In a form <input name="q"> <textarea></textarea></p></form>
   <p>Before <input name="name"> <input name="card" autocomplete="cc-number"> <input type="password"> <textarea></textarea> <select><option>one</option><option>${SECRET}</option></select> <span contenteditable="true">draft</span> after</p>
+  ${['CodeMirror', 'monaco-editor', 'ace_editor'].map(editor => `<div class="${editor}"><pre>typed-secret-4242</pre><div><p>typed-secret-4242</p></div></div>`).join('')}
   <div contenteditable="true"><p>draft</p></div><div role="textbox" contenteditable="plaintext-only"><p>draft</p></div>`;
 const PAGES: Record<string, string> = {
   'https://garden.example.com/tomatoes': article('Growing tomatoes'),
   'https://garden.example.com/roses': article('Pruning roses'),
   'https://garden.example.com/login': article('Garden login', '<div hidden><input type="password"></div>'),
   'https://garden.example.com/shadow': article('Garden shop', '<div id="host"></div>'),
+  'https://garden.example.com/srcdoc': article('Garden frame', `<iframe srcdoc="<input type='password'>"></iframe>`),
+  'https://garden.example.com/sandbox': article('Garden sandbox', `<iframe sandbox srcdoc="<input autocomplete='cc-number'>"></iframe>`),
   'https://garden.example.com/empty': '<!doctype html><title>Nothing</title><div>no blocks</div>',
   'https://recipes.example.org/cake': article('Easy apple cake'),
   'https://forms.example.com/typed': article('A page with boxes', typing),
@@ -37,7 +40,7 @@ const PAGES: Record<string, string> = {
   'https://www.reddit.com/r/rust/comments/1y9abcd/offline_notes_that_survive_the_train/': fixture('reddit_thread.html'),
 };
 /** No script from text runs under this: neither eval nor a script element nor Trusted Types. */
-const POLICY = "default-src 'self'; script-src 'self'; style-src 'unsafe-inline'; require-trusted-types-for 'script'; trusted-types 'none'";
+const POLICY = "default-src 'self'; script-src 'self'; style-src 'unsafe-inline'; frame-src 'self' blob:; require-trusted-types-for 'script'; trusted-types 'none'";
 
 class World {
   context!: BrowserContext; worker!: Worker; id = '';
@@ -139,6 +142,11 @@ test('save, "Saved" only after the server took it, find, open, remove; the token
   expect(w.library.saved()).toMatchObject([{ key: 'web:page:https://garden.example.com/tomatoes', title: 'Growing tomatoes' }]);
   expect(w.library.creates()).toHaveLength(1);
   await popup.reload(); await says(popup, 'Saved');
+  // A page saved earlier can be saved again; when that fails it is not called saved, also later.
+  w.library.before = path => path.endsWith('/items') ? { status: 500 } : undefined;
+  await popup.locator('#save-again').click(); await expect(popup.locator('#save-failed')).toBeVisible();
+  await popup.reload(); await says(popup, 'Try again');
+  w.library.before = undefined; await press(popup); await says(popup, 'Saved');
 
   const roses = await w.visit('https://garden.example.com/roses');
   const second = await w.popup(roses.tabId); await press(second); await says(second, 'Saved');
@@ -264,11 +272,11 @@ test('a thread shown only in part: that part is saved and says so, more of it ta
   await page.evaluate(() => {
     const tree = document.querySelector('shreddit-comment-tree')!, last = tree.querySelector(':scope > shreddit-comment:last-of-type')!;
     for (const n of [4, 5]) {
-      const more = last.cloneNode(true) as HTMLElement; more.setAttribute('thingid', `t1_19aaaa${n}`);
+      const more = last.cloneNode(true) as HTMLElement; more.setAttribute('thingid', `t1_19aaab${n}`); more.querySelector('[slot=comment]')!.id = `t1_19aaab${n}-comment-rtjson-content`;
       more.querySelector('p')!.textContent = `Loaded later ${n}`; tree.append(more);
     }
   });
-  await again.locator('#save-page').click(); await expect(again.locator('#save-partial')).toHaveCount(0, { timeout: 15_000 }); await says(again, 'Saved');
+  await again.locator('#save-again').click(); await expect(again.locator('#save-partial')).toHaveCount(0, { timeout: 15_000 }); await says(again, 'Saved');
   const saved = w.library.saved();
   expect(saved).toHaveLength(1); expect(saved[0]).not.toHaveProperty('truncated');
   expect(saved[0].blocks).toHaveLength(first.blocks.length + 2);
@@ -325,13 +333,68 @@ test('the switch: off by default, saves what is opened, never a page with a pass
 test('the switch: a page reached inside the site without a load is saved too, once', async () => {
   const { page, tabId } = await w.visit('https://garden.example.com/tomatoes');
   await (await w.popup(tabId)).locator('#site-switch').check();
-  await page.evaluate(() => { document.querySelector('h1')!.textContent = document.title = 'Watering'; history.pushState({}, '', '/watering'); });
+  // The address first, as such sites do; the text of the new page comes later, in two steps.
+  await page.evaluate(() => { history.pushState({}, '', '/watering'); });
+  await page.waitForTimeout(2_500);
+  expect((await w.stored()).filter(held => held.state)).toEqual([]);
+  await page.evaluate(() => { document.querySelector('h1')!.textContent = document.title = 'Watering'; setTimeout(() => { document.querySelector('p')!.textContent = 'How to water.'; }, 500); });
   const waits = async () => (await w.stored()).filter(held => held.state).map(held => `${held.state} ${held.key}`);
   await expect.poll(waits).toEqual(['waiting web:page:https://garden.example.com/watering']);
   await page.evaluate(() => { history.replaceState({}, '', '/watering#later'); }); await page.waitForTimeout(500);
   await w.sendNow();
   await expect.poll(() => w.library.saved().map(item => item.title)).toEqual(['Watering']);
   expect(w.library.pushes()).toHaveLength(1);
+  expect(w.library.saved()[0].blocks.map((block: any) => block.text)).toEqual(['Watering', 'How to water.']);
+});
+
+test('the switch: when the text never changes after an address change, nothing is saved', async () => {
+  const { page, tabId } = await w.visit('https://garden.example.com/tomatoes');
+  await (await w.popup(tabId)).locator('#site-switch').check();
+  await page.evaluate(() => { history.pushState({}, '', '/nowhere'); });
+  await page.waitForTimeout(18_000);
+  expect((await w.stored()).filter(held => held.state)).toEqual([]);
+});
+
+test('`#/` addresses are pages of their own: one saved, the next not yet', async () => {
+  const { page, tabId } = await w.visit('https://garden.example.com/tomatoes');
+  await page.evaluate(() => { location.hash = '#/one'; });
+  const popup = await w.popup(tabId); await press(popup); await says(popup, 'Saved');
+  await page.evaluate(() => { location.hash = '#/two'; document.querySelector('p')!.textContent = 'Two.'; });
+  await popup.reload(); await says(popup, 'Save this page');
+  await popup.locator('#site-switch').check();
+  await page.evaluate(() => { location.hash = '#/three'; }); await page.waitForTimeout(300);
+  await page.evaluate(() => { document.querySelector('p')!.textContent = 'Three.'; });
+  await expect.poll(async () => { await w.sendNow(); return w.library.saved().map(item => [item.key.split('#')[1], item.blocks[1].text]); }, { timeout: 15_000 })
+    .toEqual([['/one', 'All about growing tomatoes in one line.'], ['/three', 'Three.']]);
+});
+
+test('LinkedIn: another post than the address asks for is not read', async () => {
+  const url = 'https://www.linkedin.com/feed/update/urn:li:activity:7400000000000000001/';
+  const { page, tabId } = await w.visit(url);
+  await page.evaluate(() => { history.pushState({}, '', '/feed/update/urn:li:activity:7400000000000000999/'); });
+  const popup = await w.popup(tabId); await press(popup);
+  await expect(popup.locator('#save-failed')).toHaveText('We couldn’t read this page, so it isn’t saved.', { timeout: 15_000 });
+  expect(w.library.saved()).toEqual([]);
+});
+
+test('a password or card field in a frame without an address of its own counts too', async () => {
+  const popup = await w.popup((await w.visit('https://garden.example.com/tomatoes')).tabId); await popup.locator('#site-switch').check();
+  const skipped = (tabId: number) => popup.evaluate(async tab_id => (await chrome.runtime.sendMessage({ cmd: 'saved_pages', method: 'page.state', params: { tab_id } })).result.site.skipped ?? false, tabId);
+  for (const kind of ['srcdoc', 'sandbox', 'blank', 'blob']) {
+    const { page, tabId } = await w.visit(kind === 'srcdoc' || kind === 'sandbox' ? `https://garden.example.com/${kind}` : 'https://garden.example.com/roses');
+    if (kind === 'blank' || kind === 'blob') {
+      expect(await skipped(tabId), kind).toBe(false);
+      await page.evaluate(async kind => {
+        const frame = document.createElement('iframe');
+        if (kind === 'blob') frame.src = URL.createObjectURL(new Blob(['<input type="password">'], { type: 'text/html' }));
+        const loaded = new Promise(done => { frame.onload = done; });
+        document.body.append(frame); await loaded;
+        if (kind === 'blank') { const input = frame.contentDocument!.createElement('input'); input.type = 'password'; frame.contentDocument!.body.append(input); }
+      }, kind);
+    }
+    expect(await skipped(tabId), kind).toBe(true);
+    await page.close();
+  }
 });
 
 test('the switch on X: the posts a list shows, and those the person scrolls to', async () => {

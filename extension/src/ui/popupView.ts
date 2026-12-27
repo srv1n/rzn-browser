@@ -48,8 +48,7 @@ function pageHtml(page:PageSave):string{
   switch(page.state){
     case 'ready':return button('primary',icons.save,'Save this page');
     case 'saving':return button('primary busy',icons.spinner,'Saving…','aria-disabled="true"');
-    // Not switched off: with more of the thread on the page, a press saves that too.
-    case 'saved':return page.partial?`<div>${button('done',icons.tick,'Saved','aria-describedby="save-partial"')}<p class="help" id="save-partial">${PARTIAL}</p></div>`:button('done',icons.tick,'Saved','aria-disabled="true"');
+    case 'saved':return `<div class="saved">${button('done',icons.tick,'Saved',`aria-disabled="true"${page.partial?' aria-describedby="save-partial"':''}`)}${page.partial?`<p class="help" id="save-partial">${PARTIAL}</p>`:''}<button id="save-again">Save again</button></div>`;
     case 'waiting':return button('later',icons.clock,WAITING,'aria-disabled="true"');
     case 'failed':return `<p class="failed" id="save-failed">${pageStatus(page)}</p>${button('primary',icons.retry,'Try again','aria-describedby="save-failed"')}`;
     case 'unsavable':return `<p class="cant">${pageStatus(page)}</p>`;
@@ -65,7 +64,7 @@ function siteIcon(site:string,url?:string|null):string{
 /** One line under the switch in every state; it names the site and says what is saved. */
 function siteRow(site:SiteSwitch,url?:string|null):string{
   const name=`<b>${esc(site.site)}</b>`;
-  const help=!site.on?`Saves each page you open on ${name}.`:site.skipped?'Not this page: it asks for a password or card number.':`Pages you open on ${name} are saved.`;
+  const help=!site.on?`Saves each page you open on ${name}.`:site.skipped?'Not this page: it asks for a password or card number.':site.full?'Too many pages are waiting. New ones aren’t saved.':`Pages you open on ${name} are saved.`;
   return `<section class="site"><div class="row">${siteIcon(site.site,url)}<label class="row-text" for="site-switch"><b>Save everything here</b></label><input id="site-switch" class="switch" type="checkbox" role="switch" ${site.on?'checked':''} aria-describedby="site-help"></div><p id="site-help" class="help">${help}</p></section>`;
 }
 
@@ -97,8 +96,9 @@ export function popupHtml(state:PopupState):string{
 export type PopupHooks={savePage:()=>void|Promise<void>;refresh:()=>void|Promise<void>;call?:typeof rpc;own?:typeof standaloneCall;saved?:typeof savedCall};
 
 export function bindPopupActions(root:ParentNode,state:PopupState,{savePage,refresh,call=rpc,own=standaloneCall,saved=savedCall}:PopupHooks):void{
-  const page=state.open.page;
-  if(page.state==='ready'||page.state==='failed'||(page.state==='saved'&&page.partial))root.querySelector('#save-page')?.addEventListener('click',()=>{void savePage();});
+  const page=state.open.page.state;
+  if(page==='ready'||page==='failed')root.querySelector('#save-page')?.addEventListener('click',()=>{void savePage();});
+  root.querySelector('#save-again')?.addEventListener('click',()=>{void savePage();});
   root.querySelector('#take-workflows')?.addEventListener('click',async event=>{
     const button=event.currentTarget as HTMLButtonElement;
     button.disabled=true;

@@ -2,15 +2,19 @@
 // server has it, and is sent again by itself. One sender at a time.
 //
 // A press goes at once, alone. The site switch's pages go 25 together, or after a minute.
-// Kept at most: 200 pages or 50 MB per person that the server does not have yet; then a new page is refused.
+// Kept at most: 200 pages or 50 MB per person that wait for the server; then a new page is refused. As
+// many again that the server refused, the oldest dropped first; each is tried once more a day, alone.
 import { siteOf } from '../capture';
 import { sha256Hex } from '../fleet/release_verify';
 import type { Library, Person } from './library';
 import type { Item } from './item';
+import { addressHash } from './address';
 import type { Page, PageStore } from './store';
 
 export const MAX_PAGES = 200;
 export const MAX_BYTES = 50 * 1024 * 1024;
+/** Less room than this, and the list counts as full. */
+const ROOM = 1024 * 1024;
 export const BATCH = 25;
 const MINUTE = 60_000, DAY = 24 * 60 * MINUTE;
 const BATCH_WAIT_MS = MINUTE;
@@ -39,20 +43,27 @@ export function createQueue({ store, library, person, wakeAt, now = Date.now }: 
   const send = turns();
   const pagesOf = async (who: Person) => (await store.pages()).filter(page => page.owner === ownerOf(who));
   const waiting = (page: Page) => page.state === 'waiting';
+  const setAside = (page: Page) => page.state === 'set_aside';
+  const size = (pages: Page[]) => pages.reduce((sum, page) => sum + page.bytes, 0);
 
   async function setWake(): Promise<void> {
     const who = await person();
-    const times = who ? (await pagesOf(who)).filter(waiting).map(page => page.next_try) : [];
+    const times = who ? (await pagesOf(who)).filter(page => waiting(page) || setAside(page)).map(page => page.next_try) : [];
     await wakeAt(times.length ? Math.min(...times) : null);
   }
 
   /** Changes a page the sender worked on, unless it was saved or removed again meanwhile. */
   const settle = (sent: Page, change: Partial<Page>, item?: null) => edit(async () => {
     const held = (await store.pages()).find(page => page.id === sent.id);
-    if (held && waiting(held) && held.hash === sent.hash && held.pressed === sent.pressed) await store.put({ ...held, changed_at: now(), ...change }, item);
+    if (held && (waiting(held) || setAside(held)) && held.hash === sent.hash && held.pressed === sent.pressed) await store.put({ ...held, changed_at: now(), ...change }, item);
   });
-  const later = (page: Page, why: Page['why']) =>
-    settle(page, { why, tries: page.tries + 1, next_try: now() + RETRY_MS[Math.min(page.tries, RETRY_MS.length - 1)] });
+  const later = (page: Page, why: Page['why']) => setAside(page)
+    ? settle(page, { changed_at: page.changed_at, next_try: now() + 60 * MINUTE })
+    : settle(page, { why, tries: page.tries + 1, next_try: now() + RETRY_MS[Math.min(page.tries, RETRY_MS.length - 1)] });
+
+  /** The server does not take it: kept apart, and tried again tomorrow. Its first day counts for how long it is kept. */
+  const aside = (page: Page, change: Partial<Page> = {}) =>
+    settle(page, { state: 'set_aside', why: undefined, next_try: now() + DAY, ...(setAside(page) ? { changed_at: page.changed_at } : {}), ...change });
 
   /** Sends these pages as one batch. False: no use trying the next batch now. */
   async function sendBatch(who: Person, pages: Page[]): Promise<boolean> {
@@ -64,12 +75,12 @@ export function createQueue({ store, library, person, wakeAt, now = Date.now }: 
       case 'taken':
         for (const page of pages) {
           if (!answer.removed.includes(page.key)) await settle(page, { state: 'saved', bytes: 0, why: undefined, was_removed: undefined, saved_at: page.was_removed ? now() : page.saved_at ?? now() }, null);
-          else if (page.pressed) await settle(page, { state: 'set_aside', was_removed: true });
+          else if (page.pressed) await aside(page, { was_removed: true });
           else await settle(page, bare(page), null);
         }
         return true;
       case 'refused': {
-        if (pages.length === 1) { await settle(pages[0], { state: 'set_aside', why: undefined }); return true; }
+        if (pages.length === 1) { await aside(pages[0]); return true; }
         const half = Math.ceil(pages.length / 2);
         return await sendBatch(who, pages.slice(0, half)) && sendBatch(who, pages.slice(half));
       }
@@ -88,9 +99,13 @@ export function createQueue({ store, library, person, wakeAt, now = Date.now }: 
       const pages = chosen.filter(page => page.pressed === pressed && !stuck.includes(page));
       for (let i = 0; i < pages.length; i += BATCH) if (!await sendBatch(who, pages.slice(i, i + BATCH))) return;
     }
+    for (const page of (await pagesOf(who)).filter(page => setAside(page) && page.next_try <= now())) if (!await sendBatch(who, [page])) return;
   }).finally(async () => {
     const copies = (await pagesOf(who)).filter(page => page.state === 'saved').sort((a, b) => b.saved_at! - a.saved_at!);
-    if (copies.length > MAX_COPIES) await store.delete(copies.slice(MAX_COPIES).map(page => page.id));
+    const drop = copies.slice(MAX_COPIES);
+    const apart = (await pagesOf(who)).filter(setAside).sort((a, b) => a.changed_at - b.changed_at);
+    while (apart.length > MAX_PAGES || size(apart) > MAX_BYTES) drop.push(apart.shift()!);
+    if (drop.length) await store.delete(drop.map(page => page.id));
     await setWake();
   });
 
@@ -107,12 +122,12 @@ export function createQueue({ store, library, person, wakeAt, now = Date.now }: 
     // A part never takes the place of a copy that holds more.
     if (item.truncated && held && (held.state === 'saved' || held.state === 'waiting') && !held.was_removed && held.blocks > item.blocks.length) return held;
     const bytes = new TextEncoder().encode(JSON.stringify(item)).length;
-    const unsent = mine.filter(other => other.bytes && other.id !== id);
-    if (unsent.length >= MAX_PAGES || unsent.reduce((sum, other) => sum + other.bytes, bytes) > MAX_BYTES) return 'full';
+    const unsent = mine.filter(other => waiting(other) && other.id !== id);
+    if (unsent.length >= MAX_PAGES || size(unsent) + bytes > MAX_BYTES) return 'full';
     const url = String(item.url);
     const record: Page = {
       id, owner: ownerOf(who), key: item.key, page_url: page.page_url, url, title: String(item.title || page.title || ''),
-      site: siteOf(url) ?? '', text: lineOf(item), hash, state: 'waiting', pressed: pressed || (held?.state === 'waiting' && held.pressed),
+      site: siteOf(url) ?? '', text: lineOf(item), hash, url_hash: await addressHash(url), state: 'waiting', pressed: pressed || (held?.state === 'waiting' && held.pressed),
       tries: 0, next_try: now() + BATCH_WAIT_MS, changed_at: now(), bytes, blocks: item.blocks.length, ...(item.truncated ? { partial: true } : {}),
       ...(held?.saved_at ? { saved_at: held.saved_at } : {}), ...(held?.state === 'removed' || held?.was_removed ? { was_removed: true } : {}),
     };
@@ -140,6 +155,11 @@ export function createQueue({ store, library, person, wakeAt, now = Date.now }: 
     async run(all = false): Promise<void> {
       const who = await person();
       if (who) await sendNow(who, page => all || page.next_try <= now());
+    },
+    /** No room for another page of a common size. */
+    async isFull(who: Person): Promise<boolean> {
+      const unsent = (await pagesOf(who)).filter(waiting);
+      return unsent.length >= MAX_PAGES || size(unsent) > MAX_BYTES - ROOM;
     },
     /** This person's pages. */
     pages: pagesOf,

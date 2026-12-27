@@ -5,7 +5,9 @@ import type { OpenPage, PageSave, SavedCalls, SavedItem, SavedList, SiteSwitch }
 import type { Library, Person } from './library';
 import type { Queue } from './queue';
 import { isReadable, wholeItems } from './item';
-import { asksForSecret, pressReader, readerFor, readPage, Unreadable, withoutHash } from './read';
+import { addressHash, pageAddress } from './address';
+import { textArrived, watchText } from './moved';
+import { asksForSecret, pressReader, readerFor, readPage, Unreadable, WEB_PAGE } from './read';
 import { isBank, savedSites, setSite } from './sites';
 import type { Page } from './store';
 
@@ -13,7 +15,10 @@ import type { Page } from './store';
 const REREAD_MS = 30_000;
 /** The same for a page of posts after the person scrolled. */
 const SCROLLED_REREAD_MS = 3_000;
+/** A page the switch could not read is tried again after these times, then left. */
+const AGAIN_MS = [2_000, 4_000, 8_000];
 const PER_PAGE = 50;
+const FAILED = 'saved_failed', DAY = 24 * 60 * 60_000;
 
 export type SaverDeps = {
   queue: Queue; library: Library;
@@ -22,7 +27,7 @@ export type SaverDeps = {
   isWorkTab: (tabId: number) => boolean;
   /** Tells the worker when the person stops scrolling this page of posts. */
   watch: (tabId: number) => Promise<void>;
-  now?: () => number;
+  now?: () => number; sleep?: (ms: number) => Promise<unknown>;
 };
 
 const stateOf = (page: Page | undefined): PageSave => {
@@ -32,26 +37,37 @@ const stateOf = (page: Page | undefined): PageSave => {
   return page.why === 'offline' ? { state: 'waiting' } : { state: 'failed', why: 'server' };
 };
 
-export function createSaver({ queue, library, person, isWorkTab, watch, now = Date.now }: SaverDeps) {
-  /** Presses not finished, and how the last one on a tab's page ended when nothing was kept of it. */
+export function createSaver({ queue, library, person, isWorkTab, watch, now = Date.now, sleep = ms => new Promise(done => setTimeout(done, ms)) }: SaverDeps) {
+  /** Presses not finished. */
   const saving = new Map<string, Promise<PageSave>>();
-  const ended = new Map<number, { url: string; page: PageSave }>();
   const lastRead = new Map<string, number>();
+  /** The address last seen in a tab, and the newest reason to read it: an older one gives way. */
+  const seen = new Map<number, string>(), newest = new Map<number, object>();
+
+  /** How the last press on a tab's page failed, by tab. In the browser's session: Chrome stops an idle worker. */
+  type Failed = Record<string, { url: string; page: PageSave; at: number }>;
+  const failures = async (): Promise<Failed> => (await chrome.storage.session.get(FAILED))[FAILED] as Failed ?? {};
+  async function pressEnded(tabId: number, url: string, page: PageSave): Promise<void> {
+    const held = Object.fromEntries(Object.entries(await failures()).filter(([tab, { at }]) => tab !== String(tabId) && now() - at < DAY));
+    await chrome.storage.session.set({ [FAILED]: page.state === 'failed' ? { ...held, [tabId]: { url, page, at: now() } } : held });
+  }
 
   type Open = { tab: chrome.tabs.Tab; url: string; site: string };
   /** Asked of the browser each time, never taken from a message. */
   async function open(tabId: number): Promise<Open | PageSave> {
     const tab = await chrome.tabs.get(tabId);
     if (tab.incognito) return { state: 'unsavable', why: 'private_window' };
-    const url = withoutHash(tab.url ?? '');
+    const url = pageAddress(tab.url ?? '');
     const site = siteOf(url);
     return site ? { tab, url, site } : { state: 'unsavable', why: 'not_a_website' };
   }
 
-  async function siteSwitch(tabId: number, site: string): Promise<SiteSwitch | null> {
+  async function siteSwitch(tabId: number, site: string, who: Person | null): Promise<SiteSwitch | null> {
     if (isBank(site)) return null;
     const covering = (await savedSites()).filter(on => switchedOn([on], site)).sort((a, b) => a.length - b.length)[0];
-    return covering ? { site: covering, on: true, ...(await asksForSecret(tabId) ? { skipped: true } : {}) } : { site, on: false };
+    if (!covering) return { site, on: false };
+    if (await asksForSecret(tabId)) return { site: covering, on: true, skipped: true };
+    return { site: covering, on: true, ...(who && await queue.isFull(who) ? { full: true } : {}) };
   }
 
   async function pageState(tabId: number): Promise<OpenPage> {
@@ -59,12 +75,13 @@ export function createSaver({ queue, library, person, isWorkTab, watch, now = Da
     if ('state' in page) return { page, site: null };
     const who = await person();
     const mine = who ? await queue.pages(who) : [];
-    const last = ended.get(tabId);
-    const kept = stateOf(mine.find(held => held.page_url === page.url && held.state !== 'removed'));
+    const held = mine.find(held => held.page_url === page.url && held.state !== 'removed');
+    const last = (await failures())[tabId];
+    const failed = last?.url === page.url && !(held && held.changed_at > last.at) ? last.page : null;
     const setAside = mine.filter(held => held.state === 'set_aside').length;
     return {
-      page: saving.has(`${tabId} ${page.url}`) ? { state: 'saving' } : kept.state === 'ready' && last?.url === page.url ? last.page : kept,
-      site: await siteSwitch(tabId, page.site), ...(setAside ? { not_saved: setAside } : {}),
+      page: saving.has(`${tabId} ${page.url}`) ? { state: 'saving' } : failed ?? stateOf(held),
+      site: await siteSwitch(tabId, page.site, who), ...(setAside ? { not_saved: setAside } : {}),
     };
   }
 
@@ -78,7 +95,7 @@ export function createSaver({ queue, library, person, isWorkTab, watch, now = Da
       try {
         const who = await person();
         if (!who) return { state: 'failed', why: 'server' };
-        const read = await readPage(tabId, pressReader(page.url));
+        const read = await readPage(tabId, pressReader(page.url), page.url);
         const item = read.items.find(isReadable);
         if (!item) throw new Unreadable('nothing to save');
         const kept = await queue.press(who, item, { page_url: page.url, title: read.title });
@@ -93,36 +110,59 @@ export function createSaver({ queue, library, person, isWorkTab, watch, now = Da
     saving.set(run, save);
     try {
       const result = await save;
-      if (result.state === 'failed') ended.set(tabId, { url: page.url, page: result }); else ended.delete(tabId);
+      await pressEnded(tabId, page.url, result).catch(() => {});
       return result;
     } finally { saving.delete(run); }
   }
 
-  /** The person opened a page, or scrolled a page of posts. Saves it when its site is switched on. */
-  async function opened(tabId: number, scrolled = false): Promise<void> {
+  /** A page was loaded, the site changed its address without a load, or the person scrolled a page of
+   *  posts. Saves it when its site is switched on. */
+  async function opened(tabId: number, event: 'load' | 'move' | 'scroll' = 'load'): Promise<void> {
     if (isWorkTab(tabId)) return; // asked now: a short run can give its tab up while the list is read
     const page = await open(tabId);
-    if ('state' in page || isBank(page.site) || !switchedOn(await savedSites(), page.site)) return;
+    if ('state' in page) return;
+    if (event === 'move' && seen.get(tabId) === page.url) return; // only a place on the same page
+    seen.set(tabId, page.url);
+    if (isBank(page.site) || !switchedOn(await savedSites(), page.site)) return;
     const reader = readerFor(page.url);
     const who = await person();
-    if (!reader || !who || (scrolled && !reader.rendered)) return;
+    if (!reader || !who || (event === 'scroll' && !reader.rendered)) return;
+    if (reader.rendered && event !== 'scroll') await watch(tabId).catch(() => {});
     const at = now();
     for (const [url, when] of lastRead) if (at - when >= REREAD_MS) lastRead.delete(url);
-    if (at - (lastRead.get(page.url) ?? -Infinity) < (scrolled ? SCROLLED_REREAD_MS : REREAD_MS)) return;
-    lastRead.set(page.url, at);
-    if (reader.rendered && !scrolled) await watch(tabId).catch(() => {});
-    const read = await readPage(tabId, reader);
-    // Asked again at the send: the switch, the window and the tab may have changed during the read.
-    const after = await open(tabId);
-    if (read.secret || isWorkTab(tabId) || 'state' in after || !switchedOn(await savedSites(), after.site)) return;
-    await queue.add(who, wholeItems(read.items), item => ({ page_url: reader.rendered ? withoutHash(String(item.url)) : page.url, title: reader.rendered ? '' : read.title }));
+    if (at - (lastRead.get(page.url) ?? -Infinity) < (event === 'scroll' ? SCROLLED_REREAD_MS : REREAD_MS)) {
+      if (reader === WEB_PAGE) await watchText(tabId).catch(() => {});
+      return;
+    }
+    const mine = {};
+    newest.set(tabId, mine);
+    const still = () => newest.get(tabId) === mine;
+    // Only the text of any page can be another page's: the sites' own readers look for the post asked for.
+    if (reader === WEB_PAGE && !await textArrived(tabId, event as 'load' | 'move', sleep, still)) return;
+    for (const again of [...AGAIN_MS, null]) {
+      if (!still()) return;
+      lastRead.set(page.url, now());
+      try {
+        const read = await readPage(tabId, reader, page.url);
+        // Asked again at the send: the switch, the window and the tab may have changed during the read.
+        const after = await open(tabId);
+        if (read.secret || isWorkTab(tabId) || 'state' in after || !switchedOn(await savedSites(), after.site)) return;
+        await queue.add(who, wholeItems(read.items), item => ({ page_url: reader.rendered ? pageAddress(String(item.url)) : page.url, title: reader.rendered ? '' : read.title }));
+        return;
+      } catch (error) {
+        lastRead.delete(page.url);
+        if (!(error instanceof Unreadable) || again === null) { console.debug('[Saved] the switch did not save a page:', error); return; }
+        await sleep(again);
+      }
+    }
   }
 
   async function list({ query = '', next }: { query?: string; next?: string }): Promise<SavedList> {
     const who = await person();
     if (!who) throw new Error('not signed in');
     const mine = await queue.pages(who);
-    const gone = new Set(mine.filter(page => page.state === 'removed' || page.was_removed).map(page => page.key));
+    const out = mine.filter(page => page.state === 'removed' || page.was_removed);
+    const gone = new Set(out.map(page => page.key)), goneAddresses = new Set(out.map(page => page.url_hash));
     // The server has no newest-first list yet (IDX-T-0127): the copies kept here stand in for it.
     const copies = mine.filter(page => page.saved_at && !gone.has(page.key)).sort((a, b) => b.saved_at! - a.saved_at!);
     const shown = (page: Page): SavedItem => ({ id: page.key, title: page.title, url: page.url, site: page.site, saved_at: page.saved_at, text: page.text });
@@ -137,7 +177,7 @@ export function createSaver({ queue, library, person, isWorkTab, watch, now = Da
     for (const result of found) {
       const copy = copies.find(page => result.key ? page.key === result.key : page.url === result.url);
       const key = copy?.key ?? result.key;
-      if ((key && gone.has(key)) || (!key && mine.some(page => page.state === 'removed' && page.key.endsWith(`:${result.url}`)))) continue;
+      if (key ? gone.has(key) : goneAddresses.has(await addressHash(result.url))) continue;
       const id = key ?? `found:${result.url || result.title}`;
       if ((!result.url && !result.title && !copy) || items.has(id)) continue; // a page can match more than once
       items.set(id, copy ? { ...shown(copy), text: result.text || copy.text }
@@ -152,10 +192,13 @@ export function createSaver({ queue, library, person, isWorkTab, watch, now = Da
     'page.save': ({ tab_id }) => press(tab_id),
     'site.set': async ({ tab_id, on }) => {
       const page = await open(tab_id);
-      const held = 'state' in page ? null : await siteSwitch(tab_id, page.site);
+      const who = await person();
+      const held = 'state' in page ? null : await siteSwitch(tab_id, page.site, who);
       if (!held) throw new Error('nothing is saved by itself here');
       await setSite(held.site, on === true);
-      return (await siteSwitch(tab_id, (page as Open).site))!;
+      // The next page may come without a load: from now on it is known what this one said.
+      if (on === true && readerFor((page as Open).url) === WEB_PAGE) await watchText(tab_id).catch(() => {});
+      return (await siteSwitch(tab_id, (page as Open).site, who))!;
     },
     'items.list': params => list(params),
     'items.remove': async ({ id }) => {

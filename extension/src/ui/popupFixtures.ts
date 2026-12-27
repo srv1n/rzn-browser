@@ -24,6 +24,7 @@ export const popupFixtures: Record<string, PopupState> = {
   'private-window': state({ open: { page: { state: 'unsavable', why: 'private_window' }, site: null } }),
   'switch-on': state({ open: open({ state: 'saved' }, true) }),
   'switch-on-password-page': state({ open: { page: { state: 'ready' }, site: { site: SITE, on: true, skipped: true } } }),
+  'switch-on-full': state({ open: { page: { state: 'ready' }, site: { site: SITE, on: true, full: true } } }),
   'long-site-name': state({ open: { page: { state: 'ready' }, site: { site: 'the-very-long-name-of-a-local-newspaper.example.com', on: true } } }),
   'notice-stop': state({ snapshot: { ...snapshot, now_running: { run_id: 'r', workflow_id: 'x/open' } } }),
   'notice-sign-in-again': state({ account: { ...account, fleet: { state: 'online', login_walls: ['linkedin', 'x'] } } }),

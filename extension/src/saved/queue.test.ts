@@ -207,3 +207,47 @@ it('a server that takes no part of a page: set aside, never saved', async () => 
   const part = { ...item(1), truncated: { reason: 'text_collapsed', returned_blocks: 1 } };
   expect(await queue.press(who(), part, at(part))).toMatchObject({ state: 'set_aside' });
 });
+
+it('pages the server refused do not fill the waiting list; each is tried once more a day, alone; the oldest go first', async () => {
+  const { remote, queue, who, world } = setup();
+  const DAY = 24 * 60 * MINUTE;
+  for (let n = 0; n < MAX_PAGES; n++) remote.refuse.add(item(n).key);
+  await queue.add(who(), Array.from({ length: MAX_PAGES }, (_, n) => item(n)), at);
+  world.now += MINUTE; await queue.run(true);
+  expect((await queue.pages(who())).filter(page => page.state === 'set_aside')).toHaveLength(MAX_PAGES);
+  expect(await queue.press(who(), item('new'), at(item('new')))).toMatchObject({ state: 'saved' });
+
+  const before = remote.pushes().length;
+  await queue.run(true);
+  expect(remote.pushes()).toHaveLength(before); // not before its day, also when the browser is back online
+  remote.refuse.delete(item(3).key);
+  world.now += DAY; await queue.run();
+  const daily = remote.pushes().slice(before);
+  expect(daily).toHaveLength(MAX_PAGES);
+  expect(daily.every(call => call.body.items.length === 1)).toBe(true);
+  expect((await queue.pages(who())).find(page => page.key === item(3).key)).toMatchObject({ state: 'saved' });
+  await queue.run(true);
+  expect(remote.pushes()).toHaveLength(before + MAX_PAGES);
+
+  for (const n of ['x', 'y']) { remote.refuse.add(item(n).key); await queue.press(who(), item(n), at(item(n))); }
+  const apart = (await queue.pages(who())).filter(page => page.state === 'set_aside').map(page => page.key);
+  expect(apart).toHaveLength(MAX_PAGES);
+  expect(apart).toEqual(expect.arrayContaining([item('x').key, item('y').key]));
+});
+
+it('says when no more pages can wait', async () => {
+  const { queue, who, world } = setup();
+  world.online = false;
+  await queue.add(who(), Array.from({ length: MAX_PAGES - 1 }, (_, n) => item(n)), at);
+  expect(await queue.isFull(who())).toBe(false);
+  await queue.add(who(), [item('last')], at);
+  expect(await queue.isFull(who())).toBe(true);
+});
+
+it('a removed page keeps nothing but its key and a hash of its address', async () => {
+  const { queue, who } = setup();
+  await queue.press(who(), item(1), at(item(1)));
+  await queue.remove(who(), item(1).key);
+  const [left] = await queue.pages(who());
+  expect(left).toMatchObject({ state: 'removed', url: '', page_url: '', title: '', text: '', url_hash: expect.stringMatching(/^[0-9a-f]{64}$/) });
+});
