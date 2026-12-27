@@ -212,7 +212,7 @@ test('one sign-in: popup starts OAuth, offers workflows and forgets a removed br
     await panel.close();
     const auth = await authorization;
     await auth.getByText('Continue as Casey').click({noWaitAfter:true});
-    const take = account.getByRole('button',{name:'Take workflows',exact:true});
+    const take = account.getByRole('button',{name:'Allow',exact:true});
     await expect(take).toBeInViewport({timeout:20000});
     await expect(account.locator('[data-source-settings] [data-cloud-source]')).toHaveCount(0);
     panel = await popup();
@@ -223,7 +223,7 @@ test('one sign-in: popup starts OAuth, offers workflows and forgets a removed br
     await panel.locator('#take-workflows').click();
     await expect(panel.locator('#take-workflows')).toHaveCount(0);
     await account.bringToFront();
-    const stop = account.getByRole('button',{name:'Stop taking workflows'});
+    const stop = account.getByRole('button',{name:'Stop allowing'});
     await expect(stop).toBeVisible({timeout:12000});
     await stop.click();
     await expect(take).toBeVisible();
@@ -271,8 +271,7 @@ for (const pairing of ['current', 'accounts', 'older helper', 'older extension']
     const revision = manifest('account-sync', 'return {marker:"installed-revision"};');
     const content_hash = digest(JSON.stringify(canonical(revision)));
     const entry = {workflow_id:revision.id,content_hash,status:'active',system:revision.system};
-    let trades = 0, saves = 0, catalogs = 0, enrollments = 0, rejected = 0;
-    let reject = false;
+    let trades = 0, saves = 0, catalogs = 0, enrollments = 0;
     let proposals = 0;
     const secrets = /fake-(access|refresh|device)/;
     let exposed = false;
@@ -306,7 +305,6 @@ for (const pairing of ['current', 'accounts', 'older helper', 'older extension']
       }
       if (req.url === '/v1/fleet/poll' && device) return answer({device_status:'active',jobs:[],catalog_changed:false});
       if (req.url === '/api/indexes/reading/sources/main/items' && req.headers.authorization === 'Bearer fake-access') {
-        if (reject) { rejected++; return res.writeHead(401).end('fake-access'); }
         let body = '';
         req.on('data',chunk=>body+=chunk).on('end',()=>{
           if (JSON.parse(body).items?.length === 1) saves++;
@@ -349,43 +347,31 @@ for (const pairing of ['current', 'accounts', 'older helper', 'older extension']
           '--browser-instance',fx.target.browser_instance_id,'--snapshot','none','--tab-ref',ref],{timeoutMs:110000}));
         expect(result).toMatchObject({status:'succeeded',output:{marker:fixtureText}});
       }
-      if (!mixed) await expect(dashboard.locator('main')).toContainText('Take workflows');
+      if (!mixed) await expect(dashboard.locator('main')).toContainText('Sign in to RZN');
       const browser_instance_id = fx.target.browser_instance_id;
       const call = (method:string, params:object={}) => dashboard.evaluate(({method,params,browser_instance_id}) =>
         chrome.runtime.sendMessage({cmd:'fleet_account',method,params:{...params,browser_instance_id}}),
         {method,params,browser_instance_id});
+      // The old list is copied at the next answer from the app, once the mark is gone.
+      const copiesSites = async () => {
+        if (pairing === 'older extension') return;
+        await fx.worker.evaluate(() => chrome.storage.local.remove('saved_sites'));
+        await expect.poll(()=>fx.worker.evaluate(async()=>(await chrome.storage.local.get('saved_sites')).saved_sites?.sites),{timeout:75000}).toEqual(['127.0.0.1']);
+      };
       if (mixed) {
         const signed = await call('account.sign_in',{server_url:server,code:'fixture',code_verifier:'fixture',redirect_uri:server});
         expect(signed.success).toBe(true);
         const configured = await dashboard.evaluate(()=>chrome.runtime.sendMessage({cmd:'supervisor_rpc',
-          payload:{method:'settings.set',params:{patch:{capture_sites:['127.0.0.1'],capture_index:'reading',capture_source:'main'}}}}));
+          payload:{method:'settings.set',params:{patch:{capture_sites:['127.0.0.1']}}}}));
         expect(configured.result.capture_sites).toEqual(['127.0.0.1']);
         await dashboard.reload();
         await expect(dashboard.locator('main')).toContainText(account.user_email);
-        if (pairing === 'older helper') await fx.worker.evaluate(() => {
-          const debug = console.debug;
-          console.debug = (...args) => {
-            if (args[0] === '[Capture] Skipped: desktop helper lacks extension account support') {
-              (globalThis as any).captureSkipped = true;
-              console.debug = debug;
-            }
-            debug(...args);
-          };
-        });
-        const id = await openTab(server+'/article');
-        const marker = path.join(fx.dir,'audit.capture');
-        if (pairing === 'older extension') {
-          expect((await cli('fleet','status')).notice).toContain('Update the RZN extension');
-          await expect.poll(()=>fs.stat(marker).then(()=>true,()=>false)).toBe(true);
-          const params = {url:server+'/article',tab_ref:`rzn://browser/${browser_instance_id}/tab/${id}`};
-          expect(await cli('supervisor','call','capture.page','--app-base',fx.appBase,'--params',JSON.stringify(params)))
-            .toMatchObject({read:false,reason:'Update the RZN extension to save pages'});
-        } else {
-          await expect(dashboard.locator('main')).toContainText('Update the desktop helper');
-          await expect.poll(()=>fx.worker.evaluate(() => !!(globalThis as any).captureSkipped),{timeout:12000}).toBe(true);
-          await expect(fs.stat(marker)).rejects.toMatchObject({code:'ENOENT'});
-        }
-        await cli('supervisor','call','capture.flush','--app-base',fx.appBase);
+        await copiesSites();
+        // The extension saves the page itself; an older helper is never asked to save it as well.
+        await openTab(server+'/article');
+        if (pairing === 'older extension') expect((await cli('fleet','status')).notice).toContain('Update the RZN extension');
+        else await expect(dashboard.locator('main')).toContainText('Update the desktop helper');
+        await dashboard.waitForTimeout(3000);
         expect(saves).toBe(0);
         return;
       }
@@ -480,7 +466,7 @@ for (const pairing of ['current', 'accounts', 'older helper', 'older extension']
       await cli('fleet','status');
       for (const file of legacy) expect(await fs.readFile(file,'utf8')).toBe('unrelated operator data');
       const settings = await dashboard.evaluate(()=>chrome.runtime.sendMessage({cmd:'supervisor_rpc',
-        payload:{method:'settings.set',params:{patch:{capture_sites:['127.0.0.1'],capture_index:'reading',capture_source:'main'}}}}));
+        payload:{method:'settings.set',params:{patch:{capture_sites:['127.0.0.1']}}}}));
       expect(settings.result?.capture_sites).toEqual(['127.0.0.1']);
       const proposal = {owner:{server_url:server,browser_instance_id,device_id:account.device_id},
         candidate:{workflow_id:revision.id,manifest:revision,reason:'fixture'}};
@@ -489,33 +475,16 @@ for (const pairing of ['current', 'accounts', 'older helper', 'older extension']
       expect(proposals).toBe(1);
       await dashboard.reload();
       await expect(dashboard.locator('main')).toContainText(account.user_email);
-      await expect(dashboard.getByRole('button',{name:'Take workflows',exact:true})).toBeVisible();
-      const id = await openTab(server+'/article');
-      expect(id).toBeDefined();
-      await expect.poll(async()=>{
-        await cli('supervisor','call','capture.flush','--app-base',fx.appBase);
-        return saves;
-      },{timeout:75000}).toBe(1);
+      await expect(dashboard.getByRole('button',{name:'Allow',exact:true})).toBeVisible();
+      await copiesSites();
+      await openTab(server+'/article');
       expect(trades).toBe(1);
-      reject = true;
-      await openTab(server+'/article2');
-      const flush = () => cli('supervisor','call','capture.flush','--app-base',fx.appBase);
-      await expect.poll(async()=>{ await flush(); return rejected; },{timeout:45000}).toBeGreaterThanOrEqual(2);
       expect((await call('account.sign_out')).success).toBe(true);
       expect((await cli('fleet','status')).enrolled).toBe(false);
-      reject = false;
       expect((await call('account.sign_in',login)).success).toBe(true);
-      await flush();
-      expect(saves).toBe(1);
+      expect(saves).toBe(0);
       expect((await propose()).code).not.toBe(0);
       expect(proposals).toBe(1);
-      const log = await fs.readFile(path.join(fx.appBase,'capture/activity.jsonl'),'utf8');
-      expect(log).toContain('batch_held');
-      expect(log).toContain('browser enrollment ended');
-      const loss = await fx.context.newPage();
-      await loss.goto(fx.extensionOrigin+'popup.html');
-      await expect(loss.getByRole('alert')).toContainText('Saves lost since the helper started: 1');
-      expect(secrets.test(log)).toBe(false);
       expect(exposed).toBe(false);
       await fx.assertPrivate();
     } finally {

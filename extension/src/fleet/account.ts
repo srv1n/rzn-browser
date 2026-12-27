@@ -450,6 +450,7 @@ export function createFleetAccount(overrides: Partial<AccountDeps> = {}) {
           body = JSON.stringify(input.candidate);
           if (!body) return {status: 400};
           break;
+        // Only an older helper still sends this: pages it read before the extension saved them itself.
         case 'capture':
           if (!Array.isArray(input.items)) return {status: 400};
           path = '/api/indexes/' + segment(input.index) + '/sources/' + segment(input.source) + '/items';
@@ -495,8 +496,47 @@ export function createFleetAccount(overrides: Partial<AccountDeps> = {}) {
     } catch { return {status: 0}; }
   }
 
+  /**
+   * One call of the server as this person, for saved pages (`saved/library.ts`). The token stays here.
+   * Refused locally (401) when someone else, or nobody, is signed in. A 401 answer renews the token and
+   * asks once more. `status` 0: no connection; 408: no answer in time.
+   */
+  async function personRequest(person: { server_url: string; user_id: string }, method: 'GET' | 'POST', path: string, body?: unknown): Promise<{ status: number; data?: any }> {
+    const signal = generation.signal;
+    const token = (rejected?: string) => serial(async () => {
+      const stored = await read();
+      if (stored?.user_id !== person.user_id || stored.server_url !== person.server_url) throw new AccountError('not signed in', 401);
+      const { token } = await (rejected && stored.access_token === rejected ? refresh() : userAccessToken());
+      return { token, secrets: [token, stored.refresh_token, stored.access_token] };
+    });
+    const send = async ({ token, secrets }: { token: string; secrets: (string | undefined)[] }) => {
+      const late = AbortSignal.timeout(60_000);
+      try {
+        const response = await d.fetch(person.server_url + path, {
+          method, credentials: 'omit', redirect: 'error', signal: AbortSignal.any([signal, late]),
+          headers: { authorization: `Bearer ${token}`, ...(body !== undefined && { 'content-type': 'application/json' }) },
+          ...(body !== undefined && { body: JSON.stringify(body) }),
+        });
+        const text = await response.text();
+        if (secrets.some(secret => secret && text.includes(secret))) return { status: 502 };
+        let data: unknown;
+        try { data = JSON.parse(text); } catch { /* the status says enough */ }
+        return { status: response.status, data };
+      } catch { return { status: signal.aborted ? 401 : late.aborted ? 408 : 0 }; }
+    };
+    try {
+      const first = await token();
+      const answer = await send(first);
+      return answer.status === 401 && !signal.aborted ? await send(await token(first.token)) : answer;
+    } catch (error) {
+      // No answer from the sign-in server is no connection; a refusal, or a sign-out meanwhile, is no sign-in.
+      const stored = await read();
+      return { status: signal.aborted || !stored?.refresh_token || (error as AccountError)?.status !== undefined ? 401 : 0 };
+    }
+  }
+
   const access = () => serial(userAccessToken);
-  return { helperRequest, signIn, enroll, refresh: access, signOut, getDeviceToken, forgetDevice, state: stateNow, userAccessToken: access, handleMessage };
+  return { helperRequest, personRequest, signIn, enroll, refresh: access, signOut, getDeviceToken, forgetDevice, state: stateNow, userAccessToken: access, handleMessage };
 }
 
 let instance: ReturnType<typeof createFleetAccount> | null = null;
@@ -510,6 +550,8 @@ export const getDeviceToken = () => shared().getDeviceToken();
 export const forgetDevice = (id: string, origin: string) => shared().forgetDevice(id, origin);
 export const state = () => shared().state();
 export const handleFleetAccountMessage = (message: any, sender: RuntimeSenderIdentity) => shared().handleMessage(message, sender);
+
+export const personRequest = (...args: Parameters<ReturnType<typeof createFleetAccount>['personRequest']>) => shared().personRequest(...args);
 
 export const helperRequest = async (input: unknown) => {
   await restrictFixtureStorage();

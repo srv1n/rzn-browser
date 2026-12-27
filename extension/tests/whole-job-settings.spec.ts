@@ -65,7 +65,7 @@ test('production Account page keeps local and cloud choices independent', async 
 
     await expect(ui.page.getByRole('button', { name: 'Sign in to RZN' })).toBeVisible();
     await expect(ui.local).toBeChecked();
-    await expect(ui.page.getByRole('button', { name: 'Take workflows', exact: true })).toHaveCount(0);
+    await expect(ui.page.getByRole('button', { name: 'Allow', exact: true })).toHaveCount(0);
     await capture('account-signed-out');
 
     // Seed only the enrollment created after sign-in. Source flags still start at their defaults.
@@ -78,10 +78,10 @@ test('production Account page keeps local and cloud choices independent', async 
       } });
     }, serverUrl);
     await ui.page.reload();
-    const take = () => ui.page.getByRole('button', { name: 'Take workflows', exact: true });
-    const stop = () => ui.page.getByRole('button', { name: 'Stop taking workflows', exact: true });
+    const take = () => ui.page.getByRole('button', { name: 'Allow', exact: true });
+    const stop = () => ui.page.getByRole('button', { name: 'Stop allowing', exact: true });
     await expect(take()).toBeVisible();
-    await expect(ui.cloudState).toHaveText('Cloud workflows are off');
+    await expect(ui.cloudState).toHaveText('RZN may not do tasks in this browser');
     await expect(ui.local).toBeChecked();
     await checkIn(ui.worker, 'signed in, cloud off', 0, true);
     await capture('account-cloud-off');
@@ -91,7 +91,7 @@ test('production Account page keeps local and cloud choices independent', async 
     await checkIn(ui.worker, 'both off', 0, false);
     await expect(ui.local).toBeEnabled();
     await take().click();
-    await expect(ui.cloudState).toHaveText('Taking cloud workflows');
+    await expect(ui.cloudState).toHaveText('RZN may do tasks in this browser');
     await expect(ui.local).not.toBeChecked();
     await checkIn(ui.worker, 'cloud on, local off', 1, false);
     await capture('account-taking-workflows');
@@ -108,7 +108,7 @@ test('production Account page keeps local and cloud choices independent', async 
     await expect(ui.local).not.toBeChecked();
     await checkIn(ui.worker, 'cloud turned off, local still off', 0, false);
     await ui.local.check();
-    await expect(ui.cloudState).toHaveText('Cloud workflows are off');
+    await expect(ui.cloudState).toHaveText('RZN may not do tasks in this browser');
     await checkIn(ui.worker, 'local on, cloud still off', 0, true);
     expect(await ui.worker.evaluate(name => chrome.alarms.get(name), CHECK_IN_ALARM)).toMatchObject({ name: CHECK_IN_ALARM });
 

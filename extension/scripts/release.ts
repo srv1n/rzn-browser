@@ -136,6 +136,8 @@ export const RELEASE_SOURCE_PATHS = [
   'extension', 'crates/rzn_runner', ':(glob)workflows/*/policies/*.json',
   'workflows/linkedin/linkedin_open.json', 'workflows/linkedin/linkedin_posts.json', 'workflows/linkedin/linkedin_whoami.json',
   'workflows/reddit/reddit-whoami.json', 'workflows/x/x_whoami.json',
+  // The readers that save an open page.
+  'workflows/web/web_page.json', 'workflows/x/x_open.json', 'workflows/reddit/reddit-thread.json',
 ];
 
 /** Changed or untracked (not ignored) files under the release source paths, from `git status --porcelain`. */

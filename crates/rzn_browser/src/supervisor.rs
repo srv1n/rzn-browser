@@ -41,9 +41,6 @@ mod job_artifacts;
 mod jobs;
 pub(crate) use jobs::{job_version_error, WHOLE_JOBS_VERSION};
 
-#[path = "supervisor_capture.rs"]
-mod capture;
-
 pub(crate) const RZN_LOCAL_PROTOCOL: &str = "rzn.local";
 const SUPERVISOR_LOCK_FILENAME: &str = "rzn-supervisor.lock";
 pub(crate) const SUPERVISOR_OWNER_LOCK_FILENAME: &str = "rzn-supervisor-owner.lock";
@@ -208,7 +205,6 @@ pub(crate) struct SupervisorState {
     run_store: RunStore,
     pub(crate) control: SupervisorControl,
     settings: SettingsStore,
-    capture: capture::Capture,
     token: OnceLock<String>,
     shutdown: AtomicBool,
 }
@@ -1535,7 +1531,6 @@ impl SupervisorState {
         let run_store = RunStore::open(&paths.app_base).expect("create supervisor run store");
         let control = SupervisorControl::open(&paths.app_base);
         let settings = SettingsStore::open(paths.app_base.clone());
-        let capture = capture::Capture::open(&paths.app_base, settings.clone());
         let supervisor_boot_id = format!("supervisor-{}", Uuid::new_v4());
         Self {
             config,
@@ -1553,7 +1548,6 @@ impl SupervisorState {
             run_store,
             control,
             settings,
-            capture,
             token: OnceLock::new(),
             shutdown: AtomicBool::new(false),
         }
@@ -2111,8 +2105,6 @@ impl SupervisorState {
                 )
                 .await
             }
-            "capture.page" => capture::page(self, params).await,
-            "capture.flush" => capture::flush(self).await,
             "native_host.rpc" => {
                 let inner = params
                     .get("method")
@@ -2355,7 +2347,6 @@ impl SupervisorState {
                     self.has_extension_connection().await,
                     crate::supervisor_fleet::fleet_status_rpc(&json!({})),
                 )?;
-                snapshot["lost_saves"] = json!(self.capture.lost());
                 self.add_job_snapshot(&mut snapshot).await;
                 Ok(snapshot)
             }
@@ -2381,7 +2372,7 @@ impl SupervisorState {
                 &self.run_store,
                 &self.control.logs,
             ),
-            "settings.get" => Ok(serde_json::to_value(self.settings.get())?),
+            "settings.get" => Ok(serde_json::to_value(self.settings.read()?)?),
             "settings.set" => {
                 let patch = params.get("patch").cloned().unwrap_or(params);
                 Ok(serde_json::to_value(self.settings.patch(patch)?)?)
@@ -4874,7 +4865,6 @@ fn native_host_rpc_allowed(method: &str) -> bool {
             | "diagnostics.export"
             | "settings.get"
             | "settings.set"
-            | "capture.page"
     )
 }
 pub(crate) fn run_result_for_tool(tool_name: &str, response: &Value) -> Value {
@@ -5912,6 +5902,17 @@ pub(crate) fn process_is_live(pid: u32) -> bool {
     pid != 0
 }
 
+/// Drops the runs that are past what the person keeps; none while that can't be read.
+fn drop_old_runs(state: &SupervisorState) {
+    if let Ok(keep) = state.settings.read() {
+        let _ = state.run_store.gc(crate::run_store::GcPolicy {
+            max_count: keep.run_retention_count,
+            max_age_days: keep.run_retention_days,
+            now_ms: chrono::Utc::now().timestamp_millis(),
+        });
+    }
+}
+
 pub(crate) async fn serve(config: SupervisorConfig) -> Result<SupervisorServeReport> {
     // A losing concurrent launch must not mutate the owner's state.
     let paths = SupervisorPaths::for_config(&config);
@@ -6020,12 +6021,7 @@ pub(crate) async fn serve(config: SupervisorConfig) -> Result<SupervisorServeRep
             }
         });
     }
-    let retention = state.settings.get();
-    let _ = state.run_store.gc(crate::run_store::GcPolicy {
-        max_count: retention.run_retention_count,
-        max_age_days: retention.run_retention_days,
-        now_ms: chrono::Utc::now().timestamp_millis(),
-    });
+    drop_old_runs(&state);
     if let Err(error) = state.control.refresh_snapshot_cache(&state.run_store) {
         log::warn!("failed to refresh run snapshot cache at startup: {error:#}");
     }
@@ -6034,12 +6030,7 @@ pub(crate) async fn serve(config: SupervisorConfig) -> Result<SupervisorServeRep
         tokio::spawn(async move {
             loop {
                 tokio::time::sleep(Duration::from_secs(24 * 60 * 60)).await;
-                let retention = state.settings.get();
-                let _ = state.run_store.gc(crate::run_store::GcPolicy {
-                    max_count: retention.run_retention_count,
-                    max_age_days: retention.run_retention_days,
-                    now_ms: chrono::Utc::now().timestamp_millis(),
-                });
+                drop_old_runs(&state);
                 let _ = state.control.refresh_snapshot_cache(&state.run_store);
             }
         });
@@ -7898,7 +7889,7 @@ mod tests {
         }
 
         #[tokio::test]
-        async fn dashboard_and_capture_use_whole_jobs_dashboard() {
+        async fn dashboard_uses_whole_jobs() {
             let state = Arc::new(state());
             let mut chrome = connect(&state, "chrome").await;
             let dir = state.paths.app_base.join("workflow_cache/example/read");

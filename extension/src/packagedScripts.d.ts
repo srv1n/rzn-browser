@@ -11,4 +11,6 @@ declare module 'virtual:rzn-packaged-scripts' {
   }
   /** By the sha256 of the workflow script's text. Built by `packagedScriptsBuild.ts`. */
   export const packagedScripts: Readonly<Record<string, { origin: string; uses: PackagedUse[]; run: PackagedScript }>>;
+  /** The readers of an open page, by workflow id: the manifest as it runs in place, and its scripts by step. */
+  export const saveReaders: Readonly<Record<string, { manifest: any; scripts: Readonly<Record<string, PackagedScript>> }>>;
 }

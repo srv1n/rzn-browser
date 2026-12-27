@@ -711,7 +711,7 @@ fn handles_are_canonical() {
     }
 }
 
-// A handle the old helper read is never refreshed now, so it must not hold a capture back.
+// A handle the old helper read is never refreshed now, so it is not one the browser holds.
 #[test]
 fn only_typed_accounts_count() {
     let dir = temp_dir("accounts");

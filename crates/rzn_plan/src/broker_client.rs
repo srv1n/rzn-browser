@@ -31,134 +31,6 @@ const TASK_ID_PING: &str = "ping";
 const GET_HTML_STEP_ID: &str = "get_html";
 const GET_HTML_STEP_NAME: &str = "Get page HTML";
 
-#[cfg(test)]
-mod tests {
-    use super::{SupervisorEndpointClient, SupervisorEndpointSpec};
-    use interprocess::local_socket::{
-        traits::tokio::Listener as _, GenericFilePath, ListenerOptions, ToFsName,
-    };
-    use rzn_core::framing::write_frame;
-    use serde_json::{json, Value};
-    use tokio::io::AsyncWriteExt;
-
-    // Builds a listener at a /tmp filesystem path, so it is a Unix domain socket test.
-    // Windows reaches the supervisor over a named pipe and needs its own harness.
-    #[cfg(unix)]
-    #[tokio::test]
-    async fn supervisor_endpoint_client_reconnects_after_bad_frame_read() {
-        let root = std::path::PathBuf::from(format!("/tmp/rzp-{}", uuid::Uuid::new_v4().simple()));
-        std::fs::create_dir_all(&root).expect("test root");
-        let socket = root.join("rzn-supervisor.sock");
-        let token_path = root.join("rzn-supervisor-token");
-        std::fs::write(&token_path, "test-token").expect("token");
-        let _ = std::fs::remove_file(&socket);
-
-        let name = socket
-            .to_string_lossy()
-            .to_string()
-            .to_fs_name::<GenericFilePath>()
-            .expect("socket path");
-        let listener = ListenerOptions::new()
-            .name(name)
-            .create_tokio()
-            .expect("listener");
-        let endpoint = SupervisorEndpointSpec {
-            socket: socket.to_string_lossy().to_string(),
-            token_path: token_path.to_string_lossy().to_string(),
-        };
-
-        let server = tokio::spawn(async move {
-            for index in 0..2 {
-                let mut stream = listener.accept().await.expect("accept");
-                let _handshake = rzn_core::framing::read_required_frame(&mut stream)
-                    .await
-                    .expect("handshake frame");
-                write_frame(
-                    &mut stream,
-                    &serde_json::to_vec(&json!({ "ok": true })).unwrap(),
-                )
-                .await
-                .expect("handshake response");
-
-                let request = rzn_core::framing::read_required_frame(&mut stream)
-                    .await
-                    .expect("request frame");
-                let request: Value = serde_json::from_slice(&request).expect("request json");
-                if index == 0 {
-                    stream
-                        .write_all(&0u32.to_le_bytes())
-                        .await
-                        .expect("bad frame header");
-                    stream.flush().await.expect("flush bad frame");
-                    continue;
-                }
-
-                let response = json!({
-                    "jsonrpc": "2.0",
-                    "id": request.get("id").cloned().unwrap_or(Value::Null),
-                    "result": { "ready": true }
-                });
-                write_frame(&mut stream, &serde_json::to_vec(&response).unwrap())
-                    .await
-                    .expect("response frame");
-            }
-        });
-
-        let mut client = SupervisorEndpointClient::connect(&endpoint)
-            .await
-            .expect("connect client");
-        let error = client
-            .call_tool("runtime.status", json!({}))
-            .await
-            .expect_err("bad frame should reset connection");
-        assert!(error.to_string().contains("connection reset"));
-
-        let response = client
-            .call_tool("runtime.status", json!({}))
-            .await
-            .expect("second call uses reconnected stream");
-        assert_eq!(response.get("ready"), Some(&json!(true)));
-
-        server.await.expect("server task");
-        let _ = std::fs::remove_dir_all(root);
-    }
-
-    #[test]
-    fn static_command_context_is_threaded_into_payload_and_data() {
-        let mut value = serde_json::json!({
-            "cmd": "observe",
-            "payload": {},
-            "use_current_tab": true
-        });
-
-        super::inject_static_command_context(&mut value, "session-1", Some(42));
-
-        assert_eq!(
-            value.pointer("/payload/session_id"),
-            Some(&serde_json::json!("session-1"))
-        );
-        assert_eq!(
-            value.pointer("/payload/current_tab_id"),
-            Some(&serde_json::json!(42))
-        );
-        assert_eq!(
-            value.pointer("/payload/use_current_tab"),
-            Some(&serde_json::json!(true))
-        );
-        assert_eq!(
-            value.pointer("/data/session_id"),
-            Some(&serde_json::json!("session-1"))
-        );
-        assert_eq!(
-            value.pointer("/data/current_tab_id"),
-            Some(&serde_json::json!(42))
-        );
-        assert_eq!(
-            value.pointer("/data/use_current_tab"),
-            Some(&serde_json::json!(true))
-        );
-    }
-}
 /// Element representation from the extension's DOM snapshot
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ElementStub {
@@ -2420,5 +2292,134 @@ impl BrokerClient {
     pub fn clear_resolved_cache(&mut self) {
         self.resolved_elements.clear();
         debug!("Cleared resolved element cache");
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{SupervisorEndpointClient, SupervisorEndpointSpec};
+    use interprocess::local_socket::{
+        traits::tokio::Listener as _, GenericFilePath, ListenerOptions, ToFsName,
+    };
+    use rzn_core::framing::write_frame;
+    use serde_json::{json, Value};
+    use tokio::io::AsyncWriteExt;
+
+    // Builds a listener at a /tmp filesystem path, so it is a Unix domain socket test.
+    // Windows reaches the supervisor over a named pipe and needs its own harness.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn supervisor_endpoint_client_reconnects_after_bad_frame_read() {
+        let root = std::path::PathBuf::from(format!("/tmp/rzp-{}", uuid::Uuid::new_v4().simple()));
+        std::fs::create_dir_all(&root).expect("test root");
+        let socket = root.join("rzn-supervisor.sock");
+        let token_path = root.join("rzn-supervisor-token");
+        std::fs::write(&token_path, "test-token").expect("token");
+        let _ = std::fs::remove_file(&socket);
+
+        let name = socket
+            .to_string_lossy()
+            .to_string()
+            .to_fs_name::<GenericFilePath>()
+            .expect("socket path");
+        let listener = ListenerOptions::new()
+            .name(name)
+            .create_tokio()
+            .expect("listener");
+        let endpoint = SupervisorEndpointSpec {
+            socket: socket.to_string_lossy().to_string(),
+            token_path: token_path.to_string_lossy().to_string(),
+        };
+
+        let server = tokio::spawn(async move {
+            for index in 0..2 {
+                let mut stream = listener.accept().await.expect("accept");
+                let _handshake = rzn_core::framing::read_required_frame(&mut stream)
+                    .await
+                    .expect("handshake frame");
+                write_frame(
+                    &mut stream,
+                    &serde_json::to_vec(&json!({ "ok": true })).unwrap(),
+                )
+                .await
+                .expect("handshake response");
+
+                let request = rzn_core::framing::read_required_frame(&mut stream)
+                    .await
+                    .expect("request frame");
+                let request: Value = serde_json::from_slice(&request).expect("request json");
+                if index == 0 {
+                    stream
+                        .write_all(&0u32.to_le_bytes())
+                        .await
+                        .expect("bad frame header");
+                    stream.flush().await.expect("flush bad frame");
+                    continue;
+                }
+
+                let response = json!({
+                    "jsonrpc": "2.0",
+                    "id": request.get("id").cloned().unwrap_or(Value::Null),
+                    "result": { "ready": true }
+                });
+                write_frame(&mut stream, &serde_json::to_vec(&response).unwrap())
+                    .await
+                    .expect("response frame");
+            }
+        });
+
+        let mut client = SupervisorEndpointClient::connect(&endpoint)
+            .await
+            .expect("connect client");
+        let error = client
+            .call_tool("runtime.status", json!({}))
+            .await
+            .expect_err("bad frame should reset connection");
+        assert!(error.to_string().contains("connection reset"));
+
+        let response = client
+            .call_tool("runtime.status", json!({}))
+            .await
+            .expect("second call uses reconnected stream");
+        assert_eq!(response.get("ready"), Some(&json!(true)));
+
+        server.await.expect("server task");
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn static_command_context_is_threaded_into_payload_and_data() {
+        let mut value = serde_json::json!({
+            "cmd": "observe",
+            "payload": {},
+            "use_current_tab": true
+        });
+
+        super::inject_static_command_context(&mut value, "session-1", Some(42));
+
+        assert_eq!(
+            value.pointer("/payload/session_id"),
+            Some(&serde_json::json!("session-1"))
+        );
+        assert_eq!(
+            value.pointer("/payload/current_tab_id"),
+            Some(&serde_json::json!(42))
+        );
+        assert_eq!(
+            value.pointer("/payload/use_current_tab"),
+            Some(&serde_json::json!(true))
+        );
+        assert_eq!(
+            value.pointer("/data/session_id"),
+            Some(&serde_json::json!("session-1"))
+        );
+        assert_eq!(
+            value.pointer("/data/current_tab_id"),
+            Some(&serde_json::json!(42))
+        );
+        assert_eq!(
+            value.pointer("/data/use_current_tab"),
+            Some(&serde_json::json!(true))
+        );
     }
 }

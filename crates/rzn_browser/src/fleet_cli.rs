@@ -282,7 +282,7 @@ fn operator_configured() -> bool {
 }
 
 pub(crate) fn unenroll_from_rpc() -> Result<Value> {
-    anyhow::bail!("Open Account in the RZN extension and choose Stop taking workflows or Sign out.")
+    anyhow::bail!("Open Account in the RZN extension and choose Stop allowing or Sign out.")
 }
 
 // ---------------------------------------------------------------------------
@@ -401,7 +401,7 @@ const NO_HELPER_NOTE: &str = "the helper is not running, so this command can't s
     The extension's Account page says whether its browser takes jobs";
 const OLD_EXTENSION: &str =
     "This browser takes no jobs: its RZN extension is signed out or out of \
-    date. Update the extension, sign in on its Account page and press Take workflows.";
+    date. Update the extension, sign in on its Account page and press Allow.";
 
 /// What each connected browser's extension says (`browser.targets`; `None`: no helper answered).
 fn jobs_report(targets: Option<&Value>) -> JobsReport {
@@ -1177,7 +1177,7 @@ mod tests {
     fn fleet_status_says_why_a_browser_takes_no_jobs() {
         let report = jobs_report(Some(&json!({ "targets": [
             { "browser_instance_id": "new", "browser": "chrome", "claims_fleet_jobs": true,
-              "fleet_jobs": { "taking": false, "message": "Press Take workflows.\u{1b}[2J" } },
+              "fleet_jobs": { "taking": false, "message": "Press Allow.\u{1b}[2J" } },
             { "browser_instance_id": "taking", "browser": "edge", "claims_fleet_jobs": true,
               "fleet_jobs": { "taking": true, "message": "This browser takes jobs." } },
             { "browser_instance_id": "old", "browser": "chrome", "claims_fleet_jobs": false },
@@ -1191,7 +1191,7 @@ mod tests {
         assert_eq!(
             said,
             vec![
-                (false, "Press Take workflows.[2J"),
+                (false, "Press Allow.[2J"),
                 (true, "This browser takes jobs."),
                 (false, OLD_EXTENSION),
                 (true, "This browser takes jobs."),
@@ -1235,7 +1235,7 @@ mod tests {
     #[test]
     fn disable_directs_active_browsers_to_account() {
         let message = unenroll_from_rpc().unwrap_err().to_string();
-        assert!(message.contains("Stop taking workflows") && message.contains("Sign out"));
+        assert!(message.contains("Stop allowing") && message.contains("Sign out"));
     }
 
     // A1/A4: only loopback URLs can use HTTP.

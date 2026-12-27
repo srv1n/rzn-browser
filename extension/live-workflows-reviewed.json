@@ -1,11 +1,11 @@
 [
   {
-    "script_sha256": "50e506557bd01b59c3ce2a684dfeb91c0210d2ba7d2c9788ac4e6d2a7cd656ae",
+    "script_sha256": "34da94df8a0967ddda31963d540040b2745cd1c4ebdaa1ab3a866a1de935d9a8",
     "used_by": [
       "linkedin/open s4"
     ],
-    "does": "Reads one post page: text, author, counts and media, from the page and its React data. Clicks \"... more\" inside post cards to unfold cut text; nothing else, and nothing when read in place.",
-    "by": "agent:builder, 2026-12-26"
+    "does": "Reads one post page: text, author, counts and media, from the page and its React data. Clicks \"... more\" inside post cards to unfold cut text; nothing else, and nothing when read in place. In place it refuses when the asked post is not on the page.",
+    "by": "agent:builder, 2026-12-27"
   },
   {
     "script_sha256": "fa007fb1a505a1befb05bbeee4cba21a3648b32fd5f2cdde6e0d34702cf8d6a6",

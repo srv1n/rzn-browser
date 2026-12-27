@@ -1,117 +1,151 @@
 import { describe, expect, it, vi } from 'vitest';
-import { bindPopupActions, popupHtml, problemHtml, type PopupState, type Snapshot } from './popupView';
+import { bindPopupActions, popupHtml, problemHtml } from './popupView';
+import { pageStatus } from './savedPages';
+import { popupFixtures as at, snapshot } from './popupFixtures';
 import { SupervisorApplicationError, SupervisorUnreachable } from './rpc';
 
-const snapshot: Snapshot = { supervisor_version: '1', native_host_connected: true, extension_connected: true, paused: false, now_running: null, fleet: null, recent_runs: [], flagged_workflows: 0 };
-const signedIn = { signed_in: true, user_email: 'me@example.com', server_url: 'https://app.rzn.ai', fleet: { state: 'polling' } };
-const state = (over: Partial<PopupState> = {}): PopupState => ({ snapshot, account: signedIn, settings: { capture_sites: [], capture_index: 'my-index' }, site: 'example.com', ...over });
+/** Words nobody should need to know. */
+export const HARD_WORDS = /\b(index|source|helper|capture|sync|device|workflows?|fleet|automation|supervisor|jobs?|worker|tenant)\b/i;
+const words = (html: string) => html.replace(/<[^>]*>/g, ' ').replace(/\s+/g, ' ');
 
 class ElementStub {
-  listeners: Record<string, (event: any) => unknown> = {}; checked = false; disabled = false; textContent = ''; dataset: Record<string, string> = {};
+  listeners: Record<string, (event: any) => unknown> = {}; checked = false; disabled = false; hidden = false; textContent = ''; dataset: Record<string, string> = {};
   addEventListener(type: string, fn: (event: any) => unknown) { this.listeners[type] = fn; }
 }
 const rootWith = (map: Record<string, ElementStub>, all: ElementStub[] = []) => ({ querySelector: (s: string) => map[s] ?? null, querySelectorAll: () => all }) as unknown as ParentNode;
+const hooks = (over: Record<string, unknown> = {}) => ({ savePage: vi.fn(), refresh: vi.fn(), call: vi.fn().mockResolvedValue({}), own: vi.fn().mockResolvedValue({}), saved: vi.fn().mockResolvedValue({}), ...over }) as any;
 
 describe('popup states', () => {
-  it('signed out: one friendly sign-in action, no site switch', () => {
-    const html = popupHtml(state({ account: { signed_in: false } }));
-    expect(html).toContain('dashboard.html#account?signin=1'); expect(html).toContain('Sign in to RZN'); expect(html).not.toContain('capture-switch');
+  it.each(Object.keys(at))('%s: only everyday words, one main button at most', name => {
+    const html = popupHtml(at[name]);
+    expect(words(html)).not.toMatch(HARD_WORDS);
+    expect((html.match(/class="[^"]*\bprimary\b/g) ?? []).length).toBeLessThanOrEqual(1);
+    expect((html.match(/class="notice"/g) ?? []).length).toBeLessThanOrEqual(1);
   });
 
-  it('signed in: who, this site switch, where pages go, one primary action', () => {
-    const off = popupHtml(state());
-    expect(off).toContain('me@example.com'); expect(off).toContain('example.com'); expect(off).toContain('role="switch"');
-    expect(off).not.toMatch(/id="capture-switch"[^>]*checked/); expect(off).toContain('Nothing from this site leaves your browser');
-    expect(off.match(/class="button primary/g)).toHaveLength(1); expect(off).toContain('href="https://app.rzn.ai"');
-    const on = popupHtml(state({ settings: { capture_sites: ['example.com'], capture_index: 'my-index' } }));
-    expect(on).toMatch(/id="capture-switch"[^>]*checked/); expect(on).toContain('<b>my-index</b>');
-    const parent = popupHtml(state({ site: 'news.example.com', settings: { capture_sites: ['example.com'] } }));
-    expect(parent).toContain('via example.com'); expect(parent).toContain('Choose where pages go');
+  it.each([
+    ['ready', 'Save this page'], ['saving', 'Saving…'], ['saved', 'Saved'], ['not-saved', 'Try again'], ['offline', 'Will be saved when you’re back online'],
+  ])('%s: the big button says "%s"', (name, said) => {
+    expect(popupHtml(at[name])).toMatch(new RegExp(`id="save-page"[^>]*>.*?<span>${said}</span></button>`));
   });
 
-  it('says whether this browser is connected from the extension, not from the helper\'s device', () => {
-    const old = popupHtml(state({account:{...signedIn,helper_access:'update'}}));
-    expect(old).toContain('Update the desktop helper');
-    expect(old).not.toContain('capture-switch');
-    const alone = popupHtml(state({snapshot:null}));
-    expect(alone).toContain('me@example.com');
-    expect(alone).not.toContain('capture-switch');
-    expect(popupHtml(state({account:{...signedIn,fleet:{state:'stopped_dormant'}}}))).toContain('Inactive');
+  it('a failed save says so in one sentence tied to the button, and a screen reader hears it', () => {
+    const html = popupHtml(at['not-saved']);
+    expect(html).toContain('so this page isn’t saved yet.'); expect(html).toContain('aria-describedby="save-failed"');
+    expect(pageStatus(at['not-saved'].open.page)).toContain('isn’t saved yet');
   });
 
-  it('a site waiting for a sign-in shows, and is cleared in the extension', async () => {
-    const view = state({ account: { signed_in: true, fleet: { state: 'online', login_walls: ['linkedin'] } } });
-    expect(popupHtml(view)).toContain('Sign in to LinkedIn');
-    const wall = Object.assign(new ElementStub(), { dataset: { siteCleared: 'linkedin' } });
-    const own: any = vi.fn().mockResolvedValue({});
-    bindPopupActions(rootWith({}, [wall]), view, vi.fn(), vi.fn() as any, own);
-    wall.listeners.click({});
-    expect(own).toHaveBeenCalledWith('account.site_cleared', { system: 'linkedin' });
+  it('a page that waits for the server: says that it is kept and goes by itself', () => {
+    expect(popupHtml(at['not-saved-kept'])).toContain('This page is kept. We’ll save it as soon as we can.');
+    expect(popupHtml(at['not-saved-kept'])).toContain('class="failed kept"'); // not in the colour of an error
   });
 
-  it('never shows automation words', () => {
-    const busy = popupHtml(state({ snapshot: { ...snapshot, now_running: { run_id: 'r', workflow_id: 'x/open' }, fleet: {} }, account: { ...signedIn, fleet: { state: 'catalog_sync' } } }));
-    for (const html of [busy, popupHtml(state({ site: null })), problemHtml(new SupervisorUnreachable('x')), problemHtml(new Error('x'))]) {
-      expect(html).not.toMatch(/fleet|automation|supervisor|workflow|job|worker|tenant/i);
+  it('a full list: one line that says what to do', () => {
+    expect(popupHtml(at['not-saved-limit'])).toContain('Your list is full. Remove some pages to save new ones.');
+    expect(popupHtml(at['not-saved-limit'])).not.toMatch(/<span>Saved</);
+  });
+
+  it('a part of a page: "Saved", with one line under it that a screen reader hears too', () => {
+    const html = popupHtml(at['saved-part']);
+    expect(html).toMatch(/aria-describedby="save-partial"[^>]*>.*?<span>Saved<\/span><\/button><p class="help" id="save-partial">Only part of this page was saved\.<\/p><button id="save-again">/);
+    expect(pageStatus(at['saved-part'].open.page)).toBe('Saved. Only part of this page was saved.');
+    expect(popupHtml(at.saved)).not.toContain('Only the part');
+  });
+
+  it('a page that can\'t be saved has no button and no switch', () => {
+    for (const name of ['cant-be-saved', 'private-window']) {
+      const html = popupHtml(at[name]);
+      expect(html).not.toMatch(/save-page|site-switch/); expect(html).toContain('Find something I saved');
     }
-    expect(busy).toContain('id="stop"');
   });
 
-  it('a page that is not a website says so', () => { expect(popupHtml(state({ site: null }))).toContain("can't be saved"); });
-
-  it('does not expose a retained account after removal', () => {
-    const html = popupHtml(state({account:{...signedIn,signed_in:false,machine_signed_in:true,sources:{cloud:false}}}));
-    expect(html).not.toMatch(/me@example|Signed in as|Take workflows|capture-switch/);
-    expect(html).toContain('Sign in to RZN');
+  it('the switch is off unless turned on, and says what on means', () => {
+    expect(popupHtml(at.ready)).not.toMatch(/id="site-switch"[^>]*checked/); expect(popupHtml(at.ready)).toContain('Saves each page you open on <b>nytimes.com</b>.');
+    expect(popupHtml(at['switch-on'])).toMatch(/id="site-switch"[^>]*checked/); expect(popupHtml(at['switch-on'])).toContain('Pages you open on <b>nytimes.com</b> are saved.');
+    expect(popupHtml(at['switch-on-password-page'])).toContain('it asks for a password');
+    expect(popupHtml(at['switch-on-full'])).toContain('Too many pages are waiting. New ones aren’t saved.');
+    expect(popupHtml(at['switch-on-no-space'])).toContain('Your computer is out of space. New pages aren’t saved.');
+    for (const name of ['not-saved-account', 'switch-on-account']) expect(popupHtml(at[name])).toContain('Your account can’t save pages right now.');
+    expect(popupHtml(at['switch-on-limit'])).toContain('Your list is full. New pages aren’t saved.');
   });
 
-  it('a revoked browser says it was signed out from the app', () => {
-    expect(popupHtml(state({ account: { ...signedIn, fleet: { state: 'stopped_revoked' } } }))).toContain('Signed out from the app');
+  it('Save by topic is shown as coming soon and is not a control', () => {
+    expect(popupHtml(at.ready)).toMatch(/<div class="row soon"><span class="row-text">Save by topic<\/span><span>Coming soon<\/span><\/div>/);
+  });
+
+  it('signed out, or removed in the app: one sign-in button and nothing about the account', () => {
+    for (const name of ['signed-out', 'removed-browser']) {
+      const html = popupHtml(at[name]);
+      expect(html).toContain('dashboard.html#account?signin=1'); expect(html).not.toMatch(/sam@example|save-page|site-switch|take-workflows/);
+    }
+  });
+
+  it('shows one notice, the most urgent first', () => {
+    const all = { ...at.ready, open: { ...at.ready.open, not_saved: 2 }, snapshot: at['notice-stop'].snapshot, account: { ...at.ready.account, sources: { cloud: false }, fleet: { state: 'online', login_walls: ['linkedin'] } } };
+    expect(popupHtml(all)).toContain('id="stop"'); expect(popupHtml(all)).not.toMatch(/take-workflows|LinkedIn/);
+    const wall = popupHtml({ ...all, snapshot: null });
+    expect(wall).toContain('Sign in to LinkedIn'); expect(wall).not.toContain('take-workflows');
+  });
+
+  it('works without the app on this computer', () => {
+    expect(popupHtml({ ...at.ready, snapshot: null, account: { ...at.ready.account, helper_access: 'update' } })).toContain('Save this page');
+  });
+
+  it('escapes what comes from outside', () => {
+    const html = popupHtml({ ...at.ready, icon: 'https://x.test/"><script>', open: { page: { state: 'ready' }, site: { site: '<b>x</b>', on: false } } });
+    expect(html).not.toMatch(/<script>|<b>x/);
   });
 });
 
 describe('popup problems', () => {
-  it('an old helper reads as an update, never as raw RPC or JSON', () => {
+  it('are plain, never raw errors', () => {
     vi.spyOn(console, 'warn').mockImplementation(() => {});
     const raw = 'Supervisor native_host.rpc failed: {"code":-32000,"message":"native-host RPC method not allowed: account.status"}';
-    const html = problemHtml(new SupervisorApplicationError(raw));
-    expect(html).toContain('RZN needs an update'); expect(html).not.toMatch(/rpc|code|\{|account\.status/i);
-    expect(problemHtml(new SupervisorApplicationError('{"code":-1,"message":"boom"}'))).toContain('That didn’t work');
-    expect(problemHtml(new SupervisorUnreachable('gone'))).toContain('RZN isn&#39;t responding');
-    expect(console.warn).toHaveBeenCalled();
+    expect(problemHtml(new SupervisorApplicationError(raw))).toContain('RZN needs an update');
+    for (const error of [new SupervisorApplicationError(raw), new SupervisorUnreachable('gone'), new Error('boom')]) {
+      expect(words(problemHtml(error))).not.toMatch(HARD_WORDS); expect(problemHtml(error)).not.toMatch(/rpc|\{|boom/i);
+      expect(problemHtml(error)).toContain('id="retry"');
+    }
   });
 });
 
 describe('popup actions', () => {
-  it('the switch adds this site, or removes the entry covering it', async () => {
-    const input = new ElementStub(); input.checked = true;
-    const call = vi.fn(async (method: string): Promise<any> => method === 'settings.get' ? { capture_sites: ['lambda.ai'] } : {});
-    const refresh = vi.fn();
-    bindPopupActions(rootWith({ '#capture-switch': input }), state(), refresh, call as any);
-    await input.listeners.change({ target: input });
-    expect(call).toHaveBeenCalledWith('settings.set', { patch: { capture_sites: ['lambda.ai', 'example.com'] } }); expect(refresh).toHaveBeenCalled();
-
-    const off = new ElementStub(); off.checked = false;
-    const call2 = vi.fn(async (method: string): Promise<any> => method === 'settings.get' ? { capture_sites: ['example.com', 'lambda.ai'] } : {});
-    bindPopupActions(rootWith({ '#capture-switch': off }), state({ site: 'news.example.com' }), vi.fn(), call2 as any);
-    await off.listeners.change({ target: off });
-    expect(call2).toHaveBeenCalledWith('settings.set', { patch: { capture_sites: ['lambda.ai'] } });
+  it('pressing the big button saves; a saved, waiting or saving page does nothing', () => {
+    for (const [name, times] of [['ready', 1], ['not-saved', 1], ['saved', 0], ['saved-part', 0], ['saving', 0], ['offline', 0]] as const) {
+      const button = new ElementStub(); const h = hooks();
+      bindPopupActions(rootWith({ '#save-page': button }), at[name], h);
+      button.listeners.click?.({});
+      expect(h.savePage, name).toHaveBeenCalledTimes(times);
+    }
   });
 
-  it('a failed switch flips back and says why', async () => {
-    const input = new ElementStub(); input.checked = true; const help = new ElementStub();
-    const call = vi.fn(async (method: string): Promise<any> => { if (method === 'settings.set') throw new Error('disk full'); return { capture_sites: [] }; });
-    const refresh = vi.fn();
-    bindPopupActions(rootWith({ '#capture-switch': input, '#capture-help': help }), state(), refresh, call as any);
-    await input.listeners.change({ target: input });
-    expect(input.checked).toBe(false); expect(help.textContent).toContain('disk full'); expect(refresh).not.toHaveBeenCalled();
+  it('a saved page has a small "Save again" that saves it; no other state has', () => {
+    for (const name of Object.keys(at)) expect(popupHtml(at[name]).includes('<button id="save-again">Save again</button>'), name).toBe(['saved', 'saved-part', 'switch-on'].includes(name));
+    const again = new ElementStub(); const h = hooks();
+    bindPopupActions(rootWith({ '#save-again': again }), at.saved, h);
+    again.listeners.click({}); expect(h.savePage).toHaveBeenCalledTimes(1);
   });
 
-  it('Stop calls the helper', async () => {
-    const stop = new ElementStub();
-    const call = vi.fn().mockResolvedValue({});
-    bindPopupActions(rootWith({ '#stop': stop }), state({ snapshot: { ...snapshot, now_running: { run_id: 'active' } } }), vi.fn(), call);
-    stop.listeners.click({});
-    expect(call).toHaveBeenCalledWith('runs.cancel', { run_id: 'active' });
+  it('the switch tells the worker, and flips back with a sentence when that fails', async () => {
+    const input = new ElementStub(); input.checked = true; const h = hooks();
+    bindPopupActions(rootWith({ '#site-switch': input }), at.ready, h);
+    await input.listeners.change({ target: input });
+    expect(h.saved).toHaveBeenCalledWith('site.set', { tab_id: 1, on: true }); expect(h.refresh).toHaveBeenCalled();
+
+    vi.spyOn(console, 'warn').mockImplementation(() => {});
+    const help = new ElementStub(); const failing = hooks({ saved: vi.fn().mockRejectedValue(new Error('disk full')) });
+    input.checked = true;
+    bindPopupActions(rootWith({ '#site-switch': input, '#site-help': help }), at.ready, failing);
+    await input.listeners.change({ target: input });
+    expect(input.checked).toBe(false); expect(help.textContent).toBe('That didn’t work. Please try again.'); expect(failing.refresh).not.toHaveBeenCalled();
+  });
+
+  it('Stop, "I\'ve signed in" and Allow reach their owners', async () => {
+    const stop = new ElementStub(); const take = new ElementStub(); const wall = Object.assign(new ElementStub(), { dataset: { siteCleared: 'linkedin' } }); const h = hooks();
+    bindPopupActions(rootWith({ '#stop': stop, '#take-workflows': take }, [wall]), { ...at.ready, snapshot: { ...snapshot, now_running: { run_id: 'active' } } }, h);
+    stop.listeners.click({}); wall.listeners.click({}); await take.listeners.click({ currentTarget: take });
+    expect(h.call).toHaveBeenCalledWith('runs.cancel', { run_id: 'active' });
+    expect(h.own).toHaveBeenCalledWith('account.site_cleared', { system: 'linkedin' });
+    expect(h.own).toHaveBeenCalledWith('account.set_source', { source: 'cloud', enabled: true });
   });
 });
