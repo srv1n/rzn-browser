@@ -50,7 +50,7 @@ function pageHtml(page:PageSave):string{
     case 'saving':return button('primary busy',icons.spinner,'Saving…','aria-disabled="true"');
     case 'saved':return `<div class="saved">${button('done',icons.tick,'Saved',`aria-disabled="true"${page.partial?' aria-describedby="save-partial"':''}`)}${page.partial?`<p class="help" id="save-partial">${PARTIAL}</p>`:''}<button id="save-again">Save again</button></div>`;
     case 'waiting':return button('later',icons.clock,WAITING,'aria-disabled="true"');
-    case 'failed':return `<p class="failed" id="save-failed">${pageStatus(page)}</p>${button('primary',icons.retry,'Try again','aria-describedby="save-failed"')}`;
+    case 'failed':return `<p class="failed${page.why==='kept'?' kept':''}" id="save-failed">${pageStatus(page)}</p>${button('primary',icons.retry,'Try again','aria-describedby="save-failed"')}`;
     case 'unsavable':return `<p class="cant">${pageStatus(page)}</p>`;
   }
 }

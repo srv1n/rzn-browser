@@ -37,6 +37,7 @@ describe('popup states', () => {
 
   it('a page that waits for the server: says that it is kept and goes by itself', () => {
     expect(popupHtml(at['not-saved-kept'])).toContain('This page is kept. We’ll save it as soon as we can.');
+    expect(popupHtml(at['not-saved-kept'])).toContain('class="failed kept"'); // not in the colour of an error
   });
 
   it('a part of a page: "Saved", with one line under it that a screen reader hears too', () => {

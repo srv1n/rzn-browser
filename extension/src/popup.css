@@ -23,6 +23,7 @@ main { display: grid; grid-template-columns: minmax(0, 1fr); gap: 16px; padding-
 @keyframes spin { to { transform: rotate(360deg); } }
 @media (prefers-reduced-motion: reduce) { .spin { animation-duration: 4s; } }
 .failed { color: var(--danger); font-size: 15px; line-height: 1.45; }
+.failed.kept { color: var(--ink-2); }
 .cant { display: grid; place-items: center; min-height: 64px; padding: 12px 16px; border: 1px solid var(--line); background: var(--sunken); color: var(--ink-2); font-size: 15px; text-align: center; }
 
 /* The two ways pages are saved without pressing: this site, and (later) a topic. */
