@@ -56,7 +56,7 @@ const CACHE_GC_INTERVAL_SECS: u64 = 24 * 60 * 60;
 
 mod accounts;
 mod browsers;
-pub(crate) use accounts::{known_accounts, set_site_account_rpc, site_accounts};
+pub(crate) use accounts::{set_site_account_rpc, site_accounts};
 pub(crate) use browsers::{
     extension_status, fleet_rpc, fleet_status_rpc, maybe_spawn_fleet_loop, propose, request,
 };
