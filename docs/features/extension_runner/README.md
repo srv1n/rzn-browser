@@ -183,7 +183,11 @@ So the build runs the Rust runner over the `execute_step` dispatcher and does no
   Handed back to the same browser, it runs once more only when its manifest only reads
   (`onlyReads` in `fleet/contract.ts`, the helper's rule too) and it is not single-delivery. An ended
   job that may have changed something is remembered for 48 hours, also across a full browser restart
-  (`fleet.finishedJobs`), and never runs again. A read is not remembered: handed out again under a
+  (`fleet.finishedJobs`), and never runs again. It is marked there before its first step, so an extension
+  reload in the middle of it does not lose it: handed out again, it answers `outcome_unknown`. The mark goes
+  only if the job ends before its first step. If the mark cannot be saved, the job does not start and is
+  given back, the Account page says why, and no job is taken until a save works again (tried at each
+  check-in). The 48 hours follow the computer's clock: set forward by two days, it ends them early. A read is not remembered: handed out again under a
   later lease, it runs again. Only one that stopped the worker twice within two minutes is kept there too.
   When a job comes back under a later lease while its result is still held, the answer to that
   result was lost. It is handed in under the new lease, the only one the server still takes. A

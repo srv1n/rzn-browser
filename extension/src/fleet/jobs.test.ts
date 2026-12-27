@@ -331,7 +331,7 @@ it('a late answer to a give-back does not delete the result of the run after it'
   const { runner, session } = setup({
     fetch: vi.fn(() => answers.shift()!) as unknown as typeof fetch,
     // The queue's word that nothing of it ran.
-    queue: { ready: Promise.resolve(), mayRun: () => true, waitingFleet: () => undefined } as unknown as JobRunnerDeps['queue'],
+    queue: { ready: Promise.resolve(), mayRun: () => true, waitingFleet: () => undefined, storageFailing: () => false } as unknown as JobRunnerDeps['queue'],
     wholeJob: async () => { if (paused) throw Object.assign(new Error('held_back'), { code: 'held_back' }); return { run_result: succeeded('second') }; },
   });
   await runner.onAssignments([job()]);

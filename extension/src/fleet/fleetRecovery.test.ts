@@ -1,10 +1,12 @@
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import type { RunOptions } from '../runner';
-import { createFleetBoot } from './boot';
+import { createFleetBoot, JOBS_STATES } from './boot';
 import { CHECK_IN_ALARM, STATE_KEY } from './client';
 import { MemoryCatalogStorage, MemoryKeyValueStore, manifestContentHash } from './catalog';
 import type { FleetResultPost, JobRunResult, JsonObject } from './contract';
 import { fixtureRecipientBinding, JOB_RECORD_KEY, PENDING_RESULTS_KEY } from './jobs';
+import { createJobGate } from './gate';
+import { createSiteQueue } from './queue';
 import { QUEUE_JOURNAL_KEY, type QueueJournal } from './queueJournal';
 
 const { runWithStep } = vi.hoisted(() => ({
@@ -41,7 +43,7 @@ async function fixture(sideEffects?: string[], single_delivery = true) {
   const posts: FleetResultPost[] = [];
   let response = 200;
   const answers: Promise<Response>[] = [];
-  const poll = vi.fn(async (): Promise<object> => ({device_status: 'active'}));
+  const poll = vi.fn(async (_asked?: {max_jobs: number}): Promise<object> => ({device_status: 'active'}));
   let device: string | undefined = 'd';
   const forgetDevice = vi.fn(async (id: string) => {
     // It takes a moment, in which a job already let in would start.
@@ -58,7 +60,7 @@ async function fixture(sideEffects?: string[], single_delivery = true) {
       forgetDevice, handleMessage: async () => ({success: true}),
     },
     fetch: async (url, init) => {
-      if (String(url).endsWith('/poll')) return Response.json(await poll());
+      if (String(url).endsWith('/poll')) return Response.json(await poll(JSON.parse(String(init?.body))));
       // The catalog and its workflows never come.
       if (/\/catalog$|\/workflows\//.test(String(url))) return new Promise<Response>(() => {});
       expect(String(url)).toBe(server + '/v1/fleet/jobs/cloud/result');
@@ -288,7 +290,7 @@ it('handed back later than two minutes, a cut-off read runs and a cut-off write 
   runWithStep.mockClear();
   const {posts} = await cutOffAndHandedBack(['external_write'], {after: 3 * 60_000});
   expect(runWithStep).toHaveBeenCalledOnce();
-  expect(posts.slice(-1)).toMatchObject([{status: 'failed', error: 'job_conflict'}]);
+  expect(posts.slice(-1)).toMatchObject([{status: 'failed', error: expect.stringContaining('outcome_unknown')}]);
 });
 
 it('a read that stops the worker twice is not run a third time', async () => {
@@ -681,4 +683,184 @@ it('an entry saved before reads were left out does not block a read, and still b
     await worker.jobs!.idle();
     expect(runWithStep, effect).toHaveBeenCalledTimes(runs);
   }
+});
+
+const MARKS = 'fleet.finishedJobs';
+/** Chrome clears session storage when the extension is reloaded or updated. */
+async function reloadAndHandOutAgain(state: Awaited<ReturnType<typeof fixture>>, after = 30_000) {
+  state.session.data.clear();
+  const next = state.boot();
+  await next.jobs!.recover();
+  // The clock alone: the timers of the first worker died with it.
+  vi.setSystemTime(Date.now() + after);
+  await next.jobs!.onAssignments([{...state.job, lease_expires_at_ms: Date.now() + 90_000}]);
+  await next.jobs!.idle();
+  return next;
+}
+const unknownOutcome = {status: 'failed', error: expect.stringContaining('outcome_unknown')};
+
+it('a write cut off by an extension reload is not run again for 48 hours and says its outcome is unknown; a read runs again', async () => {
+  for (const [effect, after, runs] of [['external_write', 30_000, 1], ['external_write', 47 * 3_600_000, 1], ['read_only', 30_000, 2]] as const) {
+    runWithStep.mockReset().mockResolvedValue(success).mockImplementationOnce(() => new Promise(() => {}));
+    const state = await fixture([effect], false);
+    await state.boot().jobs!.onAssignments([state.job]);
+    await vi.waitFor(() => expect(runWithStep).toHaveBeenCalledOnce());
+    await reloadAndHandOutAgain(state, after);
+    expect(runWithStep, effect).toHaveBeenCalledTimes(runs);
+    expect(state.posts, effect).toMatchObject([runs === 2 ? {status: 'succeeded'} : unknownOutcome]);
+  }
+});
+
+it('a write starts only once its mark is saved, and the mark holds nothing of the job but its id', async () => {
+  const state = await fixture(['external_write'], false);
+  const set = state.kv.set.bind(state.kv);
+  let saved!: () => void;
+  vi.spyOn(state.kv, 'set').mockImplementation(async (key, value) => {
+    if (key === MARKS) await new Promise<void>(resolve => { saved = resolve; });
+    return set(key, structuredClone(value));
+  });
+  await state.boot().jobs!.onAssignments([state.job]);
+  await vi.waitFor(() => expect(saved).toBeTypeOf('function'));
+  await vi.advanceTimersByTimeAsync(1_000);
+  expect(runWithStep).not.toHaveBeenCalled();
+  saved();
+  await vi.waitFor(() => expect(runWithStep).toHaveBeenCalledOnce());
+  // Read before the run's end is saved: the mark of the start.
+  expect(await state.kv.get(MARKS)).toEqual({[JSON.stringify([state.owner, 'cloud'])]: {until: expect.any(Number), begun: true}});
+});
+
+it('a reload between the saved mark and the first step: not run, outcome unknown', async () => {
+  const state = await fixture(['external_write'], false);
+  const set = state.kv.set.bind(state.kv);
+  // The mark is on disk; the worker dies before it hears so.
+  const spy = vi.spyOn(state.kv, 'set').mockImplementation(async (key, value) => {
+    await set(key, structuredClone(value));
+    if (key === MARKS) await new Promise(() => {});
+  });
+  await state.boot().jobs!.onAssignments([state.job]);
+  await vi.waitFor(async () => expect(await state.kv.get(MARKS)).toBeDefined());
+  spy.mockRestore();
+  await reloadAndHandOutAgain(state);
+  expect(runWithStep).not.toHaveBeenCalled();
+  expect(state.posts).toMatchObject([unknownOutcome]);
+});
+
+it('a write whose mark cannot be saved does not start, is given back, and runs once storage works', async () => {
+  const state = await fixture(['external_write'], false);
+  const spy = vi.spyOn(state.kv, 'set').mockImplementation(async key => { if (key === MARKS) throw new Error('disk full'); });
+  const worker = state.boot();
+  await worker.jobs!.onAssignments([state.job]);
+  await worker.jobs!.idle();
+  expect(runWithStep).not.toHaveBeenCalled();
+  expect(state.posts).toMatchObject([{status: 'aborted', run_result: {error: {code: 'tasks_paused'}}}]);
+  spy.mockRestore();
+  await worker.jobs!.onAssignments([{...state.job, lease_expires_at_ms: Date.now() + 120_000}]);
+  await worker.jobs!.idle();
+  expect(runWithStep).toHaveBeenCalledOnce();
+  expect(state.posts[1]).toMatchObject({status: 'succeeded'});
+});
+
+it('a marked write given back before its first step keeps no mark and runs when it comes back', async () => {
+  const state = await fixture(['external_write'], false);
+  const worker = state.boot();
+  const set = state.kv.set.bind(state.kv);
+  // The person pauses while the mark is being saved: the last look before the start sees it.
+  const spy = vi.spyOn(state.kv, 'set').mockImplementation(async (key, value) => {
+    await set(key, structuredClone(value));
+    if (key !== MARKS) return;
+    spy.mockRestore();
+    await setPaused(worker, true);
+  });
+  await worker.jobs!.onAssignments([state.job]);
+  await worker.jobs!.idle();
+  expect(runWithStep).not.toHaveBeenCalled();
+  expect(state.posts).toMatchObject([{status: 'aborted', run_result: {error: {code: 'tasks_paused'}}}]);
+  expect(await state.kv.get(MARKS)).toEqual({});
+  await setPaused(worker, false);
+  await reloadAndHandOutAgain(state);
+  expect(runWithStep).toHaveBeenCalledOnce();
+  expect(state.posts[1]).toMatchObject({status: 'succeeded'});
+});
+
+/** Holds each save of the marks until it is let go. */
+function heldSaves(kv: MemoryKeyValueStore) {
+  const saves: (() => void)[] = [];
+  const set = kv.set.bind(kv);
+  vi.spyOn(kv, 'set').mockImplementation(async (key, value) => {
+    const copy = structuredClone(value);
+    if (key === MARKS) await new Promise<void>(resolve => { saves.push(resolve); });
+    return set(key, copy);
+  });
+  return saves;
+}
+
+it('two sites start a write together: whichever save is slower, both marks are on disk', async () => {
+  const kv = new MemoryKeyValueStore(), session = new MemoryKeyValueStore();
+  const saves = heldSaves(kv);
+  const queue = createSiteQueue(createJobGate(session), kv, Date.now, {session});
+  await queue.ready;
+  const ran: string[] = [];
+  const submit = (jobId: string, site: string) => queue.submitFleet({requester: 'fleet:d', jobId, site, account: 'a',
+    job: {job_id: jobId, workflow_id: site + '/write', workflow_hash: 'a'.repeat(64), params: {}, options: {}, manifest: {id: site}} as any},
+  {run: () => { ran.push(jobId); return new Promise(() => {}); }});
+  await submit('one', 'reddit');
+  await submit('two', 'x');
+  // Both jobs got as far as their save.
+  await new Promise(resolve => realTimeout(resolve, 50));
+  // Let go the newest first, as a slow disk may.
+  for (let i = 0; i < 4; i++) { saves.pop()?.(); await vi.advanceTimersByTimeAsync(10); }
+  expect(ran.sort()).toEqual(['one', 'two']);
+  expect(Object.keys((await kv.get<object>(MARKS))!)).toHaveLength(2);
+});
+
+it('cancelled, out of time or paused while the mark is saved: nothing ran, no mark stays, and the answer says which', async () => {
+  const cases = {
+    'cancelled by the person': [{status: 'cancelled'}],
+    'out of time': [{status: 'timed_out'}],
+    'the site paused': [{status: 'aborted', run_result: {error: {code: 'tasks_paused'}}}],
+    'the person paused': [{status: 'aborted', run_result: {error: {code: 'tasks_paused'}}}],
+    'cancelled and paused': [{status: 'cancelled'}],
+  };
+  for (const [name, answer] of Object.entries(cases)) {
+    runWithStep.mockReset().mockResolvedValue(success);
+    const state = await fixture(['external_write'], false);
+    const saves = heldSaves(state.kv);
+    const worker = state.boot();
+    await worker.jobs!.onAssignments([state.job]);
+    await vi.waitFor(() => expect(saves, name).toHaveLength(1));
+    if (name.includes('person paused') || name.includes('and paused')) await setPaused(worker, true);
+    if (name.startsWith('cancelled')) void worker.jobs!.onCancellations([state.job.job_id]);
+    if (name === 'out of time') await vi.advanceTimersByTimeAsync(46_000);
+    if (name === 'the site paused') worker.queue!.updatePauses([{system: 'reddit', until_ms: Date.now() + 60_000}] as any);
+    for (let i = 0; i < 4; i++) { await vi.advanceTimersByTimeAsync(10); saves.pop()?.(); }
+    await worker.jobs!.idle();
+    expect(runWithStep, name).not.toHaveBeenCalled();
+    expect(state.posts, name).toMatchObject(answer);
+    expect(await state.kv.get(MARKS), name).toEqual({});
+  }
+});
+
+it('while storage fails no job is asked for and the person sees why; jobs go on by themselves once it works', async () => {
+  const state = await fixture(['external_write'], false);
+  const worker = state.boot();
+  await worker.ready;
+  const set = state.kv.set.bind(state.kv);
+  const spy = vi.spyOn(state.kv, 'set').mockImplementation(async (key, value) => { if (key === MARKS) throw new Error('disk full'); return set(key, value); });
+  const checkIn = async () => { vi.setSystemTime(Date.now() + 30_000); await worker.handleAlarm({name: CHECK_IN_ALARM}); await worker.jobs!.idle(); };
+  state.poll.mockResolvedValueOnce({device_status: 'active', jobs: [state.job]});
+  await checkIn();
+  expect(state.poll.mock.lastCall![0]).toMatchObject({max_jobs: 1});
+  expect(state.posts).toMatchObject([{status: 'aborted', error: expect.stringContaining('storage'), run_result: {error: {code: 'tasks_paused'}}}]);
+  await checkIn();
+  await checkIn();
+  expect(state.poll.mock.lastCall![0]).toMatchObject({max_jobs: 0});
+  expect(worker.jobsState()).toEqual(JOBS_STATES.storage_failing);
+  expect(state.posts).toHaveLength(1);
+  spy.mockRestore();
+  state.poll.mockResolvedValueOnce({device_status: 'active', jobs: [{...state.job, lease_expires_at_ms: Date.now() + 300_000}]});
+  await checkIn();
+  expect(state.poll.mock.lastCall![0]).toMatchObject({max_jobs: 1});
+  expect(worker.jobsState()).toEqual(JOBS_STATES.taking);
+  expect(runWithStep).toHaveBeenCalledOnce();
+  expect(state.posts[1]).toMatchObject({status: 'succeeded'});
 });
