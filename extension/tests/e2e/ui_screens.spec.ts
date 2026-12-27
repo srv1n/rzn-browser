@@ -111,9 +111,10 @@ async function checkAccountCopy(page: Page, signedIn: boolean) {
   const sources = page.locator('[data-source-settings]');
   await expect(sources.getByRole('heading')).toHaveText('Workflow sources');
   await expect(sources.getByRole('checkbox', { name: 'Allow local workflows' })).toBeChecked();
-  const take = sources.getByRole('button', { name: 'Take workflows' });
+  // The switch for tasks from RZN is its own card, above the workflow sources.
+  const take = page.getByRole('button', { name: 'Take workflows', exact: true });
   if (signedIn) {
-    await expect(sources.locator('[data-cloud-state]')).toHaveText('Cloud workflows are off');
+    await expect(page.locator('[data-cloud-state]')).toHaveText('Cloud workflows are off');
     await expect(take).toBeVisible();
   } else {
     await expect(take).toHaveCount(0);
@@ -124,7 +125,7 @@ async function checkAccountCopy(page: Page, signedIn: boolean) {
     const warning = 'Jobs run in your browser as that account';
     await expect(page.locator('[data-accounts] [data-disclaimer]')).toContainText(warning);
     intentional.push('Cloud workflows are off', 'Take workflows', 'Accept workflows from RZN in this browser.', warning);
-  }
+  } else intentional.push('to turn on Take workflows if you want cloud jobs');
   expect(intentional.reduce((copy, phrase) => copy.replace(phrase, ''), await text(page))).not.toMatch(banned);
 }
 
@@ -229,14 +230,14 @@ test.describe('end-user screens', () => {
   });
 
   test('Account, signed in: who, this browser, sign out, and site accounts checked only by hand', async () => {
-    const fleet_accounts = { setup_done: true, sites: [{ system: 'x', whoami: true }, { system: 'reddit', whoami: true }, { system: 'linkedin', whoami: true }], added: [{ system: 'reddit', handle: 'valenciatangerine', source: 'checked', checked_at: Date.now() - 3_600_000, state: 'active' }] };
+    const fleet_accounts = { setup_done: true, sites: [{ system: 'x', whoami: true }, { system: 'reddit', whoami: true }, { system: 'linkedin', whoami: true }], added: [{ system: 'reddit', handle: 'sam_reads', source: 'checked', checked_at: Date.now() - 3_600_000, state: 'active' }] };
     const page = await dashboard('account', answers({ 'account.status': { ...signedIn, fleet_accounts } }));
     await expect(page.locator('.user')).toContainText('Signed in as');
     await expect(page.locator('.user-email')).toHaveText('sam@example.com');
     await expect(page.locator('.user .chip')).toHaveText('Connected');
     await expect(page.locator('.user')).toContainText('This browser: Sam’s MacBook Air');
     await expect(page.locator('[data-sign-out]')).toHaveText('Sign out');
-    await expect(page.locator('[data-site-row="reddit"]')).toContainText('valenciatangerine');
+    await expect(page.locator('[data-site-row="reddit"]')).toContainText('sam_reads');
     await expect(page.locator('[data-check]')).toHaveText(['Check', 'Check again', 'Check']);
     await expect(page.locator('main')).not.toContainText(/Move this browser|Sign out of this computer|helper/);
     // Nothing is read on its own: rendering the page asks no site.
