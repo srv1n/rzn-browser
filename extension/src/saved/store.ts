@@ -9,21 +9,18 @@ export type Page = {
   page_url: string;
   url: string; title: string; site: string; text: string;
   hash: string;
-  /** Of its address: what a removed page is known by when a search result has no key. */
-  url_hash: string;
-  /** `set_aside`: the server refuses it. `removed`: the person took it out, only the key is left. */
+  /** `set_aside`: the server did not take it. `removed`: the person took it out, only the key is left. */
   state: 'waiting' | 'set_aside' | 'saved' | 'removed';
-  why?: 'offline' | 'signed_out' | 'later';
+  /** Why it waits, or why it was set aside; nothing there means the server found a fault in it. */
+  why?: 'offline' | 'signed_out' | 'later' | 'limit' | 'not_allowed';
   /** The person pressed Save on it; the site switch did not. */
   pressed: boolean;
-  /** It was removed before this save. */
-  was_removed?: boolean;
   /** The page showed only a part of what it holds. */
   partial?: true;
   /** How many blocks were read. */
   blocks: number;
   tries: number; next_try: number; changed_at: number; bytes: number;
-  /** When the server first took it. */
+  /** When the server last took it. */
   saved_at?: number;
 };
 

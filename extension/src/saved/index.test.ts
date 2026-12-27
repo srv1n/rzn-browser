@@ -1,6 +1,5 @@
 import { afterEach, expect, it, vi } from 'vitest';
 import { createSaver } from '.';
-import { addressHash } from './address';
 import { readPage, Unreadable } from './read';
 import { copyOldSites, isBank, savedSites, setSite, siteName } from './sites';
 import type { Page } from './store';
@@ -29,16 +28,16 @@ it('a typed address becomes the bare site', () => {
 
 const page = (key: string, over: Partial<Page> = {}) => ({ key, url: `https://a.example/${key}`, page_url: `https://a.example/${key}`, title: `Title ${key}`, changed_at: 0, site: 'a.example', text: `line ${key}`, state: 'saved', saved_at: 1, ...over }) as Page;
 const saver = (pages: Page[], search: () => Promise<any[]> = async () => []) => createSaver({
-  queue: { pages: async () => pages, isFull: async () => false } as any, library: { search } as any, person: async () => ({ server_url: 's', user_id: 'u' }), isWorkTab: () => false, watch: async () => {} });
+  queue: { pages: async () => pages, isFull: async () => false } as any, library: { search, list: async () => { throw new Error('503'); } } as any, person: async () => ({ server_url: 's', user_id: 'u' }), isWorkTab: () => false, watch: async () => {} });
 
-it('the list is newest first; a search joins what the server found with pages it does not find yet', async () => {
-  const pages = [page('a', { saved_at: 1 }), page('b', { saved_at: 3 }), page('gone', { state: 'removed', saved_at: undefined }), page('w', { state: 'waiting', saved_at: undefined })];
+it('a search joins what the server found with pages it does not find yet', async () => {
+  const now = Date.now();
+  const pages = [page('a'), page('b', { changed_at: now }), page('gone', { state: 'removed', saved_at: undefined, changed_at: now }), page('w', { state: 'waiting', saved_at: undefined }), page('old')];
   const { answer } = saver(pages, async () => [
-    { title: 'Title a', url: 'https://a.example/a', text: 'found line' }, { title: 'Title a', url: 'https://a.example/a', text: 'again' },
-    { key: 'gone', title: 'x', url: 'https://a.example/gone', text: '' }, { title: 'Elsewhere', url: 'https://b.example/', text: 'z' }]);
-  expect(await answer({ method: 'items.list' })).toMatchObject({ success: true, result: { items: [{ id: 'b' }, { id: 'a' }], next: null } });
+    { key: 'a', title: 'Title a', url: 'https://a.example/a', text: 'found line' }, { key: 'a', title: 'Title a', url: 'https://a.example/a', text: 'again' },
+    { key: 'gone', title: 'x', url: 'https://a.example/gone', text: '' }, { key: '', title: 'Untitled', url: '', text: '' }, { key: 'e', title: 'Elsewhere', url: 'https://b.example/', text: 'z' }]);
   const found: any = await answer({ method: 'items.list', params: { query: 'title' } });
-  expect(found.result.items.map((i: any) => [i.id, i.text, i.fixed ?? false])).toEqual([['a', 'found line', false], ['found:https://b.example/', 'z', true], ['b', 'line b', false]]);
+  expect(found.result.items.map((i: any) => [i.id, i.text, i.waiting ?? false])).toEqual([['a', 'found line', false], ['e', 'z', false], ['b', 'line b', false], ['w', 'line w', true]]);
 });
 
 it('a search the server does not answer fails, unless a page kept here matches', async () => {
@@ -48,7 +47,7 @@ it('a search the server does not answer fails, unless a page kept here matches',
   expect((await answer({ method: 'toString' })).success).toBe(false);
 });
 
-it('a press saves the part a page shows and says so, also when asked again later; the switch leaves it', async () => {
+it('a press saves the part a page shows and says so, also when asked again later; the switch saves it too', async () => {
   const url = 'https://www.reddit.com/r/rust/comments/1y9abcd/';
   const part = (text: string) => ({ url, title: 'T', secret: false, items: [{ type: 'rzn.item/v2', key: 'reddit:thread:1', url, blocks: [{ id: 'b0', kind: 'post', text }], truncated: { reason: 'more_comments_not_fetched', returned_blocks: 1 } }] });
   stubSites(['reddit.com']);
@@ -61,18 +60,10 @@ it('a press saves the part a page shows and says so, also when asked again later
   expect(await build().press(1)).toEqual({ state: 'failed', why: 'unreadable' });
   vi.mocked(readPage).mockResolvedValue(part('Shown'));
   expect(await build().press(1)).toEqual({ state: 'saved', partial: true });
-  expect(queue.press).toHaveBeenCalledWith(expect.anything(), expect.objectContaining({ truncated: expect.anything() }), expect.anything());
+  expect(queue.press).toHaveBeenCalledWith(expect.anything(), expect.objectContaining({ truncated: expect.anything() }), expect.anything(), expect.any(Number));
   expect((await build().answer({ method: 'page.state', params: { tab_id: 1 } })).result).toMatchObject({ page: { state: 'saved', partial: true } });
   await build().opened(1);
-  expect(queue.add).toHaveBeenCalledWith(expect.anything(), [], expect.anything());
-});
-
-it('a removed post is not found again: by its key, or by a hash of its address when the result has none', async () => {
-  const url = 'https://x.com/ada/status/20';
-  const pages = [page('x:post:20', { state: 'removed', url: '', page_url: '', url_hash: await addressHash(url) })];
-  const { answer } = saver(pages, async () => [{ title: 'Ada', url, text: 'still in the index' }, { title: 'Other', url: 'https://x.com/ada/status/21', text: '' }]);
-  const found: any = await answer({ method: 'items.list', params: { query: 'ada' } });
-  expect(found.result.items.map((i: any) => i.title)).toEqual(['Other']);
+  expect(queue.add).toHaveBeenCalledWith(expect.anything(), [expect.objectContaining({ truncated: expect.anything() })], expect.anything());
 });
 
 /** One tab, and a browser whose page answers what `text` gives (`pageText`). */
@@ -154,6 +145,19 @@ it('a `#/` address is a page of its own, for what is saved and for what is read'
 
 it('the switch says when too many pages wait', async () => {
   expect((await state(world('https://a.example/1', [], true).build())).site).toEqual({ site: 'a.example', on: true, full: true });
+});
+
+it('a full list and a page that is not allowed: said on the page, and not counted among the pages with a fault', async () => {
+  const url = 'https://a.example/1', aside = (why?: Page['why']) => page('1', { page_url: url, state: 'set_aside', why });
+  expect(await state(world(url, [aside('limit')]).build())).toEqual({ page: { state: 'failed', why: 'limit' }, site: { site: 'a.example', on: true, limit: true } });
+  expect(await state(world(url, [aside('not_allowed')]).build())).toEqual({ page: { state: 'unsavable', why: 'not_allowed' }, site: { site: 'a.example', on: true } });
+  expect(await state(world(url, [aside()]).build())).toMatchObject({ page: { state: 'failed', why: 'unknown' }, not_saved: 1 });
+});
+
+it('a page removed while a press still read it: not saved, and no failure', async () => {
+  const w = world('https://a.example/1');
+  w.queue.press.mockResolvedValue(page('1', { state: 'removed' }));
+  expect(await w.build().press(1)).toEqual({ state: 'ready' });
 });
 
 it('a page of the switch that the browser could not keep, or had no room for: no "are saved" until one fits again', async () => {

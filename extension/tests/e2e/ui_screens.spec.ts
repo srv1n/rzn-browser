@@ -10,7 +10,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { browserBundle } from '../fixtures/browserBundle';
 import { popupFixtures } from '../../src/ui/popupFixtures';
-import { items as savedItems, NOW } from '../../src/dashboard/saved/fixtures';
+import { items as savedItems, NOW, savedFixtures } from '../../src/dashboard/saved/fixtures';
 
 const shots = process.env.RZN_UI_SHOTS ? path.resolve(process.cwd(), process.env.RZN_UI_SHOTS) : '';
 /** Words the save screens never show. */
@@ -200,8 +200,9 @@ test.describe('end-user screens', () => {
     saved('results', list, {}, async page => { await expect(page.locator('[data-item]')).toHaveCount(4); await find(page, 'apple'); await expect(page.locator('[data-item]')).toHaveCount(1); });
     saved('nothing-found', list, {}, async page => { await expect(page.locator('[data-item]')).toHaveCount(4); await find(page, 'bicycle'); await expect(page.locator('main')).toContainText('Nothing found'); });
     saved('nothing-found-yet', { ...list, note: 'soon' }, {}, async page => { await expect(page.locator('[data-item]')).toHaveCount(4); await find(page, 'bicycle'); await expect(page.locator('main')).toContainText('can take a minute'); });
-    saved('empty', { items: [] }, {}, page => expect(page.locator('main')).toContainText('No pages to show here yet'));
-    saved('empty-search', { items: [], note: 'search' }, {}, page => expect(page.locator('[data-find]')).toBeVisible());
+    saved('empty', { items: [] }, {}, page => expect(page.locator('main')).toContainText('Nothing saved yet'));
+    saved('waiting', { items: (savedFixtures.waiting as any).items }, {}, page => expect(page.locator('main')).toContainText('Waiting to be saved'));
+    saved('here', { items: savedItems, note: 'here' }, {}, page => expect(page.locator('main')).toContainText('Here are some of them'));
     saved('loading', 'never', {}, page => expect(page.locator('.wait')).toHaveCount(3));
     saved('error', 'fails', {}, page => expect(page.getByRole('button', { name: 'Try again' })).toBeVisible());
     saved('signed-out', list, { 'account.status': signedOut }, page => expect(page.getByRole('link', { name: 'Sign in' })).toBeVisible());

@@ -58,6 +58,7 @@ button.large { min-height: 44px; padding: 0 24px; font-size: 15px; }
 .find-box { position: relative; margin: 24px 0 8px; }
 .find-box svg { position: absolute; top: 18px; left: 18px; width: 22px; height: 22px; color: var(--ink-3); pointer-events: none; }
 .find-box input:not([type="checkbox"]):not([type="radio"]) { min-height: 58px; padding: 0 18px 0 52px; font-size: 18px; }
+.saved-here { margin-top: 24px; color: var(--ink); }
 .saved-list { margin: 24px 0 0; padding: 0; border-top: 1px solid var(--line); list-style: none; }
 .saved-row { display: flex; align-items: flex-start; gap: 16px; padding: 18px 0; border-bottom: 1px solid var(--line); }
 .saved-text { display: grid; flex: 1; gap: 2px; min-width: 0; }

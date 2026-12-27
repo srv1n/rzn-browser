@@ -40,6 +40,11 @@ describe('popup states', () => {
     expect(popupHtml(at['not-saved-kept'])).toContain('class="failed kept"'); // not in the colour of an error
   });
 
+  it('a full list: one line that says what to do', () => {
+    expect(popupHtml(at['not-saved-limit'])).toContain('Your list is full. Remove some pages to save new ones.');
+    expect(popupHtml(at['not-saved-limit'])).not.toMatch(/<span>Saved</);
+  });
+
   it('a part of a page: "Saved", with one line under it that a screen reader hears too', () => {
     const html = popupHtml(at['saved-part']);
     expect(html).toMatch(/aria-describedby="save-partial"[^>]*>.*?<span>Saved<\/span><\/button><p class="help" id="save-partial">Only part of this page was saved\.<\/p><button id="save-again">/);
@@ -60,6 +65,7 @@ describe('popup states', () => {
     expect(popupHtml(at['switch-on-password-page'])).toContain('it asks for a password');
     expect(popupHtml(at['switch-on-full'])).toContain('Too many pages are waiting. New ones aren’t saved.');
     expect(popupHtml(at['switch-on-no-space'])).toContain('Your computer is out of space. New pages aren’t saved.');
+    expect(popupHtml(at['switch-on-limit'])).toContain('Your list is full. New pages aren’t saved.');
   });
 
   it('Save by topic is shown as coming soon and is not a control', () => {

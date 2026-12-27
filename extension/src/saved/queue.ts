@@ -3,12 +3,12 @@
 //
 // A press goes at once, alone. The site switch's pages go 25 together, or after a minute.
 // Kept at most: 200 pages or 50 MB per person that wait for the server; then a new page is refused. As
-// many again that the server refused, the oldest dropped first; each is tried once more a day, alone.
+// many again that the server did not take, the oldest dropped first. One it found a fault in is tried once
+// more a day, alone; when the person's list is full, the next try is after they removed a page.
 import { siteOf } from '../capture';
 import { sha256Hex } from '../fleet/release_verify';
 import type { Library, Person } from './library';
 import type { Item } from './item';
-import { addressHash } from './address';
 import type { Page, PageStore } from './store';
 
 export const MAX_PAGES = 200;
@@ -33,6 +33,10 @@ const lineOf = (item: Item) => String((item.blocks?.find((block: any) => block.k
 /** The content without its counts, which change on every read. */
 const hashOf = ({ counts: _, ...item }: Item) => sha256Hex(new TextEncoder().encode(JSON.stringify(item)));
 
+let acts = 0;
+/** The order in which the person pressed Save and Remove: reading a page or a slow answer must not change it. */
+export const nextAct = () => ++acts;
+
 export type QueueDeps = {
   store: PageStore; library: Library; now?: () => number;
   /** The person signed in now. */
@@ -45,6 +49,8 @@ export function createQueue({ store, library, person, wakeAt, now = Date.now }: 
   const turns = () => { let tail: Promise<unknown> = Promise.resolve(); return <T>(job: () => Promise<T>): Promise<T> => { const next = tail.then(job); tail = next.catch(() => {}); return next; }; };
   const edit = turns();
   const send = turns();
+  /** The newest press, and the newest removal that was done, by page. */
+  const pressedAct = new Map<string, number>(), removedAct = new Map<string, number>();
   const pagesOf = async (who: Person) => (await store.pages()).filter(page => page.owner === ownerOf(who));
   const waiting = (page: Page) => page.state === 'waiting';
   const setAside = (page: Page) => page.state === 'set_aside';
@@ -75,11 +81,11 @@ export function createQueue({ store, library, person, wakeAt, now = Date.now }: 
   const release = (who: Person) => edit(async () => {
     for (const page of await pagesOf(who)) {
       const next_try = Math.max(now(), page.changed_at + REST_MS);
-      if (waiting(page) && page.why && next_try < page.next_try && (!page.was_removed || library.canSaveAgain())) await store.put({ ...page, next_try });
+      if (waiting(page) && page.why && next_try < page.next_try) await store.put({ ...page, next_try });
     }
   });
 
-  /** The server does not take it: kept apart, and tried again tomorrow. Its first day counts for how long it is kept. */
+  /** The server does not take it: kept apart, and tried again tomorrow unless `change` says when. Its first day counts for how long it is kept. */
   const aside = (page: Page, change: Partial<Page> = {}) =>
     settle(page, { state: 'set_aside', why: undefined, next_try: now() + DAY, ...(setAside(page) ? { changed_at: page.changed_at } : {}), ...change });
 
@@ -92,9 +98,12 @@ export function createQueue({ store, library, person, wakeAt, now = Date.now }: 
     switch (answer.kind) {
       case 'taken':
         for (const page of pages) {
-          if (!answer.removed.includes(page.key)) await settle(page, { state: 'saved', bytes: 0, why: undefined, was_removed: undefined, saved_at: page.was_removed ? now() : page.saved_at ?? now() }, null);
-          else if (page.pressed) await aside(page, { was_removed: true });
-          else await settle(page, bare(page), null);
+          const reason = answer.not_taken.get(page.key);
+          // `full_kept`: the server holds more of this page than was sent.
+          if (reason === undefined || reason === 'full_kept') await settle(page, { state: 'saved', bytes: 0, why: undefined, saved_at: now(), ...(reason ? { partial: undefined } : {}) }, null);
+          else if (reason === 'removed' && !page.pressed) await settle(page, bare(page), null);
+          else if (reason === 'saved_pages_limit' || reason === 'not_allowed') await aside(page, { why: reason === 'not_allowed' ? reason : 'limit', next_try: now() + KEEP_MS, saved_at: undefined });
+          else await aside(page);
         }
         return true;
       case 'refused': {
@@ -111,14 +120,12 @@ export function createQueue({ store, library, person, wakeAt, now = Date.now }: 
   /** Sends the waiting pages chosen. How many went, or false when the server did not take them. */
   async function sendChosen(who: Person, choose: (page: Page) => boolean): Promise<number | false> {
     const chosen = (await pagesOf(who)).filter(page => waiting(page) && choose(page)).sort((a, b) => a.changed_at - b.changed_at);
-    // Not sendable before the server can let a removed page in again: sent then, never shown as saved before.
-    const stuck = library.canSaveAgain() ? [] : chosen.filter(page => page.was_removed);
-    for (const page of stuck) await later(page, 'later');
+    // Apart: only a press lets a removed page in again.
     for (const pressed of [true, false]) {
-      const pages = chosen.filter(page => page.pressed === pressed && !stuck.includes(page));
+      const pages = chosen.filter(page => page.pressed === pressed);
       for (let i = 0; i < pages.length; i += BATCH) if (!await sendBatch(who, pages.slice(i, i + BATCH))) return false;
     }
-    return chosen.length - stuck.length;
+    return chosen.length;
   }
   const sendNow = (who: Person, choose: (page: Page) => boolean) => send(async () => {
     const sent = await sendChosen(who, choose);
@@ -135,26 +142,33 @@ export function createQueue({ store, library, person, wakeAt, now = Date.now }: 
   });
 
   /** All that is left of a removed page. */
-  const bare = (page: Page): Page => ({ ...page, state: 'removed', url: '', page_url: '', title: '', site: '', text: '', hash: '', bytes: 0, blocks: 0, partial: undefined, pressed: false, why: undefined, was_removed: undefined, saved_at: undefined });
+  const bare = (page: Page): Page => ({ ...page, state: 'removed', url: '', page_url: '', title: '', site: '', text: '', hash: '', bytes: 0, blocks: 0, partial: undefined, pressed: false, why: undefined, saved_at: undefined });
 
-  /** Writes a page down. `skipped`: the switch leaves an unchanged or removed page alone. */
-  const keep = (who: Person, item: Item, page: { page_url: string; title: string }, pressed: boolean) => edit(async (): Promise<Page | 'full' | 'no_space' | 'skipped'> => {
+  /** Writes a page down. `act`: of the press; none for the switch. `skipped`: the switch leaves an unchanged or removed page alone. */
+  const keep = (who: Person, item: Item, page: { page_url: string; title: string }, act?: number) => edit(async (): Promise<Page | 'full' | 'no_space' | 'skipped'> => {
+    const pressed = act !== undefined;
     const mine = await pagesOf(who);
     const id = `${ownerOf(who)} ${item.key}`;
     const held = mine.find(other => other.id === id);
     const hash = await hashOf(item);
-    if (!pressed && held && (held.state === 'removed' || held.was_removed || held.hash === hash)) return 'skipped';
-    // A part never takes the place of a copy that holds more.
-    if (item.truncated && held && (held.state === 'saved' || held.state === 'waiting') && !held.was_removed && held.blocks > item.blocks.length) return held;
+    if (!pressed && held && (held.state === 'removed' || held.hash === hash)) return 'skipped';
+    if (pressed && held?.state === 'removed' && removedAct.get(id)! > act) return held; // removed while this press read the page
+    // A part never takes the place of a copy that holds more. Whether the server still has a whole one, it says itself.
+    if (item.truncated && held && (held.state === 'saved' || waiting(held)) && (!held.partial || held.blocks > item.blocks.length)) {
+      if (!pressed) return 'skipped';
+      if (waiting(held)) await store.put({ ...held, pressed });
+      if (waiting(held) || held.partial) { pressedAct.set(id, act); return held; }
+    }
     const bytes = new TextEncoder().encode(JSON.stringify(item)).length;
     const unsent = mine.filter(other => waiting(other) && other.id !== id);
     if (unsent.length >= MAX_PAGES || size(unsent) + bytes > MAX_BYTES) return 'full';
+    if (pressed) pressedAct.set(id, act);
     const url = String(item.url);
     const record: Page = {
       id, owner: ownerOf(who), key: item.key, page_url: page.page_url, url, title: String(item.title || page.title || ''),
-      site: siteOf(url) ?? '', text: lineOf(item), hash, url_hash: await addressHash(url), state: 'waiting', pressed: pressed || (held?.state === 'waiting' && held.pressed),
+      site: siteOf(url) ?? '', text: lineOf(item), hash, state: 'waiting', pressed: pressed || (held?.state === 'waiting' && held.pressed),
       tries: 0, next_try: now() + BATCH_WAIT_MS, changed_at: now(), bytes, blocks: item.blocks.length, ...(item.truncated ? { partial: true } : {}),
-      ...(held?.saved_at ? { saved_at: held.saved_at } : {}), ...(held?.state === 'removed' || held?.was_removed ? { was_removed: true } : {}),
+      ...(held?.saved_at ? { saved_at: held.saved_at } : {}),
     };
     try { await store.put(record, item); } catch (error) {
       if (pressed) throw error;
@@ -171,9 +185,10 @@ export function createQueue({ store, library, person, wakeAt, now = Date.now }: 
   library.whenItWorks(who => { void release(who).then(() => run()).catch(error => console.warn('[Saved]', error)); });
 
   return {
-    /** A press: kept first, then sent at once. The page as it is afterwards; `full` when there is no room. */
-    async press(who: Person, item: Item, page: { page_url: string; title: string }): Promise<Page | 'full'> {
-      const kept = await keep(who, item, page, true);
+    /** A press: kept first, then sent at once. The page as it is afterwards; `full` when there is no room.
+     *  `act`: taken when the person pressed, before the page was read. */
+    async press(who: Person, item: Item, page: { page_url: string; title: string }, act = nextAct()): Promise<Page | 'full'> {
+      const kept = await keep(who, item, page, act);
       if (typeof kept === 'string') return 'full';
       await setWake();
       await sendNow(who, other => other.id === kept.id);
@@ -183,7 +198,7 @@ export function createQueue({ store, library, person, wakeAt, now = Date.now }: 
     async add(who: Person, items: Item[], page: (item: Item) => { page_url: string; title: string }): Promise<'kept' | 'full' | 'no_space'> {
       let result: 'kept' | 'full' | 'no_space' = 'kept';
       for (const item of items) {
-        const kept = await keep(who, item, page(item), false);
+        const kept = await keep(who, item, page(item));
         if (kept === 'no_space' || (kept === 'full' && result === 'kept')) result = kept;
       }
       await setWake();
@@ -201,13 +216,24 @@ export function createQueue({ store, library, person, wakeAt, now = Date.now }: 
     },
     /** This person's pages. */
     pages: pagesOf,
-    /** Takes a page out. False when the server did not accept it: then it stays. */
-    remove: (who: Person, id: string): Promise<boolean> => send(async () => {
-      const page = (await pagesOf(who)).find(held => held.key === id);
-      if (!await library.remove(who, id)) return false;
-      await edit(() => store.put(bare(page ?? { id: `${ownerOf(who)} ${id}`, owner: ownerOf(who), key: id, tries: 0, next_try: 0, changed_at: now() } as Page), null));
-      return true;
-    }),
+    /** Takes a page out. False when the server did not accept it: then it stays. A press after it wins. */
+    remove(who: Person, key: string): Promise<boolean> {
+      const act = nextAct(), id = `${ownerOf(who)} ${key}`;
+      const pressedSince = () => (pressedAct.get(id) ?? 0) > act;
+      return send(async () => {
+        if (pressedSince()) return true;
+        if (!await library.remove(who, key)) return false;
+        await edit(async () => {
+          const mine = await pagesOf(who);
+          removedAct.set(id, act);
+          if (!pressedSince()) await store.put({ ...bare(mine.find(held => held.id === id) ?? { id, owner: ownerOf(who), key, tries: 0, next_try: 0 } as Page), changed_at: now() }, null);
+          // There is room in the list again.
+          for (const page of mine) if (page.id !== id && page.why === 'limit') await store.put({ ...page, state: 'waiting', why: undefined, next_try: now(), changed_at: now() });
+        });
+        await setWake();
+        return true;
+      });
+    },
     /** At worker start and at each sign-in or sign-out. A session that only ended keeps its copies; a sign-out does not. */
     tidy: (signedOut = false) => edit(async () => {
       const who = await person();

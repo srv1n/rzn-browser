@@ -3,7 +3,7 @@ import { expect, it, vi } from 'vitest';
 import { saveReaders as packed } from 'virtual:rzn-packaged-scripts';
 import { readWorkflows, saveReaders } from '../../packagedScriptsBuild';
 import { inPlace } from './inPlace';
-import { isReadable, itemProblem, itemsOf, wholeItems } from './item';
+import { isReadable, itemProblem, itemsOf } from './item';
 import { pageAddress } from './address';
 import { pressReader, readerFor, readPage } from './read';
 
@@ -67,7 +67,7 @@ it('a read gives one item or a page of them, without the account that read it', 
   expect(() => itemsOf(null)).toThrow();
 });
 
-it('an item the server would refuse is held back; one read in part is for a press only, and only with text', () => {
+it('an item the server would refuse is held back; one read in part counts only with text', () => {
   const page = sample('web/samples/web_page.sample.json');
   expect(itemProblem(page)).toBeNull();
   for (const [change, problem] of [
@@ -77,7 +77,6 @@ it('an item the server would refuse is held back; one read in part is for a pres
   ] as const) expect(itemProblem({ ...page, ...change }), problem).toBe(problem);
   const part = { ...page, truncated: { reason: 'text_collapsed', returned_blocks: 1 } };
   expect(itemProblem(part)).toBeNull();
-  expect(wholeItems([page, part])).toEqual([page]);
   expect([page, part, { ...part, blocks: [{ id: 'b0', kind: 'paragraph', text: ' ' }] }].map(isReadable)).toEqual([true, true, false]);
 });
 

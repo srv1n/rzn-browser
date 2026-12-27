@@ -21,7 +21,12 @@ describe('Saved page states', () => {
 
   it('says Today, Yesterday, the day, and the year only when it is another one', () => {
     expect(items.map(item => dayOf(item.saved_at!, NOW, 'en-GB'))).toEqual(['Today', 'Yesterday', '12 December', '22 November 2025']);
-    expect(savedBody({ state: 'list', query: '', more: false, items: [{ ...items[0], saved_at: null }] }, NOW)).toContain('garden.example.com</span>');
+    expect(savedBody({ state: 'list', query: '', more: false, items: [{ ...items[0], saved_at: undefined }] }, NOW)).toContain('garden.example.com</span>');
+  });
+
+  it('says of a page on its way that it waits, and of a part that it is one', () => {
+    const html = savedBody(savedFixtures.waiting, NOW);
+    expect(html).toContain('garden.example.com · Waiting to be saved<'); expect(html).toContain('recipes.example.org · Yesterday · Only a part<');
   });
 
   it('never links to anything but a web address, and escapes what was saved', () => {
@@ -34,9 +39,10 @@ describe('Saved page', () => {
   afterEach(() => { vi.useRealTimers(); vi.restoreAllMocks(); });
   const mounted = async (call: any, signed_in = true) => {
     const parts = Object.fromEntries(['find-box', 'find', 'saved', 'said'].map(name => [name, new TestElement()]));
+    const more = new TestElement(); parts.saved.children.set('[data-more]', more);
     const root = new TestRoot(new Map(Object.entries(parts).map(([name, part]) => [`[data-${name}]`, part])));
     const dispose = await mountSaved(root as any, { call, own: (async () => ({ signed_in })) as any });
-    return { box: parts['find-box'], input: parts.find, body: parts.saved, said: parts.said, dispose };
+    return { box: parts['find-box'], input: parts.find, body: parts.saved, said: parts.said, more: () => more.fire('click'), dispose };
   };
 
   it('signed out: asks for nothing and offers to sign in', async () => {
@@ -44,12 +50,22 @@ describe('Saved page', () => {
     expect(call).not.toHaveBeenCalled(); expect(page.body.innerHTML).toContain('Sign in'); expect(page.box.hidden).toBe(true);
   });
 
-  it('no page kept here: how to save one, no claim that nothing is saved, and a search box only when a search can work', async () => {
+  it('nothing saved: how to save a page, and no search box', async () => {
     const page = await mounted(async () => ({ items: [] }));
-    expect(page.body.innerHTML).toContain('No pages to show here yet'); expect(page.body.innerHTML).toContain('Save this page');
-    expect(page.body.innerHTML).not.toMatch(/nothing saved/i); expect(page.box.hidden).toBe(true);
-    const again = await mounted(async () => ({ items: [], note: 'search' }));
-    expect(again.body.innerHTML).toContain('type a word above'); expect(again.box.hidden).toBe(false);
+    expect(page.body.innerHTML).toContain('Nothing saved yet'); expect(page.body.innerHTML).toContain('press “Save this page”');
+    expect(page.body.innerHTML).not.toContain('another browser'); expect(page.box.hidden).toBe(true);
+  });
+
+  it('only the pages kept here: says that some are missing', async () => {
+    const page = await mounted(async () => ({ items, note: 'here' }));
+    expect(page.body.innerHTML).toContain('We couldn’t get all your pages. Here are some of them.'); expect(page.said.textContent).toContain('some of them');
+  });
+
+  it('Show more: a page that is already there does not come twice', async () => {
+    const page = await mounted(async (_: string, { next }: any) => next ? { items: [items[1], items[2]] } : { items: items.slice(0, 2), next: 'n' });
+    expect(page.body.innerHTML).toContain('data-more');
+    await page.more();
+    await vi.waitFor(() => expect(page.body.innerHTML.match(/data-item=/g)).toHaveLength(3));
   });
 
   it('nothing found: says that new pages take a minute only when that may be why', async () => {

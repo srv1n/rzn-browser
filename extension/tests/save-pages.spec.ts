@@ -43,8 +43,9 @@ const PAGES: Record<string, string> = {
 const POLICY = "default-src 'self'; script-src 'self'; style-src 'unsafe-inline'; frame-src 'self' blob:; require-trusted-types-for 'script'; trusted-types 'none'";
 
 class World {
+  /** With another one's library: a second browser of the same person. */
+  constructor(readonly library = new FakeLibrary()) {}
   context!: BrowserContext; worker!: Worker; id = '';
-  readonly library = new FakeLibrary();
   readonly log: string[] = [];
   private server?: http.Server; private port = 0;
   private readonly profile = fs.mkdtempSync(path.join(os.tmpdir(), 'rzn-save-'));
@@ -170,14 +171,15 @@ test('save, "Saved" only after the server took it, find, open, remove; the token
   await saved.locator('[data-find]').fill('');
   await expect(saved.locator('.saved-title')).toHaveText(['Pruning roses']);
 
-  // Removed, then pressed again: the server can't let it in yet, so this is never called saved.
-  const again = await w.popup(tabId); await press(again);
-  await expect(again.locator('#save-failed')).toBeVisible(); await says(again, 'Try again');
   // Removed, then opened with the switch on: stays removed, quietly.
+  const again = await w.popup(tabId); await says(again, 'Save this page');
   await again.locator('#site-switch').check();
   await expect(again.locator('#site-help')).toContainText('are saved');
   await w.visit('https://garden.example.com/tomatoes'); await again.waitForTimeout(1_500); await w.sendNow(); await again.waitForTimeout(1_000);
   expect(w.library.saved().map(item => item.title)).toEqual(['Pruning roses']);
+  // Pressed: saved again, and on top of the list.
+  await press(again); await says(again, 'Saved');
+  await saved.reload(); await expect(saved.locator('.saved-title')).toHaveText(['Growing tomatoes', 'Pruning roses']);
 
   const kept = JSON.stringify([await w.stored(), await w.worker.evaluate(async () => { const { rzn_fleet_account: _, ...rest } = await chrome.storage.local.get(null); return [rest, await chrome.storage.session.get(null)]; }), w.log]);
   const answers = await saved.evaluate(async tab_id => JSON.stringify(await Promise.all(['page.state', 'items.list'].map(method => chrome.runtime.sendMessage({ cmd: 'saved_pages', method, params: { tab_id } })))), tabId);
@@ -248,8 +250,7 @@ test('refused by the server, unreadable, or not a web page: never "Saved"', asyn
   await says(await w.popup(ownTab), 'This page can’t be saved.');
 });
 
-test('a thread shown only in part: that part is saved and says so, more of it takes its place, the switch leaves it', async () => {
-  w.library.takesPartial = true;
+test('a thread shown only in part: that part is saved and says so, the switch saves it too, all of it takes its place', async () => {
   const url = 'https://www.reddit.com/r/rust/comments/1y9abcd/offline_notes_that_survive_the_train/';
   const { page, tabId } = await w.visit(url);
   await page.evaluate(() => { document.querySelector('shreddit-comment-tree')!.setAttribute('total-comments', '5'); });
@@ -261,11 +262,12 @@ test('a thread shown only in part: that part is saved and says so, more of it ta
   await popup.waitForTimeout(2_500); await expect(line).toBeVisible();
   await popup.close();
   const again = await w.popup(tabId); await says(again, 'Saved'); await expect(again.locator('#save-partial')).toBeVisible();
-  // The switch holds a page back that shows only a part.
+  await expect((await w.savedPage()).locator('.saved-where')).toHaveText('reddit.com · Today · Only a part');
+  // The switch saves what a page shows, also when that is only a part.
   await again.locator('#site-switch').check(); await expect(again.locator('#site-help')).toContainText('are saved');
-  const calls = w.library.pushes().length;
-  await page.evaluate(() => { history.replaceState({}, '', '?sort=new'); }); await again.waitForTimeout(1_500); await w.sendNow(); await again.waitForTimeout(500);
-  expect(w.library.pushes()).toHaveLength(calls); expect((await w.stored()).filter(held => held.state)).toHaveLength(1);
+  await page.evaluate(() => { document.querySelector('shreddit-comment p')!.textContent = 'Edited since'; history.replaceState({}, '', '?sort=new'); });
+  await expect.poll(async () => { await w.sendNow(); return JSON.stringify(w.library.saved()); }, { timeout: 15_000 }).toContain('Edited since');
+  expect(w.library.pushes().slice(-1)[0].body).not.toHaveProperty('save_again'); expect(w.library.saved()[0].truncated).toBeTruthy();
   await again.locator('#site-switch').uncheck(); await expect(again.locator('#site-help')).toContainText('Saves each page');
   await page.evaluate(url => { history.replaceState({}, '', url); }, url);
   // The rest of the thread loads, and a press saves it.
@@ -402,9 +404,10 @@ test('the switch on X: the posts a list shows, and those the person scrolls to',
   await (await w.popup(tabId)).locator('#site-switch').check();
   const home = await w.visit('https://x.com/home');
   const keys = async () => (await w.stored()).filter(page => page.state).map(page => page.key).sort();
-  await expect.poll(keys, { timeout: 15_000 }).toEqual(['x:post:1890000000000000011', 'x:post:1890000000000000012', 'x:post:1890000000000000013']); // the cut-off fourth is held back
+  await expect.poll(keys, { timeout: 15_000 }).toEqual(['11', '12', '13', '14'].map(n => `x:post:18900000000000000${n}`)); // the fourth is cut off: its part
   await w.sendNow();
-  await expect.poll(() => w.library.saved().length).toBe(3);
+  await expect.poll(() => w.library.saved().length).toBe(4);
+  expect(w.library.saved().filter(item => item.truncated)).toHaveLength(1);
   expect(await w.worker.evaluate(() => (globalThis as any).__seen.filter((name: string) => name === 'debugger'))).toEqual([]);
   expect(home.page.url()).toBe('https://x.com/home');
 });
@@ -415,6 +418,51 @@ test('the keyboard shortcut saves the page and shows it on the button', async ()
   await w.worker.evaluate(async id => { (chrome.commands.onCommand as any).dispatch('save-page', await chrome.tabs.get(id)); }, tabId);
   await expect.poll(() => w.worker.evaluate(async tabId => [await chrome.action.getBadgeText({ tabId }), await chrome.action.getTitle({ tabId })], tabId)).toEqual(['✓', 'Saved']);
   expect(w.library.saved()).toHaveLength(1);
+});
+
+test('a second browser: shows, finds, opens and removes a page of the first, and makes no second library', async () => {
+  const popup = await w.popup((await w.visit('https://garden.example.com/tomatoes')).tabId); await press(popup); await says(popup, 'Saved');
+  const second = new World(w.library);
+  try {
+    await second.online(); await second.start(); await second.signIn();
+    const saved = await second.savedPage();
+    await expect(saved.locator('.saved-title')).toHaveText(['Growing tomatoes']);
+    await expect(saved.locator('.saved-where')).toHaveText('garden.example.com · Today');
+    const [opened] = await Promise.all([second.context.waitForEvent('page'), saved.locator('.saved-title').click()]);
+    await expect(opened.locator('h1')).toHaveText('Growing tomatoes');
+    await saved.locator('[data-find]').fill('tomatoes'); await expect(saved.locator('.saved-line')).toHaveText('Growing tomatoes');
+    await saved.locator('[data-remove]').click(); await saved.locator('[data-remove-yes]').click();
+    await expect.poll(() => w.library.saved()).toEqual([]);
+    await saved.locator('[data-find]').fill(''); await expect(saved.locator('[data-saved]')).toContainText('Nothing saved yet');
+    expect(w.library.creates()).toHaveLength(1);
+  } finally { await second.stop(); }
+  // The first browser still has its copy, and does not show it as saved.
+  await expect((await w.savedPage()).locator('[data-saved]')).toContainText('Nothing saved yet');
+});
+
+test('a full list: one plain line, no try after try, and saved once a page was removed', async () => {
+  w.library.limit = 1;
+  const first = await w.popup((await w.visit('https://garden.example.com/tomatoes')).tabId); await press(first); await says(first, 'Saved');
+  const popup = await w.popup((await w.visit('https://garden.example.com/roses')).tabId); await press(popup);
+  await expect(popup.locator('#save-failed')).toHaveText('Your list is full. Remove some pages to save new ones.'); await says(popup, 'Try again');
+  await popup.locator('#site-switch').check(); await expect(popup.locator('#site-help')).toHaveText('Your list is full. New pages aren’t saved.');
+  const calls = w.library.pushes().length;
+  for (let i = 0; i < 3; i++) { await w.sendNow(); await popup.waitForTimeout(300); }
+  expect(w.library.pushes()).toHaveLength(calls);
+  const saved = await w.savedPage(); await expect(saved.locator('.saved-title')).toHaveText(['Growing tomatoes']);
+  await saved.locator('[data-remove]').click(); await saved.locator('[data-remove-yes]').click();
+  await expect.poll(() => w.library.saved().map(item => item.title)).toEqual(['Pruning roses']);
+  await says(popup, 'Saved');
+});
+
+test('the server can not be reached: the pages kept here are shown, and it is said that some are missing', async () => {
+  const popup = await w.popup((await w.visit('https://garden.example.com/tomatoes')).tabId); await press(popup); await says(popup, 'Saved');
+  await w.offline();
+  const saved = await w.savedPage();
+  await expect(saved.locator('.saved-here')).toHaveText('We couldn’t get all your pages. Here are some of them.');
+  await expect(saved.locator('.saved-title')).toHaveText(['Growing tomatoes']);
+  await w.online(); await saved.reload();
+  await expect(saved.locator('.saved-title')).toHaveText(['Growing tomatoes']); await expect(saved.locator('.saved-here')).toHaveCount(0);
 });
 
 test('two people on one computer: each sees and sends only their own', async () => {
@@ -429,10 +477,19 @@ test('two people on one computer: each sees and sends only their own', async () 
   w.library.before = undefined;
   await w.signIn('access-2', other);
   await popup.reload(); await expect(popup.locator('#site-switch')).not.toBeChecked(); await says(popup, 'Save this page');
-  await expect((await w.savedPage()).locator('[data-saved]')).toContainText('No pages to show here yet');
+  await expect((await w.savedPage()).locator('[data-saved]')).toContainText('Nothing saved yet');
   await press(popup); await says(popup, 'Saved');
   expect(w.library.libraries.size).toBe(2);
   expect(w.library.saved(USER)).toHaveLength(1); expect(w.library.saved(other)).toHaveLength(1);
+  // The list, a search and Remove work on their own library only.
+  const theirs = await w.savedPage(); await expect(theirs.locator('.saved-title')).toHaveCount(1);
+  await theirs.locator('[data-find]').fill('tomatoes');
+  await expect.poll(() => w.library.calls.filter(call => call.path === '/api/search').length).toBe(1);
+  await expect(theirs.locator('.saved-title')).toHaveCount(1);
+  await theirs.locator('[data-remove]').click(); await theirs.locator('[data-remove-yes]').click();
+  await expect.poll(() => w.library.saved(other)).toEqual([]); expect(w.library.saved(USER)).toHaveLength(1);
+  const surfaces = w.library.calls.filter(call => call.path === '/api/search').map(call => call.body.surface_id);
+  expect(new Set(surfaces)).toEqual(new Set([w.library.libraries.get(other)!.surface_id]));
 });
 
 test('only the extension\'s own pages may ask', async () => {

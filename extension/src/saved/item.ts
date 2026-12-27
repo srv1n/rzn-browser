@@ -2,13 +2,10 @@
 
 export type Item = Record<string, any> & { key: string };
 
-/** The site switch holds back a page the reader saw only in part. */
-export const wholeItems = (items: Item[]): Item[] => items.filter(item => item.truncated == null);
-
-/** For a press: the part the page shows is saved, if it holds any text. */
+/** A page read only in part is saved too, if that part holds any text. */
 export const isReadable = (item: Item): boolean => item.truncated == null || item.blocks.some((block: any) => block.text.trim());
 
-/** Why the server would refuse this item, and with it the whole push; null when it is well-formed (the
+/** Why the server would not take this item; null when it is well-formed (the
  *  rules of crates/rzn_core/src/item_contract.rs that need no schema). */
 export function itemProblem(item: any): string | null {
   if (item?.type !== 'rzn.item/v2') return 'type';

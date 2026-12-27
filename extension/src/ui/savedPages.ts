@@ -2,9 +2,9 @@
 // the extension's own worker answers. No screen shows a library name, a key or a server word.
 
 /** Why a page was not saved; each has one plain sentence in the popup. */
-export type SaveFailure = 'unreadable' | 'server' | 'kept' | 'full' | 'unknown';
+export type SaveFailure = 'unreadable' | 'server' | 'kept' | 'full' | 'limit' | 'unknown';
 /** Why a page can't be saved at all. */
-export type Unsavable = 'not_a_website' | 'private_window';
+export type Unsavable = 'not_a_website' | 'private_window' | 'not_allowed';
 
 /** The open page. `saved` only after the server accepted it; `waiting` while it is kept here until the browser is online. */
 export type PageSave =
@@ -18,28 +18,30 @@ export type PageSave =
 
 /** "Save everything here" for the open page's site. `site` is the listed site that covers the page
  *  (it may be a parent domain); `skipped` when this page has a password or card-number field;
- *  `full` when no more pages can wait to be sent; `no_space` when the browser could not write one down. */
-export type SiteSwitch = { site: string; on: boolean; skipped?: boolean; full?: boolean; no_space?: boolean };
+ *  `full` when no more pages can wait to be sent; `limit` when the person's list is full; `no_space` when
+ *  the browser could not write one down. */
+export type SiteSwitch = { site: string; on: boolean; skipped?: boolean; full?: boolean; limit?: boolean; no_space?: boolean };
 
-/** The answer for the open page. No switch where nothing is saved by itself. `not_saved`: pages the server refused. */
+/** The answer for the open page. No switch where nothing is saved by itself. `not_saved`: pages the server found a fault in. */
 export type OpenPage = { page: PageSave; site: SiteSwitch | null; not_saved?: number };
 
-/** `url` is the page's own address; `saved_at` is missing when the server does not know the day. */
-export type SavedItem = { id: string; title: string; url: string; site: string; saved_at?: number | null; text: string;
-  /** The server gave no key for it yet, so it can't be removed from here. */ fixed?: boolean };
+/** `url` is the page's own address. `waiting`: kept in this browser, not saved yet. `partial`: only a part of it is saved. */
+export type SavedItem = { id: string; title: string; url: string; site: string; saved_at?: number; text: string; waiting?: true; partial?: true };
 export type SavedList = { items: SavedItem[]; next?: string | null;
-  /** With no items. `soon`: pages saved just now are not found by a search yet. `search`: none are kept in this
-   *  browser, but a search can find older ones. */ note?: 'soon' | 'search' };
+  /** `soon`, with no items: pages saved just now are not found by a search yet. `here`: the server did not
+   *  answer, these are only the pages kept in this browser. */ note?: 'soon' | 'here' };
 
 const failures:Record<SaveFailure,string>={
   unreadable:'We couldn’t read this page, so it isn’t saved.',
   server:'Something went wrong, so this page isn’t saved yet.',
   kept:'This page is kept. We’ll save it as soon as we can.',
   full:'Too many pages are waiting, so this one isn’t saved.',
+  limit:'Your list is full. Remove some pages to save new ones.',
   unknown:'That didn’t work, so this page isn’t saved yet.',
 };
 const unsavable:Record<Unsavable,string>={
   not_a_website:'This page can’t be saved.',
+  not_allowed:'This page can’t be saved.',
   private_window:'Pages in a private window are never saved.',
 };
 export const PARTIAL='Only part of this page was saved.';
@@ -62,8 +64,7 @@ export type SavedCalls = {
   'page.state': { params: { tab_id: number }; result: OpenPage };
   'page.save': { params: { tab_id: number }; result: PageSave };
   'site.set': { params: { tab_id: number; on: boolean }; result: SiteSwitch };
-  /** Newest first; with `query`, best match first. The server has no newest-first list yet
-   *  (IDX-T-0127): the worker answers from the copies it keeps. */
+  /** Newest first, those not saved yet on top; with `query`, best match first. A later part may repeat a page. */
   'items.list': { params: { query?: string; next?: string }; result: SavedList };
   /** Takes the page out of the list and out of search. It does not promise that the server's copy is erased. */
   'items.remove': { params: { id: string }; result: { removed: true } };

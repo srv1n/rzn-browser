@@ -2,10 +2,10 @@
 // keyboard shortcut, and the site switch.
 import { siteOf, switchedOn } from '../capture';
 import type { OpenPage, PageSave, SavedCalls, SavedItem, SavedList, SiteSwitch } from '../ui/savedPages';
-import type { Library, Person } from './library';
-import { ownerOf, type Queue } from './queue';
-import { isReadable, wholeItems } from './item';
-import { addressHash, pageAddress } from './address';
+import type { Found, Library, Person } from './library';
+import { nextAct, ownerOf, type Queue } from './queue';
+import { isReadable } from './item';
+import { pageAddress } from './address';
 import { textArrived, watchText } from './moved';
 import { asksForSecret, pressReader, readerFor, readPage, Unreadable, WEB_PAGE } from './read';
 import { isBank, savedSites, setSite } from './sites';
@@ -17,10 +17,11 @@ const REREAD_MS = 30_000;
 const SCROLLED_REREAD_MS = 3_000;
 /** A page the switch could not read is tried again after these times, then left. */
 const AGAIN_MS = [2_000, 4_000, 8_000];
-const PER_PAGE = 50;
+/** Pages of the copies kept here; the server has its own. Its `next` starts with a digit. */
+const PER_PAGE = 50, HERE = 'here ';
 const FAILED = 'saved_failed', NO_ROOM = 'saved_no_room', DAY = 24 * 60 * 60_000;
-/** A page the server took is found by a search within this time. */
-const SEARCHABLE_MS = 2 * 60_000;
+/** A page the server took is found by a search within this time, and one it removed no longer. */
+const SEARCHABLE_MS = 10 * 60_000;
 
 export type SaverDeps = {
   queue: Queue; library: Library;
@@ -34,7 +35,7 @@ export type SaverDeps = {
 
 const stateOf = (page: Page | undefined): PageSave => {
   if (page?.state === 'saved') return { state: 'saved', ...(page.partial ? { partial: true } : {}) };
-  if (page?.state === 'set_aside') return { state: 'failed', why: 'unknown' };
+  if (page?.state === 'set_aside') return page.why === 'not_allowed' ? { state: 'unsavable', why: 'not_allowed' } : { state: 'failed', why: page.why === 'limit' ? 'limit' : 'unknown' };
   if (page?.state !== 'waiting' || !page.why) return { state: 'ready' };
   return page.why === 'offline' ? { state: 'waiting' } : { state: 'failed', why: 'kept' };
 };
@@ -78,6 +79,7 @@ export function createSaver({ queue, library, person, isWorkTab, watch, now = Da
     if (await asksForSecret(tabId)) return { site: covering, on: true, skipped: true };
     const room = who && (await rooms())[ownerOf(who)];
     if (room === 'no_space') return { site: covering, on: true, no_space: true };
+    if (who && (await queue.pages(who)).some(page => page.why === 'limit')) return { site: covering, on: true, limit: true };
     return { site: covering, on: true, ...(who && (room === 'full' || await queue.isFull(who)) ? { full: true } : {}) };
   }
 
@@ -89,7 +91,7 @@ export function createSaver({ queue, library, person, isWorkTab, watch, now = Da
     const held = mine.find(held => held.page_url === page.url && held.state !== 'removed');
     const last = (await failures())[tabId];
     const failed = last?.url === page.url && last.owner === nameOf(who) && !(held && held.changed_at > last.at) ? last.page : null;
-    const setAside = mine.filter(held => held.state === 'set_aside').length;
+    const setAside = mine.filter(held => held.state === 'set_aside' && !held.why).length;
     return {
       page: saving.has(`${tabId} ${nameOf(who)} ${page.url}`) ? { state: 'saving' } : failed ?? stateOf(held),
       site: await siteSwitch(tabId, page.site, who), ...(setAside ? { not_saved: setAside } : {}),
@@ -97,6 +99,7 @@ export function createSaver({ queue, library, person, isWorkTab, watch, now = Da
   }
 
   async function press(tabId: number): Promise<PageSave> {
+    const act = nextAct();
     const page = await open(tabId);
     if ('state' in page) return page;
     const who = await person().catch(() => null);
@@ -109,8 +112,9 @@ export function createSaver({ queue, library, person, isWorkTab, watch, now = Da
         const read = await readPage(tabId, pressReader(page.url), page.url);
         const item = read.items.find(isReadable);
         if (!item) throw new Unreadable('nothing to save');
-        const kept = await queue.press(who, item, { page_url: page.url, title: read.title });
+        const kept = await queue.press(who, item, { page_url: page.url, title: read.title }, act);
         if (kept === 'full') return { state: 'failed', why: 'full' };
+        if (kept.state === 'removed') return { state: 'ready' }; // removed while the page was read
         const state = stateOf(kept);
         return state.state === 'ready' ? { state: 'failed', why: 'server' } : state;
       } catch (error) {
@@ -158,7 +162,7 @@ export function createSaver({ queue, library, person, isWorkTab, watch, now = Da
         // Asked again at the send: the switch, the window and the tab may have changed during the read.
         const after = await open(tabId);
         if (read.secret || isWorkTab(tabId) || 'state' in after || !switchedOn(await savedSites(), after.site)) return;
-        const items = wholeItems(read.items);
+        const items = read.items.filter(isReadable);
         const kept = await queue.add(who, items, item => ({ page_url: reader.rendered ? pageAddress(String(item.url)) : page.url, title: reader.rendered ? '' : read.title }))
           .catch(error => { console.warn('[Saved] the browser could not keep a page:', error); return 'full' as const; });
         if (items.length) await setRoom(who, kept);
@@ -171,36 +175,42 @@ export function createSaver({ queue, library, person, isWorkTab, watch, now = Da
     }
   }
 
+  /** Newest first. A page the server does not list yet is on the way there; a page it no longer lists was removed. */
   async function list({ query = '', next }: { query?: string; next?: string }): Promise<SavedList> {
     const who = await person();
     if (!who) throw new Error('not signed in');
     const mine = await queue.pages(who);
-    const out = mine.filter(page => page.state === 'removed' || page.was_removed);
-    const gone = new Set(out.map(page => page.key)), goneAddresses = new Set(out.map(page => page.url_hash));
-    // The server has no newest-first list yet (IDX-T-0127): the copies kept here stand in for it.
-    const copies = mine.filter(page => page.saved_at && !gone.has(page.key)).sort((a, b) => b.saved_at! - a.saved_at!);
-    const shown = (page: Page): SavedItem => ({ id: page.key, title: page.title, url: page.url, site: page.site, saved_at: page.saved_at, text: page.text });
+    const day = (page: Page) => page.saved_at ?? page.changed_at;
+    const kept = mine.filter(page => page.state === 'waiting' || page.saved_at).sort((a, b) => day(b) - day(a));
+    const copy = (page: Page): SavedItem => ({ id: page.key, title: page.title, url: page.url, site: page.site, text: page.text,
+      ...(page.saved_at ? { saved_at: page.saved_at } : { waiting: true }), ...(page.partial ? { partial: true } : {}) });
+    const row = ({ key, text, ...page }: Found): SavedItem => ({ ...page, id: key, site: siteOf(page.url) ?? '', text: text || (kept.find(held => held.key === key)?.text ?? '') });
+    const stillTheirs = async () => { if (nameOf(await person()) !== ownerOf(who)) throw new Error('someone else signed in'); };
+
     if (!query) {
-      if (!copies.length) return { items: [], ...(await library.canSearch(who) ? { note: 'search' as const } : {}) };
-      const from = Number(next) || 0;
-      return { items: copies.slice(from, from + PER_PAGE).map(shown), next: copies.length > from + PER_PAGE ? String(from + PER_PAGE) : null };
+      const got = next?.startsWith(HERE) ? null : await library.list(who, next).catch(error => { if (next || !kept.length) throw error; return null; });
+      await stillTheirs();
+      if (!got) {
+        const from = Number(next?.slice(HERE.length)) || 0, to = from + PER_PAGE;
+        return { items: kept.slice(from, to).map(copy), next: kept.length > to ? HERE + to : null, note: 'here' };
+      }
+      const listed = new Set(got.pages.map(page => page.key));
+      const onTheWay = next ? [] : kept.filter(page => !page.saved_at && !listed.has(page.key));
+      return { items: [...onTheWay.map(copy), ...got.pages.map(row)], next: got.after };
     }
+
     const words = query.toLowerCase().split(/\s+/).filter(Boolean);
-    const here = copies.filter(page => words.every(word => `${page.title} ${page.text} ${page.site}`.toLowerCase().includes(word)));
-    const found = await library.search(who, query).catch(error => { if (here.length) return []; throw error; });
+    const matching = kept.filter(page => words.every(word => `${page.title} ${page.text} ${page.site}`.toLowerCase().includes(word)));
+    const found = await library.search(who, query).catch(error => { if (matching.length) return null; throw error; });
+    await stillTheirs();
+    const recent = (page: Page) => now() - page.changed_at < SEARCHABLE_MS;
+    const gone = new Set(mine.filter(page => page.state === 'removed' && recent(page)).map(page => page.key));
     const items = new Map<string, SavedItem>();
-    for (const result of found === 'not_yet' ? [] : found) {
-      const copy = copies.find(page => result.key ? page.key === result.key : page.url === result.url);
-      const key = copy?.key ?? result.key;
-      if (key ? gone.has(key) : goneAddresses.has(await addressHash(result.url))) continue;
-      const id = key ?? `found:${result.url || result.title}`;
-      if ((!result.url && !result.title && !copy) || items.has(id)) continue; // a page can match more than once
-      items.set(id, copy ? { ...shown(copy), text: result.text || copy.text }
-        : { id, title: result.title, url: result.url, site: siteOf(result.url) ?? '', saved_at: result.saved_at, text: result.text, ...(key ? {} : { fixed: true }) });
-    }
-    for (const page of here) if (!items.has(page.key)) items.set(page.key, shown(page));
-    const soon = !items.size && copies.length > 0 && (found === 'not_yet' || copies.some(page => now() - page.changed_at < SEARCHABLE_MS));
-    return { items: [...items.values()], ...(soon ? { note: 'soon' as const } : {}) };
+    // A page can match more than once.
+    for (const page of Array.isArray(found) ? found : []) if (page.key && !gone.has(page.key) && !items.has(page.key)) items.set(page.key, row(page));
+    for (const page of matching) if (!items.has(page.key) && (!Array.isArray(found) || page.state === 'waiting' || recent(page))) items.set(page.key, copy(page));
+    const note = found === null ? 'here' as const : !items.size && (found === 'not_yet' || kept.some(recent)) ? 'soon' as const : undefined;
+    return { items: [...items.values()], ...(note ? { note } : {}) };
   }
 
   const answers: { [M in keyof SavedCalls]: (params: SavedCalls[M]['params']) => Promise<SavedCalls[M]['result']> } = {

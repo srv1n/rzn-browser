@@ -25,8 +25,8 @@ export async function mountSaved(root: HTMLElement, options: { call?: SavedCall;
   const row = (id: string) => [...body.querySelectorAll<HTMLElement>('[data-item]')].find(item => item.dataset.item === id);
   const draw = (to: SavedView) => {
     view = to;
-    // Nothing to search from here, or not signed in: one message, one action.
-    box.hidden = (view.state === 'empty' && !view.search) || view.state === 'signed_out';
+    // Nothing to search, or not signed in: one message, one action.
+    box.hidden = view.state === 'empty' || view.state === 'signed_out';
     body.innerHTML = savedBody(view);
     said.textContent = savedStatus(view);
     body.querySelector('[data-retry]')?.addEventListener('click', () => { void look(input.value); });
@@ -49,8 +49,8 @@ export async function mountSaved(root: HTMLElement, options: { call?: SavedCall;
       const found = await call('items.list', query ? { query } : {});
       if (mine !== revision) return;
       next = found.next ?? null;
-      if (found.items.length) draw({ state: 'list', query, items: found.items, more: Boolean(next) });
-      else draw(query ? { state: 'nothing_found', query, soon: found.note === 'soon' } : { state: 'empty', search: found.note === 'search' });
+      if (found.items.length) draw({ state: 'list', query, items: found.items, more: Boolean(next), here: found.note === 'here' });
+      else draw(query ? { state: 'nothing_found', query, soon: found.note === 'soon' } : { state: 'empty' });
     } catch (error) {
       if (mine !== revision) return;
       console.warn('[RZN saved]', error);
@@ -67,7 +67,8 @@ export async function mountSaved(root: HTMLElement, options: { call?: SavedCall;
       const found = await call('items.list', { ...(query ? { query } : {}), next });
       if (mine !== revision || view.state !== 'list') return;
       next = found.next ?? null;
-      draw({ ...view, items: [...view.items, ...found.items], more: Boolean(next) });
+      const shown = new Set(view.items.map(item => item.id));
+      draw({ ...view, items: [...view.items, ...found.items.filter(item => !shown.has(item.id))], more: Boolean(next) });
       body.querySelectorAll<HTMLElement>('.saved-title')[from]?.focus();
     } catch (error) {
       if (mine !== revision) return;
