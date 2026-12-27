@@ -2372,7 +2372,7 @@ impl SupervisorState {
                 &self.run_store,
                 &self.control.logs,
             ),
-            "settings.get" => Ok(serde_json::to_value(self.settings.get())?),
+            "settings.get" => Ok(serde_json::to_value(self.settings.read()?)?),
             "settings.set" => {
                 let patch = params.get("patch").cloned().unwrap_or(params);
                 Ok(serde_json::to_value(self.settings.patch(patch)?)?)
@@ -5902,6 +5902,17 @@ pub(crate) fn process_is_live(pid: u32) -> bool {
     pid != 0
 }
 
+/// Drops the runs that are past what the person keeps; none while that can't be read.
+fn drop_old_runs(state: &SupervisorState) {
+    if let Ok(keep) = state.settings.read() {
+        let _ = state.run_store.gc(crate::run_store::GcPolicy {
+            max_count: keep.run_retention_count,
+            max_age_days: keep.run_retention_days,
+            now_ms: chrono::Utc::now().timestamp_millis(),
+        });
+    }
+}
+
 pub(crate) async fn serve(config: SupervisorConfig) -> Result<SupervisorServeReport> {
     // A losing concurrent launch must not mutate the owner's state.
     let paths = SupervisorPaths::for_config(&config);
@@ -6010,12 +6021,7 @@ pub(crate) async fn serve(config: SupervisorConfig) -> Result<SupervisorServeRep
             }
         });
     }
-    let retention = state.settings.get();
-    let _ = state.run_store.gc(crate::run_store::GcPolicy {
-        max_count: retention.run_retention_count,
-        max_age_days: retention.run_retention_days,
-        now_ms: chrono::Utc::now().timestamp_millis(),
-    });
+    drop_old_runs(&state);
     if let Err(error) = state.control.refresh_snapshot_cache(&state.run_store) {
         log::warn!("failed to refresh run snapshot cache at startup: {error:#}");
     }
@@ -6024,12 +6030,7 @@ pub(crate) async fn serve(config: SupervisorConfig) -> Result<SupervisorServeRep
         tokio::spawn(async move {
             loop {
                 tokio::time::sleep(Duration::from_secs(24 * 60 * 60)).await;
-                let retention = state.settings.get();
-                let _ = state.run_store.gc(crate::run_store::GcPolicy {
-                    max_count: retention.run_retention_count,
-                    max_age_days: retention.run_retention_days,
-                    now_ms: chrono::Utc::now().timestamp_millis(),
-                });
+                drop_old_runs(&state);
                 let _ = state.control.refresh_snapshot_cache(&state.run_store);
             }
         });
