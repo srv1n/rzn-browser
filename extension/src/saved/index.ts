@@ -3,7 +3,7 @@
 import { siteOf, switchedOn } from '../capture';
 import type { OpenPage, PageSave, SavedCalls, SavedItem, SavedList, SiteSwitch } from '../ui/savedPages';
 import type { Library, Person } from './library';
-import type { Queue } from './queue';
+import { ownerOf, type Queue } from './queue';
 import { isReadable, wholeItems } from './item';
 import { addressHash, pageAddress } from './address';
 import { textArrived, watchText } from './moved';
@@ -44,12 +44,14 @@ export function createSaver({ queue, library, person, isWorkTab, watch, now = Da
   /** The address last seen in a tab, and the newest reason to read it: an older one gives way. */
   const seen = new Map<number, string>(), newest = new Map<number, object>();
 
-  /** How the last press on a tab's page failed, by tab. In the browser's session: Chrome stops an idle worker. */
-  type Failed = Record<string, { url: string; page: PageSave; at: number }>;
+  const nameOf = (who: Person | null) => who ? ownerOf(who) : '';
+  /** How the last press on a tab's page failed, by tab, and whose press it was: another person may sign in.
+   *  In the browser's session: Chrome stops an idle worker. */
+  type Failed = Record<string, { url: string; owner: string; page: PageSave; at: number }>;
   const failures = async (): Promise<Failed> => (await chrome.storage.session.get(FAILED))[FAILED] as Failed ?? {};
-  async function pressEnded(tabId: number, url: string, page: PageSave): Promise<void> {
+  async function pressEnded(tabId: number, url: string, owner: string, page: PageSave): Promise<void> {
     const held = Object.fromEntries(Object.entries(await failures()).filter(([tab, { at }]) => tab !== String(tabId) && now() - at < DAY));
-    await chrome.storage.session.set({ [FAILED]: page.state === 'failed' ? { ...held, [tabId]: { url, page, at: now() } } : held });
+    await chrome.storage.session.set({ [FAILED]: page.state === 'failed' ? { ...held, [tabId]: { url, owner, page, at: now() } } : held });
   }
 
   type Open = { tab: chrome.tabs.Tab; url: string; site: string };
@@ -77,10 +79,10 @@ export function createSaver({ queue, library, person, isWorkTab, watch, now = Da
     const mine = who ? await queue.pages(who) : [];
     const held = mine.find(held => held.page_url === page.url && held.state !== 'removed');
     const last = (await failures())[tabId];
-    const failed = last?.url === page.url && !(held && held.changed_at > last.at) ? last.page : null;
+    const failed = last?.url === page.url && last.owner === nameOf(who) && !(held && held.changed_at > last.at) ? last.page : null;
     const setAside = mine.filter(held => held.state === 'set_aside').length;
     return {
-      page: saving.has(`${tabId} ${page.url}`) ? { state: 'saving' } : failed ?? stateOf(held),
+      page: saving.has(`${tabId} ${nameOf(who)} ${page.url}`) ? { state: 'saving' } : failed ?? stateOf(held),
       site: await siteSwitch(tabId, page.site, who), ...(setAside ? { not_saved: setAside } : {}),
     };
   }
@@ -88,12 +90,12 @@ export function createSaver({ queue, library, person, isWorkTab, watch, now = Da
   async function press(tabId: number): Promise<PageSave> {
     const page = await open(tabId);
     if ('state' in page) return page;
-    const run = `${tabId} ${page.url}`;
+    const who = await person().catch(() => null);
+    const run = `${tabId} ${nameOf(who)} ${page.url}`;
     const already = saving.get(run);
     if (already) return already;
     const save = (async (): Promise<PageSave> => {
       try {
-        const who = await person();
         if (!who) return { state: 'failed', why: 'server' };
         const read = await readPage(tabId, pressReader(page.url), page.url);
         const item = read.items.find(isReadable);
@@ -110,7 +112,7 @@ export function createSaver({ queue, library, person, isWorkTab, watch, now = Da
     saving.set(run, save);
     try {
       const result = await save;
-      await pressEnded(tabId, page.url, result).catch(() => {});
+      await pressEnded(tabId, page.url, nameOf(who), result).catch(() => {});
       return result;
     } finally { saving.delete(run); }
   }
@@ -128,9 +130,9 @@ export function createSaver({ queue, library, person, isWorkTab, watch, now = Da
     const who = await person();
     if (!reader || !who || (event === 'scroll' && !reader.rendered)) return;
     if (reader.rendered && event !== 'scroll') await watch(tabId).catch(() => {});
-    const at = now();
-    for (const [url, when] of lastRead) if (at - when >= REREAD_MS) lastRead.delete(url);
-    if (at - (lastRead.get(page.url) ?? -Infinity) < (event === 'scroll' ? SCROLLED_REREAD_MS : REREAD_MS)) {
+    const at = now(), readKey = `${ownerOf(who)} ${page.url}`;
+    for (const [key, when] of lastRead) if (at - when >= REREAD_MS) lastRead.delete(key);
+    if (at - (lastRead.get(readKey) ?? -Infinity) < (event === 'scroll' ? SCROLLED_REREAD_MS : REREAD_MS)) {
       if (reader === WEB_PAGE) await watchText(tabId).catch(() => {});
       return;
     }
@@ -141,7 +143,7 @@ export function createSaver({ queue, library, person, isWorkTab, watch, now = Da
     if (reader === WEB_PAGE && !await textArrived(tabId, event as 'load' | 'move', sleep, still)) return;
     for (const again of [...AGAIN_MS, null]) {
       if (!still()) return;
-      lastRead.set(page.url, now());
+      lastRead.set(readKey, now());
       try {
         const read = await readPage(tabId, reader, page.url);
         // Asked again at the send: the switch, the window and the tab may have changed during the read.
@@ -150,7 +152,7 @@ export function createSaver({ queue, library, person, isWorkTab, watch, now = Da
         await queue.add(who, wholeItems(read.items), item => ({ page_url: reader.rendered ? pageAddress(String(item.url)) : page.url, title: reader.rendered ? '' : read.title }));
         return;
       } catch (error) {
-        lastRead.delete(page.url);
+        lastRead.delete(readKey);
         if (!(error instanceof Unreadable) || again === null) { console.debug('[Saved] the switch did not save a page:', error); return; }
         await sleep(again);
       }

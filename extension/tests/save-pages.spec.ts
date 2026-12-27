@@ -422,8 +422,13 @@ test('two people on one computer: each sees and sends only their own', async () 
   w.library.users.set('access-2', other);
   const { tabId } = await w.visit('https://garden.example.com/tomatoes');
   const popup = await w.popup(tabId); await press(popup); await says(popup, 'Saved');
+  // Sam's failed save and Sam's sites are not shown to the next person.
+  await popup.locator('#site-switch').check(); await expect(popup.locator('#site-help')).toContainText('are saved');
+  w.library.before = path => path.endsWith('/items') ? { status: 500 } : undefined;
+  await popup.locator('#save-again').click(); await expect(popup.locator('#save-failed')).toBeVisible();
+  w.library.before = undefined;
   await w.signIn('access-2', other);
-  await popup.reload(); await says(popup, 'Save this page');
+  await popup.reload(); await expect(popup.locator('#site-switch')).not.toBeChecked(); await says(popup, 'Save this page');
   await expect((await w.savedPage()).locator('[data-saved]')).toContainText('Nothing saved yet');
   await press(popup); await says(popup, 'Saved');
   expect(w.library.libraries.size).toBe(2);

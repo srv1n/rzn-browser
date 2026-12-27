@@ -1,6 +1,7 @@
 // The Saved page (WAS-T-0060): find a page saved before, open it, or remove it. The extension's
 // worker holds the sign-in and talks to the server; this page only asks it and draws the answer.
 import { savedCall, type SavedCall } from '../../ui/savedPages';
+import { STORAGE_KEY as ACCOUNT_KEY } from '../../fleet/account';
 import type { RpcClient } from '../shared';
 import { standaloneCall } from '../account/standalone';
 import { savedBody, savedPage, savedStatus, type SavedView } from './view';
@@ -95,9 +96,23 @@ export async function mountSaved(root: HTMLElement, options: { call?: SavedCall;
   input.addEventListener('input', () => { clearTimeout(typing); typing = setTimeout(() => { void look(input.value); }, TYPING_MS); });
   box.addEventListener('submit', event => { event.preventDefault(); void look(input.value); });
 
-  draw(view);
-  const account = await own<{ signed_in?: boolean }>('account.status', {}).catch(() => null);
-  if (account?.signed_in === false) draw({ state: 'signed_out' });
-  else { await look(''); if (!box.hidden) input.focus(); }
-  return () => { revision++; clearTimeout(typing); };
+  async function start(): Promise<void> {
+    clearTimeout(typing);
+    const mine = ++revision;
+    input.value = '';
+    draw({ state: 'loading', query: '' });
+    const account = await own<{ signed_in?: boolean }>('account.status', {}).catch(() => null);
+    if (mine !== revision) return;
+    if (account?.signed_in === false) draw({ state: 'signed_out' });
+    else { await look(''); if (!box.hidden) input.focus(); }
+  }
+  // Someone else signed in, or the person signed out: their pages leave the screen.
+  const accountChanged = (changes: Record<string, chrome.storage.StorageChange>, area: string) => {
+    const account = area === 'local' ? changes[ACCOUNT_KEY] : undefined;
+    if (account && (account.oldValue as any)?.user_id !== (account.newValue as any)?.user_id) void start();
+  };
+  const stored = globalThis.chrome?.storage?.onChanged;
+  stored?.addListener(accountChanged);
+  await start();
+  return () => { stored?.removeListener(accountChanged); revision++; clearTimeout(typing); };
 }

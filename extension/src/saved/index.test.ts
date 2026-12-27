@@ -2,7 +2,7 @@ import { afterEach, expect, it, vi } from 'vitest';
 import { createSaver } from '.';
 import { addressHash } from './address';
 import { readPage, Unreadable } from './read';
-import { copyOldSites, isBank, setSite, siteName } from './sites';
+import { copyOldSites, isBank, savedSites, setSite, siteName } from './sites';
 import type { Page } from './store';
 import { stubSites } from './testSites';
 
@@ -77,6 +77,7 @@ it('a removed post is not found again: by its key, or by a hash of its address w
 
 /** One tab, and a browser whose page answers what `text` gives (`pageText`). */
 function world(url: string, pages: Page[] = [], full = false) {
+  const who = { server_url: 's', user_id: 'u' };
   const tab = { url };
   let looks: { moved: boolean; changed: boolean; mark: string }[] = [];
   stubSites([new URL(url).hostname.replace('www.', '')]);
@@ -84,11 +85,11 @@ function world(url: string, pages: Page[] = [], full = false) {
   for (const name of ['warn', 'debug'] as const) vi.spyOn(console, name).mockImplementation(() => {});
   const clock = { now: 1_000_000 }, order: string[] = [];
   const queue = { pages: async () => pages, isFull: async () => full, press: vi.fn(), add: vi.fn(async (_who: any, items: any[]) => { order.push(`add ${items.length}`); }) };
-  const build = () => createSaver({ queue: queue as any, library: {} as any, person: async () => ({ server_url: 's', user_id: 'u' }), isWorkTab: () => false,
+  const build = () => createSaver({ queue: queue as any, library: {} as any, person: async () => ({ ...who }), isWorkTab: () => false,
     now: () => clock.now, sleep: async ms => { clock.now += ms; }, watch: async () => { order.push('watch'); } });
   const good = { url, title: 'T', secret: false, items: [{ type: 'rzn.item/v2', key: 'k', url, blocks: [{ id: 'b0', kind: 'p', text: 'x' }] }] };
   vi.mocked(readPage).mockReset().mockImplementation(async () => { order.push('read'); return good; });
-  return { tab, queue, build, clock, order, good, look: (...next: typeof looks) => { looks = next; } };
+  return { who, tab, queue, build, clock, order, good, look: (...next: typeof looks) => { looks = next; } };
 }
 const state = async (saver: ReturnType<typeof createSaver>) => (await saver.answer({ method: 'page.state', params: { tab_id: 1 } })).result as any;
 
@@ -102,6 +103,43 @@ it('saving a saved page again: a failure is shown, not "Saved", also by a new wo
   expect((await state(w.build())).page).toEqual({ state: 'failed', why: 'unreadable' });
   kept.changed_at = w.clock.now + 1; // sent by itself since
   expect((await state(w.build())).page).toEqual({ state: 'saved' });
+});
+
+it('a failed or running save is shown only to the person who pressed, on the same tab', async () => {
+  const w = world('https://a.example/1');
+  vi.mocked(readPage).mockRejectedValueOnce(new Unreadable('x'));
+  await w.build().press(1);
+  w.who.user_id = 'ana';
+  expect((await state(w.build())).page).toEqual({ state: 'ready' });
+  w.who.user_id = 'u';
+  expect((await state(w.build())).page).toEqual({ state: 'failed', why: 'unreadable' });
+  const saver = w.build(); let done!: (page: Page) => void;
+  w.queue.press.mockImplementationOnce(() => new Promise(resolve => { done = resolve; })).mockResolvedValueOnce(page('1', { state: 'waiting', why: 'offline' }));
+  const sams = saver.press(1);
+  await vi.waitFor(() => expect(done).toBeTruthy());
+  expect((await state(saver)).page).toEqual({ state: 'saving' });
+  w.who.user_id = 'ana';
+  expect((await state(saver)).page).toEqual({ state: 'ready' });
+  expect(await saver.press(1)).toEqual({ state: 'waiting' });
+  done(page('1')); expect(await sams).toEqual({ state: 'saved' });
+});
+
+it('the switch reads a page again when another person opens it', async () => {
+  const w = world('https://a.example/1'); const saver = w.build();
+  await saver.opened(1); w.who.user_id = 'ana'; await saver.opened(1);
+  expect(w.queue.add.mock.calls.map(([who]) => who.user_id)).toEqual(['u', 'ana']);
+});
+
+it('the sites switched on belong to the person: another one starts with none, and the first finds them again', async () => {
+  const held: Record<string, any> = { saved_sites: { sites: ['old.example'], off: [], copied: true } };
+  stubSites([], held);
+  const signIn = (user_id?: string) => { held.rzn_fleet_account = user_id && { server_url: 's', user_id }; };
+  signIn('sam'); expect(await savedSites()).toEqual(['old.example']);
+  signIn('ana'); expect(await savedSites()).toEqual([]);
+  await setSite('ana.example', true);
+  signIn(); expect(await savedSites()).toEqual([]);
+  signIn('sam'); expect(await setSite('new.example', true)).toEqual(['old.example', 'new.example']);
+  signIn('ana'); expect(await savedSites()).toEqual(['ana.example']);
 });
 
 it('a `#/` address is a page of its own, for what is saved and for what is read', async () => {

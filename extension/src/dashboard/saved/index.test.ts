@@ -49,6 +49,18 @@ describe('Saved page', () => {
     expect(page.body.innerHTML).toContain('Nothing saved yet'); expect(page.box.hidden).toBe(true);
   });
 
+  it('another person signs in while the page is open: the first one\'s pages leave the screen', async () => {
+    let changed: any; let theirs = items;
+    vi.stubGlobal('chrome', { storage: { onChanged: { addListener: (heard: any) => { changed = heard; }, removeListener: () => { changed = undefined; } } } });
+    const page = await mounted(async () => ({ items: theirs }));
+    expect(page.body.innerHTML).toContain('tomatoes');
+    theirs = [items[1]];
+    changed({ rzn_fleet_account: { oldValue: { user_id: 'sam', access_token: '1' }, newValue: { user_id: 'ana' } } }, 'local');
+    expect(page.body.innerHTML).not.toContain('tomatoes');
+    await vi.waitFor(() => expect(page.body.innerHTML).toContain('Easy apple cake'));
+    page.dispose(); expect(changed).toBeUndefined(); vi.unstubAllGlobals();
+  });
+
   it('looks while typing, and an older answer never replaces a newer one', async () => {
     vi.useFakeTimers();
     const answers: Record<string, (value: any) => void> = {};
