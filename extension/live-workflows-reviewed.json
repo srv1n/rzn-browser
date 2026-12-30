@@ -80,13 +80,13 @@
     "by": "agent:builder, 2026-12-26"
   },
   {
-    "script_sha256": "d2c6407eefa65d4752ee336e2352afd4d8eece6e31cc9d89154e69eed1a5dda1",
+    "script_sha256": "50dc2d170157620cdf959109aee7fc646e8e806e6e282fb01e940a2832e7fdc1",
     "used_by": [
       "x/profile_posts s5",
       "x/search_posts s5"
     ],
-    "does": "Scrolls the list for up to 24 s and keeps each post card in a variable on the page. Clicks \"Show more\" and \"Show original\" inside posts.",
-    "by": "agent:builder, 2026-12-26"
+    "does": "Skips waiting on a matching captured post when cards are absent. Otherwise scrolls and keeps cards, clicking Show more and Show original inside posts. Throws fixed reasons only.",
+    "by": "Local review, 2026-12-30"
   },
   {
     "script_sha256": "bfa4c25110525b84e0c87b708a1e5990665ff046afbb9364ef5b96c670042afb",
