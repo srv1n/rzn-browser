@@ -101,9 +101,10 @@ export interface WorkTabPage {
 }
 
 export interface OwnedTabBrowser {
-  /** The tab sits unselected in the user's window and closes with its run. Selecting it ends ownership,
-   * so until then its edits and same-site navigations are the page's or the job's, never the user's. */
+  /** Disposable tabs close with the run. Selecting an inactive tab or focusing
+   * a separate render window ends ownership. */
   readonly closeAfterRun?: boolean;
+  closeOnLoadError?(tabId: number): boolean;
   /** Ownership of the tab ended, by takeover, hand-off or close. */
   released?(tabId: number): void;
   create(url: string, job?: { source: string; site: string }): Promise<{ id?: number; windowId?: number }>;
@@ -633,7 +634,12 @@ export class OwnedWorkflowTabs {
       await this.settle(run, tab, timeoutMs);
     } catch (error) {
       // Keep our proof while cancellation closes a still-navigating tab.
-      if (!run.closed && !run.isCancelled()) this.relinquish(tab.id);
+      if (!run.closed && !run.isCancelled()) {
+        if (this.browser.closeOnLoadError?.(tab.id)) {
+          await this.browser.abortClose?.(tab.id, tab.windowId, () => this.tabs.get(tab.id) === tab);
+        }
+        this.relinquish(tab.id);
+      }
       throw error;
     }
     return tab;

@@ -4,6 +4,9 @@ import { inspectWorkPage } from './homePolicy';
 import { forgetTab, refuseDebugger, tabTaken } from '../cdp/attach';
 import { isRendered, keepRendered, needsRendering, stopRendering } from './renderedTab';
 
+const JOB_WINDOWS = 'rzn_render_windows_v1';
+type JobWindow = { tabId: number; windowId: number; url: string; documentId: string; token: string };
+
 const SWEEP_ALARM = 'rzn_owned_work_tabs_sweep';
 const PARKED_TABS_KEY = 'rzn_owned_work_tabs_v1';
 
@@ -76,13 +79,19 @@ export function installOwnedWorkflowTabs(
   const production = options.mode !== 'demo';
   const dedicated = options.mode === 'production';
   const store = dedicated ? chrome.storage?.session : undefined;
+  const session = options.mode === 'shared' ? chrome.storage?.session : undefined;
+  // A popup cannot be picked as a normal host window by another job.
+  const popups = new Map<number, number>();
+  const selected = (id: number) => dedicated || popups.has(id);
+  const marked = new Map<number, JobWindow>();
+  const save = () => session?.set({ [JOB_WINDOWS]: [...marked.values()] });
   const surfaced = new Set<number>();
   /** Windows opened for jobs, by the blank tab each started with. */
   const blankTabs = new Map<number, number>();
   const availableNow = async (tabId: number, windowId: number, url: string, rechecking = false) => {
     const tab = await chrome.tabs.get(tabId);
-    if (!available(tab, windowId, url, dedicated, rechecking)) return false;
-    if (!dedicated) return true;
+    if (!available(tab, windowId, url, selected(tabId), rechecking)) return false;
+    if (!selected(tabId)) return true;
     const window = await chrome.windows.get(windowId, { populate: true });
     return (!window.focused || surfaced.has(windowId)) && window.state !== 'minimized' &&
       window.tabs?.length === 1 && window.tabs[0].id === tabId && available(window.tabs[0], windowId, url, true, rechecking);
@@ -99,10 +108,41 @@ export function installOwnedWorkflowTabs(
     }) as Array<chrome.scripting.InjectionResult<boolean> & { documentId?: string }>;
     return main?.frameId === 0 && main.documentId === documentId && main.result === true;
   };
+  // A worker restart ends the job. Never reclaim by tab ID or URL alone.
+  const recovering = session?.get(JOB_WINDOWS).then(async state => {
+    const rows: JobWindow[] = state[JOB_WINDOWS] ?? [];
+    for (const {tabId, windowId, url, documentId, token} of rows) {
+      popups.set(tabId, windowId);
+      try {
+        if (await availableNow(tabId, windowId, url, true) &&
+            await tokenMatches(tabId, documentId, url, token, 'verify') &&
+            await availableNow(tabId, windowId, url, true) && popups.has(tabId)) {
+          await chrome.tabs.remove(tabId);
+        }
+      } catch { /* Closed or no longer ours. */ }
+      popups.delete(tabId);
+    }
+    if (rows.length) await save();
+  }).catch(() => console.warn('Could not check previous job windows.'));
+  const forgetPopup = (id: number) => {
+    popups.delete(id);
+    if (marked.delete(id)) void save()?.catch(() => {});
+  };
   const tabs = new OwnedWorkflowTabs({
+    closeOnLoadError: id => popups.has(id),
     closeAfterRun: options.mode === 'shared',
-    released: tabId => { tabTaken(tabId); void stopRendering(tabId); },
+    released: tabId => { forgetPopup(tabId); tabTaken(tabId); void stopRendering(tabId); },
     create: options.mode === 'shared' ? async (url, job) => {
+      if (job?.source === 'fleet' && needsRendering(job.site)) {
+        await recovering;
+        const window = await chrome.windows.create({ url, type: 'popup', focused: false, width: 900, height: 720 });
+        const tab = window?.tabs?.[0];
+        if (tab?.id === undefined) return {};
+        refuseDebugger(tab.id);
+        if (window.focused || !tab.active || window.tabs?.length !== 1) return {};
+        popups.set(tab.id, tab.windowId);
+        return tab;
+      }
       const open = async () => chrome.tabs.create({ windowId: await hostWindow(blankTabs), active: false, url });
       // The chosen window can close first, for example when the last job in it ends.
       const tab = await open().catch(error => /No window with id/i.test(String(error)) ? open() : Promise.reject(error));
@@ -142,8 +182,16 @@ export function installOwnedWorkflowTabs(
       mark: async (tabId, windowId, page, token, assertOwned) => {
         if (!await availableNow(tabId, windowId, page.url, true) || (await frameAt(tabId, page.url))?.documentId !== page.documentId) return false;
         assertOwned();
-        return await tokenMatches(tabId, page.documentId, page.url, token, 'mark') &&
-          await availableNow(tabId, windowId, page.url, true) && (await frameAt(tabId, page.url))?.documentId === page.documentId;
+        if (!await tokenMatches(tabId, page.documentId, page.url, token, 'mark') ||
+            !await availableNow(tabId, windowId, page.url, true) ||
+            (await frameAt(tabId, page.url))?.documentId !== page.documentId) return false;
+        assertOwned();
+        if (popups.has(tabId)) {
+          marked.set(tabId, {tabId, windowId, url: page.url, documentId: page.documentId, token});
+          await save();
+          assertOwned();
+        }
+        return true;
       },
     }),
     ...(dedicated && {
@@ -185,7 +233,7 @@ export function installOwnedWorkflowTabs(
       if (production && !token) return null;
       if ((await frameAt(tabId, page.url))?.documentId !== page.documentId || !await availableNow(tabId, windowId, page.url)) return null;
       // Page focus is emulated by automation clients even on background tabs.
-      if (!dedicated) {
+      if (!selected(tabId)) {
         const selected = await chrome.tabs.query({ active: true, windowId });
         if (selected.length !== 1 || selected[0].id === undefined || selected[0].id === tabId) return null;
       }
@@ -206,8 +254,8 @@ export function installOwnedWorkflowTabs(
     abortClose: async (tabId, windowId, stillOwned) => {
       try {
         const tab = await chrome.tabs.get(tabId);
-        if (tab.windowId !== windowId || tab.active !== dedicated) return false;
-        if (dedicated) {
+        if (tab.windowId !== windowId || tab.active !== selected(tabId)) return false;
+        if (selected(tabId)) {
           const window = await chrome.windows.get(windowId, { populate: true });
           if (window.focused || window.state === 'minimized' ||
               window.tabs?.length !== 1 || window.tabs[0].id !== tabId) return false;
@@ -223,9 +271,25 @@ export function installOwnedWorkflowTabs(
   });
 
   chrome.tabs.onActivated.addListener(({ tabId, windowId }) => {
-    if (dedicated) tabs.selectionChanged(windowId, tabId);
-    else tabs.relinquish(tabId, 'it was selected in its window');
+    if (dedicated || popups.has(tabId)) tabs.selectionChanged(windowId, tabId);
+    // The popup's first activation can precede windows.create's callback.
+    // Other tabs must still be inactive at the first ownership check.
+    else if (options.mode !== 'shared' || tabs.owns(tabId)) tabs.relinquish(tabId, 'it was selected in its window');
   });
+  if (options.mode === 'shared') {
+    chrome.windows.onFocusChanged.addListener(windowId => {
+      for (const [id, window] of popups) if (window === windowId) {
+        tabs.relinquish(id, 'its window was focused');
+        forgetPopup(id);
+      }
+    });
+    chrome.tabs.onCreated.addListener(tab => {
+      for (const [id, window] of popups) if (window === tab.windowId && id !== tab.id) {
+        tabs.relinquish(id, 'another tab opened in its window');
+        forgetPopup(id);
+      }
+    });
+  }
   if (dedicated) {
     chrome.windows.onFocusChanged.addListener(windowId => { if (windowId >= 0 && !surfaced.has(windowId)) tabs.relinquishWindow(windowId); });
     chrome.windows.onRemoved.addListener(windowId => tabs.relinquishWindow(windowId));
@@ -234,6 +298,7 @@ export function installOwnedWorkflowTabs(
   chrome.tabs.onMoved.addListener((tabId) => tabs.relinquish(tabId, 'it was moved'));
   chrome.tabs.onRemoved.addListener((tabId, { windowId }) => {
     tabs.relinquish(tabId, 'it was closed');
+    forgetPopup(tabId);
     forgetTab(tabId);
     const blank = blankTabs.get(windowId);
     if (blank === undefined) return;

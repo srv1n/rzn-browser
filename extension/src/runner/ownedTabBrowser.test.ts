@@ -128,3 +128,28 @@ it('a new worker closes no tab: it cannot know whose a tab from before is', asyn
   await new Promise(resolve => setTimeout(resolve, 20));
   expect(remove).not.toHaveBeenCalled();
 });
+
+const fleet = { ...scope, source: 'fleet' as const, policy: defaultWorkTabPolicy('https://x.com') };
+
+it.each(['finish', 'abort', 'timeout', 'restart', 'replacement', 'focus'])('render window: %s', async outcome => {
+  const f = fakeBrowser();
+  const install = () => installOwnedWorkflowTabs(async () => {
+    if (outcome === 'timeout') throw new Error('load timeout');
+  }, { mode: 'shared' });
+  const tabs = install();
+  tabs.open('job', fleet, () => false);
+  const opening = tabs.navigate('job', 'https://x.com/feed', 100);
+  if (outcome === 'timeout') await expect(opening).rejects.toThrow('load timeout');
+  else await opening;
+  expect(f.create).toHaveBeenCalledWith(expect.objectContaining({type: 'popup', focused: false}));
+  if (outcome === 'restart' || outcome === 'replacement') {
+    if (outcome === 'replacement') f.tokens.delete(2);
+    install();
+    await new Promise(resolve => setTimeout(resolve, 20));
+  } else if (outcome === 'abort') await tabs.abort('job');
+  else {
+    if (outcome === 'focus') f.focus(2);
+    await tabs.finish('job', false);
+  }
+  expect(f.remove.mock.calls).toEqual(['replacement', 'focus'].includes(outcome) ? [] : [[2]]);
+});
