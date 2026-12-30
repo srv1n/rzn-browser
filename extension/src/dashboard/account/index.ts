@@ -56,9 +56,9 @@ export async function mountAccount(root: HTMLElement, call: RpcClient, route: Da
       }
       await startSignIn(server, call);
     } catch (cause) {
-      clearPending();
       signInError = `Couldn't sign in. ${friendly(cause, 'RZN account').line}`;
     }
+    clearPending();
     busy = false;
     await render();
   };

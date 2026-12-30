@@ -38,7 +38,8 @@ export function accountSaves(root: HTMLElement, call: RpcClient, render: () => P
   function refresh() {
     states.forEach((state, selector) => paint(selector, state));
     const done = root.querySelector<HTMLButtonElement>('[data-finish-setup]');
-    if (done) done.disabled = [...states.values()].some(state => state.status !== 'saved');
+    // A failed save must not keep the person on this page.
+    if (done) done.disabled = [...states.values()].some(state => state.status === 'saving');
   }
   async function save(selector: string, change: Change) {
     if (states.get(selector)?.status === 'saving') return;
