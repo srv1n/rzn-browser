@@ -238,10 +238,10 @@ describe('Account tab, accounts the person adds', () => {
   const button = (root: TestRoot, selector: string, dataset: Record<string, string>) => { const el = Object.assign(new TestElement(), { dataset }); root.all.set(selector, [el]); return el; };
   const SAME = /RZN is in beta\. Use a spare account, not your main one\. Jobs run in your browser as that account and a site may limit or suspend it\./;
 
-  it('lists the top sites each with Check and what it reads, and the beta disclaimer, reading nothing', async () => {
+  it('lists the top sites each with Add and what it reads, and the beta disclaimer, reading nothing', async () => {
     const { root, call } = page(fleetAccounts());
     const dispose = await mountAccount(root as any, call, route('account'));
-    for (const text of ['data-check="x"', 'data-check="reddit"', 'data-check="linkedin"', 'Opens x.com in a background tab and reads only your account name', 'Nothing is checked on its own', 'data-site-pick', 'rzn-sites']) expect(root.innerHTML).toContain(text);
+    for (const text of ['Add my X account', 'Add my Reddit account', 'Add my LinkedIn account', 'allows RZN to use this account', 'Opens x.com in a background tab and reads only your account name', 'Nothing is checked on its own', 'data-site-pick', 'rzn-sites']) expect(root.innerHTML).toContain(text);
     expect(root.innerHTML).toMatch(SAME);
     expect(call.mock.calls.map(([m]: any) => m).filter((m: string) => m.includes('check_site'))).toEqual([]);
     dispose();
@@ -250,31 +250,69 @@ describe('Account tab, accounts the person adds', () => {
   it('keeps a slow check on its row and ignores another click', async () => {
     let finish!: (value: unknown) => void;
     const slow = new Promise(resolve => { finish = resolve; });
-    const { root, call } = page(fleetAccounts(), { 'account.check_site': slow });
+    const { root, call } = page(fleetAccounts({ setup_done: false }), { 'account.check_site': slow });
+    const done = new TestElement(); root.children.set('[data-finish-setup]', done);
     const check = button(root, '[data-check]', { check: 'x' });
     const dispose = await mountAccount(root as any, call, route('account'));
     const pending = check.fire('click');
     expect(check.disabled).toBe(true);
+    expect(done.disabled).toBe(true);
     expect(check.textContent).toBe('Checking…');
     await check.fire('click');
     expect(call.mock.calls.filter(([method]: any) => method === 'account.check_site')).toHaveLength(1);
     finish({ result: 'signed_in', handle: 'alice' });
     await pending;
-    expect(root.innerHTML).toContain('alice');
+    expect(done.disabled).toBe(false);
+    expect(call).toHaveBeenCalledWith('account.add_site', { system: 'x', handle: 'alice', source: 'checked' });
     dispose();
   });
 
-  it('Check shows the handle with Add, and Add stores it as checked', async () => {
-    const { root, call } = page(fleetAccounts(), { 'account.check_site': { result: 'signed_in', handle: 'alice' } });
+  it('adds in one press, waits for storage, then shows the account after Done and reload', async () => {
+    const fa = fleetAccounts({ setup_done: false });
+    let finish!: () => void;
+    const saving = new Promise<void>(resolve => { finish = resolve; });
+    const call: any = vi.fn(async (method: string, params: any) => {
+      if (method === 'account.status') return { ...signedIn, fleet_accounts: fa };
+      if (method === 'account.check_site') return { result: 'signed_in', handle: 'alice' };
+      if (method === 'account.add_site') {
+        await saving;
+        fa.added.push({ ...params, state: 'active' });
+      }
+      if (method === 'account.finish_setup') fa.setup_done = true;
+      return { ok: true };
+    });
+    const root = new TestRoot();
+    const done = new TestElement(); root.children.set('[data-finish-setup]', done);
     const check = button(root, '[data-check]', { check: 'x' });
-    const add = button(root, '[data-add-checked]', { addChecked: 'x', handle: 'alice' });
+    const dispose = await mountAccount(root as any, call, route('account'));
+    const pending = check.fire('click');
+    await vi.waitFor(() => expect(call).toHaveBeenCalledWith('account.add_site', { system: 'x', handle: 'alice', source: 'checked' }));
+    expect(done.disabled).toBe(true);
+    finish();
+    await pending;
+    expect(done.disabled).toBe(false);
+    await done.fire('click');
+    dispose();
+    const reload = new TestRoot();
+    const close = await mountAccount(reload as any, call, route('account'));
+    expect(reload.innerHTML).toContain('alice · Added');
+    expect(reload.innerHTML).toContain('data-remove-site="x"');
+    expect(reload.innerHTML).not.toContain('data-finish-setup');
+    expect(reload.innerHTML).not.toContain('data-check="x"');
+    close();
+  });
+
+  it('requires explicit consent before replacing a signed-out account', async () => {
+    const added = [{ system: 'x', handle: 'alice', state: 'logged_out' }];
+    const { root, call } = page(fleetAccounts({ added }), { 'account.check_site': { result: 'signed_in', handle: 'bob' } });
+    const check = button(root, '[data-check]', { check: 'x' });
+    const use = button(root, '[data-use-found]', { useFound: 'x' });
     const dispose = await mountAccount(root as any, call, route('account'));
     await check.fire('click');
-    expect(call).toHaveBeenCalledWith('account.check_site', { system: 'x' });
-    expect(root.innerHTML).toContain('Signed in as <b>alice</b>');
-    await add.fire('click');
-    expect(call).toHaveBeenCalledWith('account.add_site', { system: 'x', handle: 'alice', source: 'checked' });
-    expect(root.innerHTML).not.toContain('Signed in as <b>alice</b>');
+    expect(root.innerHTML).toContain('Signed in as bob, not alice');
+    expect(call).not.toHaveBeenCalledWith('account.add_site', expect.anything());
+    await use.fire('click');
+    expect(call).toHaveBeenCalledWith('account.add_site', { system: 'x', handle: 'bob', source: 'checked' });
     dispose();
   });
 
@@ -322,7 +360,7 @@ describe('Account tab, accounts the person adds', () => {
     const { root, call } = page(fleetAccounts({ added }));
     const remove = button(root, '[data-remove-site]', { removeSite: 'x' });
     const dispose = await mountAccount(root as any, call, route('account'));
-    for (const text of ['alice · checked', 'Confirm account', 'carol', 'signed out of LinkedIn', 'Sign in to LinkedIn', 'me · added by you, not checked', 'data-remove-site="bing"']) expect(root.innerHTML).toContain(text);
+    for (const text of ['alice · Added', 'Signed in as carol, not bob', 'Use carol', 'jane is signed out', 'Sign in to LinkedIn', 'press Retry', 'me · Added by you, not checked', 'data-remove-site="bing"']) expect(root.innerHTML).toContain(text);
     await remove.fire('click');
     expect(call).toHaveBeenCalledWith('account.remove_site', { system: 'x' });
     dispose();

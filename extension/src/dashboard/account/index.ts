@@ -22,7 +22,7 @@ type SignIn = (server: string, call: RpcClient) => Promise<unknown>;
 function sourcesCard(sources: SourceSettingsView, signedIn: boolean, jobs?: FleetJobsState, paused = false): string {
   const cloud = sources.cloud;
   const cloudControl = signedIn ? `<div class="card device-row"><div class="device-text"><b data-cloud-state>${cloud ? 'RZN may do tasks in this browser' : 'RZN may not do tasks in this browser'}</b><p class="muted small">When allowed, RZN opens sites in this browser and does the tasks your RZN account sends. A task can read a site, and it can also post or change things there.</p></div><button class="${cloud ? 'secondary' : 'primary'}" data-cloud-source>${cloud ? 'Stop allowing' : 'Allow'}</button></div>` : '';
-  return `${cloudControl}<div class="card" data-source-settings><div class="card-head"><h2>Workflow sources</h2></div>${jobs && !jobs.taking ? `<p data-jobs-state role="status">${esc(jobs.message)}</p>` : ''}${paused ? '<button class="primary" data-resume>Resume</button>' : ''}<label class="check"><input type="checkbox" data-local-source ${sources.local ? 'checked' : ''}> <b>Allow local workflows</b></label><p class="muted small">Accept workflows started from the command line on this computer.</p></div>`;
+  return `${cloudControl}<div class="card" data-source-settings><div class="card-head"><h2>Workflow sources</h2></div>${jobs && !jobs.taking ? `<p data-jobs-state class="banner warn small" role="status">${esc(jobs.message)}</p>` : ''}${paused ? '<button class="primary" data-resume>Resume</button>' : ''}<label class="check"><input type="checkbox" data-local-source ${sources.local ? 'checked' : ''}> <b>Allow local workflows</b></label><p class="muted small">Accept workflows started from the command line on this computer.</p></div>`;
 }
 
 /**
@@ -94,10 +94,10 @@ export async function mountAccount(root: HTMLElement, call: RpcClient, route: Da
     let html: string;
     if (!account.signed_in && account.machine_signed_in) {
       // Signed in to RZN, but this browser's device was removed in the app (fleet/boot.ts forgets it).
-      html = `<section class="narrow"><div class="card welcome"><span class="welcome-mark">${markSvg(44)}</span><h1>Reconnect this browser</h1><p class="lede">You're signed in to RZN as ${esc(who || 'your account')}, but this browser was disconnected. Reconnect it to keep working here.</p>${error}<div class="actions"><button class="primary large" data-add-browser>Reconnect this browser</button></div></div>${sources}</section>`;
+      html = `<section class="narrow"><div class="card welcome"><span class="welcome-mark">${markSvg(44)}</span><h1>Reconnect this browser</h1><p class="lede">You're signed in to RZN as ${esc(who || 'your account')}, but this browser was disconnected. Reconnect it to keep working here.</p>${error}<div class="actions"><button class="primary" data-add-browser>Reconnect this browser</button></div></div>${sources}</section>`;
     } else if (!account.signed_in) {
       const custom = server !== DEFAULT_SERVER ? `<p class="muted small">Using the server ${esc(server.replace(/^https?:\/\//, ''))}. Change it in Settings, under Advanced.</p>` : '';
-      html = `<section class="narrow"><div class="card welcome"><span class="welcome-mark">${markSvg(44)}</span><h1>Sign in to RZN</h1><p class="lede">Connect this browser to your RZN account to save the pages you choose and keep them searchable.</p>${error}<div class="actions"><button class="primary large" data-sign-in>${signInError ? 'Try again' : 'Sign in to RZN'}</button></div><p class="muted small">A sign-in page opens in a new tab. After signing in, come back here to choose if RZN may do tasks in this browser.</p>${custom}</div>${sources}</section>`;
+      html = `<section class="narrow"><div class="card welcome"><span class="welcome-mark">${markSvg(44)}</span><h1>Sign in to RZN</h1><p class="lede">Connect this browser to your RZN account to save the pages you choose and keep them searchable.</p>${error}<div class="actions"><button class="primary" data-sign-in>${signInError ? 'Try again' : 'Sign in to RZN'}</button></div><p class="muted small">A sign-in page opens in a new tab. After signing in, come back here to choose if RZN may do tasks in this browser.</p>${custom}</div>${sources}</section>`;
     } else {
       const status = stopped ? `<span class="chip ${revoked ? 'bad' : 'warn'}">${revoked ? 'Signed out from the app' : 'Inactive'}</span>` : '<span class="chip ok">Connected</span>';
       const fa: FleetAccounts | undefined = account.fleet_accounts;
@@ -105,7 +105,7 @@ export async function mountAccount(root: HTMLElement, call: RpcClient, route: Da
         // The first sign-in lands here: the person adds accounts before anything is read or run.
         const email: EmailAlertsView = await readEmailAlerts(call);
         const pool = await readPool(call);
-        html = `<section class="narrow"><header class="page-head"><h1>Add your accounts</h1><p class="lede">You are signed in to RZN as ${esc(who)}. Choose the site accounts RZN may use in this browser. Press Check to read the name on a site account.</p></header>${error}${sources}${pool ? poolConsentCard(pool) : ''}${accountsCard(fa, view, !pool)}${typeof account.notify === 'boolean' ? `<div class="card"><label class="check"><input type="checkbox" data-notify ${account.notify ? 'checked' : ''}> <b>Notify me when RZN needs me</b></label><p class="muted small">A browser notification, at most once a day for each thing, when a site needs you to sign in again or RZN needs your attention. You can change this in Settings.</p></div>` : ''}${emailAlertsCard(email)}<div class="actions"><button class="primary large" data-finish-setup>Done</button></div></section>`;
+        html = `<section class="narrow"><header class="page-head"><h1>Add your accounts</h1><p class="lede">You are signed in to RZN as ${esc(who)}. Choose the site accounts RZN may use in this browser.</p></header>${error}${sources}${pool ? poolConsentCard(pool) : ''}${accountsCard(fa, view, !pool)}${typeof account.notify === 'boolean' ? `<div class="card"><label class="check"><input type="checkbox" data-notify ${account.notify ? 'checked' : ''}> <b>Notify me when RZN needs me</b></label><p class="muted small">A browser notification, at most once a day for each thing, when a site needs you to sign in again or RZN needs your attention. You can change this in Settings.</p></div>` : ''}${emailAlertsCard(email)}<div class="actions"><button class="primary" data-finish-setup>Done</button></div></section>`;
       } else {
         const pool = stopped ? null : await readPool(call);
         const banner = stopped ? `<div class="banner ${revoked ? 'bad' : 'warn'}" role="status"><p><b>This browser is ${revoked ? 'signed out from the app' : 'inactive'}.</b> Sign in again to keep saving pages.</p><button class="primary" data-sign-in>Sign in again</button></div>` : '';
@@ -143,9 +143,9 @@ ${sources}${pool ? poolAccountCard(pool) : ''}${fa ? accountsCard(fa, view) : ''
       try { await call('account.finish_setup', {}); await render(); }
       catch (cause) { await render(`Couldn't finish. ${friendly(cause, 'RZN account').line}`); }
     });
-    wireAccounts(root, call, view, async message => { shown = ''; await render(message); }, saves.save);
+    wireAccounts(root, call, view, async message => { shown = ''; await render(message); }, saves.save, saves.refresh, account.fleet_accounts?.added ?? []);
   };
-  const saves = accountSaves(root, call, render);
+  const saves = accountSaves(root, call, render, view.checking);
   const pending = pendingSignIn();
   if (pending) {
     route.query.delete('signin');

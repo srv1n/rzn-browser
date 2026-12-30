@@ -4,8 +4,9 @@ type Change = { method: string; params: Record<string, unknown>; after?: () => v
 type State = { change: Change; status: 'saving' | 'saved' | 'error'; error?: string };
 
 // Keep the intended value and retry action across status polls and unrelated edits.
-export function accountSaves(root: HTMLElement, call: RpcClient, render: () => Promise<void>) {
+export function accountSaves(root: HTMLElement, call: RpcClient, render: () => Promise<void>, checking: Set<string>) {
   const states = new Map<string, State>();
+  let siteWrites = Promise.resolve();
   function paint(selector: string, state: State) {
     const control = root.querySelector<HTMLInputElement>(selector);
     if (!control) return;
@@ -13,6 +14,11 @@ export function accountSaves(root: HTMLElement, call: RpcClient, render: () => P
     if (control.type === 'checkbox') {
       control.disabled = state.status === 'saving';
       if (state.status !== 'saved') control.checked = Boolean(params.enabled ?? params.on ?? params.join);
+    }
+    if (control.matches?.('[data-site-row]')) {
+      control.querySelectorAll('button').forEach(button => {
+        if (!button.closest('[data-save-note]')) button.disabled = state.status === 'saving' || checking.has(control.dataset.siteRow!);
+      });
     }
     const host = control.closest<HTMLElement>('.site-account, .card, .banner');
     if (!host) return;
@@ -38,8 +44,9 @@ export function accountSaves(root: HTMLElement, call: RpcClient, render: () => P
   function refresh() {
     states.forEach((state, selector) => paint(selector, state));
     const done = root.querySelector<HTMLButtonElement>('[data-finish-setup]');
-    // A failed save must not keep the person on this page.
-    if (done) done.disabled = [...states.values()].some(state => state.status === 'saving');
+    // Keep a failed add available for retry; unrelated errors never block setup.
+    if (done) done.disabled = checking.size > 0 || [...states.values()].some(state =>
+      state.status === 'saving' || (state.status === 'error' && state.change.method === 'account.add_site'));
   }
   async function save(selector: string, change: Change) {
     if (states.get(selector)?.status === 'saving') return;
@@ -47,7 +54,12 @@ export function accountSaves(root: HTMLElement, call: RpcClient, render: () => P
     states.set(selector, state);
     refresh();
     try {
-      const reply = await call(change.method, change.params);
+      // Site writes replace the whole list. Two reads can finish together.
+      const write = () => call(change.method, change.params);
+      const site = selector.startsWith('[data-site-row=');
+      const pending = site ? siteWrites.then(write) : write();
+      if (site) siteWrites = pending.then(() => {}, () => {});
+      const reply = await pending;
       if (reply?.ok === false) throw new Error('Try the change again.');
       change.after?.();
       state.status = 'saved';
