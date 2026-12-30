@@ -752,3 +752,117 @@ describe('installFleet', () => {
     expect(alarmStore.has(CHECK_IN_ALARM)).toBe(true);
   });
 });
+
+describe('activity reports', () => {
+  async function reports() {
+    const kv = new MemoryKeyValueStore();
+    const account = fakeAccount();
+    let clock = 100_000;
+    const posts: RequestInit[] = [];
+    let status = 202;
+    let revoked = false;
+    const worker = () => setup([], {}, {
+      kv, account: account.api, now: () => clock,
+      wholeJob: async () => { throw new Error('unexpected job'); },
+      fetch: async (url, init) => {
+        if (String(url).endsWith('/poll')) return revoked
+          ? Response.json({error: {code: 'device_revoked'}}, {status: 403})
+          : Response.json({device_status: 'active'});
+        expect(String(url)).toBe(SERVER + '/v1/fleet/activity-log');
+        posts.push(init!);
+        if (!status) throw new Error('offline');
+        return Response.json({report_id: 'report-1', accepted: 1, duplicates: 0}, {status, headers: {'retry-after': '120'}});
+      },
+    }).boot;
+    let boot = worker();
+    const call = async (method: string, params = {}) => (await boot.handleMessage({method, params}, OWN_PAGE)).result;
+    const view = () => call('account.activity');
+    const {fixtureRecipientBinding} = await import('./jobs');
+    const scope = await fixtureRecipientBinding(SERVER, DEVICE.device_token);
+    const add = async (id: string, status = 'failed') => {
+      const rows = await kv.get<object[]>('fleet.activity') ?? [];
+      await kv.set('fleet.activity', [{scope, id, kind: 'job', workflow_id: 'test/read', status,
+        started_at_ms: clock, finished_at_ms: ++clock, message: 'Bearer planted https://example.test/private',
+        input: 'privateInput', output: 'pageText', error_class: 'timeout'}, ...rows]);
+    };
+    return { posts, view, add, account, call, revoke: () => { revoked = true; },
+      answer: (code: number) => { status = code; },
+      restart: () => { boot = worker(); },
+      toggle: async (enabled: boolean) => call('account.auto_activity', {nonce: (await view()).clearNonce, enabled}),
+      tick: async (ms: number) => { clock += ms; await boot.handleAlarm({name: CHECK_IN_ALARM}); },
+    };
+  }
+
+  it('posts precisely the saved entries with device authorization and keeps history on every error', async () => {
+    const r = await reports();
+    await r.add('job');
+    await r.add('https://example.test/private', 'succeeded');
+    const {entries, clearNonce: nonce} = await r.view();
+    const submit = () => r.call('account.submit_activity', {entries, nonce});
+    expect(await submit()).toEqual({reportId: 'report-1'});
+    expect(r.posts).toHaveLength(1);
+    expect(r.posts[0].method).toBe('POST');
+    expect(new Headers(r.posts[0].headers).get('authorization')).toBe('Bearer ' + DEVICE.device_token);
+    const {activityLog} = await import('./activity');
+    expect(JSON.parse(String(r.posts[0].body))).toEqual({schema: 1, trigger: 'manual', extension_version: '0.1.6',
+      entries: JSON.parse(activityLog(entries, '0.1.6')).entries});
+    expect(r.posts[0].body).not.toMatch(/planted|privateInput|pageText|https:|fld_secret/);
+    for (const [code, phrase] of [[0, 'connection'], [401, 'refused'], [403, 'refused'], [404, 'update'], [429, '2 minutes']] as const) {
+      r.answer(code);
+      expect((await submit()).message).toContain(phrase);
+      expect((await r.view()).entries).toEqual(entries);
+    }
+    await r.add('new');
+    expect((await submit()).message).toContain('changed');
+    expect(r.posts).toHaveLength(6);
+  });
+
+  it('batches only new failures once across restarts and overlapping alarms', async () => {
+    const r = await reports();
+    expect((await r.view()).autoSubmit).toBe(false);
+    await r.add('old');
+    await r.tick(120_000);
+    await r.toggle(true);
+    await r.add('good', 'succeeded');
+    await r.add('bad');
+    await r.tick(0);
+    r.restart();
+    await r.tick(59_999);
+    expect(r.posts).toHaveLength(0);
+    await Promise.all([r.tick(1), r.tick(0)]);
+    r.restart();
+    await r.tick(120_000);
+    await r.tick(120_000);
+    expect(r.posts).toHaveLength(1);
+    expect(JSON.parse(String(r.posts[0].body))).toMatchObject({trigger: 'auto', entries: [{id: 'bad'}]});
+  });
+
+  it('keeps the server retry delay over a restart', async () => {
+    const r = await reports();
+    await r.toggle(true);
+    await r.add('bad');
+    await r.tick(0);
+    r.answer(429);
+    await r.tick(60_000);
+    r.restart();
+    r.answer(202);
+    await r.tick(119_999);
+    expect(r.posts).toHaveLength(1);
+    await r.tick(1);
+    expect(r.posts).toHaveLength(2);
+  });
+
+  it.each(['off', 'sign out', 'revoked', 'other device'])('stops a pending batch on %s', async reason => {
+    const r = await reports();
+    await r.toggle(true);
+    await r.add('bad');
+    await r.tick(0);
+    if (reason === 'off') await r.toggle(false);
+    if (reason === 'sign out') await r.call('account.sign_out');
+    if (reason === 'other device') r.account.held.device = {...DEVICE, device_token: 'different'};
+    if (reason === 'revoked') r.revoke();
+    await r.tick(120_000);
+    expect(r.posts).toHaveLength(0);
+    expect((await r.view()).autoSubmit).toBeFalsy();
+  });
+});
