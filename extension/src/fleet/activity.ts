@@ -99,6 +99,19 @@ function scrub(entry: ActivityEntry): ActivityEntry {
   };
 }
 
+// Match logs.tail's entries and diagnostics.export's versions. Free text can
+// quote arbitrary inputs or page fragments even after credential scrubbing.
+export function activityLog(entries: ActivityEntry[], version: string): string {
+  return JSON.stringify({
+    versions: { rzn_extension: version },
+    entries: entries.map(row => {
+      const entry = scrub(row);
+      if (entry.message) entry.message = failureMessage(null, entry.error_class);
+      return entry;
+    }),
+  }, null, 2);
+}
+
 interface StoredActivity extends ActivityEntry { scope?: string }
 
 const scrubStored = (entry: StoredActivity): StoredActivity => ({...scrub(entry), ...(entry.scope ? {scope: entry.scope} : {})});

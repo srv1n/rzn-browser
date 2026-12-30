@@ -35,9 +35,13 @@ it('explains missing results separately from run status', () => {
   for (const [delivery, message] of [
     ['delivery_pending', 'Waiting to deliver'], ['delivery_expired', 'Delivery expired'],
     ['delivery_revoked', 'Device access changed'], ['delivery_quota', 'No space'],
-    ['delivered', 'Result delivered'],
+    ['delivered', 'Result delivered'], ['delivery_refused', 'Delivery was refused'], ['', ''],
   ]) {
-    const html = activityTable([entry({delivery, status: 'failed'})]);
+    const html = activityTable([entry({delivery, status: 'failed', error_class: 'timeout', failing_step: 0, message: 'List missing'})]);
+    expect(html).toContain('timeout · step 0: List missing');
+    const ok = activityTable([entry({delivery})]);
+    expect(ok).toContain('25 items');
+    expect(ok).toContain(message);
     expect(html).toContain('failed');
     expect(html).toContain(message);
   }

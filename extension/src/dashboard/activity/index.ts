@@ -3,14 +3,14 @@
 // helper. The list refreshes every 5 s; the test-run form is left alone so typing is not lost.
 import { friendly } from '../../ui/errors';
 import { standaloneCall } from '../account/standalone';
-import type { ActivityEntry, TestableWorkflow } from '../../fleet/activity';
+import { activityLog, type ActivityEntry, type TestableWorkflow } from '../../fleet/activity';
 import { dot, duration, esc, relativeTime, RpcClient } from '../shared';
 
 type ActivityView = { scoped?: boolean; revoked?: boolean; clearNonce?: string; entries: ActivityEntry[]; workflows: TestableWorkflow[]; running: boolean; helper: boolean };
 
 const KIND_LABEL: Record<string, string> = { job: 'Job', test: 'Test run', check: 'Account check' };
 
-export function detail(entry: ActivityEntry): string {
+function delivery(entry: ActivityEntry): string {
   switch (entry.delivery) {
     case 'delivery_quota': return 'No space to keep this result for delivery.';
     case 'delivery_expired': return 'Delivery expired. The saved result was removed.';
@@ -19,18 +19,24 @@ export function detail(entry: ActivityEntry): string {
     case 'delivery_pending': return 'Waiting to deliver this result to the requesting device.';
     case 'delivered': return 'Result delivered to the requester.';
   }
+  return '';
+}
+
+export function detail(entry: ActivityEntry): string {
   if (entry.status === 'succeeded') return entry.items === null ? '' : `${entry.items} item${entry.items === 1 ? '' : 's'}`;
   const parts = [entry.error_class, entry.failing_step === null ? '' : `step ${entry.failing_step}`].filter(Boolean).join(' · ');
   return [parts, entry.message].filter(Boolean).join(': ');
 }
 
-export function activityTable(entries: ActivityEntry[], now = Date.now()): string {
+export function activityTable(entries: ActivityEntry[], now = Date.now(), opened?: ActivityEntry): string {
   if (!entries.length) return '<div class="card empty"><p class="lede">Nothing has run in this browser yet.</p><p class="muted small">Jobs, test runs and account checks show up here as they finish.</p></div>';
-  const rows = entries.map(e => {
+  const rows = entries.map((e, i) => {
     const text = detail(e);
-    return `<tr data-activity="${esc(e.id)}"><td class="when">${relativeTime(e.finished_at_ms, now)}</td><td><span class="chip">${esc(KIND_LABEL[e.kind] || e.kind)}</span></td><td><code>${esc(e.workflow_id)}</code></td><td><span class="status">${dot(e.status)} ${esc(e.status)}</span></td><td>${duration(e.started_at_ms, e.finished_at_ms)}</td><td class="small" title="${esc(text)}">${esc(text.length > 160 ? `${text.slice(0, 160)}…` : text)}</td></tr>`;
+    const open = opened?.id === e.id && opened.kind === e.kind;
+    return `<tr data-row="${i}" data-activity="${esc(e.id)}"><td class="when">${relativeTime(e.finished_at_ms, now)}</td><td><span class="chip">${esc(KIND_LABEL[e.kind] || e.kind)}</span></td><td><button data-toggle aria-expanded="${open}">${open ? '▾' : '▸'} ${esc(e.workflow_id)}</button></td><td><span class="status">${dot(e.status)} ${esc(e.status)}</span></td><td>${duration(e.started_at_ms, e.finished_at_ms)}</td><td class="small" title="${esc(text)}">${esc(text.length > 160 ? `${text.slice(0, 160)}…` : text)}</td><td class="small">${esc(delivery(e))}</td></tr>
+${open ? `<tr><td colspan="7"><button data-copy-entry>Copy</button><pre data-record>${esc(JSON.stringify(e, null, 2))}</pre></td></tr>` : ''}`;
   }).join('');
-  return `<div class="table-wrap"><table><thead><tr><th>When</th><th>Kind</th><th>Task</th><th>Result</th><th>Took</th><th>Detail</th></tr></thead><tbody>${rows}</tbody></table></div>`;
+  return `<div class="table-wrap"><table><thead><tr><th>When</th><th>Kind</th><th>Task</th><th>Result</th><th>Took</th><th>Detail</th><th>Delivery</th></tr></thead><tbody>${rows}</tbody></table></div>`;
 }
 
 export function paramFields(workflow: TestableWorkflow | undefined): string {
@@ -66,12 +72,33 @@ export async function mountActivity(root: HTMLElement, call: RpcClient = standal
   root.innerHTML = `<section><header class="page-head"><h1>Activity</h1><p class="lede">What RZN ran in this browser, newest first. This browser keeps up to 200 summaries for seven days.</p></header>
 ${view.scoped ? '<button data-clear-history>Clear local history</button> <span role="status" data-clear-result></span><p class="muted small">Only summaries for this account will be cleared. Pending deliveries are unaffected.</p>' : ''}
 ${testCard(view, selected)}
-<div class="section-heading"><h2>Recent</h2><span class="section-count" data-activity-count>${view.entries.length}</span></div>
+<div class="section-heading"><h2>Recent</h2><span class="section-count" data-activity-count>${view.entries.length}</span>
+<span role="status" data-log-status></span><div><button data-copy-log>Copy</button> <button data-save-log>Save log</button></div></div>
 <div data-activity-list>${activityTable(view.entries)}</div></section>`;
 
   const list = root.querySelector<HTMLElement>('[data-activity-list]');
   const count = root.querySelector<HTMLElement>('[data-activity-count]');
-  let shown = list?.innerHTML ?? '';
+  let opened: ActivityEntry | undefined;
+  let shown = activityTable(view.entries);
+  const copy = root.querySelector<HTMLButtonElement>('[data-copy-log]')!;
+  const save = root.querySelector<HTMLButtonElement>('[data-save-log]')!;
+  const notice = root.querySelector<HTMLElement>('[data-log-status]')!;
+  const draw = () => {
+    const html = activityTable(view.entries, Date.now(), opened);
+    if (list && html !== shown) { shown = html; list.innerHTML = html; }
+    copy.disabled = save.disabled = !view.entries.length;
+    if (count) count.textContent = String(view.entries.length);
+  };
+  draw();
+  list?.addEventListener('click', event => {
+    const target = event.target as Element;
+    const row = target.closest<HTMLElement>('[data-row]');
+    if (row) {
+      opened = row.querySelector('[aria-expanded=true]') ? undefined : view.entries[Number(row.dataset.row)];
+      draw();
+      if (target.closest('button')) list.querySelector<HTMLButtonElement>(`[data-row="${row.dataset.row}"] button`)?.focus();
+    }
+  });
   const clear = root.querySelector<HTMLButtonElement>('[data-clear-history]');
   const feedback = root.querySelector<HTMLElement>('[data-clear-result]');
   const syncAccount = (next: ActivityView) => {
@@ -86,19 +113,45 @@ ${testCard(view, selected)}
     try {
       const next = await call<ActivityView>('account.activity', {});
       if (request !== revision) return;
-      view.clearNonce = next.clearNonce;
+      if (next.clearNonce !== view.clearNonce || !next.entries.some(e => e.id === opened?.id && e.kind === opened.kind)) opened = undefined;
+      view = next;
       syncAccount(next);
-      const html = activityTable(next.entries);
-      if (list && html !== shown) { shown = html; list.innerHTML = html; }
-      if (count) count.textContent = String(next.entries.length);
+      draw();
+      return true;
     } catch {
-      if (request !== revision || !clear) return;
-      clear.disabled = true;
-      view.clearNonce = undefined;
-      if (list) list.innerHTML = shown = '';
-      if (count) count.textContent = '0';
+      if (request !== revision) return;
+      opened = undefined;
+      view = { ...view, entries: [], clearNonce: undefined };
+      syncAccount(view);
+      draw();
     }
   };
+
+  const share = async (action: 'save' | 'copy' | 'entry') => {
+    const nonce = view.clearNonce;
+    const record = list?.querySelector('[data-record]')?.textContent;
+    if (!await refresh() || nonce !== view.clearNonce || !view.entries.length ||
+        (action === 'entry' && (!record || record !== list?.querySelector('[data-record]')?.textContent))) {
+      notice.textContent = 'Activity changed. Check the list and try again.';
+      return;
+    }
+    const text = action === 'entry' ? record! : activityLog(view.entries, chrome.runtime.getManifest().version);
+    if (action === 'save') {
+      const link = document.createElement('a');
+      link.href = URL.createObjectURL(new Blob([text], { type: 'application/json' }));
+      link.download = 'rzn-activity.json';
+      link.click();
+      setTimeout(() => URL.revokeObjectURL(link.href), 30_000);
+    } else {
+      try { await navigator.clipboard.writeText(text); notice.textContent = 'Copied.'; }
+      catch { notice.textContent = 'Could not copy. Try Save log.'; }
+    }
+  };
+  copy.onclick = () => void share('copy');
+  save.onclick = () => void share('save');
+  list?.addEventListener('click', event => {
+    if ((event.target as Element).closest('[data-copy-entry]')) void share('entry');
+  });
 
   clear?.addEventListener('click', async () => {
     if (!view.clearNonce || !feedback) return;

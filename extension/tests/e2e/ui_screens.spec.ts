@@ -303,6 +303,23 @@ test.describe('end-user screens', () => {
     await page.close(); await keepSites(['lambda.ai']);
   });
 
+  test('Activity: a revoked account cannot copy stale entries', async () => {
+    const activity = { scoped: true, clearNonce: 'first', entries: [{id: 'prior', status: 'failed', kind: 'job',
+      workflow_id: 'reddit/listing', message: 'prior message', failing_step: 0}], workflows: [] };
+    const page = await dashboard('activity', answers({ 'account.activity': activity }));
+    await page.locator('[data-activity]').click();
+    await page.evaluate(() => {
+      const original = chrome.runtime.sendMessage;
+      (chrome.runtime as any).sendMessage = async (msg: any) => msg.method === 'account.activity'
+        ? {success: true, result: {scoped: true, revoked: true, entries: [], workflows: []}} : original(msg);
+    });
+    await page.locator('[data-copy-entry]').click();
+    await expect(page.locator('[data-copy-log]')).toBeDisabled();
+    await expect(page.locator('[data-save-log]')).toBeDisabled();
+    await expect(page.locator('[data-record]')).toHaveCount(0);
+    await expect(page.locator('[data-clear-result]')).toContainText('revoked');
+  });
+
   test('Activity: what ran in this browser and a test run, with no helper', async () => {
     const now = Date.now();
     const entry = (id: string, kind: string, workflow_id: string, status: string, ago: number, took: number, over: Record<string, unknown> = {}) =>
@@ -319,8 +336,8 @@ test.describe('end-user screens', () => {
       ],
       entries: [
         entry('t1', 'test', 'reddit/listing', 'succeeded', 40_000, 6_000, { items: 25 }),
-        entry('j2', 'job', 'reddit/thread', 'failed', 600_000, 31_000, { error_class: 'auth_wall', failing_step: 1, message: 'login required: old.reddit.com asked to sign in' }),
-        entry('j1', 'job', 'x/search_posts', 'succeeded', 3_600_000, 12_000, { items: 18 }),
+        entry('j2', 'job', 'reddit/thread', 'failed', 600_000, 31_000, { error_class: 'auth_wall', failing_step: 1, delivery: 'delivered', message: 'login required: old.reddit.com asked to sign in' }),
+        entry('j1', 'job', 'x/search_posts', 'failed', 3_600_000, 12_000, { error_class: 'timeout', message: 'Cookie: session=secret1; Bearer secret2; input=secret3; page=secret4' }),
         entry('c1', 'check', 'reddit/whoami', 'succeeded', 86_400_000, 3_000),
       ],
     };
@@ -330,6 +347,23 @@ test.describe('end-user screens', () => {
     await expect(page.locator('nav')).not.toContainText('Runs');
     await expect(page.locator('[data-activity]')).toHaveCount(4);
     await expect(page.locator('[data-activity="j2"]')).toContainText('auth_wall · step 1: login required');
+    await page.evaluate(() => Object.defineProperty(navigator, 'clipboard', {value: {
+      writeText: async (text: string) => { (window as any).copied = text; },
+    }}));
+    await page.locator('[data-activity="j2"]').click();
+    await expect(page.locator('[data-record]')).toContainText('old.reddit.com asked to sign in');
+    await shot(page, 'activity-open');
+    await page.locator('[data-copy-entry]').click();
+    const copied = () => page.evaluate(() => (window as any).copied);
+    await expect.poll(copied).toBe(await page.locator('[data-record]').textContent());
+    await page.locator('[data-copy-log]').click();
+    await expect.poll(copied).toContain('rzn_extension');
+    const download = page.waitForEvent('download');
+    await page.locator('[data-save-log]').click();
+    const file = fs.readFileSync(await (await download).path(), 'utf8');
+    expect(file).toBe(await copied());
+    expect(file).not.toMatch(/old\.reddit\.com|secret|NewParents/);
+    expect(JSON.parse(file).entries).toHaveLength(4);
     await expect(page.locator('[data-param="subreddit"]')).toBeVisible();
     await page.locator('[data-test-workflow]').selectOption('x/profile_posts');
     await expect(page.locator('[data-param="handle"]')).toBeVisible();
