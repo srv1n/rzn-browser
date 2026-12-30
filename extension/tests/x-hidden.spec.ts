@@ -27,7 +27,12 @@ test('X profile reads the same posts without drawing in a hidden tab', async ({}
     }
     res.writeHead(200, {'Content-Type': 'text/html'});
     res.end(`<main></main><script src="/reader.js"></script><script>
-      window.loaded = Promise.all(${JSON.stringify(urls)}.map(u => fetch(u).then(r => r.json()))).then(batches => {
+      // One after another, as the page loads its batches: the reader keeps the order they came in.
+      window.loaded = (async () => {
+        const batches = [];
+        for (const u of ${JSON.stringify(urls)}) batches.push(await (await fetch(u)).json());
+        return batches;
+      })().then(batches => {
         if (document.hidden) return;
         function draw(node) {
           if (!node || typeof node !== 'object' || node.promotedMetadata) return;
