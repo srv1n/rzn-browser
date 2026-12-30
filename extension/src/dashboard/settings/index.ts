@@ -1,3 +1,5 @@
+import { assetDir } from '../../assetPath';
+import type { UpdateOutcome, UpdaterRecord } from '../../fleet/updater';
 import { avatar } from '../../ui/brand';
 import { friendly } from '../../ui/errors';
 import { DashboardRoute, esc, relativeTime, RpcClient } from '../shared';
@@ -8,6 +10,59 @@ import { emailAlertsControl, readEmailAlerts, wireEmailAlerts } from '../account
 const field = (label: string, control: string, help = '') => `<label class="field"><span class="field-label">${label}</span>${control}${help ? `<small class="field-help">${help}</small>` : ''}</label>`;
 const check = (name: string, on: boolean, label: string) => `<label class="check"><input name="${name}" type="checkbox" ${on ? 'checked' : ''}> ${label}</label>`;
 const card = (title: string, help: string, body: string, extra = '') => `<div class="card ${extra}"><div class="card-head"><div class="card-title"><h2>${title}</h2><span class="save-note" data-save-note role="status"></span></div>${help ? `<p>${help}</p>` : ''}</div>${body}</div>`;
+
+const updateResults: Record<UpdateOutcome, string> = {
+  written: 'Update downloaded. The extension will reload when idle.',
+  current: 'Your extension is up to date.',
+  offline: 'Couldn’t reach RZN. Check your connection and try again.',
+  bad_signature: 'RZN couldn’t verify the update. Nothing was installed.',
+  incompatible: 'This update isn’t compatible. RZN will check again later.',
+  manual: 'Automatic update failed. Open Account and choose Update RZN.',
+  disabled: '',
+};
+
+function aboutCard() {
+  const manifest = globalThis.chrome?.runtime?.getManifest?.();
+  if (!manifest) return '';
+  const published = !!assetDir(manifest);
+  return card('About', published ? 'Published copy' : 'Developer copy', `
+    <dl class="facts">
+      <dt>Extension version</dt><dd><code>${esc(manifest.version)}</code></dd>
+      <dt>Latest published</dt><dd><code data-latest>Unknown</code></dd>
+      <dt>Last checked</dt><dd data-checked>Never</dd>
+    </dl>
+    ${published ? '<button type="button" class="facts-note" data-update>Check for updates</button>' :
+      '<p class="facts-note">This copy does not update itself. In <code>chrome://extensions</code>, load <code>Downloads/rzn-extension</code> without removing this copy first.</p>'}
+    <div role="status" data-update-result></div>`);
+}
+
+function wireAbout(root: HTMLElement) {
+  const result = root.querySelector<HTMLElement>('[data-update-result]');
+  if (!result) return;
+  const button = root.querySelector<HTMLButtonElement>('[data-update]');
+  let revision = 0;
+  async function refresh(check: boolean) {
+    const request = ++revision;
+    if (button) button.disabled = check;
+    if (check) result!.textContent = 'Checking for updates…';
+    try {
+      const info: UpdaterRecord & { outcome?: UpdateOutcome } =
+        await chrome.runtime.sendMessage({ cmd: 'extension_update', check });
+      if (request !== revision) return;
+      if (!info || (check && !info.outcome)) throw new Error();
+      root.querySelector<HTMLElement>('[data-latest]')!.textContent = info.latest_version || 'Unknown';
+      root.querySelector<HTMLElement>('[data-checked]')!.textContent =
+        info.last_check_ms ? new Date(info.last_check_ms).toLocaleString() : 'Never';
+      result!.textContent = info.outcome ? updateResults[info.outcome] : '';
+    } catch {
+      if (request === revision) result!.textContent = 'Couldn’t check for updates. Try again later.';
+    } finally {
+      if (button && request === revision) button.disabled = false;
+    }
+  }
+  button?.addEventListener('click', () => refresh(true));
+  void refresh(false);
+}
 
 /** This browser's account (the extension holds it) and the helper's facts, for Advanced; absent when either does not answer. */
 async function facts(call: RpcClient, own: RpcClient): Promise<{ account: any; snapshot: any }> {
@@ -67,6 +122,7 @@ ${card('Sites I always save', 'Pages you open on these sites are saved for you. 
 <small class="field-help">Adding example.com also covers news.example.com.</small>`)}
 ${notify ? card('Notifications', 'A browser notification when a site needs you to sign in again or RZN needs your attention. At most one a day for each thing, and a single failed task never notifies.', `<label class="check"><input type="checkbox" data-notify ${notify.on ? 'checked' : ''}> Notify me when RZN needs me</label>`) : ''}
 ${card('Email', 'RZN can email you when your browser stops working for it.', emailAlertsControl(email))}
+${aboutCard()}
 <details class="advanced" data-advanced><summary><span class="summary-text"><b>Advanced</b><span>Server, this browser's details, history and tools</span></span></summary>
 <div class="advanced-body">
 ${card('This browser', '', `<dl class="facts"><dt>Browser ID</dt><dd><code data-account-field="device_id">${esc(account.device_id || '—')}</code></dd><dt>Server</dt><dd><code data-account-field="server_url">${esc(account.server_url || '—')}</code></dd><dt>Last check-in</dt><dd>${relativeTime(account.fleet?.last_check_in_ms)}</dd><dt>RZN app version</dt><dd><code>${esc(snapshot.supervisor_version || '—')}</code></dd></dl>`)}
@@ -83,6 +139,7 @@ ${card('Tools', '', `<p class="tools"><a href="#runs">Runs</a><a href="#workflow
 </div>
 </details>
 </form></section>`;
+  wireAbout(root);
   const form = root.querySelector<HTMLFormElement>('[data-settings]')!;
   const list = root.querySelector<HTMLElement>('[data-site-list]');
   // Each save shows its outcome in the changed control's card: a "Saved" tick that fades, or the error.

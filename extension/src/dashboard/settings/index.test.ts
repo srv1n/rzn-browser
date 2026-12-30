@@ -191,3 +191,50 @@ describe('Settings: Email me if my browser stops working for RZN', () => {
     expect(box.checked).toBe(false); expect(note.textContent).toContain('No verified email on this account.');
   });
 });
+
+describe('About', () => {
+  async function mount(published: boolean, outcome = 'disabled') {
+    const version = published ? '2026.1230.1043.7' : '0.1.6';
+    const sendMessage = vi.fn(async ({ check }) => ({
+      outcome: check || !published ? outcome : undefined,
+      latest_version: '2026.1230.1043.7', last_check_ms: 1798603200000,
+    }));
+    Object.assign(chrome, { runtime: {
+      getManifest: () => ({ version, background: { service_worker: published ? 'v/' + version + '/background.js' : 'background.js' } }),
+      sendMessage,
+    } });
+    const root = new TestRoot();
+    for (const key of ['settings', 'latest', 'checked', 'update-result', 'update']) {
+      root.children.set(`[data-${key}]`, new TestElement());
+    }
+    const call = helper(() => stored);
+    await mountSettings(root as any, call, route('settings'), { own: call });
+    expect(root.innerHTML).toContain('Extension version</dt><dd><code>' + version);
+    expect(root.querySelector('[data-latest]')?.textContent).toBe('2026.1230.1043.7');
+    expect(root.querySelector('[data-checked]')?.textContent).toBe(new Date(1798603200000).toLocaleString());
+    return { root, sendMessage };
+  }
+
+  it('explains how to switch a developer copy without offering a check button', async () => {
+    const { root } = await mount(false);
+    for (const text of ['Developer copy', 'does not update itself', 'chrome://extensions', 'Downloads/rzn-extension', 'without removing this copy first']) {
+      expect(root.innerHTML).toContain(text);
+    }
+    expect(root.innerHTML).not.toContain('Check for updates');
+  });
+
+  it.each([
+    ['written', 'will reload'], ['current', 'up to date'], ['offline', 'connection'],
+    ['bad_signature', 'couldn’t verify'], ['manual', 'Automatic update failed'],
+    ['incompatible', 'isn’t compatible'],
+  ])('checks a published copy on click: %s', async (outcome, expected) => {
+    const { root, sendMessage } = await mount(true, outcome);
+    expect(root.innerHTML).toContain('Published copy');
+    expect(root.innerHTML).toContain('Check for updates');
+    const button = root.querySelector('[data-update]')!;
+    await button.fire('click');
+    expect(sendMessage).toHaveBeenLastCalledWith({ cmd: 'extension_update', check: true });
+    expect(root.querySelector('[data-update-result]')?.textContent).toContain(expected);
+    expect(button.disabled).toBe(false);
+  });
+});
