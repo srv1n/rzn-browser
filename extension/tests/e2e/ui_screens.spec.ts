@@ -1,3 +1,5 @@
+import { createActivity, type ActivityEntry } from '../../src/fleet/activity';
+import { MemoryKeyValueStore } from '../../src/fleet/catalog';
 // The end-user screens (popup, Account, Settings) in each state, in a headless Chromium with the
 // extension loaded unpacked. Helper and Account worker calls get fixed answers inside the page.
 // The save-pages spec covers the real integration.
@@ -322,8 +324,9 @@ test.describe('end-user screens', () => {
 
   test('Activity: what ran in this browser and a test run, with no helper', async () => {
     const now = Date.now();
-    const entry = (id: string, kind: string, workflow_id: string, status: string, ago: number, took: number, over: Record<string, unknown> = {}) =>
+    const entry = (id: string, kind: ActivityEntry["kind"], workflow_id: string, status: string, ago: number, took: number, over: Partial<ActivityEntry> = {}): ActivityEntry =>
       ({ id, kind, workflow_id, status, started_at_ms: now - ago - took, finished_at_ms: now - ago, error_class: null, failing_step: null, message: null, items: null, ...over });
+    const history = createActivity(new MemoryKeyValueStore(), () => now);
     const activity = {
       helper: false, running: false,
       workflows: [
@@ -336,11 +339,13 @@ test.describe('end-user screens', () => {
       ],
       entries: [
         entry('t1', 'test', 'reddit/listing', 'succeeded', 40_000, 6_000, { items: 25 }),
-        entry('j2', 'job', 'reddit/thread', 'failed', 600_000, 31_000, { error_class: 'auth_wall', failing_step: 1, delivery: 'delivered', message: 'login required: old.reddit.com asked to sign in' }),
+        entry('j2', 'job', 'reddit/thread', 'failed', 600_000, 31_000, { error_class: 'auth_wall', failing_step: 1, delivery: 'delivered', message: 'login required: old.reddit.com asked to sign in https://user:pw@example.org/private?token=secret' }),
         entry('j1', 'job', 'x/search_posts', 'failed', 3_600_000, 12_000, { error_class: 'timeout', message: 'Cookie: session=secret1; Bearer secret2; input=secret3; page=secret4' }),
         entry('c1', 'check', 'reddit/whoami', 'succeeded', 86_400_000, 3_000),
       ],
     };
+    for (const row of [...activity.entries].reverse()) await history.record(row);
+    activity.entries = await history.list();
     const page = await dashboard('activity', answers({ 'account.activity': activity, 'account.helper': { connected: false }, 'account.test_run': { entry: activity.entries[0], output: '{\n  "posts": [ … ]\n}' } }));
     await expect(page.locator('h1')).toHaveText('Activity');
     await expect(page.locator('nav')).toContainText('Activity');
@@ -351,11 +356,13 @@ test.describe('end-user screens', () => {
       writeText: async (text: string) => { (window as any).copied = text; },
     }}));
     await page.locator('[data-activity="j2"]').click();
-    await expect(page.locator('[data-record]')).toContainText('old.reddit.com asked to sign in');
+    await expect(page.locator('[data-record]')).toContainText('login required');
+    await expect(page.locator('body')).not.toContainText('secret');
     await shot(page, 'activity-open');
     await page.locator('[data-copy-entry]').click();
     const copied = () => page.evaluate(() => (window as any).copied);
     await expect.poll(copied).toBe(await page.locator('[data-record]').textContent());
+    expect(await copied()).not.toMatch(/old\.reddit|https:|secret|user:pw/);
     await page.locator('[data-copy-log]').click();
     await expect.poll(copied).toContain('rzn_extension');
     const download = page.waitForEvent('download');

@@ -29,20 +29,27 @@ export interface ActivityEntry {
   items: number | null;
 }
 
-function redactedValue(_: string, label: string, value: string): string {
-  const quote = value[0];
-  return quote === '"' || quote === "'" ? `${label}${quote}[redacted]${quote}` : `${label}[redacted]`;
-}
+// A workflow can quote any page or input. Emit only known phrases, including
+// when re-reading an already scrubbed row. Never interpolate the source text.
+const reasons = [
+  ['no readable text on ', 'No readable text'],
+  ['site_challenge:', 'Site showed a bot check'],
+  ['URL must be on ', 'Address outside allowed site'],
+  ['outside_grant:', 'Address outside allowed site'],
+  ['auth wall: age_check:', 'Age check required'],
+  ['auth wall:', 'Sign-in or verification required'],
+  ['login required', 'login required'],
+  ['Navigation timed out', 'Navigation timed out'],
+  ['No posts found', 'No posts found'],
+] as const;
 
 export function failureMessage(value: unknown, errorClass: unknown): string {
-  if (typeof value === 'string' && value) {
-    const safe = value
-      .replace(/(\b(?:authorization|(?:set-)?cookie)["']?[ \t]*[:=][ \t]*)("(?:\\.|[^"\\\r\n])*"?|'(?:\\.|[^'\\\r\n])*'?|[^\r\n]+)/gi, redactedValue)
-      .replace(/(\b(?:device|access|refresh)[ _-]token["']?[ \t]*[:=][ \t]*)("(?:\\.|[^"\\\r\n])*"?|'(?:\\.|[^'\\\r\n])*'?|[^\s,;'"&<>()[\]{}#]+)/gi, redactedValue)
-      .replace(/(\bbearer[ \t]+)[A-Za-z0-9._~+\/-]+=*/gi, '$1[redacted]')
-      .replace(/\b(?:fld_[A-Za-z0-9_-]+|eyJ[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+)/g, '[redacted]');
-    // Scrub the whole message first so the cutoff cannot leave a partial credential.
-    return [...safe].slice(0, 500).join('');
+  if (typeof value === 'string') {
+    for (const [prefix, label] of reasons) {
+      if (value === label || value.startsWith(prefix)) return label;
+    }
+    const code = value.match(/\b(no_posts_rendered_or_captured|login_wall|x_error_notice|page_hidden)\b/);
+    if (code) return code[1];
   }
   const reason = safeFailureClass(errorClass);
   if (reason === 'selector_not_found') return 'Page element not found';
@@ -130,11 +137,11 @@ export function createActivity(kv: KeyValueStore, now = Date.now, currentScope?:
       && entry.finished_at_ms > at - ACTIVITY_TTL_MS && entry.finished_at_ms <= at).slice(0, ACTIVITY_LIMIT);
   };
   return {
-    /** Newest first. Project legacy fields for display without rewriting unexpired history. */
+    /** Newest first. Project legacy fields for display and remove old free text from storage. */
     list: () => serial(async () => {
       const source = await stored();
-      const entries = trim(source);
-      if (entries.length !== source.length) await kv.set(ACTIVITY_KEY, entries);
+      const entries = trim(source).map(scrubStored);
+      if (entries.length !== source.length || entries.some((row, i) => row.message !== source[i].message)) await kv.set(ACTIVITY_KEY, entries);
       const scope = await currentScope?.();
       return entries.filter(entry => entry.scope === scope && (!currentScope || scope)).map(scrub);
     }),

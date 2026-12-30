@@ -42,6 +42,25 @@ const errorMessages: Readonly<Record<string, string>> = {
   runner_failed: 'The browser runner could not execute the workflow.',
 };
 
+// Local protocol diagnostics are separate from persisted Activity summaries.
+function redactedValue(_: string, label: string, value: string): string {
+  const quote = value[0];
+  return quote === '"' || quote === "'" ? `${label}${quote}[redacted]${quote}` : `${label}[redacted]`;
+}
+
+function localMessage(value: unknown, errorClass: unknown): string {
+  if (typeof value === 'string' && value) {
+    const safe = value
+      .replace(/(\b(?:authorization|(?:set-)?cookie)["']?[ \t]*[:=][ \t]*)("(?:\\.|[^"\\\r\n])*"?|'(?:\\.|[^'\\\r\n])*'?|[^\r\n]+)/gi, redactedValue)
+      .replace(/(\b(?:device|access|refresh)[ _-]token["']?[ \t]*[:=][ \t]*)("(?:\\.|[^"\\\r\n])*"?|'(?:\\.|[^'\\\r\n])*'?|[^\s,;'"&<>()[\]{}#]+)/gi, redactedValue)
+      .replace(/(\bbearer[ \t]+)[A-Za-z0-9._~+\/-]+=*/gi, '$1[redacted]')
+      .replace(/\b(?:fld_[A-Za-z0-9_-]+|eyJ[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+)/g, '[redacted]');
+    // Scrub the whole message first so the cutoff cannot leave a partial credential.
+    return [...safe].slice(0, 500).join('');
+  }
+  return failureMessage(null, errorClass);
+}
+
 function errorText(code: string): string {
   return Object.prototype.hasOwnProperty.call(errorMessages, code) ? errorMessages[code] : errorMessages.runner_failed;
 }
@@ -103,12 +122,12 @@ async function executionFailure(resolved: ResolvedWholeJob, error: unknown): Pro
 function scrubRunErrors(result: JobRunResult): JobRunResult {
   return {
     ...result,
-    ...(result.error && { error: { ...result.error, message: failureMessage(result.error.message, undefined) } }),
+    ...(result.error && { error: { ...result.error, message: localMessage(result.error.message, undefined) } }),
     ...(result.failure_summary && { failure_summary: {
-      ...result.failure_summary, message: failureMessage(result.failure_summary.message, result.failure_summary.error_class),
+      ...result.failure_summary, message: localMessage(result.failure_summary.message, result.failure_summary.error_class),
     } }),
     ...(result.steps && { steps: result.steps.map(step => !step.error ? step : {
-      ...step, error: { ...step.error, message: failureMessage(step.error.message, undefined) },
+      ...step, error: { ...step.error, message: localMessage(step.error.message, undefined) },
     }) }),
   };
 }
@@ -129,7 +148,7 @@ function progressRecord(event: RunnerEvent, screenshotRef: string | undefined): 
   for (const key of progressFields[event.type]) {
     const value = event[key];
     if (typeof value === 'string') record[key] = key === 'reason'
-      ? failureMessage(value, undefined) : [...value].slice(0, 256).join('');
+      ? localMessage(value, undefined) : [...value].slice(0, 256).join('');
     else if (typeof value === 'number' && Number.isSafeInteger(value)) record[key] = value;
   }
   if (event.type === 'step_response' && event.response && typeof event.response === 'object') {
@@ -139,7 +158,7 @@ function progressRecord(event: RunnerEvent, screenshotRef: string | undefined): 
     const success = result?.success ?? result?.ok ?? original.success ?? original.ok;
     const ok = typeof success === 'boolean' ? success : !original.error_code && typeof reason !== 'string';
     // Full step data can contain a screenshot or large output. The terminal reply owns those bytes.
-    record.response = { success: ok, ...(!ok && { error_msg: failureMessage(reason, undefined) }) };
+    record.response = { success: ok, ...(!ok && { error_msg: localMessage(reason, undefined) }) };
   }
   if (event.type === 'screenshot' && screenshotRef) record.ref = screenshotRef;
   return record;
