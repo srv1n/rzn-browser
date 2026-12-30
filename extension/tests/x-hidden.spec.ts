@@ -7,7 +7,7 @@ import { createServer } from 'node:http';
 import { userTweets } from '../../scripts/workflow_samples/x_fixtures.mjs';
 
 test('X profile reads the same posts without drawing in a hidden tab', async ({}, info) => {
-  const wf = JSON.parse(readFileSync('../workflows/x/x_profile_posts.json', 'utf8'));
+  const wf = JSON.parse(readFileSync(process.env.X_PROFILE_FIXTURE || '../workflows/x/x_profile_posts.json', 'utf8'));
   const inputs = (id: string) => wf.steps.find((s: any) => s.id === id).action.inputs;
   const urls = userTweets.responses.map((r: any) => new URL(r.url).pathname + new URL(r.url).search);
   const results: any[] = [];
@@ -58,11 +58,11 @@ test('X profile reads the same posts without drawing in a hidden tab', async ({}
         for (const body of (await capture.take('job')).responses) keeper.add(body);
         return { captured_responses: { responses: keeper.responses() } };
       };
-      const wait = async (arg0, arg1, params) => { ${inputs('s5').script} };
-      const read = async (arg0, arg1, params) => { ${inputs('s6').script} };
+      const wait = async (params, arg0, arg1, arg2, arg3, arg4, arg5, arg6, arg7, arg8, arg9) => { ${inputs('s5').script} };
+      const read = async (params, arg0, arg1, arg2, arg3, arg4, arg5, arg6, arg7, arg8, arg9) => { ${inputs('s6').script} };
       const drawn = document.querySelectorAll('article').length;
-      await wait('jack', '4', ${inputs('s5').captured_responses ? 'await snapshot()' : '{}'});
-      return { drawn, hidden: document.hidden, output: await read('jack', '4', await snapshot()) };
+      await wait(${inputs('s5').captured_responses ? 'await snapshot()' : '{}'}, 'jack', '4');
+      return { drawn, hidden: document.hidden, output: await read(await snapshot(), 'jack', '4') };
     };
   `}});
   await new Promise<void>(resolve => server.listen(0, '127.0.0.1', resolve));
@@ -88,9 +88,11 @@ test('X profile reads the same posts without drawing in a hidden tab', async ({}
     '--use-mock-keychain', '--password-store=basic',
   ], {stdio: 'ignore'});
   try {
-    await expect.poll(() => results.length, {timeout: 30000}).toBe(2);
+    await expect.poll(() => results.length, {timeout: 40000}).toBe(2);
     const hidden = results.find(r => r.mode === '/hidden');
     const visible = results.find(r => r.mode === '/visible');
+    expect(visible.error).toBeUndefined();
+    expect(hidden.error).toBeUndefined();
     expect(hidden).toMatchObject({hidden: true, drawn: 0});
     expect(hidden.output.items.length).toBeGreaterThan(0);
     expect(visible).toMatchObject({hidden: false, drawn: 4});

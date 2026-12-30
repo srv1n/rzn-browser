@@ -80,22 +80,22 @@
     "by": "agent:builder, 2026-12-26"
   },
   {
-    "script_sha256": "50dc2d170157620cdf959109aee7fc646e8e806e6e282fb01e940a2832e7fdc1",
+    "script_sha256": "dc2bfb0a079abc0abb5f1c48422981320a369dfe8956c7d9202fc488b273cf8c",
     "used_by": [
       "x/profile_posts s5",
       "x/search_posts s5"
     ],
-    "does": "Skips waiting on a matching captured post when cards are absent. Otherwise scrolls and keeps cards, clicking Show more and Show original inside posts. Throws fixed reasons only.",
+    "does": "Waits for cards, scrolls and expands text as before. Only a hidden tab without cards passes through to the capture reader after the wait.",
     "by": "Local review, 2026-12-30"
   },
   {
-    "script_sha256": "bfa4c25110525b84e0c87b708a1e5990665ff046afbb9364ef5b96c670042afb",
+    "script_sha256": "958a9b8754c0fae86363cea6b04c0c03f923ccb5ba6c00435c2df25d025ebbdc",
     "used_by": [
       "x/profile_posts s6",
       "x/search_posts s6"
     ],
     "does": "Builds the result from the responses the page loaded and the kept cards. Only looks: the \"Show more\" click is defined in a shared block and never called here.",
-    "by": "agent:builder, 2026-12-26"
+    "by": "Local review, 2026-12-30"
   },
   {
     "script_sha256": "0d6b240815087ce9e102d1b29919812277e84b8a27004e41b532fe1bbaeedc5b",
