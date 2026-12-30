@@ -45,10 +45,11 @@ const reasons = [
 
 export function failureMessage(value: unknown, errorClass: unknown): string {
   if (typeof value === 'string') {
+    const message = value.replace(/^(?:EVAL_ERROR:\s*)?(?:Error:\s*)?/, '');
     for (const [prefix, label] of reasons) {
-      if (value === label || value.startsWith(prefix)) return label;
+      if (message === label || message.startsWith(prefix)) return label;
     }
-    const code = value.match(/\b(no_posts_rendered_or_captured|login_wall|x_error_notice|page_hidden)\b/);
+    const code = message.match(/^(no_posts_rendered_or_captured|login_wall|x_error_notice|x_protected|x_suspended|x_account_missing|page_hidden|consent_required|video_unavailable)\b/);
     if (code) return code[1];
   }
   const reason = safeFailureClass(errorClass);
@@ -111,11 +112,7 @@ function scrub(entry: ActivityEntry): ActivityEntry {
 export function activityLog(entries: ActivityEntry[], version: string): string {
   return JSON.stringify({
     versions: { rzn_extension: version },
-    entries: entries.map(row => {
-      const entry = scrub(row);
-      if (entry.message) entry.message = failureMessage(null, entry.error_class);
-      return entry;
-    }),
+    entries: entries.map(scrub),
   }, null, 2);
 }
 
