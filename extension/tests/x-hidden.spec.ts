@@ -86,6 +86,7 @@ test('X profile reads the same posts without drawing in a hidden tab', async ({}
     '--host-resolver-rules=MAP * ~NOTFOUND, EXCLUDE 127.0.0.1', '--no-proxy-server',
     '--disable-extensions-except=' + dir, '--load-extension=' + dir, 'about:blank',
     '--use-mock-keychain', '--password-store=basic',
+    ...(process.platform === 'linux' ? ['--no-sandbox'] : []), // GitHub's Ubuntu refuses Chromium's own sandbox
   ], {stdio: 'ignore'});
   try {
     await expect.poll(() => results.length, {timeout: 40000}).toBe(2);
