@@ -761,6 +761,7 @@ describe('activity reports', () => {
     const posts: RequestInit[] = [];
     let status = 202;
     let revoked = false;
+    let interrupt = false;
     const worker = () => setup([], {}, {
       kv, account: account.api, now: () => clock,
       wholeJob: async () => { throw new Error('unexpected job'); },
@@ -770,6 +771,10 @@ describe('activity reports', () => {
           : Response.json({device_status: 'active'});
         expect(String(url)).toBe(SERVER + '/v1/fleet/activity-log');
         posts.push(init!);
+        if (interrupt) {
+          interrupt = false;
+          return new Promise<never>(() => {}); // Worker dies without a response.
+        }
         if (!status) throw new Error('offline');
         return Response.json({report_id: 'report-1', accepted: 1, duplicates: 0}, {status, headers: {'retry-after': '120'}});
       },
@@ -785,7 +790,7 @@ describe('activity reports', () => {
         started_at_ms: clock, finished_at_ms: ++clock, message: 'Bearer planted https://example.test/private',
         input: 'privateInput', output: 'pageText', error_class: 'timeout'}, ...rows]);
     };
-    return { posts, view, add, account, call, revoke: () => { revoked = true; },
+    return { posts, view, add, account, call, interrupt: () => { interrupt = true; }, revoke: () => { revoked = true; },
       answer: (code: number) => { status = code; },
       restart: () => { boot = worker(); },
       toggle: async (enabled: boolean) => call('account.auto_activity', {nonce: (await view()).clearNonce, enabled}),
@@ -835,6 +840,75 @@ describe('activity reports', () => {
     await r.tick(120_000);
     expect(r.posts).toHaveLength(1);
     expect(JSON.parse(String(r.posts[0].body))).toMatchObject({trigger: 'auto', entries: [{id: 'bad'}]});
+  });
+
+  it('replays an unacknowledged batch after restart but not an accepted one', async () => {
+    const r = await reports();
+    await r.toggle(true);
+    await r.add('pending');
+    await r.tick(0);
+    r.interrupt();
+    void r.tick(60_000);
+    await vi.waitFor(() => expect(r.posts).toHaveLength(1));
+    r.restart();
+    await r.tick(0);
+    expect(r.posts[1].body).toBe(r.posts[0].body);
+    r.restart();
+    await r.tick(60_000);
+    await r.tick(60_000);
+    expect(r.posts).toHaveLength(2);
+  });
+
+  it('backs off across restarts to six hours, then resets after acceptance', async () => {
+    const r = await reports();
+    await r.toggle(true);
+    await r.add('offline');
+    await r.tick(0);
+    r.answer(0);
+    await r.tick(60_000);
+    for (const minutes of [1, 2, 4, 8, 16, 32, 64, 128, 256, 360, 360]) {
+      const before = r.posts.length;
+      r.restart();
+      await r.tick(minutes * 60_000 - 1);
+      expect(r.posts).toHaveLength(before);
+      await r.tick(1);
+      expect(r.posts).toHaveLength(before + 1);
+    }
+    r.answer(202);
+    await r.tick(360 * 60_000);
+    const accepted = r.posts.length;
+    await r.add('another');
+    r.answer(500);
+    await r.tick(0);
+    await r.tick(60_000);
+    await r.tick(60_000);
+    expect(r.posts).toHaveLength(accepted + 2);
+  });
+
+  it('waits six hours immediately on a missing route', async () => {
+    const r = await reports();
+    await r.toggle(true);
+    await r.add('missing');
+    await r.tick(0);
+    r.answer(404);
+    await r.tick(60_000);
+    r.restart();
+    await r.tick(360 * 60_000 - 1);
+    expect(r.posts).toHaveLength(1);
+    await r.tick(1);
+    expect(r.posts).toHaveLength(2);
+  });
+
+  it('does not resend a job when delivery updates its finish time', async () => {
+    const r = await reports();
+    await r.toggle(true);
+    await r.add('same');
+    await r.tick(0);
+    await r.tick(60_000);
+    await r.add('same');
+    await r.tick(0);
+    await r.tick(60_000);
+    expect(r.posts).toHaveLength(1);
   });
 
   it('keeps the server retry delay over a restart', async () => {

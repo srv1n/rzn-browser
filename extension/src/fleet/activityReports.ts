@@ -4,11 +4,12 @@ import { fixtureRecipientBinding } from './jobs';
 
 const KEY = 'fleet.activityReports';
 const minute = 60_000;
-type Preference = { scope: string; since: number; sent: string[]; due?: number };
+const sixHours = 360 * minute;
+type Preference = { scope: string; since: number; sent: string[]; due?: number; retries?: number };
 type Device = { origin: string; token: string };
 const changed = { message: 'Activity changed. Check the list and try again.' };
 const refused = { message: 'RZN refused this browser; sign in again to submit logs.' };
-const identity = (row: ActivityEntry) => JSON.stringify([row.kind, row.id, row.finished_at_ms]);
+const identity = (row: ActivityEntry) => JSON.stringify([row.kind, row.id]);
 
 export function createActivityReports(kv: KeyValueStore, activity: Activity, version: string,
   credentials: () => Promise<Device | null>, now = Date.now, request: typeof fetch = fetch) {
@@ -39,7 +40,7 @@ export function createActivityReports(kv: KeyValueStore, activity: Activity, ver
         signal: AbortSignal.any([signal, AbortSignal.timeout(15_000)]),
       });
       if (response.status === 401 || response.status === 403) return refused;
-      if (response.status === 404) return { message: 'This RZN server needs an update before it can accept logs.' };
+      if (response.status === 404) return { message: 'This RZN server needs an update before it can accept logs.', retryMs: sixHours };
       if (response.status === 429) {
         const retry = response.headers.get('Retry-After');
         const seconds = retry && /^\d+$/.test(retry) ? Number(retry) : (Date.parse(retry ?? '') - now()) / 1000;
@@ -82,15 +83,17 @@ export function createActivityReports(kv: KeyValueStore, activity: Activity, ver
       const batch = failures.filter(row => !pref.sent.includes(identity(row)));
       if (!batch.length || signal.aborted) return;
       if (!pref.due) return kv.set(KEY, { ...pref, due: now() + minute });
-      // Claim before sending: a worker killed between POST and acknowledgment must not replay it.
-      await kv.set(KEY, {scope: pref.scope, since: pref.since, sent: failures.map(identity)});
+      // Leave the batch pending until acknowledged. The server deduplicates replays.
       const result = await post(pref.scope, batch, 'auto', signal);
       if (signal.aborted) return;
       if (result === refused) return kv.set(KEY, null);
-      if (!('reportId' in result)) {
-        const delay = 'retryMs' in result ? result.retryMs : minute;
-        await kv.set(KEY, { ...pref, due: now() + delay });
+      if ('reportId' in result) {
+        return kv.set(KEY, { scope: pref.scope, since: pref.since, sent: failures.map(identity) });
       }
+      const retries = (pref.retries ?? 0) + 1;
+      const backoff = Math.min(sixHours, minute * 2 ** (retries - 1));
+      const delay = Math.max(backoff, 'retryMs' in result ? result.retryMs : 0);
+      await kv.set(KEY, { ...pref, retries, due: now() + delay });
     }),
   };
 }

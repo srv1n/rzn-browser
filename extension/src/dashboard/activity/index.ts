@@ -66,7 +66,7 @@ export function logControls(view: Pick<ActivityView, 'clearNonce' | 'autoSubmit'
   }
   return `<div class="test-actions"><button data-submit-log>Submit log</button>
 <label><input type="checkbox" role="switch" data-auto-log> Submit failures automatically</label></div>
-<span class="muted small">Automatic reports include only new failures, without page text, inputs or output.</span>`;
+<span class="muted small">Sends RZN the task name, times, status and error type of new failures. Never page text, inputs or output.</span>`;
 }
 
 export async function mountActivity(root: HTMLElement, call: RpcClient = standaloneCall): Promise<() => void> {
