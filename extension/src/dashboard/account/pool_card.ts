@@ -31,13 +31,3 @@ export function poolAccountCard(view: PoolView): string {
   const month = view.month === null ? '' : `<p class="small" data-jobs-month>Jobs this month: <b>${view.month}</b></p>`;
   return `<div class="card" data-pool-card><div class="card-head"><h2>Help RZN</h2></div>${toggle(view)}<h3>Jobs today</h3>${today}${month}</div>`;
 }
-
-/** A change goes to the worker; a failure puts the switch back and reports the error. */
-export function wirePool(root: HTMLElement, own: RpcClient, onError: (message: string) => void): void {
-  const box = root.querySelector<HTMLInputElement>('[data-pool]');
-  box?.addEventListener('change', async () => {
-    const wanted = box.checked;
-    try { await own('account.set_pool', { join: wanted }); }
-    catch (cause) { box.checked = !wanted; onError(`Couldn't change that. ${cause instanceof Error ? cause.message : 'Try again.'}`); }
-  });
-}

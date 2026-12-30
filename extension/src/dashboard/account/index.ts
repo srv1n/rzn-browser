@@ -7,12 +7,13 @@
 import { markSvg } from '../../ui/brand';
 import { RZN_STANDALONE_FIXTURE } from '../../buildInfo';
 import type { FleetJobsState } from '../../fleet/boot';
-import type { SourceSettingsView, WorkflowSource } from '../../fleet/sourceSettings';
+import { accountSaves } from './saves';
+import type { SourceSettingsView } from '../../fleet/sourceSettings';
 import { friendly } from '../../ui/errors';
 import { DashboardRoute, esc, RpcClient } from '../shared';
-import { DEFAULT_SERVER_URL as DEFAULT_SERVER, serverUrl, signIn } from './signin';
-import { emailAlertsCard, readEmailAlerts, wireEmailAlerts, type EmailAlertsView } from './email_alerts';
-import { poolAccountCard, poolConsentCard, readPool, wirePool } from './pool_card';
+import { DEFAULT_SERVER_URL as DEFAULT_SERVER, serverUrl, clearPending, markStarting, pendingSignIn, signIn } from './signin';
+import { emailAlertsCard, readEmailAlerts, type EmailAlertsView } from './email_alerts';
+import { poolAccountCard, poolConsentCard, readPool } from './pool_card';
 import { accountsCard, loginWallsBanner, newAccountsView, wireAccounts, type FleetAccounts } from './accounts';
 
 type SignIn = (server: string, call: RpcClient) => Promise<unknown>;
@@ -40,6 +41,27 @@ export async function mountAccount(root: HTMLElement, call: RpcClient, route: Da
   let timer: ReturnType<typeof setTimeout> | undefined; let disposed = false; let busy = false; let shown = ''; let renderVersion = 0;
   // The page refreshes every 5 s; replacing unchanged markup would drop keyboard focus.
   const show = (html: string): boolean => { if (html === shown) return false; shown = html; root.innerHTML = html; return true; };
+  let signInError = '';
+  const progress = () => show(`<section class="narrow"><div class="card welcome" role="status" aria-busy="true"><span class="welcome-mark">${markSvg(44)}</span><h1>Signing in…</h1></div></section>`);
+  const beginSignIn = async (server: string, enrolled = false) => {
+    if (busy) return;
+    busy = true;
+    progress();
+    signInError = '';
+    try {
+      if (!pendingSignIn()) markStarting(server, enrolled);
+      if (enrolled) {
+        await call('account.sign_out', {});
+        markStarting(server, false);
+      }
+      await startSignIn(server, call);
+    } catch (cause) {
+      clearPending();
+      signInError = `Couldn't sign in. ${friendly(cause, 'RZN account').line}`;
+    }
+    busy = false;
+    await render();
+  };
   const render = async (message = ''): Promise<void> => {
     if (busy || disposed) return;
     const version = ++renderVersion;
@@ -53,6 +75,11 @@ export async function mountAccount(root: HTMLElement, call: RpcClient, route: Da
     }
     const account = accountResult.value || {};
     const server = account.server_url || serverUrl(settingsResult.status === 'fulfilled' ? settingsResult.value : undefined);
+    if (route.query.get('signin') === '1') {
+      route.query.delete('signin');
+      history.replaceState(null, '', '#account');
+      if (!account.signed_in) { void beginSignIn(server, account.enrolled); return; }
+    }
     const state = account.fleet?.state || 'disabled';
     const stopped = ['stopped_revoked', 'stopped_dormant', 'revoked', 'dormant'].includes(state);
     const revoked = state.includes('revoked');
@@ -60,7 +87,7 @@ export async function mountAccount(root: HTMLElement, call: RpcClient, route: Da
     const update = account.update_notice?.updateNeeded ? `<div data-update class="banner warn" role="status"><p><b>Update needed.</b> This browser keeps checking in, but RZN needs extension ${esc(account.update_notice.minVersion || '')} or later. Download it, replace the extension folder, then press Reload on the Extensions page.</p>${/^https:\/\//.test(account.update_notice.downloadUrl || '') ? `<a class="button primary" data-update-download href="${esc(account.update_notice.downloadUrl)}" target="_blank" rel="noopener">Download</a>` : ''}</div>` : '';
     // BFL-T-0052: a newer release is out and this browser cannot write it itself (fleet/updater.ts).
     const selfUpdate = account.self_update?.manual ? `<div data-self-update class="banner warn" role="status"><p><b>Update RZN.</b> RZN ${esc(account.self_update.manual)} is out, and this browser can't update itself. Get it from the join page, replace the rzn-extension folder, then press Reload on the Extensions page.</p><a class="button primary" data-self-update-link href="https://app.rzn.ai/join" target="_blank" rel="noopener">Update RZN</a></div>` : '';
-    const messageText = message || account.notice || (account.helper_access === 'update' ? 'Update the desktop helper to save pages and get workflow updates. Local workflows still run.' : '');
+    const messageText = message || signInError || account.notice || (account.helper_access === 'update' ? 'Update the desktop helper to save pages and get workflow updates. Local workflows still run.' : '');
     const error = messageText ? `<p data-error class="alert bad" role="alert">${esc(messageText)}</p>` : '';
     const who = account.user_email || account.user_id || '';
     const sources = account.sources ? sourcesCard(account.sources, account.signed_in === true && !stopped, account.fleet_jobs, account.paused === true) : '';
@@ -70,7 +97,7 @@ export async function mountAccount(root: HTMLElement, call: RpcClient, route: Da
       html = `<section class="narrow"><div class="card welcome"><span class="welcome-mark">${markSvg(44)}</span><h1>Reconnect this browser</h1><p class="lede">You're signed in to RZN as ${esc(who || 'your account')}, but this browser was disconnected. Reconnect it to keep working here.</p>${error}<div class="actions"><button class="primary large" data-add-browser>Reconnect this browser</button></div></div>${sources}</section>`;
     } else if (!account.signed_in) {
       const custom = server !== DEFAULT_SERVER ? `<p class="muted small">Using the server ${esc(server.replace(/^https?:\/\//, ''))}. Change it in Settings, under Advanced.</p>` : '';
-      html = `<section class="narrow"><div class="card welcome"><span class="welcome-mark">${markSvg(44)}</span><h1>Sign in to RZN</h1><p class="lede">Connect this browser to your RZN account to save the pages you choose and keep them searchable.</p>${error}<div class="actions"><button class="primary large" data-sign-in>Sign in to RZN</button></div><p class="muted small">A sign-in page opens in a new tab. After signing in, come back here to choose if RZN may do tasks in this browser.</p>${custom}</div>${sources}</section>`;
+      html = `<section class="narrow"><div class="card welcome"><span class="welcome-mark">${markSvg(44)}</span><h1>Sign in to RZN</h1><p class="lede">Connect this browser to your RZN account to save the pages you choose and keep them searchable.</p>${error}<div class="actions"><button class="primary large" data-sign-in>${signInError ? 'Try again' : 'Sign in to RZN'}</button></div><p class="muted small">A sign-in page opens in a new tab. After signing in, come back here to choose if RZN may do tasks in this browser.</p>${custom}</div>${sources}</section>`;
     } else {
       const status = stopped ? `<span class="chip ${revoked ? 'bad' : 'warn'}">${revoked ? 'Signed out from the app' : 'Inactive'}</span>` : '<span class="chip ok">Connected</span>';
       const fa: FleetAccounts | undefined = account.fleet_accounts;
@@ -89,37 +116,20 @@ ${sources}${pool ? poolAccountCard(pool) : ''}${fa ? accountsCard(fa, view) : ''
       }
     }
     if (busy || disposed || version !== renderVersion || !show(html)) return;
-    const setSource = async (source: WorkflowSource, enabled: boolean, control: HTMLInputElement | HTMLButtonElement, revert?: () => void) => {
-      if (busy) { revert?.(); return; }
-      busy = true;
-      control.disabled = true;
-      let error = '';
-      try { await call('account.set_source', { source, enabled }); }
-      catch (cause) { revert?.(); error = `Couldn't change workflow sources. ${friendly(cause, 'RZN account').line}`; }
-      finally { control.disabled = false; busy = false; }
-      await render(error);
+    saves.refresh();
+    const toggle = (selector: string, method: string, params: (checked: boolean) => Record<string, unknown>) => {
+      const box = root.querySelector<HTMLInputElement>(selector);
+      box?.addEventListener('change', () => saves.save(selector, { method, params: params(box.checked) }));
     };
-    const cloudButton = root.querySelector<HTMLButtonElement>('[data-cloud-source]');
-    cloudButton?.addEventListener('click', () => setSource('cloud', account.sources?.cloud !== true, cloudButton));
-    const localBox = root.querySelector<HTMLInputElement>('[data-local-source]');
-    localBox?.addEventListener('change', () => setSource('local', localBox.checked, localBox, () => { localBox.checked = account.sources?.local !== false; }));
-    root.querySelector('[data-resume]')?.addEventListener('click', async () => {
-      try { await call('account.set_paused', { paused: false }); await render(); }
-      catch (cause) { await render(`Couldn't resume. ${friendly(cause, 'RZN account').line}`); }
-    });
-    const beginSignIn = async () => {
-      if (busy) return;
-      busy = true;
-      try { if (account.enrolled) await call('account.sign_out', {}); await startSignIn(server, call); busy = false; await render(); }
-      catch (cause) { busy = false; await render(`Couldn't sign in. ${friendly(cause, 'RZN account').line}`); }
-    };
-    root.querySelector('[data-sign-in]')?.addEventListener('click', beginSignIn);
-    // The popup closes when a tab opens. Keep the OAuth listener here and consume the intent once.
-    if (route.query.get('signin') === '1') {
-      route.query.delete('signin');
-      history.replaceState(null, '', '#account');
-      if (!account.signed_in) void beginSignIn();
-    }
+    toggle('[data-local-source]', 'account.set_source', enabled => ({ source: 'local', enabled }));
+    toggle('[data-notify]', 'account.set_notify', on => ({ on }));
+    toggle('[data-pool]', 'account.set_pool', join => ({ join }));
+    toggle('[data-email-alerts]', 'account.set_email_alerts', enabled => ({ enabled }));
+    root.querySelector('[data-cloud-source]')?.addEventListener('click', () =>
+      saves.save('[data-cloud-source]', { method: 'account.set_source', params: { source: 'cloud', enabled: !account.sources.cloud } }));
+    root.querySelector('[data-resume]')?.addEventListener('click', () =>
+      saves.save('[data-source-settings]', { method: 'account.set_paused', params: { paused: false } }));
+    root.querySelector('[data-sign-in]')?.addEventListener('click', () => beginSignIn(server, account.enrolled));
     root.querySelector('[data-add-browser]')?.addEventListener('click', async () => {
       busy = true;
       try { await call('account.add_browser', {}); busy = false; await render(); }
@@ -133,15 +143,18 @@ ${sources}${pool ? poolAccountCard(pool) : ''}${fa ? accountsCard(fa, view) : ''
       try { await call('account.finish_setup', {}); await render(); }
       catch (cause) { await render(`Couldn't finish. ${friendly(cause, 'RZN account').line}`); }
     });
-    root.querySelector<HTMLInputElement>('[data-notify]')?.addEventListener('change', async event => {
-      try { await call('account.set_notify', { on: (event.target as HTMLInputElement).checked }); }
-      catch (cause) { await render(`Couldn't change that. ${friendly(cause, 'RZN account').line}`); }
-    });
-    wirePool(root, call, message => { void render(message); });
-    wireEmailAlerts(root, call, message => { void render(message); });
-    wireAccounts(root, call, view, render);
+    wireAccounts(root, call, view, async message => { shown = ''; await render(message); }, saves.save);
   };
-  await render();
+  const saves = accountSaves(root, call, render);
+  const pending = pendingSignIn();
+  if (pending) {
+    route.query.delete('signin');
+    if ('starting' in pending) void beginSignIn(pending.starting, pending.enrolled);
+    else void beginSignIn(DEFAULT_SERVER);
+  } else {
+    if (route.query.get('signin') === '1') progress();
+    await render();
+  }
   const poll = async () => { if (document.visibilityState !== 'hidden') await render(); if (!disposed) timer = setTimeout(poll, 5_000); };
   timer = setTimeout(poll, 5_000);
   return () => { disposed = true; if (timer) clearTimeout(timer); };

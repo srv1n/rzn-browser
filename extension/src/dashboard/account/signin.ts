@@ -8,7 +8,7 @@ import type { RpcClient } from '../shared';
 export const DEFAULT_SERVER_URL = 'https://app.rzn.ai';
 export const CLIENT_ID = 'rzn-browser';
 
-type Tabs = Pick<typeof chrome.tabs, 'create' | 'remove' | 'onUpdated' | 'onRemoved'>;
+type Tabs = Pick<typeof chrome.tabs, 'create' | 'remove' | 'onUpdated' | 'onRemoved'> & Partial<Pick<typeof chrome.tabs, 'get'>>;
 
 // Firefox (BFL-T-0055): the id is an email-like gecko id, so the address comes from
 // identity.getRedirectURL() (https://<hash>.extensions.allizom.org/); the Chrome build has no
@@ -51,10 +51,11 @@ export function codeFrom(url: string | undefined, redirect: string, state: strin
 }
 
 /** Open the sign-in tab and wait for its code. */
-export function waitForCode(tabs: Tabs, url: string, redirect: string, state: string): Promise<string> {
+export function waitForCode(tabs: Tabs, url: string, redirect: string, state: string, existing?: number, opened?: (id: number) => void): Promise<string> {
   return new Promise((resolve, reject) => {
     let tabId: number | undefined;
     const done = (finish: () => void) => {
+      tabId = undefined;
       tabs.onUpdated.removeListener(onUpdated); tabs.onRemoved.removeListener(onRemoved); finish();
     };
     const onUpdated = (id: number, info: { url?: string }, tab?: { url?: string }) => {
@@ -68,14 +69,57 @@ export function waitForCode(tabs: Tabs, url: string, redirect: string, state: st
     };
     const onRemoved = (id: number) => { if (id === tabId) done(() => reject(new Error('The sign-in tab was closed before signing in.'))); };
     tabs.onUpdated.addListener(onUpdated); tabs.onRemoved.addListener(onRemoved);
-    tabs.create({ url }).then(tab => { tabId = tab.id; }, error => done(() => reject(error)));
+    const closed = () => done(() => reject(new Error('The sign-in tab was closed before signing in.')));
+    const watch = (id: number) => {
+      tabId = id;
+      opened?.(id);
+      // The return may have arrived while the dashboard was reloading.
+      if (tabs.get) void tabs.get(id).then(tab => onUpdated(id, { url: tab.pendingUrl || tab.url }), closed);
+    };
+    if (existing !== undefined) watch(existing);
+    else tabs.create({ url }).then(tab => tab.id === undefined ? closed() : watch(tab.id), error => done(() => reject(error)));
   });
 }
 
-export async function signIn(server: string, call: RpcClient, tabs: Tabs = chrome.tabs, extensionId = chrome.runtime.id): Promise<any> {
-  const { verifier, challenge } = await pkce();
-  const state = random(16);
-  const redirect = redirectUri(extensionId);
-  const code = await waitForCode(tabs, authorizeUrl(server, challenge, state, redirect), redirect, state);
+// Tab-scoped: never persist the authorization code or replay a token exchange.
+const key = 'rzn.signIn';
+type Pending = { starting: string; enrolled: boolean } | { server: string; state: string; verifier: string; tabId: number } | { exchanging: number };
+export const pendingSignIn = (): Pending | null => JSON.parse(globalThis.sessionStorage?.getItem(key) || 'null');
+export const markStarting = (starting: string, enrolled: boolean) =>
+  globalThis.sessionStorage?.setItem(key, JSON.stringify({ starting, enrolled }));
+export const clearPending = () => globalThis.sessionStorage?.removeItem(key);
+let active: Promise<unknown> | undefined;
+
+export function signIn(server: string, call: RpcClient): Promise<unknown> {
+  return active ??= run(server, call).finally(() => {
+    active = undefined;
+    clearPending();
+  });
+}
+
+async function run(server: string, call: RpcClient) {
+  const pending = pendingSignIn();
+  if (pending && 'exchanging' in pending) {
+    // Reload disconnected the reply port. The worker still owns enrollment.
+    do {
+      if ((await call('account.status', {})).signed_in) return;
+      await new Promise(resolve => setTimeout(resolve, 1000));
+    } while (Date.now() - pending.exchanging < 120_000);
+    throw new Error('Sign-in did not finish.');
+  }
+  const redirect = redirectUri();
+  let code: string;
+  let verifier: string;
+  if (pending && 'tabId' in pending) {
+    ({ server, verifier } = pending);
+    code = await waitForCode(chrome.tabs, '', redirect, pending.state, pending.tabId);
+  } else {
+    const pair = await pkce();
+    verifier = pair.verifier;
+    const state = random(16);
+    code = await waitForCode(chrome.tabs, authorizeUrl(server, pair.challenge, state, redirect), redirect, state,
+      undefined, tabId => sessionStorage.setItem(key, JSON.stringify({ server, verifier, state, tabId })));
+  }
+  sessionStorage.setItem(key, JSON.stringify({ exchanging: Date.now() }));
   return call('account.sign_in', { server_url: server, code, code_verifier: verifier, redirect_uri: redirect });
 }

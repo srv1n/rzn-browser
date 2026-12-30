@@ -2,6 +2,7 @@
 // top sites with a Check button, a typeahead over the catalog, typed handles, Remove, and the beta
 // disclaimer. A site is read only when the person presses Check; nothing is re-read on a timer.
 // Shown on the setup screen after the first sign-in and on the Account page.
+import type { Save } from './saves';
 import { friendly } from '../../ui/errors';
 import { BETA_DISCLAIMER, TOP_SITES, loginUrlFor, type AddedAccount, type CheckOutcome } from '../../fleet/accounts_list';
 import { esc, RpcClient } from '../shared';
@@ -16,9 +17,10 @@ export interface FleetAccounts {
 /** What the page remembers between renders: last Check results and the site picked in the typeahead. */
 export interface AccountsView {
   checks: Map<string, CheckOutcome>;
+  checking: Set<string>;
   picked: string[];
 }
-export const newAccountsView = (): AccountsView => ({ checks: new Map(), picked: [] });
+export const newAccountsView = (): AccountsView => ({ checks: new Map(), checking: new Set(), picked: [] });
 
 const label = (system: string) => TOP_SITES.find(s => s.system === system)?.label ?? system.charAt(0).toUpperCase() + system.slice(1);
 const hostOf = (system: string) => TOP_SITES.find(s => s.system === system)?.host ?? system;
@@ -50,7 +52,7 @@ function row(system: string, whoami: boolean, held: AddedAccount | undefined, vi
   } else {
     state = '<span class="muted small">Not added</span>';
   }
-  const check = whoami ? `<button data-check="${system}" title="Opens ${esc(hostOf(system))} in a background tab and reads only your account name">${held ? 'Check again' : 'Check'}</button>` : '';
+  const check = view.checking.has(system) ? `<button data-check="${system}" disabled aria-busy="true">Checking…</button>` : whoami ? `<button data-check="${system}" title="Opens ${esc(hostOf(system))} in a background tab and reads only your account name">${held ? 'Check again' : 'Check'}</button>` : '';
   const remove = held ? `<button data-remove-site="${system}">Remove</button>` : '';
   const typed = manual && !held ? `<div class="device-row"><input data-handle-input="${system}" aria-label="${esc(name)} account" placeholder="your account name"><button data-handle-save="${system}">Add</button><span class="muted small">Added by you, not checked.</span></div>` : '';
   return `<div class="site-account" data-site-row="${system}"><div class="device-row"><div class="device-text"><b>${esc(name)}</b>${state}</div>${check}${remove}</div>${outcomeLine(system, outcome)}${typed}</div>`;
@@ -73,16 +75,21 @@ ${disclaimer ? `<p class="muted small" data-disclaimer role="note">${esc(BETA_DI
 }
 
 /** Wires the card's controls. `render` redraws the page after a change. */
-export function wireAccounts(root: HTMLElement, call: RpcClient, view: AccountsView, render: (message?: string) => Promise<void>): void {
-  const act = async (method: string, params: Record<string, unknown>, after?: () => void) => {
-    try { await call(method, params); after?.(); await render(); }
-    catch (cause) { await render(`Couldn't do that. ${friendly(cause, 'RZN account').line}`); }
-  };
+export function wireAccounts(root: HTMLElement, call: RpcClient, view: AccountsView, render: (message?: string) => Promise<void>, save: Save): void {
+  const act = (method: string, params: { system: string; handle?: string; source?: string }, after?: () => void) =>
+    save(`[data-site-row="${params.system}"]`, { method, params, after });
   const each = (selector: string, key: string, handler: (value: string, button: HTMLElement) => Promise<void>) =>
     root.querySelectorAll<HTMLElement>(selector).forEach(button => button.addEventListener('click', () => handler(button.dataset[key] || '', button)));
-  const check = async (system: string) => {
+  const check = async (system: string, button: HTMLElement) => {
+    if (view.checking.has(system)) return;
+    view.checking.add(system);
+    view.checks.delete(system);
+    (button as HTMLButtonElement).disabled = true;
+    button.textContent = 'Checking…';
+    button.closest('.site-account')?.querySelector('[data-check-result]')?.remove();
     try { view.checks.set(system, await call<CheckOutcome>('account.check_site', { system })); }
     catch (cause) { view.checks.set(system, { result: 'error', message: friendly(cause, 'RZN account').line }); }
+    view.checking.delete(system);
     await render();
   };
   each('[data-check]', 'check', check);

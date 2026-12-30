@@ -18,9 +18,18 @@ describe('Settings tab DOM', () => {
     expect(advancedAt).toBeGreaterThan(0);
     const [main, advanced] = [html.slice(0, advancedAt), html.slice(advancedAt)];
     expect(main).toContain('data-site-list'); expect(main).toContain('Sites I always save');
-    expect(html).not.toMatch(/capture_index|capture_source|\bindex\b|\bsource\b|helper|\bdevice\b/i);
+    expect(html).not.toMatch(/capture_index|capture_source|\bindex\b|\bsource\b|\bdevice\b/i);
     expect(main).not.toMatch(/fleet|automation|workflow|server|job|token|log/i);
-    for (const text of ['name="server_url"', 'Retention days', 'Poll interval', 'dev-1', '1.2.3', 'href="#runs"', 'href="#workflows"', 'href="#logs"', 'data-pause']) expect(advanced).toContain(text);
+    for (const text of ['name="server_url"', 'Retention days', 'Poll interval', 'dev-1', 'Helper version', '1.2.3', 'href="#runs"', 'href="#workflows"', 'href="#logs"', 'data-pause']) expect(advanced).toContain(text);
+  });
+
+  it('omits the helper version when the helper is absent even with a cached snapshot', async () => {
+    const root = new TestRoot();
+    root.children.set('[data-settings]', new TestElement());
+    await mountSettings(root as any, helper(() => stored), route('settings'), {
+      own: vi.fn().mockResolvedValue({ helper_access: 'absent' }),
+    });
+    expect(root.innerHTML).not.toMatch(/Helper version|1\.2\.3/);
   });
 
   // A mounted page with the add box, its button, the site list and a card note wired up.

@@ -125,7 +125,7 @@ ${card('Email', 'RZN can email you when your browser stops working for it.', ema
 ${aboutCard()}
 <details class="advanced" data-advanced><summary><span class="summary-text"><b>Advanced</b><span>Server, this browser's details, history and tools</span></span></summary>
 <div class="advanced-body">
-${card('This browser', '', `<dl class="facts"><dt>Browser ID</dt><dd><code data-account-field="device_id">${esc(account.device_id || '—')}</code></dd><dt>Server</dt><dd><code data-account-field="server_url">${esc(account.server_url || '—')}</code></dd><dt>Last check-in</dt><dd>${relativeTime(account.fleet?.last_check_in_ms)}</dd><dt>RZN app version</dt><dd><code>${esc(snapshot.supervisor_version || '—')}</code></dd></dl>`)}
+${card('This browser', '', `<dl class="facts"><dt>Browser ID</dt><dd><code data-account-field="device_id">${esc(account.device_id || '—')}</code></dd><dt>Server</dt><dd><code data-account-field="server_url">${esc(account.server_url || '—')}</code></dd><dt>Last check-in</dt><dd>${relativeTime(account.fleet?.last_check_in_ms)}</dd>${account.helper_access !== 'absent' && snapshot.supervisor_version ? `<dt>Helper version</dt><dd><code>${esc(snapshot.supervisor_version)}</code></dd>` : ''}</dl>`)}
 ${current ? `${card('Server', '', `${field('RZN server', `<input name="server_url" placeholder="https://app.rzn.ai" value="${esc(current.server_url || '')}">`, 'Empty uses https://app.rzn.ai. After changing it, sign in again on the Account page.')}`)}` : ''}
 ${card('Remote tasks', '', `<div class="stack tight">
 <label class="check"><input data-pause type="checkbox" ${account.paused ?? snapshot.paused ? 'checked' : ''}> Pause tasks in this browser and in every other one on this computer that uses the RZN app</label>
