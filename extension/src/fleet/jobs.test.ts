@@ -319,6 +319,10 @@ describe('classifyError', () => {
     expect(classifyError('fleet_execution_error', 'workflow cache/fetch failed: x')).toBe('unknown');
     expect(classifyError('x', 'Timed out')).toBe('timeout');
     expect(classifyError('x', 'auth wall: x account is bob')).toBe('auth_wall');
+    expect(classifyError('EVAL_ERROR', 'login required (execute_javascript)')).toBe('auth_wall');
+    for (const reason of ['x_protected', 'x_suspended', 'x_account_missing', 'x_error_notice', 'page_hidden']) {
+      expect(classifyError('EVAL_ERROR', reason + ' (execute_javascript)')).toBe('engine_error');
+    }
     expect(classifyError('x', 'site_challenge seen')).toBe('site_challenge');
   });
 });

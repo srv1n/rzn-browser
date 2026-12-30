@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { ACTIVITY_KEY, ACTIVITY_LIMIT, activityEntry, coerceParams, createActivity, itemCount, readOnly, testParams } from './activity';
+import { ACTIVITY_KEY, ACTIVITY_LIMIT, activityEntry, activityLog, coerceParams, createActivity, itemCount, readOnly, testParams } from './activity';
 import { MemoryKeyValueStore } from './catalog';
 import { ACTIVITY_TTL_MS } from './resultPrivacy';
 
@@ -44,8 +44,12 @@ describe('activity', () => {
     ['session=abcd; auth_token=deadbeef', 'engine error'],
     ['{"password":"private","api_key":"secret"}', 'engine error'],
     ['x-csrf-token: secret', 'engine error'],
+    ['consent_required: private', 'consent_required'],
+    ['video_unavailable: private', 'video_unavailable'],
+    ['Error: no readable text on private', 'No readable text'],
     ['Error: page_hidden', 'page_hidden'],
-  ])('stores and returns only a fixed reason for %s', async (message, expected) => {
+  ])('stores and returns only a fixed reason for %s', async (source, expected) => {
+    const message = `EVAL_ERROR: ${source} (execute_javascript)`;
     const kv = new MemoryKeyValueStore();
     const activity = createActivity(kv, () => 20);
     const row = activityEntry('job', 'j', 'web/article', 'failed', 10, 20, {
@@ -53,6 +57,7 @@ describe('activity', () => {
       failure_summary: { error_class: 'engine_error', failing_step_index: 0, message },
     });
     expect(row).toMatchObject({ error_class: 'engine_error', failing_step: 0, message: expected });
+    expect(JSON.parse(activityLog([{...row, message}], 'v')).entries).toEqual([row]);
     await activity.record({...row, message});
     expect(await kv.get(ACTIVITY_KEY)).toEqual([row]);
     expect(await activity.list()).toEqual([row]);
