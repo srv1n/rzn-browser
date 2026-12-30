@@ -25,12 +25,7 @@ describe('activity', () => {
         'Cookie: session=cookie-secret; another=other-cookie-secret',
       ].join('\n') },
     });
-    const message = [
-      'No posts found for request [redacted]',
-      '{"access_token":"[redacted]","refresh_token":"[redacted]"}',
-      'Authorization: [redacted]',
-      'Cookie: [redacted]',
-    ].join('\n');
+    const message = 'No posts found';
     await activity.record(failed);
     expect(await kv.get(ACTIVITY_KEY)).toEqual([{...failed, message}]);
     expect(await activity.list()).toEqual([{...failed, message}]);
@@ -38,7 +33,29 @@ describe('activity', () => {
 
     const capped = activityEntry('test', 't', 'w', 'failed', 0, 1, { version: 'v', run_id: 'r', workflow_id: 'w', status: 'failed',
       error: { message: `${'🧭'.repeat(499)} fld_very_private` } });
-    expect(capped.message).toBe(`${'🧭'.repeat(499)} `);
+    expect(capped.message).toBe('Run failed');
+  });
+
+  it.each([
+    ['no readable text on https://app.example.com/reset?token=abc123&email=a@b.com#private', 'No readable text'],
+    ['site_challenge: app.example.com is showing a bot check ("Inbox (3) - jane@corp.com")', 'Site showed a bot check'],
+    ['URL must be on www.g2.com: https://user:pw@evil.com/private?sig=1', 'Address outside allowed site'],
+    ['auth wall: age_check: Private video title', 'Age check required'],
+    ['session=abcd; auth_token=deadbeef', 'engine error'],
+    ['{"password":"private","api_key":"secret"}', 'engine error'],
+    ['x-csrf-token: secret', 'engine error'],
+    ['Error: page_hidden', 'page_hidden'],
+  ])('stores and returns only a fixed reason for %s', async (message, expected) => {
+    const kv = new MemoryKeyValueStore();
+    const activity = createActivity(kv, () => 20);
+    const row = activityEntry('job', 'j', 'web/article', 'failed', 10, 20, {
+      version: 'v', run_id: 'r', workflow_id: 'web/article', status: 'failed',
+      failure_summary: { error_class: 'engine_error', failing_step_index: 0, message },
+    });
+    expect(row).toMatchObject({ error_class: 'engine_error', failing_step: 0, message: expected });
+    await activity.record({...row, message});
+    expect(await kv.get(ACTIVITY_KEY)).toEqual([row]);
+    expect(await activity.list()).toEqual([row]);
   });
 
   it('a succeeded run keeps the item count', () => {
@@ -48,15 +65,15 @@ describe('activity', () => {
     expect(itemCount({ a: 'b' })).toBeNull();
   });
 
-  it('projects a legacy failure without rewriting its stored message', async () => {
+  it('removes legacy free text once', async () => {
     const kv = new MemoryKeyValueStore();
     const now = ACTIVITY_TTL_MS + 43;
     const row = {id: 'j', workflow_id: 'w', status: 'failed', finished_at_ms: now - 1,
       error_class: 'timeout', message: 'Navigation timed out\nCookie: session=private form sentinel'};
     const activity = createActivity(kv, () => now);
     await kv.set(ACTIVITY_KEY, [row, {...row, id: 'expired', finished_at_ms: 43}]);
-    expect((await activity.list())[0].message).toBe('Navigation timed out\nCookie: [redacted]');
-    expect(await kv.get(ACTIVITY_KEY)).toEqual([row]);
+    expect((await activity.list())[0].message).toBe('Navigation timed out');
+    expect(await kv.get(ACTIVITY_KEY)).toEqual(await activity.list());
     const stored = await kv.get(ACTIVITY_KEY);
     await activity.list();
     expect(await kv.get(ACTIVITY_KEY)).toBe(stored);
@@ -89,6 +106,8 @@ describe('activity', () => {
     expect(await activity.clearFor('different-account')).toBe(true);
     expect(await activity.list()).toEqual([]);
     scope = undefined;
+    await activity.record({...row, id: 'unbound', kind: 'test'});
+    expect(JSON.stringify(await kv.get(ACTIVITY_KEY))).not.toContain('unbound');
     expect(await activity.list()).toEqual([]);
     scope = 'paired-account';
     expect(await activity.list()).toEqual([row]);

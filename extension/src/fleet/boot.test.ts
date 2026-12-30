@@ -442,7 +442,7 @@ describe('activity and test runs', () => {
     expect(runJob).not.toHaveBeenCalled();
     expect(boot.gate.current()).toBeNull();
     await boot.handleMessage({ method: 'account.add_site', params: { system: 'x', handle: 'a', source: 'typed' } }, OWN_PAGE);
-    expect((await open('https://evil.example/x.com')).result.entry).toMatchObject({ status: 'failed', message: expect.stringContaining('opens only x.com') });
+    expect((await open('https://evil.example/x.com')).result.entry).toMatchObject({ status: 'failed', message: 'Address outside allowed site' });
     expect(steps).toEqual([]);
     expect((await open('https://x.com/a/status/1')).result.entry).toMatchObject({ status: 'succeeded' });
     expect(steps).toEqual([['browser.execute_step', { use_current_tab: false, step: { type: 'navigate_to_url', url: 'https://x.com/a/status/1' } }, 1]]);

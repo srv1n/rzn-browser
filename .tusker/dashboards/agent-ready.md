@@ -14,5 +14,6 @@
 | [[WAS-T-0056]] | p2 | Implement the contract, commit, then run tusker done. |
 | [[WAS-T-0057]] | p2 | Implement the contract, commit, then run tusker done. |
 | [[WAS-T-0058]] | p1 | Implement the contract, commit, then run tusker done. |
+| [[WAS-T-0061]] |  | Implement the contract, commit, then run tusker done. |
 
 <!-- tusker:generated:end -->
