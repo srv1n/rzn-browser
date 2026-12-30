@@ -404,7 +404,7 @@ test.describe('the live catalog', () => {
     const pages = (await worker.evaluate(() => chrome.tabs.query({}))).length;
     const run = (url: string) => account('account.test_run', { workflow_id: 'x/open', params: { url } });
     const away = await run('https://arxiv.org/x.com/status/20');
-    expect(away.result.entry).toMatchObject({ status: 'failed', message: expect.stringContaining('opens only x.com') });
+    expect(away.result.entry).toMatchObject({ status: 'failed', message: 'Address outside allowed site' });
     await account('account.remove_site', { system: 'x' });
     expect(await run(LIVE_JOBS['x/open'].params.url as string)).toEqual({ success: false, error: 'This workflow needs your X account. Add it on the Account page, then run it again.' });
     expect(sitesSeen.slice(seen)).toEqual([]);
