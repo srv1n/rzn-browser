@@ -132,12 +132,10 @@ fails with `TAB_MISSING`. `browser tabs --url <address>` prints the refs of the 
 that address or a page below it, the tab used last first. It cannot list every open tab, and
 it leaves private windows out.
 
-X and LinkedIn can leave lists empty when Chrome does not draw the page. For sites with
-`render: true` in `work-tab.json`, local runs try to keep unselected tabs drawn with debugger
-focus emulation. Server runs never attach the debugger. They open the page as the selected tab
-of a separate, unfocused window and close it after the run unless the user takes over.
-On macOS Chrome may stop drawing a fully covered window. Capture of opened pages skips
-every tab a run is using.
+X and LinkedIn load posts only in a tab Chrome draws. A lent tab is usually unselected, so for
+those sites (`render: true` in the site's `work-tab.json`) the extension keeps it drawn while
+the run lasts, as it does for tabs it opens itself. Capture of opened pages skips every tab a
+run is using.
 
 ## How a failed listing reports itself
 
