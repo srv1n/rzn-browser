@@ -1,3 +1,4 @@
+import { assertCommandAllowed } from './attach';
 // CDP Client - Thin wrapper for chrome.debugger commands
 // Provides type-safe CDP command execution with session routing
 
@@ -83,6 +84,8 @@ export class CDPClient {
     const { frameId, sessionId: explicitSessionId, timeout = 30000 } = options || {};
     const { tabId, sessionId } = this.routeTarget(target, frameId, explicitSessionId);
 
+    const ready = tabId !== undefined && assertCommandAllowed(tabId);
+    if (ready) await ready;
     console.log(`[CDPClient] Sending ${method}${sessionId ? ` (session: ${sessionId})` : ''}`);
 
     return new Promise<T>((resolve, reject) => {

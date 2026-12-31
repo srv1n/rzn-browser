@@ -1,6 +1,6 @@
 // CDP Frame Router - CRITICAL infrastructure for cross-origin iframe support
 // Based on Sam's feedback: Target.setAutoAttach with flatten=true enables OOPIF support
-import { attachDebugger } from './attach';
+import { assertCommandAllowed, attachDebugger } from './attach';
 import { isExpectedCdpLifecycleError } from './errors';
 import { getActiveBrowserTabId } from '../browserTabs';
 
@@ -415,6 +415,8 @@ export class FrameRouter {
     sessionId?: string,
     timeoutMs = 30_000,
   ): Promise<T> {
+    const ready = assertCommandAllowed(tabId);
+    if (ready) await ready;
     return new Promise((resolve, reject) => {
       let settled = false;
       const timer = setTimeout(() => { settled = true; reject(new Error(`CDP command timeout: ${method}`)); }, timeoutMs);

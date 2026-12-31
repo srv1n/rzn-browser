@@ -191,7 +191,7 @@ export function brokerStepFunction(
   isCancelled = () => false,
   managed?: { tabs: OwnedWorkflowTabs; scope: OwnedWorkTabScope },
   owned?: { tabs: OwnedWorkflowTabs; source: 'fleet' | 'local'; requester: string; site: string;
-    workflowHash: string; workflowId?: string; account?: string; handOff?: boolean },
+    workflowHash: string; workflowId?: string; account?: string; handOff?: boolean; renderFailed?: () => void },
   abortSession?: (sessionId: string, preserveTab: boolean) => Promise<boolean>,
   localTarget?: () => { browser: string; browser_instance_id: string | null; bridge_id?: string },
   /** Around the steps of a run in a tab the caller lent (`--tab-ref`). */
@@ -292,7 +292,7 @@ export function brokerStepFunction(
             try { origin = new URL(step.url).origin; } catch { throw unapprovedTab(); }
             const policy = defaultWorkTabPolicy(origin);
             managed = {tabs: owned.tabs, scope: {
-              system: owned.site, source: owned.source, requesterId: owned.requester,
+              system: owned.site, source: owned.source, renderFailed: owned.renderFailed, requesterId: owned.requester,
               account: owned.account || 'profile', workflowHash: owned.workflowHash, policy,
             }};
             managed.tabs.open(sessionId, managed.scope, isCancelled);

@@ -39,9 +39,18 @@ const xBodies = new Map<string, unknown>([userTweets, searchTimeline, postPage].
 const xPages: Record<string, any> = { '/home': null, '/search': searchTimeline, '/jack': userTweets, '/jack/status/1790000000000000002': postPage };
 const xPage = (page: any) => `<!doctype html><html><head><title>X</title><script nonce="fixture">
   document.currentScript.remove();
-  document.addEventListener('DOMContentLoaded', () => { for (const url of ${JSON.stringify(page ? page.responses.map((r: any) => r.url) : [])}) fetch(url); });
-</script></head><body><nav><a data-testid="AppTabBar_Profile_Link" href="/reader_account">Profile</a></nav><main>${page ? `
-  <article data-testid="tweet"><a href="/jack/status/1790000000000000002"><time datetime="2024-05-13T12:00:00.000Z">May 13</time></a><div data-testid="tweetText">A post</div></article>` : ''}</main></body></html>`;
+  document.addEventListener('DOMContentLoaded', () => {
+    const load = () => {
+      if (location.pathname === '/jack' && document.hidden) return;
+      document.removeEventListener('visibilitychange', load);
+      document.querySelector('main').append(document.querySelector('template').content);
+      for (const url of ${JSON.stringify(page ? page.responses.map((r: any) => r.url) : [])}) fetch(url);
+    };
+    document.addEventListener('visibilitychange', load);
+    load();
+  });
+</script></head><body><nav><a data-testid="AppTabBar_Profile_Link" href="/reader_account">Profile</a></nav><main></main><template>${page ? `
+  <article data-testid="tweet"><a href="/jack/status/1790000000000000002"><time datetime="2024-05-13T12:00:00.000Z">May 13</time></a><div data-testid="tweetText">A post</div></article>` : ''}</template></body></html>`;
 
 const THREAD = `<!doctype html><html><body><div id="siteTable"><div class="thing link" data-fullname="t3_aaa111" data-author="parent" data-subreddit="NewParents"
   data-permalink="/r/NewParents/comments/aaa111/post/" data-timestamp="1764720000000" data-score="4" data-comments-count="1" data-domain="self.NewParents" data-url="/r/NewParents/comments/aaa111/post/">

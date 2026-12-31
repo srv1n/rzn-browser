@@ -48,13 +48,13 @@ function fakeBrowser() {
     storage: { session: { get: async () => structuredClone(stored), set: async (record: Record<string, unknown>) => Object.assign(stored, structuredClone(record)) } },
     webNavigation: {
       getFrame: async ({ tabId }: { tabId: number }) => ({ documentId: `document-${tabId}`, documentLifecycle: 'active', url: locate(tabId).url }),
-      onBeforeNavigate: event(), onCommitted: event(), onHistoryStateUpdated: event(), onReferenceFragmentUpdated: event(),
+      onDOMContentLoaded: event(), onBeforeNavigate: event(), onCommitted: event(), onHistoryStateUpdated: event(), onReferenceFragmentUpdated: event(),
     },
     scripting: {
       executeScript: async ({ target, func, args }: { target: { tabId: number; documentIds: string[] }; func: unknown; args: unknown[] }) => {
         const tabId = target.tabId;
         let result: unknown;
-        if (func === inspectWorkPage) result = { url: locate(tabId).url, account: null, ready: true, blocked: false, homeReady: false, dirty: false };
+        if ((func as Function).name === inspectWorkPage.name) result = { url: locate(tabId).url, account: null, ready: true, blocked: false, homeReady: false, dirty: false };
         else {
           const [, token, action] = args as [string, string, string];
           if (action === 'mark') tokens.set(tabId, token);
@@ -64,7 +64,7 @@ function fakeBrowser() {
       },
     },
   });
-  return { create, focus, windows, tokens, remove };
+  return { create, focus, windows, tokens, remove, stored };
 }
 
 afterEach(() => vi.unstubAllGlobals());
@@ -127,4 +127,110 @@ it('a new worker closes no tab: it cannot know whose a tab from before is', asyn
   installOwnedWorkflowTabs(async () => {}, { mode: 'shared' });
   await new Promise(resolve => setTimeout(resolve, 20));
   expect(remove).not.toHaveBeenCalled();
+});
+
+async function serverTab(site = 'https://x.com', server = true) {
+  const f = fakeBrowser();
+  const create = vi.fn(async ({ url, active }) => {
+    const tab = { id: 42, windowId: 1, active, discarded: false, status: 'complete', url };
+    f.windows.get(1)!.tabs.push(tab);
+    return tab;
+  });
+  Object.assign(chrome.tabs, { create });
+  const debug = {
+    attach: vi.fn(async () => {}), sendCommand: vi.fn(async () => {}),
+    detach: vi.fn(async () => {}), onDetach: event(),
+  };
+  Object.assign(chrome, { debugger: debug });
+  vi.resetModules();
+  const { installOwnedWorkflowTabs } = await import('./ownedTabBrowser');
+  const tabs = installOwnedWorkflowTabs(async () => {}, { mode: 'shared' });
+  const failed = vi.fn();
+  tabs.open('server', { ...scope, source: 'fleet', policy: defaultWorkTabPolicy(site),
+    ...(server && { renderFailed: failed }) }, () => false);
+  const navigate = () => tabs.navigate('server', site + '/feed', 100);
+  return { ...f, tabs, debug, failed, navigate, openTab: create, guard: await import('../cdp/attach') };
+}
+
+it.each(['https://x.com', 'https://www.linkedin.com'])('only draws the new inactive tab at %s and refuses debugger steps throughout', async site => {
+  const f = await serverTab(site);
+  await f.navigate();
+  expect(f.openTab).toHaveBeenCalledExactlyOnceWith({ windowId: 1, active: false, url: site + '/feed' });
+  expect(f.create).not.toHaveBeenCalled();
+  expect(f.windows.get(1)).toMatchObject({ focused: true, tabs: [{ id: 1, active: true }, { id: 42, active: false }] });
+  expect(f.debug.attach).toHaveBeenCalledExactlyOnceWith({ tabId: 42 }, '1.3');
+  expect(f.debug.detach).not.toHaveBeenCalled();
+  const { frameRouter } = await import('../cdp/frameRouter');
+  const { cdpClient } = await import('../cdp/cdpClient');
+  const { PressKeyAction } = await import('../actions/press_key');
+  const { TypeTextAction } = await import('../actions/type_text');
+  const { networkCapture } = await import('../networkCaptureRuntime');
+  for (const step of [
+    () => new PressKeyAction().execute(42, 'Enter', { manageDebuggerLifecycle: false }),
+    () => new TypeTextAction().execute(42, 'x', { manageDebuggerLifecycle: false }),
+    () => networkCapture.start('server', 42, { backend: 'cdp', url_pattern: 'post' }),
+    () => f.guard.assertDebuggerAllowed(42), () => f.guard.attachDebugger(42),
+    () => frameRouter.attachToTab(42), () => frameRouter.sendCommand(42, 'Network.enable'),
+    () => cdpClient.sendCommand({ tabId: 42 }, 'Runtime.evaluate'),
+  ]) await expect(step()).rejects.toThrow('A managed read cannot attach');
+  expect(f.debug.attach).toHaveBeenCalledTimes(1);
+  expect(f.debug.sendCommand).toHaveBeenCalledExactlyOnceWith({ tabId: 42 }, 'Emulation.setFocusEmulationEnabled', { enabled: true });
+  await f.tabs.finish('server', true);
+  expect(f.debug.detach).toHaveBeenCalledExactlyOnceWith({ tabId: 42 });
+  await expect(f.guard.attachDebugger(42)).rejects.toThrow('Open the page');
+});
+
+it.each(['cancel', 'failure', 'takeover', 'early takeover'])('stops server drawing on %s', async reason => {
+  const f = await serverTab();
+  const activate = () => (chrome.tabs.onActivated as any).emit({ tabId: 42, windowId: 1 });
+  if (reason === 'early takeover') {
+    f.openTab.mockImplementationOnce(async () => { activate(); return { id: 42, windowId: 1 } as any; });
+    await expect(f.navigate()).rejects.toThrow();
+    expect(f.debug.attach).not.toHaveBeenCalled();
+    return;
+  }
+  await f.navigate();
+  if (reason === 'cancel') {
+    f.remove.mockRejectedValueOnce(new Error('cannot close'));
+    await f.tabs.abort('server');
+  } else if (reason === 'failure') await f.tabs.finish('server', false);
+  else activate();
+  expect(f.debug.detach).toHaveBeenCalledExactlyOnceWith({ tabId: 42 });
+  await expect(f.guard.attachDebugger(42)).rejects.toThrow();
+});
+
+it.each(['conflict', 'command', 'banner'])('keeps reading after %s and reports no raw error', async mode => {
+  const f = await serverTab();
+  if (mode === 'conflict') f.debug.attach.mockRejectedValueOnce(new Error('Another debugger: private'));
+  if (mode === 'command') f.debug.sendCommand.mockRejectedValueOnce(new Error('private'));
+  await f.navigate();
+  if (mode === 'banner') f.debug.onDetach.emit({ tabId: 42 }, 'canceled_by_user');
+  expect(f.failed).toHaveBeenCalledExactlyOnceWith();
+  await expect(f.tabs.current('server')).resolves.toMatchObject({ tabId: 42 });
+  await expect(f.guard.attachDebugger(42)).rejects.toThrow('A managed read');
+  await f.tabs.finish('server', false);
+  expect(f.debug.detach).toHaveBeenCalledTimes(mode === 'command' ? 1 : 0);
+});
+
+it.each([['https://old.reddit.com', true], ['https://x.com', false]] as const)('no drawing for %s (server: %s)', async (site, server) => {
+  const f = await serverTab(site, server);
+  await f.navigate();
+  await expect(f.guard.attachDebugger(42)).rejects.toThrow();
+  expect(f.debug.attach).not.toHaveBeenCalled();
+});
+
+it('worker restart leaves the server tab refused and eligible for startup detach without closing it', async () => {
+  const f = await serverTab();
+  await f.navigate();
+  expect(f.guard.serverRendering(42)).toBe(true);
+  vi.resetModules();
+  const next = await import('../cdp/attach');
+  const { cdpTargetTabIdsToDetachOnStartup } = await import('../cdpLeaseDurability');
+  const orphan = cdpTargetTabIdsToDetachOnStartup([{ tabId: 42, attached: true }], [], Date.now());
+  expect(orphan).toEqual([42]);
+  expect(next.serverRendering(42)).toBe(false);
+  await expect(next.attachDebugger(42)).rejects.toThrow('Open the page');
+  await next.drawServerJobTab(42, f.failed);
+  expect(f.debug.attach).toHaveBeenCalledTimes(1);
+  expect(f.remove).not.toHaveBeenCalled();
 });

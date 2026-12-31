@@ -270,8 +270,8 @@ export function createFleetBoot(deps: FleetBootDeps): FleetBoot {
   const wholeJob = dispatch && queue ? createFleetConsumer({
     queue,
     catalog: deps.catalog, fetchManifest: (id, hash) => client.fetchManifest(id, hash),
-    stepFor: resolved => brokerStepFunction(dispatch, resolved.isCancelled, undefined, deps.ownedTabs && {
-      tabs: deps.ownedTabs, source: 'fleet', requester: resolved.job.job_id,
+    stepFor: (resolved, renderFailed) => brokerStepFunction(dispatch, resolved.isCancelled, undefined, deps.ownedTabs && {
+      tabs: deps.ownedTabs, source: 'fleet', renderFailed, requester: resolved.job.job_id,
       site: resolved.site, account: resolved.account, workflowHash: resolved.job.workflow_hash, workflowId: resolved.job.workflow_id,
     }, deps.abortSession),
     now: deps.now,

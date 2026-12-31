@@ -3,6 +3,7 @@ import { createSiteQueue } from '../fleet/queue';
 import { createJobGate } from '../fleet/gate';
 import { MemoryCatalogStorage, MemoryKeyValueStore } from '../fleet/catalog';
 import { manifestContentHash, type JobRunResult, type JsonObject } from '../fleet/contract';
+import { activityEntry, createActivity } from '../fleet/activity';
 import { createFleetConsumer } from './fleetConsumer';
 import type { RunOptions, StepFunction } from './index';
 
@@ -41,6 +42,26 @@ async function fixture(revision = manifest) {
 beforeEach(() => { runWithStep.mockReset(); });
 
 describe('fleet whole-job adapter', () => {
+  it.each(['failed', 'succeeded'] as const)('drawing failure keeps the %s outcome and only a fixed reason', async status => {
+    const { deps, wire, step } = await fixture();
+    runWithStep.mockImplementationOnce(async (_, __, opts) => ({
+      version: 'rzn.run_result', run_id: opts.runId, workflow_id: wire.workflow_id, status,
+      ...(status === 'failed' && {
+        error: { code: 'engine_error', message: 'private page' },
+        failure_summary: { error_class: 'engine_error', fingerprint: 'abc', message: 'private page' },
+      }),
+    }));
+    const result = await createFleetConsumer({ ...deps, stepFor: (_, failed) => { failed(); return step; } })(wire, 5000, () => false, 'device');
+    expect(result.run_result.status).toBe(status);
+    if (status === 'failed') {
+      expect(result.run_result.failure_summary?.message).toBe('render_unavailable');
+      expect(result.run_result.error?.message).toBe('render_unavailable');
+    }
+    const activity = createActivity(new MemoryKeyValueStore(), now);
+    await activity.record(activityEntry('job', 'job1', wire.workflow_id, status, now(), now(), result.run_result));
+    expect(await activity.list()).toMatchObject([{ status, message: 'render_unavailable' }]);
+  });
+
   const session = { ...manifest, runtime: { requires_existing_session: true },
     side_effects: [{ class: 'read_only', scopes: ['example.com'] }, { class: 'auth', scopes: ['example.com'] }] };
 

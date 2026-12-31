@@ -13,7 +13,7 @@ import { attachWorker, startNativeJobs } from './fixtures/nativeJobs';
 import { chromium, test, expect, type BrowserContext, type Page, type Worker } from '@playwright/test';
 import { CHECK_IN_ALARM, FakeFleet, CUT_HASH, SEARCH_HASH, LISTING_HASH, LISTING_HTML, WRITE_HASH, ARTICLE, DEBUGGER_STEPS, LIVE, REFUSED } from './fixtures/fake-reddit-fleet';
 import { answerLiveSite, LIVE_HOSTS, LIVE_JOBS } from './fixtures/liveSites';
-import { execFileSync } from 'child_process';
+import { execFileSync, spawn } from 'child_process';
 import fs from 'fs';
 import type http from 'http';
 import https from 'https';
@@ -117,7 +117,7 @@ async function wakeWorker(): Promise<Worker> {
 }
 
 /** What fleet/account.ts stores after a sign-in and enrollment. */
-const seedSignIn = (w: Worker, url: string) => w.evaluate(async (server_url) => {
+const seedAccount = async (server_url: string) => {
   await chrome.storage.local.set({
     rzn_fleet_account: {
       version: 'rzn.fleet.account',
@@ -129,7 +129,8 @@ const seedSignIn = (w: Worker, url: string) => w.evaluate(async (server_url) => 
       device: { device_id: 'dev_ext', device_token: 'fld_test', name: 'Chrome on Mac', poll_interval_seconds: 45 },
     },
   });
-}, url);
+};
+const seedSignIn = (w: Worker, url: string) => w.evaluate(seedAccount, url);
 
 const checkIn = (w: Worker) => w.evaluate((name) => (globalThis as any).__rznFleet.handleAlarm({ name }), CHECK_IN_ALARM);
 
@@ -164,6 +165,60 @@ test.afterAll(async () => {
   if (userDataDir) fs.rmSync(userDataDir, {recursive: true, force: true, maxRetries: 3});
   fleet?.server.close();
   fixture?.close();
+});
+
+// Playwright sends focus emulation to every page. Launch its Chromium directly so that
+// only the extension can make the inactive fixture load its timeline.
+test('an unselected server tab reads a list that stays empty without drawing', async ({}, info) => {
+  test.setTimeout(90_000);
+  const local = new FakeFleet();
+  const url = await local.listen();
+  const id = 'x/profile_posts';
+  local.queue.push({ job_id: 'draw_list', workflow_id: id, workflow_hash: LIVE[id].hash,
+    params: LIVE_JOBS[id].params, lane: 'mine', lease_expires_at_ms: Date.now() + 120_000, execution_deadline_seconds: 60 });
+  const dir = info.outputPath('extension');
+  fs.cpSync(extensionPath, dir, { recursive: true });
+  fs.appendFileSync(path.join(dir, 'background.js'), `
+    chrome.runtime.onInstalled.addListener(async () => {
+      const report = name => fetch('${url}/control/' + name);
+      try {
+        const person = await chrome.tabs.create({ url: 'https://x.com/home', active: true });
+        const control = await chrome.tabs.create({ url: 'https://x.com/jack', active: false });
+        while ((await chrome.tabs.get(control.id)).status !== 'complete') await new Promise(r => setTimeout(r, 50));
+        const [state] = await chrome.scripting.executeScript({ target: { tabId: control.id },
+          func: () => document.hidden && !document.querySelector('article') });
+        await chrome.tabs.remove(control.id);
+        if (!state.result) return report('not-hidden');
+        await report('hidden');
+        chrome.tabs.onActivated.addListener(() => report('selected'));
+        chrome.windows.onFocusChanged.addListener(id => { if (id !== person.windowId) report('focus-changed'); });
+        await (${seedAccount.toString()})('${url}');
+        const sender = { id: chrome.runtime.id, url: chrome.runtime.getURL('popup.html') };
+        const call = (method, params) => globalThis.__rznFleet.handleMessage({ method, params }, sender);
+        if (!(await call('account.add_site', {system: 'x', handle: 'reader_account', source: 'checked'})).success) return report('site');
+        if (!(await call('account.set_source', {source: 'cloud', enabled: true})).success) return report('source');
+        await globalThis.__rznFleet.handleAlarm({ name: '${CHECK_IN_ALARM}' });
+      } catch (e) { await report('error-' + encodeURIComponent(String(e))); }
+    });
+  `);
+  const port = (fixture.address() as any).port;
+  const browser = spawn(chromium.executablePath(), [
+    '--headless=new', '--no-first-run', '--no-default-browser-check', '--disable-background-networking',
+    '--disable-component-update', '--no-proxy-server', '--ignore-certificate-errors', '--use-mock-keychain',
+    '--password-store=basic', '--user-data-dir=' + info.outputPath('profile'),
+    `--host-resolver-rules=MAP x.com 127.0.0.1:${port}, EXCLUDE 127.0.0.1, MAP * ~NOTFOUND`,
+    '--disable-extensions-except=' + dir, '--load-extension=' + dir, 'about:blank',
+  ], { stdio: 'ignore' });
+  try {
+    const reports = () => local.requests.filter(r => r.startsWith('/control/'));
+    await expect.poll(() => local.results.length || reports().some(r => r !== '/control/hidden'), {timeout: 70_000}).toBeTruthy();
+    expect(reports()).toEqual(['/control/hidden']);
+    expect(local.results[0].body).toMatchObject({ status: 'succeeded' });
+    expect(JSON.stringify(local.results[0].body.run_result.output)).toContain(LIVE_JOBS[id].holds);
+  } finally {
+    browser.kill();
+    local.server.close();
+  }
 });
 
 test('cloud_needs_explicit_switch: a signed-in profile checks in but takes no jobs', async () => {
@@ -322,9 +377,31 @@ test.describe('the live catalog', () => {
     await worker.evaluate(() => {
       const g = globalThis as any;
       g.__debuggerAttaches = [];
+      g.__commands = [];
+      g.__selections = [];
+      chrome.tabs.onActivated.addListener(({ tabId }) => g.__selections.push(tabId));
+      const send = chrome.debugger.sendCommand.bind(chrome.debugger);
+      (chrome.debugger as any).sendCommand = (...args: any[]) => {
+        g.__commands.push(args.slice(0, 3));
+        return (send as any)(...args);
+      };
       const attach = chrome.debugger.attach.bind(chrome.debugger);
       (chrome.debugger as any).attach = (...args: any[]) => { g.__debuggerAttaches.push(args[0]); return (attach as any)(...args); };
     });
+  });
+  test.beforeEach(async () => {
+    await worker.evaluate(() => {
+      const g = globalThis as any;
+      g.__debuggerAttaches = [];
+      g.__commands = [];
+      g.__selections = [];
+    });
+  });
+  test.afterEach(async () => {
+    const commands = await worker.evaluate(() => (globalThis as any).__commands);
+    for (const command of commands) expect(command).toEqual([
+      { tabId: expect.any(Number) }, 'Emulation.setFocusEmulationEnabled', { enabled: true },
+    ]);
   });
   test.afterAll(async () => { await person?.close(); await extensionPage?.close(); });
 
@@ -345,14 +422,18 @@ test.describe('the live catalog', () => {
     expect(person.url()).toBe('https://www.linkedin.com/feed/');
   });
 
-  for (const id of Object.keys(LIVE)) test(`${id} runs in the job's own tab and never attaches the debugger`, async () => {
+  for (const id of Object.keys(LIVE)) test(`${id} runs in the job's own unselected tab with drawing only where needed`, async () => {
     test.setTimeout(120_000);
     expect(LIVE_JOBS, `${id} is live: give it a page in fixtures/liveSites.ts`).toHaveProperty([id]);
     const pages = context.pages().length;
     const body = await run(id);
     expect(body.status, JSON.stringify(body.run_result?.error) + JSON.stringify(body.run_result?.failure_summary)).toBe('succeeded');
     expect(JSON.stringify(body.run_result.output)).toContain(LIVE_JOBS[id].holds);
-    expect(await attaches()).toBe(0);
+    const drawn = /^(x|linkedin)\//.test(id);
+    expect(await attaches()).toBe(drawn ? 1 : 0);
+    expect(await worker.evaluate(() => (globalThis as any).__commands.length)).toBe(drawn ? 1 : 0);
+    expect(await worker.evaluate(() => (globalThis as any).__selections)).toEqual([]);
+    expect(await person.evaluate(() => document.visibilityState)).toBe('visible');
     expect(person.url()).toBe('https://www.linkedin.com/feed/');
     await expect.poll(() => context.pages().length).toBe(pages);
   });
@@ -432,7 +513,7 @@ test.describe('the live catalog', () => {
       expect(own.success, step.type).toBe(false);
       expect(own.error_msg, step.type).toMatch(/^([A-Z_]+: )?Open the page in a new tab to run this\.$/);
     }
-    expect(await attaches()).toBe(0);
+    expect(await attaches()).toBe(1);
     await worker.evaluate((id) => chrome.tabs.remove(id), tab.id);
     await person.bringToFront();
   });
@@ -457,6 +538,21 @@ test.describe('the live catalog', () => {
     expect(await attaches()).toBe(0);
   });
 
+  test('a drawing refusal lets the job run and sends only the fixed reason on failure', async () => {
+    await worker.evaluate(() => {
+      const original = chrome.debugger.attach;
+      (chrome.debugger as any).attach = async () => {
+        (chrome.debugger as any).attach = original;
+        throw new Error('Another debugger: private detail');
+      };
+    });
+    const body = await run('linkedin/whoami', {}, REFUSED.unpackaged);
+    expect(body.status).toBe('failed');
+    expect(body.run_result.failure_summary.message).toBe('render_unavailable');
+    expect(body.run_result.error.message).toBe('render_unavailable');
+    expect(JSON.stringify(body)).not.toContain('private detail');
+  });
+
   test('a changed revision cannot take a packed script to another site, workflow or argument', async () => {
     test.setTimeout(120_000);
     const why = { unpackaged: 'Update the RZN extension', moved: 'only for https://www.linkedin.com', borrowed: 'not for this workflow', arguments: 'not for this workflow' };
@@ -465,7 +561,7 @@ test.describe('the live catalog', () => {
       expect(body.status, name).toBe('failed');
       expect(body.run_result.failure_summary.message, name).toContain(why[name as keyof typeof why]);
     }
-    expect(await attaches()).toBe(0);
+    expect(await attaches()).toBe(Object.keys(REFUSED).length);
   });
 
   test('no step of a server job gets the debugger', async () => {
@@ -473,7 +569,7 @@ test.describe('the live catalog', () => {
     for (const [name, revision] of Object.entries(DEBUGGER_STEPS)) {
       const body = await run(revision.manifest.id, name === 'capture' ? { handle: 'jack' } : {}, revision);
       console.log(name, body.status, body.run_result?.failure_summary?.message);
-      expect(await attaches(), name).toBe(0);
+      expect(await attaches(), name).toBe(1); // Only the first job (X capture) needs drawing.
     }
   });
 });

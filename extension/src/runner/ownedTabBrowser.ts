@@ -1,7 +1,7 @@
 import { createOwnedInactiveTab } from '../ui/fleetWindow';
 import { isAlreadyMissingTabError, OwnedWorkflowTabs, WorkTabError } from '../workflowTabLifecycle';
 import { inspectWorkPage } from './homePolicy';
-import { forgetTab, refuseDebugger, tabTaken } from '../cdp/attach';
+import { drawServerJobTab, serverRendering, stopServerRendering, forgetTab, refuseDebugger, tabTaken } from '../cdp/attach';
 import { isRendered, keepRendered, needsRendering, stopRendering } from './renderedTab';
 
 const SWEEP_ALARM = 'rzn_owned_work_tabs_sweep';
@@ -95,20 +95,25 @@ export function installOwnedWorkflowTabs(
     const [main] = await chrome.scripting.executeScript({
       target: { tabId, documentIds: [documentId] },
       func: pageOwnership,
-      args: [url, token, action, isRendered(tabId)],
+      args: [url, token, action, isRendered(tabId) || serverRendering(tabId)],
     }) as Array<chrome.scripting.InjectionResult<boolean> & { documentId?: string }>;
     return main?.frameId === 0 && main.documentId === documentId && main.result === true;
   };
   const tabs = new OwnedWorkflowTabs({
     closeAfterRun: options.mode === 'shared',
     released: tabId => { tabTaken(tabId); void stopRendering(tabId); },
+    drawServerTab: async (id, site, failed) => {
+      if (options.mode === 'shared' && needsRendering(site)) await drawServerJobTab(id, failed);
+    },
     create: options.mode === 'shared' ? async (url, job) => {
       const open = async () => chrome.tabs.create({ windowId: await hostWindow(blankTabs), active: false, url });
       // The chosen window can close first, for example when the last job in it ends.
       const tab = await open().catch(error => /No window with id/i.test(String(error)) ? open() : Promise.reject(error));
       if (tab.id === undefined) return tab;
-      if (job?.source !== 'local') refuseDebugger(tab.id);
-      else if (needsRendering(job.site)) await keepRendered(tab.id);
+      if (job?.source !== 'local') {
+        await refuseDebugger(tab.id);
+        if (tab.active) tabTaken(tab.id);
+      } else if (needsRendering(job.site)) await keepRendered(tab.id);
       return tab;
     } : dedicated ? async url => {
       const window = await chrome.windows.create({ url, focused: false, type: 'normal' });
@@ -204,6 +209,7 @@ export function installOwnedWorkflowTabs(
     wait,
     close: (tabId) => chrome.tabs.remove(tabId),
     abortClose: async (tabId, windowId, stillOwned) => {
+      if (stillOwned()) stopServerRendering(tabId);
       try {
         const tab = await chrome.tabs.get(tabId);
         if (tab.windowId !== windowId || tab.active !== dedicated) return false;

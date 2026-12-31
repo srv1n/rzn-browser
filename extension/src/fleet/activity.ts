@@ -32,6 +32,7 @@ export interface ActivityEntry {
 // A workflow can quote any page or input. Emit only known phrases, including
 // when re-reading an already scrubbed row. Never interpolate the source text.
 const reasons = [
+  ['render_unavailable', 'render_unavailable'],
   ['no readable text on ', 'No readable text'],
   ['site_challenge:', 'Site showed a bot check'],
   ['URL must be on ', 'Address outside allowed site'],
@@ -71,7 +72,8 @@ export function activityEntry(kind: ActivityKind, id: string, workflowId: string
     finished_at_ms: finishedAt,
     error_class: failed ? safeFailureClass(summary?.error_class) : null,
     failing_step: failed && typeof summary?.failing_step_index === 'number' ? summary.failing_step_index : null,
-    message: failed ? failureMessage(summary?.message || error?.message, summary?.error_class) : null,
+    message: Array.isArray(result.warnings) && result.warnings.some(w => w?.code === 'render_unavailable')
+      ? 'render_unavailable' : failed ? failureMessage(summary?.message || error?.message, summary?.error_class) : null,
     items: itemCount(result.output),
   };
 }
@@ -102,7 +104,7 @@ function scrub(entry: ActivityEntry): ActivityEntry {
     finished_at_ms: natural(entry.finished_at_ms) ?? 0,
     error_class: safeFailureClass(entry.error_class),
     failing_step: natural(entry.failing_step),
-    message: entry.status === 'succeeded' ? null : failureMessage(entry.message, entry.error_class),
+    message: entry.status === 'succeeded' && entry.message !== 'render_unavailable' ? null : failureMessage(entry.message, entry.error_class),
     items: natural(entry.items),
   };
 }

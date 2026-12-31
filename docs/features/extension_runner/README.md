@@ -276,6 +276,13 @@ of the script's text. The page's policy does not govern those. Local jobs still 
 - A script without a CDP flag runs as the catalog's text (ruled 26 Dec 2026), so a broken site can be
   repaired without an extension release. Packed or text, it goes into the exact document that was
   checked for the job's site; a page that changed meanwhile refuses it.
+- **31 Dec 2026, WRK-T-0023:** For a server job on a site with `render: true` (X and LinkedIn),
+  the extension attaches to the new, unselected job tab solely to send
+  `Emulation.setFocusEmulationEnabled`. Chrome shows its debugging banner during the attachment.
+  The selected tab and window keep focus. The extension detaches when the job ends, fails, is
+  cancelled or loses the tab; a new worker detaches orphaned sessions without closing tabs.
+  If Chrome refuses or the person dismisses the banner, the job continues. Activity and any job
+  failure report `render_unavailable`. Account Check and Activity test runs do not request drawing.
 - The debugger is refused where it attaches (`extension/src/cdp/attach.ts`), for every step kind, in a
   tab opened for a server job, an account Check or a test run on the Activity page. It
   stays refused until the tab is closed, also after the job ended and the person took the tab over: a
