@@ -32,6 +32,7 @@ export interface ActivityEntry {
 // A workflow can quote any page or input. Emit only known phrases, including
 // when re-reading an already scrubbed row. Never interpolate the source text.
 const reasons = [
+  ['A managed read cannot attach the debugger, and this extension has no copy of the script.', 'Update the RZN extension'],
   ['render_unavailable', 'render_unavailable'],
   ['no readable text on ', 'No readable text'],
   ['site_challenge:', 'Site showed a bot check'],
@@ -58,11 +59,16 @@ export function failureMessage(value: unknown, errorClass: unknown): string {
   return reason ? reason.replaceAll('_', ' ') : 'Run failed';
 }
 
+export function drawingSymptom(value: unknown): boolean {
+  return ['page_hidden', 'no_posts_rendered_or_captured', 'No posts found'].includes(failureMessage(value, null));
+}
+
 /** The entry for one finished run. */
 export function activityEntry(kind: ActivityKind, id: string, workflowId: string, status: string, startedAt: number, finishedAt: number, result: RunResultLike): ActivityEntry {
   const summary = result.failure_summary as { error_class?: string; failing_step_index?: number | null; message?: string } | undefined;
   const error = result.error as { message?: string } | undefined;
   const failed = status !== 'succeeded';
+  const message = summary?.message || error?.message;
   return {
     id,
     kind,
@@ -73,7 +79,8 @@ export function activityEntry(kind: ActivityKind, id: string, workflowId: string
     error_class: failed ? safeFailureClass(summary?.error_class) : null,
     failing_step: failed && typeof summary?.failing_step_index === 'number' ? summary.failing_step_index : null,
     message: Array.isArray(result.warnings) && result.warnings.some(w => w?.code === 'render_unavailable')
-      ? 'render_unavailable' : failed ? failureMessage(summary?.message || error?.message, summary?.error_class) : null,
+        && (!failed || drawingSymptom(message))
+      ? 'render_unavailable' : failed ? failureMessage(message, summary?.error_class) : null,
     items: itemCount(result.output),
   };
 }

@@ -107,7 +107,7 @@ export interface OwnedTabBrowser {
   readonly closeAfterRun?: boolean;
   /** Ownership of the tab ended, by takeover, hand-off or close. */
   released?(tabId: number): void;
-  drawServerTab?(tabId: number, site: string, failed: () => void): Promise<void>;
+  drawServerTab?(tabId: number, site: string, failed: () => void, timeoutMs: number): Promise<void>;
   create(url: string, job?: { source: string; site: string }): Promise<{ id?: number; windowId?: number }>;
   check(tabId: number, windowId: number, url: string, policy: WorkTabPolicy, token?: string): Promise<WorkTabPage | null>;
   clickHome?(tabId: number, windowId: number, page: WorkTabPage, policy: WorkTabPolicy, assertOwned: () => void, token?: string): Promise<(WorkTabPage & { homeClicked: boolean }) | null>;
@@ -634,7 +634,7 @@ export class OwnedWorkflowTabs {
     try {
       if (run.scope.source === 'fleet' && run.scope.renderFailed) {
         this.assertOwns(run, tab);
-        await this.browser.drawServerTab?.(tab.id, run.scope.policy.site, run.scope.renderFailed);
+        await this.browser.drawServerTab?.(tab.id, run.scope.policy.site, run.scope.renderFailed, timeoutMs);
       }
       await this.settle(run, tab, timeoutMs);
     } catch (error) {

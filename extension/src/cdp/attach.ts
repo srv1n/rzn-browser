@@ -75,24 +75,39 @@ if (typeof chrome !== 'undefined') chrome.debugger?.onDetach?.addListener(({ tab
 });
 
 /** Only the owner of a newly registered server tab calls this, before the first page step. */
-export async function drawServerJobTab(tabId: number, failed: () => void): Promise<void> {
+export async function drawServerJobTab(tabId: number, failed: () => void, timeoutMs: number): Promise<void> {
   if (refused.get(tabId) !== MANAGED || drawing.has(tabId)) return;
   drawing.set(tabId, failed);
-  try {
-    await attach(tabId);
-  } catch {
-    if (drawing.delete(tabId)) failed();
-    return;
+  let timer: ReturnType<typeof setTimeout>;
+  const deadline = new Promise<void>(resolve => {
+    timer = setTimeout(() => {
+      if (drawing.has(tabId)) failed();
+      stopServerRendering(tabId);
+      resolve();
+    }, timeoutMs);
+  });
+  async function draw() {
+    try {
+      await attach(tabId);
+    } catch {
+      if (drawing.delete(tabId)) failed();
+      return;
+    }
+    // Chrome may finish attaching after timeout, takeover or cancellation.
+    if (!drawing.has(tabId)) {
+      void chrome.debugger.detach({ tabId }).catch(() => {});
+      return;
+    }
+    try {
+      await chrome.debugger.sendCommand({ tabId }, 'Emulation.setFocusEmulationEnabled', { enabled: true });
+    } catch {
+      if (drawing.has(tabId)) failed();
+      stopServerRendering(tabId);
+    }
   }
-  // Selection or cancellation may have won while Chrome was attaching.
-  if (!drawing.has(tabId)) {
-    await chrome.debugger.detach({ tabId }).catch(() => {});
-    return;
-  }
   try {
-    await chrome.debugger.sendCommand({ tabId }, 'Emulation.setFocusEmulationEnabled', { enabled: true });
-  } catch {
-    if (drawing.has(tabId)) failed();
-    stopServerRendering(tabId);
+    await Promise.race([draw(), deadline]);
+  } finally {
+    clearTimeout(timer!);
   }
 }

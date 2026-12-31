@@ -10,6 +10,8 @@ const entry = (over: Partial<ActivityEntry> = {}): ActivityEntry => ({
 describe('activity page', () => {
   it('says what happened in one line', () => {
     expect(detail(entry())).toBe('25 items');
+    expect(detail(entry({ message: 'render_unavailable' }))).toBe('25 items · render_unavailable');
+    expect(detail(entry({ items: null, message: 'render_unavailable' }))).toBe('render_unavailable');
     expect(detail(entry({ status: 'failed', error_class: 'auth_wall', failing_step: 1, message: 'login required', items: null }))).toBe('auth_wall · step 1: login required');
   });
 

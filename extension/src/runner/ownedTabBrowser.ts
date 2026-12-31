@@ -102,8 +102,8 @@ export function installOwnedWorkflowTabs(
   const tabs = new OwnedWorkflowTabs({
     closeAfterRun: options.mode === 'shared',
     released: tabId => { tabTaken(tabId); void stopRendering(tabId); },
-    drawServerTab: async (id, site, failed) => {
-      if (options.mode === 'shared' && needsRendering(site)) await drawServerJobTab(id, failed);
+    drawServerTab: async (id, site, failed, timeoutMs) => {
+      if (options.mode === 'shared' && needsRendering(site)) await drawServerJobTab(id, failed, timeoutMs);
     },
     create: options.mode === 'shared' ? async (url, job) => {
       const open = async () => chrome.tabs.create({ windowId: await hostWindow(blankTabs), active: false, url });

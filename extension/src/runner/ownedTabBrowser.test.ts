@@ -168,11 +168,14 @@ it.each(['https://x.com', 'https://www.linkedin.com'])('only draws the new inact
   for (const step of [
     () => new PressKeyAction().execute(42, 'Enter', { manageDebuggerLifecycle: false }),
     () => new TypeTextAction().execute(42, 'x', { manageDebuggerLifecycle: false }),
+    () => networkCapture['cdp']['deps'].send(42, 'Network.enable', {}),
     () => networkCapture.start('server', 42, { backend: 'cdp', url_pattern: 'post' }),
     () => f.guard.assertDebuggerAllowed(42), () => f.guard.attachDebugger(42),
     () => frameRouter.attachToTab(42), () => frameRouter.sendCommand(42, 'Network.enable'),
     () => cdpClient.sendCommand({ tabId: 42 }, 'Runtime.evaluate'),
   ]) await expect(step()).rejects.toThrow('A managed read cannot attach');
+  await frameRouter.detachFromTab(42);
+  expect(f.debug.detach).not.toHaveBeenCalled();
   expect(f.debug.attach).toHaveBeenCalledTimes(1);
   expect(f.debug.sendCommand).toHaveBeenCalledExactlyOnceWith({ tabId: 42 }, 'Emulation.setFocusEmulationEnabled', { enabled: true });
   await f.tabs.finish('server', true);
@@ -197,6 +200,31 @@ it.each(['cancel', 'failure', 'takeover', 'early takeover'])('stops server drawi
   else activate();
   expect(f.debug.detach).toHaveBeenCalledExactlyOnceWith({ tabId: 42 });
   await expect(f.guard.attachDebugger(42)).rejects.toThrow();
+});
+
+it.each(['attach', 'sendCommand'] as const)('bounds a stalled %s by the navigation timeout', async method => {
+  const f = await serverTab();
+  vi.useFakeTimers();
+  try {
+    let answer!: () => void;
+    f.debug[method].mockReturnValueOnce(new Promise<void>(resolve => { answer = resolve; }));
+    const navigation = f.navigate();
+    await vi.advanceTimersByTimeAsync(99);
+    expect(f.debug[method]).toHaveBeenCalledOnce();
+    expect(f.failed).not.toHaveBeenCalled();
+    await vi.advanceTimersByTimeAsync(1);
+    await navigation;
+    expect(f.failed).toHaveBeenCalledOnce();
+    expect(f.guard.serverRendering(42)).toBe(false);
+    expect(f.debug.detach).toHaveBeenCalledExactlyOnceWith({ tabId: 42 });
+    answer();
+    await vi.advanceTimersByTimeAsync(0);
+    expect(f.debug.detach).toHaveBeenCalledTimes(method === 'attach' ? 2 : 1);
+    if (method === 'attach') expect(f.debug.sendCommand).not.toHaveBeenCalled();
+    await f.tabs.finish('server', false);
+  } finally {
+    vi.useRealTimers();
+  }
 });
 
 it.each(['conflict', 'command', 'banner'])('keeps reading after %s and reports no raw error', async mode => {
@@ -230,7 +258,7 @@ it('worker restart leaves the server tab refused and eligible for startup detach
   expect(orphan).toEqual([42]);
   expect(next.serverRendering(42)).toBe(false);
   await expect(next.attachDebugger(42)).rejects.toThrow('Open the page');
-  await next.drawServerJobTab(42, f.failed);
+  await next.drawServerJobTab(42, f.failed, 100);
   expect(f.debug.attach).toHaveBeenCalledTimes(1);
   expect(f.remove).not.toHaveBeenCalled();
 });

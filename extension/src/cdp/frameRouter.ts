@@ -1,6 +1,6 @@
 // CDP Frame Router - CRITICAL infrastructure for cross-origin iframe support
 // Based on Sam's feedback: Target.setAutoAttach with flatten=true enables OOPIF support
-import { assertCommandAllowed, attachDebugger } from './attach';
+import { assertCommandAllowed, attachDebugger, serverRendering } from './attach';
 import { isExpectedCdpLifecycleError } from './errors';
 import { getActiveBrowserTabId } from '../browserTabs';
 
@@ -225,6 +225,7 @@ export class FrameRouter {
    * Detach CDP from tab and clean up resources
    */
   async detachFromTab(tabId: number): Promise<void> {
+    if (serverRendering(tabId)) return;
     if (this.isAttachmentHeld(tabId)) {
       this.deferredDetach.add(tabId);
       return;

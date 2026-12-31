@@ -23,7 +23,10 @@ function delivery(entry: ActivityEntry): string {
 }
 
 export function detail(entry: ActivityEntry): string {
-  if (entry.status === 'succeeded') return entry.items === null ? '' : `${entry.items} item${entry.items === 1 ? '' : 's'}`;
+  if (entry.status === 'succeeded') {
+    const count = entry.items === null ? '' : `${entry.items} item${entry.items === 1 ? '' : 's'}`;
+    return [count, entry.message].filter(Boolean).join(' · ');
+  }
   const parts = [entry.error_class, entry.failing_step === null ? '' : `step ${entry.failing_step}`].filter(Boolean).join(' · ');
   return [parts, entry.message].filter(Boolean).join(': ');
 }

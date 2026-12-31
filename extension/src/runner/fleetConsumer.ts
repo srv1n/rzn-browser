@@ -1,3 +1,4 @@
+import { drawingSymptom } from '../fleet/activity';
 import { z } from 'zod';
 import { isWorkflowId, type CatalogStorage, type ManifestFetcher } from '../fleet/catalog';
 import { onlyReads, type JobResult, type JobRunResult, type RunResultLike } from '../fleet/contract';
@@ -164,8 +165,8 @@ export function createFleetConsumer(deps: FleetConsumerDeps) {
             const message = 'render_unavailable';
             return {
               ...run, warnings: [...(run.warnings ?? []), { code: message, message }],
-              ...(run.error && { error: { ...run.error, message } }),
-              ...(run.failure_summary && { failure_summary: { ...run.failure_summary, message } }),
+              ...(run.error && drawingSymptom(run.error.message) && { error: { ...run.error, message } }),
+              ...(run.failure_summary && drawingSymptom(run.failure_summary.message) && { failure_summary: { ...run.failure_summary, message } }),
             };
           },
           now,

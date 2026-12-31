@@ -485,7 +485,7 @@ test.describe('the live catalog', () => {
     const pages = (await worker.evaluate(() => chrome.tabs.query({}))).length;
     const run = (url: string) => account('account.test_run', { workflow_id: 'x/open', params: { url } });
     const away = await run('https://arxiv.org/x.com/status/20');
-    expect(away.result.entry).toMatchObject({ status: 'failed', message: expect.stringContaining('opens only x.com') });
+    expect(away.result.entry).toMatchObject({ status: 'failed', message: 'Address outside allowed site' });
     await account('account.remove_site', { system: 'x' });
     expect(await run(LIVE_JOBS['x/open'].params.url as string)).toEqual({ success: false, error: 'This workflow needs your X account. Add it on the Account page, then run it again.' });
     expect(sitesSeen.slice(seen)).toEqual([]);
@@ -538,7 +538,7 @@ test.describe('the live catalog', () => {
     expect(await attaches()).toBe(0);
   });
 
-  test('a drawing refusal lets the job run and sends only the fixed reason on failure', async () => {
+  test('a drawing refusal warns without hiding the extension update instruction', async () => {
     await worker.evaluate(() => {
       const original = chrome.debugger.attach;
       (chrome.debugger as any).attach = async () => {
@@ -548,8 +548,9 @@ test.describe('the live catalog', () => {
     });
     const body = await run('linkedin/whoami', {}, REFUSED.unpackaged);
     expect(body.status).toBe('failed');
-    expect(body.run_result.failure_summary.message).toBe('render_unavailable');
-    expect(body.run_result.error.message).toBe('render_unavailable');
+    expect(body.run_result.warnings).toContainEqual({ code: 'render_unavailable', message: 'render_unavailable' });
+    expect(body.run_result.failure_summary.message).toContain('Update the RZN extension');
+    expect(body.run_result.error.message).toBe('EVAL_ERROR: step s3 (execute_javascript) failed');
     expect(JSON.stringify(body)).not.toContain('private detail');
   });
 
