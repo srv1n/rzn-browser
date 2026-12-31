@@ -51,6 +51,7 @@ export interface UpdaterRecord {
   manual?: string | null;
   /** Download ids of the files this extension wrote, per version. */
   downloads?: Record<string, number[]>;
+  latest_version?: string;
   last_check_ms?: number;
   last_error?: string | null;
 }
@@ -99,6 +100,7 @@ export interface UpdaterDeps {
 
 export interface Updater {
   check(): Promise<UpdateOutcome>;
+  inspectDeveloperCopy(): Promise<UpdateOutcome>;
   /** At worker start: delete older versions' files, clear a notice the running version answers. */
   cleanup(): Promise<void>;
   record(): Promise<UpdaterRecord>;
@@ -196,8 +198,8 @@ export function createUpdater(deps: UpdaterDeps): Updater {
     }
   }
 
-  async function run(): Promise<UpdateOutcome> {
-    if (!deps.releaseLayout) return 'disabled';
+  async function run(inspectOnly = false): Promise<UpdateOutcome> {
+    if (!deps.releaseLayout && !inspectOnly) return 'disabled';
     await save({ last_check_ms: now() });
     const { baseUrl, publicKeyB64 } = await deps.config();
 
@@ -214,8 +216,11 @@ export function createUpdater(deps: UpdaterDeps): Updater {
       await save({ last_error: 'latest.json signature refused' });
       return 'bad_signature';
     }
-    if (compareVersions(list.version, deps.runningVersion) !== 1) return 'current';
+
     if (!/^\d+(\.\d+){0,3}$/.test(list.version)) return 'current';
+    await save({ latest_version: list.version });
+    if (!deps.releaseLayout || inspectOnly) return 'disabled';
+    if (compareVersions(list.version, deps.runningVersion) !== 1) return 'current';
     if (!list.files.some((f) => f.path === 'manifest.json') || !list.files.every((f) => safeReleasePath(f.path, list.version))) {
       return manual(list.version, 'the release list has a path outside v/<version>/');
     }
@@ -252,6 +257,7 @@ export function createUpdater(deps: UpdaterDeps): Updater {
   }
 
   return {
+    inspectDeveloperCopy: () => run(true),
     check: () =>
       (inFlight ??= run().finally(() => {
         inFlight = null;
@@ -357,6 +363,21 @@ export function installUpdater(opts: { selfReload: SelfReload; updateNeeded: () 
     written: () => void opts.selfReload.check().catch(() => undefined),
     log: (message) => console.warn(`[updater] ${message}`),
   });
+  // Only Settings can request a write. Content scripts also share runtime messaging.
+  const dashboard = chrome.runtime.getURL(assetDir() + 'dashboard.html');
+  chrome.runtime.onMessage.addListener((message, sender, reply) => {
+    if (message?.cmd !== 'extension_update' || sender.id !== chrome.runtime.id ||
+        sender.url?.split(/[?#]/)[0] !== dashboard) return;
+    void (async () => {
+      let outcome: UpdateOutcome | undefined;
+      if (message.check === true) outcome = await updater.check();
+      else if (!assetDir()) outcome = await updater.inspectDeveloperCopy();
+      const { latest_version, last_check_ms } = await updater.record();
+      return { outcome, latest_version, last_check_ms };
+    })().then(reply, () => reply(null));
+    return true;
+  });
+
   const check = () => void updater.check().catch((error) => console.warn('[updater] check failed:', error));
   const due = async (every: number) => Date.now() - ((await updater.record()).last_check_ms ?? 0) >= every;
 

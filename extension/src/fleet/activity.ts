@@ -97,7 +97,7 @@ export function itemCount(output: unknown): number | null {
 const statuses = new Set(['running', 'succeeded', 'failed', 'timed_out', 'cancelled', 'aborted',
   'policy_blocked', 'delivered', 'delivery_pending', 'delivery_expired', 'delivery_revoked', 'delivery_refused', 'delivery_quota']);
 const identifier = (value: unknown) =>
-  typeof value === 'string' && /^[A-Za-z0-9_./:-]{1,128}$/.test(value) ? value : '';
+  typeof value === 'string' && !value.includes('://') && /^[A-Za-z0-9_./:-]{1,128}$/.test(value) ? value : '';
 const natural = (value: unknown) => typeof value === 'number' && Number.isSafeInteger(value) && value >= 0 ? value : null;
 
 function scrub(entry: ActivityEntry): ActivityEntry {
@@ -144,11 +144,12 @@ export function createActivity(kv: KeyValueStore, now = Date.now, currentScope?:
   };
   return {
     /** Newest first. Project legacy fields for display and remove old free text from storage. */
-    list: () => serial(async () => {
+    list: (expected?: string) => serial(async () => {
       const source = await stored();
       const entries = trim(source).map(scrubStored);
       if (entries.length !== source.length || entries.some((row, i) => row.message !== source[i].message)) await kv.set(ACTIVITY_KEY, entries);
       const scope = await currentScope?.();
+      if (expected && expected !== scope) return [];
       return entries.filter(entry => entry.scope === scope && (!currentScope || scope)).map(scrub);
     }),
     // Delete local summaries only. Never discard the result delivery journal.

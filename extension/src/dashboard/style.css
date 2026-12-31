@@ -28,7 +28,15 @@ p { max-width: 68ch; }
 .card-head:only-child { margin-bottom: 0; }
 
 div.actions { display: flex; align-items: center; justify-content: center; gap: 16px; margin-top: 24px; }
-button.large { min-height: 44px; padding: 0 24px; font-size: 15px; }
+@media (prefers-color-scheme: dark) {
+  :root {
+    --blush: #44384f;
+    --blush-hover: #554666;
+    --warn-soft: #302b39;
+    --warn-line: #62586e;
+  }
+}
+button:disabled { opacity: 1; color: var(--ink-2); border-color: var(--line); }
 
 /* An error or notice line inside a card. */
 .alert { margin-top: 16px; padding: 12px 16px; border: 1px solid var(--danger-line); border-radius: var(--radius-sm); background: var(--danger-soft); font-size: 14px; }
@@ -47,7 +55,9 @@ button.large { min-height: 44px; padding: 0 24px; font-size: 15px; }
 .device-text b { font-weight: 500; }
 .device-row input { flex: 1; min-width: 0; }
 .device-row button { flex: none; }
-.site-account { display: grid; gap: 8px; }
+.site-account { display: grid; gap: 8px; overflow-wrap: anywhere; }
+.site-account .device-row { flex-wrap: wrap; }
+.site-account .device-text { min-width: min(100%, 220px); }
 .site-account > p { padding: 0 16px; }
 [data-accounts] [data-disclaimer] { margin-top: 16px; }
 .banner { display: flex; align-items: center; justify-content: space-between; gap: 16px; margin-bottom: 16px; padding: 16px 16px 16px 20px; border: 1px solid var(--danger-line); border-radius: var(--radius); background: var(--danger-soft); }
@@ -115,7 +125,7 @@ legend { padding: 0 6px; color: var(--ink-3); font-size: 13px; font-weight: 500;
 
 /* Advanced: one quiet disclosure row. */
 details.advanced { margin-top: 32px; }
-details.advanced > summary { display: flex; align-items: center; gap: 12px; padding: 16px 20px; border: 1px solid var(--line); border-radius: var(--radius); background: color-mix(in srgb, var(--card) 60%, transparent); color: var(--ink-2); cursor: pointer; list-style: none; transition: background-color .12s ease; }
+details.advanced > summary { display: flex; align-items: center; gap: 12px; padding: 16px 20px; border: 1px solid var(--line); border-radius: var(--radius); background: var(--card); color: var(--ink-2); cursor: pointer; list-style: none; transition: background-color .12s ease; }
 details.advanced > summary:hover { background: var(--card); }
 details.advanced > summary::-webkit-details-marker { display: none; }
 details.advanced > summary::after { content: ""; width: 8px; height: 8px; margin: 0 4px 0 auto; border-right: 1.75px solid var(--ink-3); border-bottom: 1.75px solid var(--ink-3); transform: rotate(-45deg); transition: transform .15s ease; }

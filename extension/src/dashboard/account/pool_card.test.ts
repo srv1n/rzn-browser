@@ -1,6 +1,6 @@
 import { describe, expect, it, vi } from 'vitest';
 import { mountAccount } from '.';
-import { POOL_CONSENT, poolAccountCard, poolConsentCard, readPool, wirePool } from './pool_card';
+import { POOL_CONSENT, poolAccountCard, poolConsentCard, readPool } from './pool_card';
 import { TestElement, TestRoot, route } from '../testDom';
 
 const view = { available: true, signed_in: true, joined: false, today: { reddit: 2, x: 1 }, month: 12 };
@@ -26,15 +26,20 @@ describe('pool card', () => {
     expect(await readPool(async () => { throw new Error('x'); })).toBeNull();
   });
 
-  it('the switch calls set_pool and puts itself back on failure', async () => {
-    const box: any = new TestElement(); const root = new TestRoot(); root.children.set('[data-pool]', box);
-    const own = vi.fn().mockResolvedValueOnce({}).mockRejectedValueOnce(new Error('nope'));
-    const onError = vi.fn();
-    wirePool(root as any, own as any, onError);
-    box.checked = true; await box.fire('change');
+  it('saves pool consent immediately and retains a failed choice', async () => {
+    const root = new TestRoot();
+    const box = new TestElement();
+    root.children.set('[data-pool]', box);
+    const own = vi.fn(async (method: string) => {
+      if (method === 'account.set_pool') throw new Error('Offline');
+      return method === 'account.status' ? signedIn : view;
+    });
+    const dispose = await mountAccount(root as any, own as any, route('account'));
+    box.checked = true;
+    await box.fire('change');
     expect(own).toHaveBeenCalledWith('account.set_pool', { join: true });
-    box.checked = true; await box.fire('change');
-    expect(box.checked).toBe(false); expect(onError).toHaveBeenCalledWith("Couldn't change that. nope");
+    expect(box.checked).toBe(true);
+    dispose();
   });
 
   it('the Account page shows the card only when the extension reports a pool', async () => {

@@ -70,6 +70,19 @@ function setup(extra: Partial<JobRunnerDeps> = {}, statuses?: Array<number | Err
 }
 
 describe('result hook for the failure notice', () => {
+  it('keeps the same finish time when the activity hook takes time', async () => {
+    let finished = 0;
+    const { runner, server, clock } = setup({
+      onResult: (_id, _status, done) => {
+        finished = done.finished_at_ms;
+        clock.t += 100;
+      },
+    });
+    await runner.onAssignments([job()]);
+    await runner.idle();
+    expect(server.posts[0].body.finished_at_ms).toBe(finished);
+  });
+
   it('reports the workflow and terminal status of each finished job, and a throwing hook breaks nothing', async () => {
     const seen: Array<[string, string]> = [];
     const { runner, server } = setup({
