@@ -203,6 +203,7 @@ test('an unselected server tab reads a list that stays empty without drawing', a
   `);
   const port = (fixture.address() as any).port;
   const browser = spawn(chromium.executablePath(), [
+    ...(process.platform === 'linux' ? ['--no-sandbox'] : []), // GitHub's Ubuntu refuses Chromium's own sandbox
     '--headless=new', '--no-first-run', '--no-default-browser-check', '--disable-background-networking',
     '--disable-component-update', '--no-proxy-server', '--ignore-certificate-errors', '--use-mock-keychain',
     '--password-store=basic', '--user-data-dir=' + info.outputPath('profile'),
