@@ -308,8 +308,9 @@ export function createJobRunner(deps: JobRunnerDeps): JobRunner {
     }
     const status = terminalStatus(result, state.cancelled);
     if (state.signal.aborted) return;
+    const finishedAt = now();
     try {
-      await deps.onResult?.(job.workflow_id, status, { job_id: job.job_id, started_at_ms: record.started_at_ms, finished_at_ms: now(), result, ...(record.recipient ? {recipient: record.recipient} : {}) });
+      await deps.onResult?.(job.workflow_id, status, { job_id: job.job_id, started_at_ms: record.started_at_ms, finished_at_ms: finishedAt, result, ...(record.recipient ? {recipient: record.recipient} : {}) });
     } catch {
       log('fleet result hook failed');
     }
@@ -320,7 +321,7 @@ export function createJobRunner(deps: JobRunnerDeps): JobRunner {
       run_result: result,
       error: terminalError(status, result),
       started_at_ms: record.started_at_ms,
-      finished_at_ms: now(),
+      finished_at_ms: finishedAt,
       lease_expires_at_ms: record.lease_expires_at_ms,
       workflow_hash: record.workflow_hash,
     }, state);

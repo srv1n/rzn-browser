@@ -1,3 +1,4 @@
+import { drawingSymptom } from '../fleet/activity';
 import { z } from 'zod';
 import { isWorkflowId, type CatalogStorage, type ManifestFetcher } from '../fleet/catalog';
 import { onlyReads, type JobResult, type JobRunResult, type RunResultLike } from '../fleet/contract';
@@ -25,7 +26,7 @@ interface FleetConsumerDeps {
   catalog: CatalogStorage;
   fetchManifest: ManifestFetcher;
   /** Supplies the transport's browser broker only after validating source, revision and scope. */
-  stepFor(resolved: ResolvedWholeJob): AbortableStepFunction;
+  stepFor(resolved: ResolvedWholeJob, renderFailed: () => void): AbortableStepFunction;
   now?: () => number;
   run?: typeof runWithStep;
   /** Asked just before a job starts: a browser that no longer takes jobs for this device gives it back. */
@@ -155,9 +156,19 @@ export function createFleetConsumer(deps: FleetConsumerDeps) {
         if (await deps.paused?.(recipient) || await access.accountMissing()) throw new HeldBack();
         if (current.isCancelled()) throw stopped();
         unstarted = false;
-        handler = deps.stepFor(current);
+        let undrawn = false;
+        handler = deps.stepFor(current, () => { undrawn = true; });
         const result = await runWholeJob(current, {
           step: access.bind(handler),
+          projectResult: run => {
+            if (!undrawn) return run;
+            const message = 'render_unavailable';
+            return {
+              ...run, warnings: [...(run.warnings ?? []), { code: message, message }],
+              ...(run.error && drawingSymptom(run.error.message) && { error: { ...run.error, message } }),
+              ...(run.failure_summary && drawingSymptom(run.failure_summary.message) && { failure_summary: { ...run.failure_summary, message } }),
+            };
+          },
           now,
           // Keep the production fleet RunResult identity. Job IDs are still unchanged in the session.
           run: (manifest, params, options, step, onEvent) =>

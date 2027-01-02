@@ -6,7 +6,7 @@ import { standaloneCall } from '../account/standalone';
 import { activityLog, type ActivityEntry, type TestableWorkflow } from '../../fleet/activity';
 import { dot, duration, esc, relativeTime, RpcClient } from '../shared';
 
-type ActivityView = { scoped?: boolean; revoked?: boolean; clearNonce?: string; entries: ActivityEntry[]; workflows: TestableWorkflow[]; running: boolean; helper: boolean };
+type ActivityView = { localOnly?: boolean; autoSubmit?: boolean; scoped?: boolean; revoked?: boolean; clearNonce?: string; entries: ActivityEntry[]; workflows: TestableWorkflow[]; running: boolean; helper: boolean };
 
 const KIND_LABEL: Record<string, string> = { job: 'Job', test: 'Test run', check: 'Account check' };
 
@@ -23,7 +23,10 @@ function delivery(entry: ActivityEntry): string {
 }
 
 export function detail(entry: ActivityEntry): string {
-  if (entry.status === 'succeeded') return entry.items === null ? '' : `${entry.items} item${entry.items === 1 ? '' : 's'}`;
+  if (entry.status === 'succeeded') {
+    const count = entry.items === null ? '' : `${entry.items} item${entry.items === 1 ? '' : 's'}`;
+    return [count, entry.message].filter(Boolean).join(' · ');
+  }
   const parts = [entry.error_class, entry.failing_step === null ? '' : `step ${entry.failing_step}`].filter(Boolean).join(' · ');
   return [parts, entry.message].filter(Boolean).join(': ');
 }
@@ -51,13 +54,22 @@ export function paramFields(workflow: TestableWorkflow | undefined): string {
 }
 
 function testCard(view: ActivityView, selected: string): string {
-  if (!view.workflows.length) return '<div class="card"><div class="card-head"><h2>Test run</h2><p>Sign in to RZN in this browser and the read-only tasks it can run show up here.</p></div></div>';
+  if (!view.workflows.length) return '<div class="card"><div class="card-head"><h2>Test run</h2><p>No read-only tasks are available in this browser yet.</p></div></div>';
   const options = view.workflows.map(w => `<option value="${esc(w.workflow_id)}" ${w.workflow_id === selected ? 'selected' : ''}>${esc(w.workflow_id)}</option>`).join('');
-  return `<div class="card"><div class="card-head"><h2>Test run</h2><p>Run one read-only task in this browser now. It opens the site in a window, reads, and closes it. The result stays here; nothing is sent to RZN.</p></div>
+  return `<div class="card"><div class="card-head"><h2>Test run</h2><p>Run one read-only task in this browser now. It opens the site in a window, reads, and closes it. The output stays here. The log includes only a summary.</p></div>
 <div class="stack tight"><label class="field"><span class="field-label">Task</span><select data-test-workflow>${options}</select></label>
 <div data-test-params>${paramFields(view.workflows.find(w => w.workflow_id === selected))}</div>
 <div class="test-actions"><button class="primary" data-test-run>Run</button><span class="muted small" data-test-status></span></div>
 <pre data-test-output hidden></pre></div></div>`;
+}
+
+export function logControls(view: Pick<ActivityView, 'clearNonce' | 'autoSubmit' | 'revoked'>) {
+  if (!view.clearNonce || view.revoked || view.autoSubmit === undefined) {
+    return '<p class="muted small">Sign in to RZN and add this browser to submit logs.</p>';
+  }
+  return `<div class="test-actions"><button data-submit-log>Submit log</button>
+<label><input type="checkbox" role="switch" data-auto-log> Submit failures automatically</label></div>
+<span class="muted small">Sends RZN the task name, times, status and error type of new failures. Never page text, inputs or output.</span>`;
 }
 
 export async function mountActivity(root: HTMLElement, call: RpcClient = standaloneCall): Promise<() => void> {
@@ -70,11 +82,15 @@ export async function mountActivity(root: HTMLElement, call: RpcClient = standal
   }
   let selected = view.workflows[0]?.workflow_id ?? '';
   root.innerHTML = `<section><header class="page-head"><h1>Activity</h1><p class="lede">What RZN ran in this browser, newest first. This browser keeps up to 200 summaries for seven days.</p></header>
-${view.scoped ? '<button data-clear-history>Clear local history</button> <span role="status" data-clear-result></span><p class="muted small">Only summaries for this account will be cleared. Pending deliveries are unaffected.</p>' : ''}
+${view.scoped ? '<button data-clear-history>Clear local history</button> <span role="status" data-clear-result></span><p data-clear-help class="muted small">Only summaries for this account will be cleared. Pending deliveries are unaffected.</p>' : ''}
 ${testCard(view, selected)}
 <div class="section-heading"><h2>Recent</h2><span class="section-count" data-activity-count>${view.entries.length}</span>
-<span role="status" data-log-status></span><div><button data-copy-log>Copy</button> <button data-save-log>Save log</button></div></div>
-<div data-activity-list>${activityTable(view.entries)}</div></section>`;
+<span role="status" data-log-status></span></div>
+<div class="stack tight">
+<div class="test-actions"><button data-copy-log>Copy</button><button data-save-log>Save log</button>
+<div data-report-controls></div></div>
+<div role="status"><span data-report-result></span> <button hidden data-copy-report>Copy report ID</button></div>
+<div data-activity-list>${activityTable(view.entries)}</div></div></section>`;
 
   const list = root.querySelector<HTMLElement>('[data-activity-list]');
   const count = root.querySelector<HTMLElement>('[data-activity-count]');
@@ -83,7 +99,32 @@ ${testCard(view, selected)}
   const copy = root.querySelector<HTMLButtonElement>('[data-copy-log]')!;
   const save = root.querySelector<HTMLButtonElement>('[data-save-log]')!;
   const notice = root.querySelector<HTMLElement>('[data-log-status]')!;
+  const controls = root.querySelector<HTMLElement>('[data-report-controls]')!;
+  const result = root.querySelector<HTMLElement>('[data-report-result]')!;
+  const copyId = root.querySelector<HTMLButtonElement>('[data-copy-report]')!;
+  let reportId = '';
+  let reporting = false;
+  let switching = false;
+  let rendered: string | undefined;
+  copyId.onclick = async () => {
+    try { await navigator.clipboard.writeText(reportId); notice.textContent = 'Report ID copied.'; }
+    catch { notice.textContent = 'Select the report ID and copy it manually.'; }
+  };
   const draw = () => {
+    const markup = logControls(view);
+    if (!view.clearNonce) {
+      result.textContent = reportId = '';
+      copyId.hidden = true;
+    }
+    if (markup !== rendered) { controls.innerHTML = markup; rendered = markup; }
+    copy.hidden = !!view.localOnly || (!!view.scoped && !view.clearNonce);
+    const submit = controls.querySelector<HTMLButtonElement>('[data-submit-log]');
+    const auto = controls.querySelector<HTMLInputElement>('[data-auto-log]');
+    if (submit) submit.disabled = reporting || !view.entries.length;
+    if (auto) {
+      auto.disabled = switching;
+      if (!switching) auto.checked = !!view.autoSubmit;
+    }
     const html = activityTable(view.entries, Date.now(), opened);
     if (list && html !== shown) { shown = html; list.innerHTML = html; }
     copy.disabled = save.disabled = !view.entries.length;
@@ -102,7 +143,11 @@ ${testCard(view, selected)}
   const clear = root.querySelector<HTMLButtonElement>('[data-clear-history]');
   const feedback = root.querySelector<HTMLElement>('[data-clear-result]');
   const syncAccount = (next: ActivityView) => {
-    if (clear) clear.disabled = !next.clearNonce || !next.entries.length;
+    if (clear) {
+      clear.hidden = !next.clearNonce;
+      clear.disabled = !next.clearNonce || !next.entries.length;
+      root.querySelector('[data-clear-help]')?.toggleAttribute('hidden', clear.hidden);
+    }
     if (feedback && next.revoked) feedback.textContent = 'Device access was revoked. Pending results were removed.';
     else if (feedback && feedback.textContent?.startsWith('Device access')) feedback.textContent = '';
   };
@@ -114,6 +159,10 @@ ${testCard(view, selected)}
       const next = await call<ActivityView>('account.activity', {});
       if (request !== revision) return;
       if (next.clearNonce !== view.clearNonce || !next.entries.some(e => e.id === opened?.id && e.kind === opened.kind)) opened = undefined;
+      if (view.clearNonce !== next.clearNonce) {
+        result.textContent = reportId = '';
+        copyId.hidden = true;
+      }
       view = next;
       syncAccount(next);
       draw();
@@ -121,11 +170,48 @@ ${testCard(view, selected)}
     } catch {
       if (request !== revision) return;
       opened = undefined;
-      view = { ...view, entries: [], clearNonce: undefined };
+      view = { ...view, entries: [], clearNonce: undefined, autoSubmit: undefined };
       syncAccount(view);
       draw();
     }
   };
+
+  controls.addEventListener('click', async event => {
+    const nonce = view.clearNonce;
+    if (!(event.target as Element).matches('[data-submit-log]') || !nonce || reporting) return;
+    reporting = true;
+    copyId.hidden = true;
+    result.textContent = 'Submitting…';
+    draw();
+    try {
+      const reply = await call<{reportId?: string; message?: string}>('account.submit_activity', {nonce, entries: view.entries});
+      if (nonce !== view.clearNonce) return;
+      reportId = reply.reportId ?? '';
+      copyId.hidden = !reportId;
+      result.textContent = reportId ? 'Report ID: ' + reportId : reply.message ?? 'Could not submit the log.';
+    } catch {
+      if (nonce === view.clearNonce) result.textContent = 'Could not submit the log; refresh Activity and check your sign-in.';
+    } finally {
+      reporting = false;
+      draw();
+    }
+  });
+  controls.addEventListener('change', async event => {
+    const input = event.target as HTMLInputElement;
+    const nonce = view.clearNonce;
+    if (!input.matches('[data-auto-log]') || !nonce || switching) return;
+    switching = true;
+    input.disabled = true;
+    try {
+      const reply = await call<{enabled: boolean}>('account.auto_activity', {nonce, enabled: input.checked});
+      if (nonce === view.clearNonce) view.autoSubmit = reply.enabled;
+    } catch {
+      notice.textContent = 'Could not change automatic submission; refresh Activity and try again.';
+    } finally {
+      switching = false;
+      draw();
+    }
+  });
 
   const share = async (action: 'save' | 'copy' | 'entry') => {
     const nonce = view.clearNonce;

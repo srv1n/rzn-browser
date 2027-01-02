@@ -18,9 +18,18 @@ describe('Settings tab DOM', () => {
     expect(advancedAt).toBeGreaterThan(0);
     const [main, advanced] = [html.slice(0, advancedAt), html.slice(advancedAt)];
     expect(main).toContain('data-site-list'); expect(main).toContain('Sites I always save');
-    expect(html).not.toMatch(/capture_index|capture_source|\bindex\b|\bsource\b|helper|\bdevice\b/i);
+    expect(html).not.toMatch(/capture_index|capture_source|\bindex\b|\bsource\b|\bdevice\b/i);
     expect(main).not.toMatch(/fleet|automation|workflow|server|job|token|log/i);
-    for (const text of ['name="server_url"', 'Retention days', 'Poll interval', 'dev-1', '1.2.3', 'href="#runs"', 'href="#workflows"', 'href="#logs"', 'data-pause']) expect(advanced).toContain(text);
+    for (const text of ['name="server_url"', 'Retention days', 'Poll interval', 'dev-1', 'Helper version', '1.2.3', 'href="#runs"', 'href="#workflows"', 'href="#logs"', 'data-pause']) expect(advanced).toContain(text);
+  });
+
+  it('omits the helper version when the helper is absent even with a cached snapshot', async () => {
+    const root = new TestRoot();
+    root.children.set('[data-settings]', new TestElement());
+    await mountSettings(root as any, helper(() => stored), route('settings'), {
+      own: vi.fn().mockResolvedValue({ helper_access: 'absent' }),
+    });
+    expect(root.innerHTML).not.toMatch(/Helper version|1\.2\.3/);
   });
 
   // A mounted page with the add box, its button, the site list and a card note wired up.
@@ -189,5 +198,52 @@ describe('Settings: Email me if my browser stops working for RZN', () => {
     const { box, note } = await mountWith(own);
     box.checked = true; await box.fire('change');
     expect(box.checked).toBe(false); expect(note.textContent).toContain('No verified email on this account.');
+  });
+});
+
+describe('About', () => {
+  async function mount(published: boolean, outcome = 'disabled') {
+    const version = published ? '2026.1230.1043.7' : '0.1.6';
+    const sendMessage = vi.fn(async ({ check }) => ({
+      outcome: check || !published ? outcome : undefined,
+      latest_version: '2026.1230.1043.7', last_check_ms: 1798603200000,
+    }));
+    Object.assign(chrome, { runtime: {
+      getManifest: () => ({ version, background: { service_worker: published ? 'v/' + version + '/background.js' : 'background.js' } }),
+      sendMessage,
+    } });
+    const root = new TestRoot();
+    for (const key of ['settings', 'latest', 'checked', 'update-result', 'update']) {
+      root.children.set(`[data-${key}]`, new TestElement());
+    }
+    const call = helper(() => stored);
+    await mountSettings(root as any, call, route('settings'), { own: call });
+    expect(root.innerHTML).toContain('Extension version</dt><dd><code>' + version);
+    expect(root.querySelector('[data-latest]')?.textContent).toBe('2026.1230.1043.7');
+    expect(root.querySelector('[data-checked]')?.textContent).toBe(new Date(1798603200000).toLocaleString());
+    return { root, sendMessage };
+  }
+
+  it('explains how to switch a developer copy without offering a check button', async () => {
+    const { root } = await mount(false);
+    for (const text of ['Developer copy', 'does not update itself', 'chrome://extensions', 'Downloads/rzn-extension', 'without removing this copy first']) {
+      expect(root.innerHTML).toContain(text);
+    }
+    expect(root.innerHTML).not.toContain('Check for updates');
+  });
+
+  it.each([
+    ['written', 'will reload'], ['current', 'up to date'], ['offline', 'connection'],
+    ['bad_signature', 'couldn’t verify'], ['manual', 'Automatic update failed'],
+    ['incompatible', 'isn’t compatible'],
+  ])('checks a published copy on click: %s', async (outcome, expected) => {
+    const { root, sendMessage } = await mount(true, outcome);
+    expect(root.innerHTML).toContain('Published copy');
+    expect(root.innerHTML).toContain('Check for updates');
+    const button = root.querySelector('[data-update]')!;
+    await button.fire('click');
+    expect(sendMessage).toHaveBeenLastCalledWith({ cmd: 'extension_update', check: true });
+    expect(root.querySelector('[data-update-result]')?.textContent).toContain(expected);
+    expect(button.disabled).toBe(false);
   });
 });

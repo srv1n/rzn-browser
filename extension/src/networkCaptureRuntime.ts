@@ -2,7 +2,7 @@
 // (pageBridge keeps the bodies in the page; no debugger, no banner) and on the debugger backend
 // when its step says `backend: "cdp"`; the debugger one shares this extension's attachment with
 // the frame router (see FrameRouter.holdAttachment). Neither issues a request.
-import { attachDebugger } from './cdp/attach';
+import { assertCommandAllowed, attachDebugger } from './cdp/attach';
 import { frameRouter } from './cdp/frameRouter';
 import { NetworkCapture } from './networkCapture';
 import { CaptureRouter, PageCapture } from './pageCaptureBackend';
@@ -10,7 +10,11 @@ import { CaptureRouter, PageCapture } from './pageCaptureBackend';
 const cdpCapture = new NetworkCapture({
   attach: attachDebugger,
   detach: (tabId) => chrome.debugger.detach({ tabId }),
-  send: (tabId, method, params) => chrome.debugger.sendCommand({ tabId }, method, params),
+  send: async (tabId, method, params) => {
+    const ready = assertCommandAllowed(tabId);
+    if (ready) await ready;
+    return chrome.debugger.sendCommand({ tabId }, method, params);
+  },
   hold: (tabId) => frameRouter.holdAttachment(tabId),
   release: (tabId) => frameRouter.releaseAttachment(tabId),
 });

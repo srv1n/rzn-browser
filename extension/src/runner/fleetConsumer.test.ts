@@ -3,6 +3,7 @@ import { createSiteQueue } from '../fleet/queue';
 import { createJobGate } from '../fleet/gate';
 import { MemoryCatalogStorage, MemoryKeyValueStore } from '../fleet/catalog';
 import { manifestContentHash, type JobRunResult, type JsonObject } from '../fleet/contract';
+import { activityEntry, createActivity } from '../fleet/activity';
 import { createFleetConsumer } from './fleetConsumer';
 import type { RunOptions, StepFunction } from './index';
 
@@ -41,6 +42,35 @@ async function fixture(revision = manifest) {
 beforeEach(() => { runWithStep.mockReset(); });
 
 describe('fleet whole-job adapter', () => {
+  it.each([
+    ['failed', 'EVAL_ERROR: Error: page_hidden: private', 'render_unavailable'],
+    ['failed', 'no_posts_rendered_or_captured', 'render_unavailable'],
+    ['failed', 'No posts found', 'render_unavailable'],
+    ['failed', 'auth wall: private', 'Sign-in or verification required'],
+    ['failed', 'A managed read cannot attach the debugger, and this extension has no copy of the script. Update the RZN extension.', 'Update the RZN extension'],
+    ['succeeded', '', 'render_unavailable'],
+  ] as const)('drawing warning with %s: %s', async (status, message, label) => {
+    const { deps, wire, step } = await fixture();
+    runWithStep.mockImplementationOnce(async (_, __, opts) => ({
+      version: 'rzn.run_result', run_id: opts.runId, workflow_id: wire.workflow_id, status,
+      ...(status === 'failed' && {
+        error: { code: 'engine_error', message },
+        failure_summary: { error_class: 'engine_error', fingerprint: 'abc', message },
+      }),
+    }));
+    const result = await createFleetConsumer({ ...deps, stepFor: (_, failed) => { failed(); return step; } })(wire, 5000, () => false, 'device');
+    expect(result.run_result.status).toBe(status);
+    expect(result.run_result.warnings).toContainEqual({ code: 'render_unavailable', message: 'render_unavailable' });
+    if (status === 'failed') {
+      const expected = label === 'render_unavailable' ? label : message;
+      expect(result.run_result.failure_summary?.message).toBe(expected);
+      expect(result.run_result.error?.message).toBe(expected);
+    }
+    const activity = createActivity(new MemoryKeyValueStore(), now);
+    await activity.record(activityEntry('job', 'job1', wire.workflow_id, status, now(), now(), result.run_result));
+    expect(await activity.list()).toMatchObject([{ status, message: label }]);
+  });
+
   const session = { ...manifest, runtime: { requires_existing_session: true },
     side_effects: [{ class: 'read_only', scopes: ['example.com'] }, { class: 'auth', scopes: ['example.com'] }] };
 

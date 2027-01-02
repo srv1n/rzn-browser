@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import type { ActivityEntry } from '../../fleet/activity';
-import { activityTable, detail, paramFields } from '.';
+import { activityTable, logControls, detail, paramFields } from '.';
 
 const entry = (over: Partial<ActivityEntry> = {}): ActivityEntry => ({
   id: 'job_1', kind: 'job', workflow_id: 'reddit/listing', status: 'succeeded', started_at_ms: 1_000, finished_at_ms: 5_000,
@@ -10,6 +10,8 @@ const entry = (over: Partial<ActivityEntry> = {}): ActivityEntry => ({
 describe('activity page', () => {
   it('says what happened in one line', () => {
     expect(detail(entry())).toBe('25 items');
+    expect(detail(entry({ message: 'render_unavailable' }))).toBe('25 items · render_unavailable');
+    expect(detail(entry({ items: null, message: 'render_unavailable' }))).toBe('render_unavailable');
     expect(detail(entry({ status: 'failed', error_class: 'auth_wall', failing_step: 1, message: 'login required', items: null }))).toBe('auth_wall · step 1: login required');
   });
 
@@ -44,5 +46,15 @@ it('explains missing results separately from run status', () => {
     expect(ok).toContain(message);
     expect(html).toContain('failed');
     expect(html).toContain(message);
+  }
+});
+
+it('only offers submission for an enrolled browser with a current view', () => {
+  const controls = logControls({clearNonce: 'current', autoSubmit: false});
+  expect(controls).toContain('Submit log');
+  expect(controls).toContain('Submit failures automatically');
+  for (const view of [{}, {revoked: true, clearNonce: 'old', autoSubmit: true}]) {
+    expect(logControls(view)).toContain('Sign in to RZN');
+    expect(logControls(view)).not.toContain('data-submit-log');
   }
 });

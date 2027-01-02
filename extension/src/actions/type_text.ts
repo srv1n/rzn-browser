@@ -1,5 +1,5 @@
 import { getActiveBrowserTabId } from '../browserTabs';
-import { attachDebugger } from '../cdp/attach';
+import { assertDebuggerAllowed, attachDebugger } from '../cdp/attach';
 import { actionSuccess } from './actionResult';
 
 /**
@@ -24,6 +24,7 @@ export class TypeTextAction {
     options: { manageDebuggerLifecycle?: boolean; assertActive?: () => void } = {}
   ): Promise<void> {
     console.log(`[TypeTextAction] Typing text via CDP (length=${text.length})`);
+    await assertDebuggerAllowed(tabId);
     const manageDebuggerLifecycle = options.manageDebuggerLifecycle !== false;
 
     try {

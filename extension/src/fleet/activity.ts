@@ -32,6 +32,8 @@ export interface ActivityEntry {
 // A workflow can quote any page or input. Emit only known phrases, including
 // when re-reading an already scrubbed row. Never interpolate the source text.
 const reasons = [
+  ['A managed read cannot attach the debugger, and this extension has no copy of the script.', 'Update the RZN extension'],
+  ['render_unavailable', 'render_unavailable'],
   ['no readable text on ', 'No readable text'],
   ['site_challenge:', 'Site showed a bot check'],
   ['URL must be on ', 'Address outside allowed site'],
@@ -57,11 +59,16 @@ export function failureMessage(value: unknown, errorClass: unknown): string {
   return reason ? reason.replaceAll('_', ' ') : 'Run failed';
 }
 
+export function drawingSymptom(value: unknown): boolean {
+  return ['page_hidden', 'no_posts_rendered_or_captured', 'No posts found'].includes(failureMessage(value, null));
+}
+
 /** The entry for one finished run. */
 export function activityEntry(kind: ActivityKind, id: string, workflowId: string, status: string, startedAt: number, finishedAt: number, result: RunResultLike): ActivityEntry {
   const summary = result.failure_summary as { error_class?: string; failing_step_index?: number | null; message?: string } | undefined;
   const error = result.error as { message?: string } | undefined;
   const failed = status !== 'succeeded';
+  const message = summary?.message || error?.message;
   return {
     id,
     kind,
@@ -71,7 +78,9 @@ export function activityEntry(kind: ActivityKind, id: string, workflowId: string
     finished_at_ms: finishedAt,
     error_class: failed ? safeFailureClass(summary?.error_class) : null,
     failing_step: failed && typeof summary?.failing_step_index === 'number' ? summary.failing_step_index : null,
-    message: failed ? failureMessage(summary?.message || error?.message, summary?.error_class) : null,
+    message: Array.isArray(result.warnings) && result.warnings.some(w => w?.code === 'render_unavailable')
+        && (!failed || drawingSymptom(message))
+      ? 'render_unavailable' : failed ? failureMessage(message, summary?.error_class) : null,
     items: itemCount(result.output),
   };
 }
@@ -88,7 +97,7 @@ export function itemCount(output: unknown): number | null {
 const statuses = new Set(['running', 'succeeded', 'failed', 'timed_out', 'cancelled', 'aborted',
   'policy_blocked', 'delivered', 'delivery_pending', 'delivery_expired', 'delivery_revoked', 'delivery_refused', 'delivery_quota']);
 const identifier = (value: unknown) =>
-  typeof value === 'string' && /^[A-Za-z0-9_./:-]{1,128}$/.test(value) ? value : '';
+  typeof value === 'string' && !value.includes('://') && /^[A-Za-z0-9_./:-]{1,128}$/.test(value) ? value : '';
 const natural = (value: unknown) => typeof value === 'number' && Number.isSafeInteger(value) && value >= 0 ? value : null;
 
 function scrub(entry: ActivityEntry): ActivityEntry {
@@ -102,7 +111,7 @@ function scrub(entry: ActivityEntry): ActivityEntry {
     finished_at_ms: natural(entry.finished_at_ms) ?? 0,
     error_class: safeFailureClass(entry.error_class),
     failing_step: natural(entry.failing_step),
-    message: entry.status === 'succeeded' ? null : failureMessage(entry.message, entry.error_class),
+    message: entry.status === 'succeeded' && entry.message !== 'render_unavailable' ? null : failureMessage(entry.message, entry.error_class),
     items: natural(entry.items),
   };
 }
@@ -135,11 +144,12 @@ export function createActivity(kv: KeyValueStore, now = Date.now, currentScope?:
   };
   return {
     /** Newest first. Project legacy fields for display and remove old free text from storage. */
-    list: () => serial(async () => {
+    list: (expected?: string) => serial(async () => {
       const source = await stored();
       const entries = trim(source).map(scrubStored);
       if (entries.length !== source.length || entries.some((row, i) => row.message !== source[i].message)) await kv.set(ACTIVITY_KEY, entries);
       const scope = await currentScope?.();
+      if (expected && expected !== scope) return [];
       return entries.filter(entry => entry.scope === scope && (!currentScope || scope)).map(scrub);
     }),
     // Delete local summaries only. Never discard the result delivery journal.

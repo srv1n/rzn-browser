@@ -13,7 +13,7 @@ import { createSourceSettings } from './sourceSettings';
 import * as account from './account';
 import { activeSitePauses, chromeKeyValueStore, idbCatalogStorage, type CatalogStorage, type KeyValueStore } from './catalog';
 import { BusyError, createAccountsList, NoWhoamiError, TOP_SITES } from './accounts_list';
-import { CHECK_IN_ALARM, SITES_CLEARED_KEY, createFleetClient, type AlarmsApi, type FleetClient, type FleetClientDeps, type FleetClientState } from './client';
+import { CHECK_IN_ALARM, SITES_CLEARED_KEY, createFleetClient, isStopped, type AlarmsApi, type FleetClient, type FleetClientDeps, type FleetClientState } from './client';
 import { NO_NOTICE, updateNoticeFor, type UpdateNotice } from './version';
 import { createJobRunner, fixtureRecipientBinding, type JobRunner, type JobRunnerDeps } from './jobs';
 import { createSiteQueue, type SiteQueue } from './queue';
@@ -34,6 +34,7 @@ import { createFileStore } from './files';
 import { createStandaloneSink, refuseUploadStandalone } from './files_sink';
 import { brokerStepFunction, runWithStep, type BrokerDispatch } from '../runner';
 import type { RunResultLike } from './contract';
+import { createActivityReports } from './activityReports';
 import { activityEntry, coerceParams, createActivity, readOnly, testParams, type Activity, type TestableWorkflow } from './activity';
 
 export const UPDATE_NOTICE_KEY = 'fleet.updateNotice';
@@ -270,8 +271,8 @@ export function createFleetBoot(deps: FleetBootDeps): FleetBoot {
   const wholeJob = dispatch && queue ? createFleetConsumer({
     queue,
     catalog: deps.catalog, fetchManifest: (id, hash) => client.fetchManifest(id, hash),
-    stepFor: resolved => brokerStepFunction(dispatch, resolved.isCancelled, undefined, deps.ownedTabs && {
-      tabs: deps.ownedTabs, source: 'fleet', requester: resolved.job.job_id,
+    stepFor: (resolved, renderFailed) => brokerStepFunction(dispatch, resolved.isCancelled, undefined, deps.ownedTabs && {
+      tabs: deps.ownedTabs, source: 'fleet', renderFailed, requester: resolved.job.job_id,
       site: resolved.site, account: resolved.account, workflowHash: resolved.job.workflow_hash, workflowId: resolved.job.workflow_id,
     }, deps.abortSession),
     now: deps.now,
@@ -295,6 +296,10 @@ export function createFleetBoot(deps: FleetBootDeps): FleetBoot {
   const expiryAlarm = 'rzn-whole-job-expiry';
   let activityView: {scope: string; nonce: string} | undefined;
   const activity = deps.activity ?? createActivity(deps.kv, deps.now, activityScope);
+  const reports = createActivityReports(deps.kv, activity, deps.extensionVersion, async () => {
+    const state = await client.getState();
+    return isStopped(state) ? null : getCredentials();
+  }, deps.now, deps.fetch);
   const jobs = wholeJob
     ? createJobRunner({
         session,
@@ -467,6 +472,7 @@ export function createFleetBoot(deps: FleetBootDeps): FleetBoot {
 
   /** After a check-in: forget a revoked device, recompute the notice from the last reply. */
   async function settle(state: FleetClientState) {
+    if (state.status === 'stopped_revoked') await reports.stop();
     if (state.status === 'stopped_revoked' && state.revokedDevice) {
       if (await deps.account.forgetDevice(state.revokedDevice.id, state.revokedDevice.origin) === false) return;
       await sources?.set('cloud', false);
@@ -575,6 +581,7 @@ export function createFleetBoot(deps: FleetBootDeps): FleetBoot {
       await recoverJobs();
       await settle(await client.checkIn());
       await jobs?.flushPending();
+      if (activityScope) await reports.tick();
       return true;
     },
     async handleMessage(message, sender) {
@@ -606,11 +613,25 @@ export function createFleetBoot(deps: FleetBootDeps): FleetBoot {
         try { return { success: true, result: message.method === 'account.set_pool' ? await pool.setJoined(message.params?.join === true) : await pool.view() }; }
         catch (cause) { return { success: false, error: cause instanceof Error ? cause.message : 'Something went wrong.' }; }
       }
-      if (message?.method === 'account.activity' || message?.method === 'account.clear_activity' || message?.method === 'account.test_run' || message?.method === 'account.helper') {
+      const reporting = message?.method === 'account.submit_activity' || message?.method === 'account.auto_activity';
+      if (reporting || message?.method === 'account.activity' || message?.method === 'account.clear_activity' || message?.method === 'account.test_run' || message?.method === 'account.helper') {
         const allowed = await deps.account.handleMessage({ method: 'account.status' }, sender);
         if (!allowed.success) return allowed;
         const helper = deps.helperConnected?.() ?? false;
         if (message.method === 'account.helper') return { success: true, result: { connected: helper } };
+        if (reporting) {
+          const view = activityView;
+          if (!view || message.params?.nonce !== view.nonce || view.scope !== await activityScope?.()
+              || isStopped(await client.getState())) {
+            return {success: false, error: 'Refresh Activity and check your sign-in.'};
+          }
+          if (message.method === 'account.submit_activity') {
+            return {success: true, result: await reports.submit(view.scope, message.params.entries)};
+          }
+          const enabled = message.params.enabled === true;
+          await (enabled ? reports.enable(view.scope) : reports.stop());
+          return {success: true, result: {enabled}};
+        }
         if (message.method === 'account.clear_activity') {
           const view = activityView;
           if (!view || message.params?.nonce !== view.nonce || !await activity.clearFor(view.scope)) {
@@ -621,18 +642,18 @@ export function createFleetBoot(deps: FleetBootDeps): FleetBoot {
         }
         if (message.method === 'account.activity' && activityScope) {
           const scope = await activityScope();
-          const [entries, workflows] = await Promise.all([activity.list(), deps.runActivityJob ? testableWorkflows() : []]);
-          if (!scope || scope !== await activityScope()) {
+          const [entries, workflows] = await Promise.all([activity.list(scope), deps.runActivityJob ? testableWorkflows() : []]);
+          const revoked = (await client.getState()).status === 'stopped_revoked';
+          if (!scope || revoked || scope !== await activityScope()) {
             activityView = undefined;
-            const revoked = (await client.getState()).status === 'stopped_revoked';
             return {success: true, result: {entries: [], workflows: [], running: false, helper, scoped: true, revoked}};
           }
           if (activityView?.scope !== scope) activityView = {scope, nonce: crypto.randomUUID()};
           return {success: true, result: {entries, workflows, running: jobs?.isRunning() ?? false,
-            helper, scoped: true, clearNonce: activityView.nonce}};
+            helper, scoped: true, autoSubmit: await reports.enabled(scope), clearNonce: activityView.nonce}};
         }
         if (message.method === 'account.activity') {
-          return { success: true, result: { entries: await activity.list(), workflows: deps.runActivityJob ? await testableWorkflows() : [], running: jobs?.isRunning() ?? false, helper } };
+          return { success: true, result: { localOnly: true, entries: await activity.list(), workflows: deps.runActivityJob ? await testableWorkflows() : [], running: jobs?.isRunning() ?? false, helper } };
         }
         if (!deps.runActivityJob) return { success: false, error: 'This browser does not run workflows itself.' };
         try { return { success: true, result: await testRun(String(message.params?.workflow_id ?? ''), message.params?.params ?? {}) }; }
@@ -672,6 +693,8 @@ export function createFleetBoot(deps: FleetBootDeps): FleetBoot {
       if (message?.method === 'account.sign_out') {
         const allowed = await deps.account.handleMessage({method: 'account.status'}, sender);
         if (!allowed.success) return allowed;
+        activityView = undefined;
+        await reports.stop();
         await sources?.set('cloud', false);
         await Promise.all([client.stop(), jobs?.revoke()]);
       }

@@ -27,6 +27,7 @@ import { createLocalJobConsumer } from './runner/localConsumer';
 import { resolveWholeJob, runWholeJob } from './runner/jobConsumer';
 import { createAgentSessions } from './runner/agentSessions';
 import { brokerStepFunction as wholeJobSteps, type BrokerSessionLifetime } from './runner';
+import { serverRendering } from './cdp/attach';
 import { renderLentTab, stopRendering } from './runner/renderedTab';
 import { matchTabs } from './tabLookup';
 declare const __RZN_OFFLINE_FIXTURE__: boolean;
@@ -202,7 +203,7 @@ async function reconcilePersistedCdpLeases(): Promise<void> {
   for (const tabId of cdpTargetTabIdsToDetachOnStartup(targets, leases, now)) {
     if (cdpLockQueues.has(tabId)) continue;
     await withCdpLock(tabId, async () => {
-      if (leaseExpirations.has(tabId) || frameRouter.isAttachedToTab(tabId)) return;
+      if (leaseExpirations.has(tabId) || frameRouter.isAttachedToTab(tabId) || serverRendering(tabId)) return;
       await chrome.debugger.detach({ tabId }).catch(() => {
         console.warn(`[CDPLease] Failed to detach orphaned CDP target for tab ${tabId}`);
       });

@@ -118,6 +118,7 @@ describe('A2: a bad signature or a bad hash leaves the running version untouched
     const served = release(NEW);
     const t = make({ served, list: { ...served.list, version: '2026.1205.1.1' } });
     expect(await t.updater.check()).toBe('bad_signature');
+    expect((await t.updater.record()).latest_version).toBeUndefined();
     expect(t.disk.get('manifest.json')).toEqual(enc(JSON.stringify({ version: OLD })));
     expect(t.disk.size).toBe(1);
   });
@@ -176,6 +177,7 @@ describe('A4: an older or equal version is ignored', () => {
   it.each([OLD, '2026.1202.9.9'])('%s', async (version) => {
     const t = make({ served: release(version) });
     expect(await t.updater.check()).toBe('current');
+    expect((await t.updater.record()).latest_version).toBe(version);
     expect(t.disk.size).toBe(1);
     expect(t.notifyManual).not.toHaveBeenCalled();
   });
@@ -184,6 +186,10 @@ describe('A4: an older or equal version is ignored', () => {
     const t = make({ releaseLayout: false });
     expect(await t.updater.check()).toBe('disabled');
     expect(t.fetch).not.toHaveBeenCalled();
+    expect(await t.updater.inspectDeveloperCopy()).toBe('disabled');
+    expect(await t.updater.record()).toMatchObject({ latest_version: NEW, last_check_ms: expect.any(Number) });
+    expect(t.disk.size).toBe(1);
+    expect(t.notifyManual).not.toHaveBeenCalled();
   });
 });
 

@@ -1,5 +1,5 @@
 import { getActiveBrowserTabId } from '../browserTabs';
-import { attachDebugger } from '../cdp/attach';
+import { assertDebuggerAllowed, attachDebugger } from '../cdp/attach';
 import { actionSuccess } from './actionResult';
 
 /**
@@ -45,6 +45,7 @@ export class PressKeyAction {
     }
 
     console.log(`[PressKeyAction] Pressing key: ${key} via CDP`);
+    await assertDebuggerAllowed(tabId);
     const manageDebuggerLifecycle = options.manageDebuggerLifecycle !== false;
 
     try {

@@ -252,7 +252,7 @@ test.describe('end-user screens', () => {
     await expect(page.locator('.user')).toContainText('This browser: Sam’s MacBook Air');
     await expect(page.locator('[data-sign-out]')).toHaveText('Sign out');
     await expect(page.locator('[data-site-row="reddit"]')).toContainText('sam_reads');
-    await expect(page.locator('[data-check]')).toHaveText(['Check', 'Check again', 'Check']);
+    await expect(page.locator('[data-check]')).toHaveText(['Add my X account', 'Add my LinkedIn account']);
     await expect(page.locator('main')).not.toContainText(/Move this browser|Sign out of this computer|helper/);
     // Nothing is read on its own: rendering the page asks no site.
     expect(await page.evaluate(() => (window as any).__rznCalls.filter((c: any) => c.method.includes('check')))).toEqual([]);
