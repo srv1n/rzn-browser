@@ -72,12 +72,12 @@
     "by": "agent:builder, 2026-12-26"
   },
   {
-    "script_sha256": "1fd24d7f25ef90f726c08429086e18f8dbc59c6fcf7b4cfe7fc0d04b62998138",
+    "script_sha256": "42ed3d6fa8d0cb3f74b662c3c9275c0f0288d16b6ba967010ff8d2c062830342",
     "used_by": [
       "x/open s5"
     ],
     "does": "Reads one post, its thread or article from the responses the page loaded and from the page. Clicks \"Show more\" and \"Show original\" inside posts when the page's own responses lack the post; nothing when read in place.",
-    "by": "agent:builder, 2026-12-26"
+    "by": "Local review, 2027-01-02"
   },
   {
     "script_sha256": "dc2bfb0a079abc0abb5f1c48422981320a369dfe8956c7d9202fc488b273cf8c",
@@ -89,13 +89,13 @@
     "by": "Local review, 2026-12-30"
   },
   {
-    "script_sha256": "958a9b8754c0fae86363cea6b04c0c03f923ccb5ba6c00435c2df25d025ebbdc",
+    "script_sha256": "72f9a727588c172ca19d023943e2b70850434357552df6b7b44862453cda13e0",
     "used_by": [
       "x/profile_posts s6",
       "x/search_posts s6"
     ],
     "does": "Builds the result from the responses the page loaded and the kept cards. Only looks: the \"Show more\" click is defined in a shared block and never called here.",
-    "by": "Local review, 2026-12-30"
+    "by": "Local review, 2027-01-02"
   },
   {
     "script_sha256": "0d6b240815087ce9e102d1b29919812277e84b8a27004e41b532fe1bbaeedc5b",
